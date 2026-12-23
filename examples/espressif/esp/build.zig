@@ -1429,7 +1429,7 @@ pub fn build(b: *std.Build) void {
     var installed_selection = false;
     // Check the scheduler and BLE controller callback paths in linked firmware.
     // Debug and ReleaseSafe add safety panics whose messages are in flash.
-    const ram_placement_step = b.step("test-ram-placement", "Check scheduler, BLE and USB logger RAM code in linked firmware");
+    const ram_placement_step = b.step("test-ram-placement", "Check scheduler, BLE, USB logger, AES and SHA RAM code in linked firmware");
     b.step("test-ble-ram", "Check BLE and shared RAM relocation placement").dependOn(ram_placement_step);
 
     // Linked fixtures exercise the RAM closure and direct-boot startup copy.
@@ -1720,6 +1720,7 @@ pub fn build(b: *std.Build) void {
                 std.mem.eql(u8, example.name, "selftest_rtos");
             const portable_image = target_enum == .esp32_c6 and std.mem.eql(u8, example.name, "selftest_ieee802154");
             const portable_clock_image = std.mem.eql(u8, example.name, "selftest_ieee802154_iface");
+            const crypto_image = std.mem.eql(u8, example.name, "selftest_aes") or std.mem.eql(u8, example.name, "selftest_sha");
             const usj_product = std.mem.eql(u8, example.name, "selftest_usj_hold_product");
             const usj_product_zero = std.mem.eql(u8, example.name, "selftest_usj_hold_product_zero");
             const usj_zero = usj_product_zero or std.mem.eql(u8, example.name, "selftest_usj_hold_zero");
@@ -1731,7 +1732,7 @@ pub fn build(b: *std.Build) void {
             // A Debug bench checks the fail-stop and record roots alone: the
             // scheduler and vendor-table roots still lean on ReleaseSmall inlining.
             const debug_heap_fault = if (example.heap_fault) |fault| fault.debug else false;
-            if ((heap_fault_image or ble_ram_image or scheduler_image or portable_image or portable_clock_image or usj_product or usj_zero_image or coex_peer != null or c3_wifi_image) and optimize == .small) {
+            if ((heap_fault_image or ble_ram_image or scheduler_image or portable_image or portable_clock_image or crypto_image or usj_product or usj_zero_image or coex_peer != null or c3_wifi_image) and optimize == .small) {
                 ram_placement_images += 1;
                 fw.exe.root_module.strip = false;
                 fw.exe.link_emit_relocs = true;
@@ -1745,6 +1746,7 @@ pub fn build(b: *std.Build) void {
                         check.addArg("--shared-heap");
                 }
                 if (portable_clock_image) check.addArg("--clock");
+                if (crypto_image) check.addArg("--crypto");
                 if (usj_product or usj_zero_image) {
                     check.addArg("--usj");
                     if (target_enum == .esp32_c3) check.addArg("--usj-c3");

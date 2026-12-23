@@ -73,7 +73,7 @@ Exceptions depend on what the code promises:
 | --- | --- | --- |
 | general | scheduler, BLE, coexistence tables | calls to the `fail` functions of the scheduler, the BLE layers, the H2 clock and the LP access layer; the snapshot failure in `hal.systimer`; core heap panics |
 | budgeted | time-limited masked sections (clock, USB logger) | the snapshot failure only |
-| esp154 | the portable 802.15.4 interrupt | none |
+| esp154 | the portable 802.15.4 interrupt, the masked AES and SHA blocks | none |
 | c3_sleep | the C3 deep-sleep handoff | none |
 
 In an image that pairs 802.15.4 with another radio (recognized by its `.ram.ieee802154.coex`
@@ -104,6 +104,7 @@ The mode selects the roots. The options are positional; `main` in the checker gi
 | `--shared-heap` | with either BLE mode: require the shared radio heap's vtable instead of the core allocator's |
 | `--clock` | the masked sections of the extended systimer read |
 | `--esp154` | `irq_entry` of the portable 802.15.4 driver (used by the examples' `test` step, not by `test-ram-placement`) |
+| `--crypto` | the masked block of `hal.aes` or `hal.sha`, whichever the image has; one of them must be there |
 | `--usj`, then optionally `--usj-c3` and `--zero-hold` | the USB logger's sections, the clock sections, and every function in the image that can clear `mstatus.MIE` and is not on an allowlist |
 | `--c3-sleep` | the four functions of the deep-sleep handoff, plus the layout of the retained section |
 

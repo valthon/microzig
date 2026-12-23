@@ -697,8 +697,8 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | Probing table | `set_ack_probing` | Resolve at ACK build, using the received frame's calibrated RSSI and the chip's advertised sensitivity | mask |
 | TX seal history, sent header | Resolve at the launch command | `transmit` admission, `poll` | mask; SHA-256 digest computed in FG before the mask |
 | MAC security engine registers | Resolve only | MAC on air | mask; read back before the command; every `tx_security_en` clear read back, a failed clear faults |
-| AES block | `hal.aes` (FG: OpenThread, BLE SMP); Resolve (levels 1–3 ACK and TX) | same | each user masks for its whole use and loads its own key |
-| SHA block | `hal.sha` (FG only) | FG | mask per block; state lives in the caller's context |
+| AES block | `hal.aes` (FG: OpenThread, BLE SMP); Resolve (levels 1–3 ACK and TX) | same | mask per block; each masked section loads its own key and clears it, in RAM code |
+| SHA block | `hal.sha` (FG only) | FG | mask per block, in RAM code; state lives in the caller's context |
 | ECC block | `hal.ecc` (FG only) | FG | owner flag; a second caller gets `Busy` and the software path; interrupts stay enabled while it computes |
 | TIMER0 | Resolve: backoff, response cutoff, or timed launch | Resolve | one role at a time; table 7 |
 | TIMER1 | Resolve: terminal watchdog, STOP | Resolve | base rules; table 7 adds the timed-launch arm point |

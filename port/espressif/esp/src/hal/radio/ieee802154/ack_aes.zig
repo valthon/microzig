@@ -1,7 +1,8 @@
 //! C6 TRM v1.2 §§19.4.2–19.4.3, Typical AES (CPU, no DMA).
 //! Private to enhanced-ACK generation, with interrupts masked by the caller.
-//! hal.aes also masks interrupts for its entire operation, so the ISR cannot
-//! interrupt a task using AES. DS/other direct crypto users must be idle.
+//! hal.aes masks interrupts for each block and sets the engine up again for the
+//! next one, so the ISR can use AES between two blocks of a task. DS/other
+//! direct crypto users must be idle.
 const std = @import("std");
 const microzig = @import("microzig");
 const system = @import("../../system.zig");
@@ -67,8 +68,8 @@ pub const Cipher = struct {
         inline for (.{ "TEXT_IN_0", "TEXT_IN_1", "TEXT_IN_2", "TEXT_IN_3" }, 0..) |name, i|
             @field(aes, name).raw = std.mem.readInt(u32, input[i * 4 ..][0..4], .little);
         aes.TRIGGER.write(.{ .TRIGGER = 1 });
-        // A short, fixed bound: do not inherit the task AES driver's 100,000
-        // polls inside the turnaround ISR. Failure stops ACK generation.
+        // A short, fixed bound for the turnaround ISR, below that of the task
+        // AES driver. Failure stops ACK generation.
         for (0..256) |_| {
             if (aes.STATE.read().STATE == 0) {
                 inline for (.{ "TEXT_OUT_0", "TEXT_OUT_1", "TEXT_OUT_2", "TEXT_OUT_3" }, 0..) |name, i|

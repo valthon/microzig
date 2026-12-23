@@ -1286,9 +1286,9 @@ on every exit. An ACK carries no payload, so a MIC-only ACK needs only B0, its
 length-prefixed associated-data blocks and S0, independently of MIC length.
 Each transform has a fixed 256-status-read bound; a stuck accelerator returns
 `CryptoTimeout` and stops generation. Level 4 ACKs have neither payload nor MIC
-and need no crypto. `hal.aes` masks interrupts throughout its operations, so
-the ACK ISR cannot interrupt its key/block state. Other direct AES users and DS
-must remain idle throughout enhanced-ACK receive.
+and need no crypto. `hal.aes` masks interrupts for each block and loads the key
+again for the next one, so the ACK ISR never meets its key/block state. Other
+direct AES users and DS must remain idle throughout enhanced-ACK receive.
 
 Enhanced ACKs echo sequence suppression and use a fresh local counter and the
 matching level/key identifier if the received frame was secured. An ACK carries

@@ -1401,6 +1401,27 @@ pub fn build(b: *std.Build) void {
     }));
     test_step.dependOn(&b.addRunArtifact(ble_bond_tests).step);
 
+    for ([_][]const u8{ "ESP32-C3", "ESP32-C6", "ESP32-H2" }) |chip_name| {
+        const options = b.addOptions();
+        options.addOption([]const u8, "chip_name", chip_name);
+        const engines = b.createModule(.{
+            .root_source_file = b.path("src/hal/crypto_engine_host.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        engines.addOptions("options", options);
+        const crypto_tests = b.addTest(.{
+            .name = b.fmt("crypto-engines-{s}", .{chip_name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/crypto_engine_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "microzig", .module = engines }},
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(crypto_tests).step);
+    }
+
     // Tests in a separate imported module need their own test artifact.
     for ([_][]const u8{ "src/hal/system/s31_launch.zig", "src/s31_startup_ownership_test.zig", "src/cpus/s31_primary_entry.zig", "src/cpus/esp_riscv/clic.zig", "src/cpus/esp_riscv/s31_rom_layout.zig", "src/cpus/esp_riscv/s31_pma.zig", "src/cpus/esp_riscv/s31_pmp.zig", "src/s31_clocks_test.zig", "src/hal/gdma/s31.zig", "src/hal/timer/s31.zig", "src/hal/rmt/s31.zig", "src/hal/ledc/s31.zig", "src/hal/pcnt/s31.zig", "src/hal/mcpwm/s31.zig", "src/hal/adc/s31.zig", "src/hal/s31_bus_logic_test.zig", "src/hal/p4_core_test.zig", "src/boards/p4_console_selection.zig" }) |path| {
         const logic_test = b.addTest(.{ .root_module = b.createModule(.{
