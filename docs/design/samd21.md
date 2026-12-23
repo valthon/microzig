@@ -444,6 +444,7 @@ These examples show the devices at work on the board:
 | `spi_flash` | identity and size, a read, and a write to a spare sector |
 | `light_and_temperature` | the light sensor and, by the portable `BetaThermistor`, the thermistor |
 | `motion` | sides, taps and falls, reported by the portable `LIS3DH` through its interrupt pin |
+| `touch` | seven touch keys, by the portable `TouchPad` |
 | `sound_level` | the microphone's level on the NeoPixels |
 
 ### The SPI flash

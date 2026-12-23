@@ -19,6 +19,7 @@
 | `motion` shows which side is up, taps and falls, which the accelerometer reports by interrupt | yes | no |
 | `infrared` sends and receives remote-control commands and shows how near an object is | yes | no |
 | `ir_self_test` checks the infrared transmitter and receiver | yes | no |
+| `touch` shows on the NeoPixels which of the pads A1 to A7 are touched | yes | no |
 | `touch_self_test` checks the touch driver on pads A1 to A7 | yes | no |
 | `spi_flash` reads the flash chip and writes to a spare sector; pad A7 sends the results at 115200 baud | yes | no |
 | `spi_flash_self_test` checks the flash chip's driver | yes | no |
@@ -45,6 +46,10 @@ frames, another board and remote controls. The last two turn red when something 
 the infrared LED back. That light waits until no frame arrives, but a frame that starts during it is
 lost: then press the button of the remote control again. The LED also reaches the sensor directly, so keep everything
 away from the board while the example starts and measures that.
+
+In `touch`, each of the first seven NeoPixels stands for a pad, A1 first. Do not touch the pads while the board starts.
+While button A is held, they show how far the highest pad reads above its lowest reading so far: the first LED comes
+on at 32, and each next one at twice as much. The full scale is 16,368.
 
 An image can open the drive itself with `microzig.board.reset_to_bootloader()`.
 
