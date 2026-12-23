@@ -370,7 +370,7 @@ Other results identify their boards and runs below; dates are included where rec
 | `radio` (Wi-Fi station)                       | yes | yes | `tcp_server`, `selftest_wifi_*` (image boot)       | see "Wi-Fi station and RTOS" | see "Wi-Fi station and RTOS" |
 | `radio.espnow` (ESP-NOW, polling) | yes | yes | `selftest_espnow`, two boards, same image, no AP; expected `DONE pass=9 fail=0` | 6/6 runs with a C6 peer, `DONE pass=9 fail=0` (2026-11-23) | 11/11 runs on Super Mini ESP32-C6 and XIAO ESP32-C6 (2026-11-23); see "ESP-NOW (C3 and C6)" |
 | `radio.ieee802154` (raw MAC, polling)          | no  | yes | `selftest_ieee802154` (image boot, H2 peer, no wiring) | n/a    | 4/4, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 alone and 3 runs with both (2026-11-20) |
-| `radio.ieee802154` frame security (levels 1–7), enhanced ACKs | no | yes | `selftest_ieee802154_sec` (image boot, two C6 boards, no wiring); expected `DONE pass=11 fail=0` | n/a | 11/11 on both Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs booted together and 2 with an 8 s stagger (each board first once); ESP32-H2 (ESP-IDF v5.5.1) received the version-2 enhanced ACK (`Rx ack 10 bytes`) |
+| `radio.ieee802154` frame security (levels 1–7), enhanced ACKs | no | yes | `selftest_ieee802154_sec` (image boot, two C6 boards, no wiring); expected `DONE pass=11 fail=0` | n/a | 11/11 on both Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs booted together and 2 with an 8 s stagger (each board first once); ESP32-H2 (ESP-IDF v5.5.1) received the version-2 enhanced ACK (`Rx ack 20 bytes`) |
 | `rtos`                                        | yes | yes | `rtos`: expected `DONE pass=6 fail=0`, five ordered items + empty-queue timeout | 6/6, 3 runs (24ebc5d1) | 6/6, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (24ebc5d1) |
 | `systimer`                                    | yes | yes | `systimer`: expected `DONE pass=4 fail=0`, four IRQs + three 1 s intervals, TIMG0 reference, +/-100 us | 4/4, 3 runs (2026-11-20) | 4/4, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (2026-11-20) |
 | custom CPU/APB clocks                         | yes | yes | `custom_clock_config`: expected `DONE pass=3 fail=0`, CPU/APB register readback at 20 MHz + 100 ms ROM busy delay vs systimer, +/-100 us | 3/3, 3 runs (2026-11-20) | 3/3, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (2026-11-20) |
@@ -846,10 +846,9 @@ ACK retries still enabled. Setting maxFrameRetries=0 disables ACK retries.
 Config accepts minBE 0–maxBE, maxBE 3–8, maxCSMABackoffs 0–5,
 maxFrameRetries 0–7, and a nonzero u16 ACK wait in symbols. The ACK software
 bound starts at TX_DONE; the MAC's hardware ACK timeout also applies.
-For version-2 transmissions both software and hardware default to 108 symbols
-(1728 µs), matching ESP-IDF v5.5.1. Version 0/1 retains the configured software
-wait and a 108-symbol hardware floor. A peer with ACKs longer than that window
-needs an explicitly larger `ack_wait_symbols`; the driver never widens it itself.
+For version-2 transmissions both software and hardware wait at least 282 symbols
+(4512 µs), which holds the longest enhanced ACK. Version 0/1 retains the configured
+software wait and a 108-symbol hardware floor.
 Latched completion events are consumed before declaring a software timeout, including
 when the calling task resumes after the ACK deadline.
 `energy_detect` averages
@@ -1264,7 +1263,7 @@ It then refuses a request it cannot answer (an ACK frame, a
 sequence-suppressed request without a source) and a key whose counters are
 exhausted (`CounterExhausted`), still before reserving. The ACK builder also
 refuses an ACK that would not fit, a guard that cannot trigger with the
-limits in force: the largest ACK is 122 of 125 octets. A refused request gets no
+limits in force: the largest ACK is 123 of 125 octets. A refused request gets no
 ACK, stops RX as IDF does, and `receive` returns the refusal error. For a
 secured request refused by the incoming-security checks this is the error
 the task-level check would return. Three cases differ: a key whose counters
@@ -1292,10 +1291,10 @@ the ACK ISR cannot interrupt its key/block state. Other direct AES users and DS
 must remain idle throughout enhanced-ACK receive.
 
 Enhanced ACKs echo sequence suppression and use a fresh local counter and the
-matching level/key identifier if the received frame was secured. ACKs with a
-sequence number omit both addresses and PAN IDs; sequence-suppressed ACKs carry
-the received source as destination (IEEE 802.15.4-2015 §7.3.2, enhanced
-acknowledgment frame format). `Config.ack_header_ies` optionally borrows a
+matching level/key identifier if the received frame was secured. An ACK carries
+the received source, if there is one, as its destination, as OpenThread's
+`TxFrame::GenerateEnhAck` does; a peer can require it, and the nRF52840 driver
+does. `Config.ack_header_ies` optionally borrows a
 complete header-IE byte string ending with a zero-length HT2 terminator, its
 only terminator (at most 80 IE octets). HT1 is refused (`InvalidFrame`): it
 announces payload IEs, and the generator copies the list verbatim and appends
@@ -1319,9 +1318,9 @@ also consumes one: refusing duplicates would leave a sender whose ACK was
 lost, and which retries, unacknowledged. The smallest request that reserves a
 counter has a 2-octet frame control field, a short source, a 5-octet
 auxiliary header (key identifier mode 0), a 4-octet MIC and no payload: 14
-octets with a sequence number (12-octet ACK) or 13 without (13-octet ACK, which
-carries the source back), as the host test "smallest requests that reserve a
-counter" builds them. Each forged request therefore costs at least both frames
+octets with a sequence number or 13 without, each with an ACK of the same
+length, as the host test "smallest requests that reserve a counter" builds
+them. Each forged request therefore costs at least both 13-octet frames
 with a 2-octet FCS and 6 PHY octets each, plus the 192 µs turnaround: 1536 µs
 at 250 kb/s (32 µs per octet), so exhausting 2^32−1 counters takes at least
 76.35 days of continuous forged traffic. With `accept_unauthenticated`, a
@@ -1335,17 +1334,16 @@ The initiator programs `ACK_TIMEOUT` before each attempt (including retries).
 rounds microseconds up to 16-µs register units; its getter multiplies by 16.
 The [public API](https://github.com/espressif/esp-idf/blob/v5.5.1/components/ieee802154/include/esp_ieee802154.h)
 documents the reset/default as 108 units = 1728 µs, which this driver keeps for
-version 2 in hardware and software. IDF's
+an immediate ACK. For version 2 it programs 282 units = 4512 µs. IDF's
 [`dev.c:isr_handle_tx_done`](https://github.com/espressif/esp-idf/blob/v5.5.1/components/ieee802154/driver/esp_ieee802154_dev.c)
 adds a separate 200-ms software watchdog; it cannot extend the hardware's ACK
 timeout. With five header-IE octets and key identifier mode 1, the unsecured
-ACK is 8 MAC octets and levels 1–7 produce 18/22/30/14/18/22/30 MAC octets
-(without FCS). At
-250 kb/s the largest takes `12 + 2*(6 + 30 + 2) = 88` symbols including
-turnaround, six PHY octets and FCS: 1408 µs, inside the 1728 µs window (a
-size calculation, host-tested). A full 127-octet PSDU would take 278 symbols
-and cannot finish within 108; as in IDF, a peer that sends such ACKs needs an
-explicitly larger window (`Config.tx.ack_wait_symbols`).
+ACK to an extended source is 18 MAC octets and levels 1–7 produce
+28/32/40/24/28/32/40 MAC octets (without FCS). At
+250 kb/s the largest takes `12 + 2*(6 + 40 + 2) = 108` symbols including
+turnaround, six PHY octets and FCS, so IDF's window would leave it no margin. A
+full 127-octet PSDU takes 278 symbols, inside the 282-symbol window (size
+calculations, host-tested).
 
 `Frame.ack_transmitted` requires ACK_TX_DONE for that reception, not merely
 RX_DONE. `Config.ack_diagnostics` (off by default) additionally records each
@@ -1396,8 +1394,7 @@ before any counter is reserved (each refusal and its error, including a
 sequence-suppressed request without a source and a request with no source)
 and admitted ones reserving exactly one counter carried by the ACK,
 enhanced ACK construction/addressing/IEs/sequence
-suppression, complete secured/IE-bearing ACK reception at 1024 µs, a large ACK
-requiring an explicitly extended wait, bounded missing enhanced ACKs, unsecured
+suppression, reception of the longest enhanced ACK, bounded missing enhanced ACKs, unsecured
 H2 ACK bytes, ACK size budgets at every level, TX-ACK evidence (RX alone fails),
 and legacy RX/ACK tests. Run `zig build test` in this port.
 
@@ -1434,7 +1431,11 @@ ESP32-H2 interop (enhanced ACK only): an ESP32-H2 running ESP-IDF v5.5.1's
 ACK it receives. Its console has no key provisioning or decryption, so this
 exercises the unsecured enhanced ACK, not frame security. `tx` takes the MPDU
 octets followed by two placeholder FCS octets, which the H2 radio overwrites.
-On the H2, run `channel -s 25`, then:
+The ACK is addressed to the request's source, so the H2 accepts it only with
+that PAN and extended address as its own. On the H2, run `channel -s 25`,
+`panid 0x3254` and
+`extaddr 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00` (wire order), then the steps
+below. Give `tx` one number per octet, such as `tx 0x41 0xd8`:
 
 1. Boot one C6. Send discovery from a synthetic lower extended address
    `0100000000000000`: MPDU `41d8005432ffff01000000000000004d5a53434800`, four
@@ -1447,8 +1448,9 @@ On the H2, run `channel -s 25`, then:
    `dev.c:isr_handle_tx_done` then skips the ACK wait, so a promiscuous H2
    never reports the ACK. Leave the ACK timeout at its default 108 symbols.
    Send `21ec015432<C6>01000000000000004d5a53434407`. The H2 prints
-   `Rx ack 10 bytes`: FCF version 2, sequence 1, no addresses, and the
-   configured header IE/HT2 (`022201010fee803f`, plus FCS), with no
+   `Rx ack 20 bytes`: FCF version 2, sequence 1, PAN 0x3254, destination
+   `0100000000000000`, and the configured header IE/HT2
+   (`022e0154320100000000000000010fee803f`, plus FCS), with no
    `Failure reason: 3`. The C6 prints `ACK-TX transmitted=true` with
    `finish_events` containing ACK_TX_DONE (bit 2), then `enhanced_ack: PASS`.
    The remaining self-test checks are not exercised by this run and report FAIL.
@@ -1457,7 +1459,8 @@ Evidence: on hardware, image boot, `selftest_ieee802154_sec` passed 11/11 on
 both the Super Mini ESP32-C6 and the XIAO ESP32-C6 in 3 runs booted together
 and 2 runs with boots staggered by 8 s (each board booting first once). With
 the procedure above, an ESP32-H2 (ESP-IDF v5.5.1) received the C6's version-2
-enhanced ACK (`Rx ack 10 bytes`).
+enhanced ACK, with its destination address (`Rx ack 20 bytes`). With another
+extended address set, it reported `Failure reason: 3`.
 
 `selftest_ieee802154` builds the C6 image-boot target and the XIAO ESP32-C6 board
 target; on a XIAO ESP32-C6 use the board build, which powers the rf switch (about 20 dB);

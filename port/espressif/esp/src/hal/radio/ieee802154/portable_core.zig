@@ -6677,9 +6677,10 @@ test "enhanced ACK withholds Notify after CSL or MIC corruption" {
     const unsecured = header ++ [_]u8{7};
     for ([_][]const u8{ &unsecured, secured }) |frame| {
         const secured_ack = frame.len == secured.len;
-        // The ESP ACK echoes the DSN and omits addresses. CSL follows
-        // the FCF, DSN, optional auxiliary header and the IE descriptor.
-        const csl_offset: usize = if (secured_ack) 11 else 5;
+        // The ACK echoes the DSN and carries the request's source as its
+        // destination. The CSL phase follows the FCF, DSN, PAN, short address,
+        // optional auxiliary header and the IE descriptor.
+        const csl_offset: usize = if (secured_ack) 15 else 9;
         for (0..if (secured_ack) @as(usize, 4) else 3) |case| {
             var state: State = .{ .installed = true, .phase = .I };
             state.generations[0].filter = .{ .pan = 0x1234, .short = 1 };
@@ -6702,6 +6703,7 @@ test "enhanced ACK withholds Notify after CSL or MIC corruption" {
             state.dispatch_interrupt(&mac);
             try std.testing.expectEqual(@as(usize, @intFromBool(case == 0)), mac.ack_notifies);
             if (case == 0) {
+                try std.testing.expectEqualSlices(u8, &.{ 0x04, 0x0d }, state.outgoing_ack[1 + csl_offset - 2 ..][0..2]);
                 mac.service.bits.our_ack = true;
                 state.dispatch_interrupt(&mac);
             }

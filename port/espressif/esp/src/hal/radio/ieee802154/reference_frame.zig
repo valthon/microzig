@@ -232,16 +232,18 @@ pub fn receive(settings: *const Settings, bytes: []const u8, crc_good: bool) Rec
     var ack = Ack{ .pending = pending, .autonomous = frame.version < 2 };
     ack.bytes[0] = if (pending) 0x12 else 2;
     ack.bytes[1] = if (ack.autonomous) 0 else 0x20;
+    ack.len = 2;
     if (frame.sequence) |sequence| {
         ack.bytes[2] = sequence;
         ack.len = 3;
-    } else {
-        ack.bytes[1] |= if (frame.source.len == 2) 9 else 13;
-        ack.len = 2;
+    } else ack.bytes[1] |= 1;
+    // An enhanced ACK is addressed to the request's source, if it has one.
+    if (!ack.autonomous and frame.source.len != 0) {
+        ack.bytes[1] |= if (frame.source.len == 2) 8 else 12;
         if (frame.source_pan) |pan| {
-            ack.bytes[2] = @truncate(pan);
-            ack.bytes[3] = @truncate(pan >> 8);
-            ack.len = 4;
+            ack.bytes[ack.len] = @truncate(pan);
+            ack.bytes[ack.len + 1] = @truncate(pan >> 8);
+            ack.len += 2;
         } else ack.bytes[0] |= 0x40;
         @memcpy(ack.bytes[ack.len..][0..frame.source.len], frame.source);
         ack.len += @intCast(frame.source.len);

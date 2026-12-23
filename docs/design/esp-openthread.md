@@ -797,11 +797,14 @@ each capability bit whose qualification fails.
 ### 6. Spec rules
 
 The shared code and host tests apply the rules of ieee802154-enhanced.md table 6. For ACK
-correlation, ESP keeps #169's rule of a sequence number or a version-2 source address.
+correlation, ESP keeps #169's rule of a sequence number or a version-2 source address. An ACK to a
+request that has a source address is always sent to that address, as OpenThread's
+`TxFrame::GenerateEnhAck` does: a peer can require it, and the nRF52840 driver does.
 
 | Source | Rule | Host test |
 | --- | --- | --- |
 | IEEE 802.15.4-2020 §§7.5.6.4, 7.2.1.1.4 | ESP ACKs an eligible v2 request with a sequence number or a source address | `ESP enhanced ACK correlates by sequence or source address with and without security` |
+| OpenThread `mac_frame.cpp`, `TxFrame::GenerateEnhAck` | the ACK's destination is the request's source address, its PAN the request's source PAN or else its destination PAN | `ESP enhanced ACK is addressed to the source of a request with a sequence number` |
 | IEEE 802.15.4-2015 §9.3 | The engine (levels 5–7) and the CPU seal (levels 1–3) produce the Annex C vectors | known-answer tests on both paths; GAP-mic on air for every level |
 | OpenThread `radio.h`, `mTxDelay` | `tx_at_us` is the end of the SFD; never early, late by at most `S`; `missed` only when nothing started | launch in the past, on the wrap, just inside the stage lead, and a skew-check failure with and without the TIMER0 latch |
 | OpenThread `radio.h`, `otPlatRadioReceiveAt` | a window never delays or refuses another operation | windows against every phase in the reference model |

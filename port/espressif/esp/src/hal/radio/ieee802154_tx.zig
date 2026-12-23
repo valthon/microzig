@@ -10,17 +10,22 @@ pub const Config = struct {
     max_csma_backoffs: u8 = 4,
     max_frame_retries: u8 = 3,
     /// Legacy macAckWaitDuration (54 symbols = 864 us at 2.4 GHz).
-    /// Version 2 has the IDF default 108-symbol completion floor.
+    /// Version 2 waits at least enhanced_ack_wait_symbols.
     ack_wait_symbols: u16 = 54,
 
-    /// Use IDF v5.5.1's default 108-symbol ACK window for version 2.
-    /// Longer external ACKs require an explicit caller policy; never silently
-    /// widen our initiator's window to hide a slow responder.
+    /// Holds the longest PPDU a peer can answer with: 12-symbol turnaround,
+    /// six PHY octets and a 127-octet PSDU take 278 symbols. The portable
+    /// driver waits the same (wire/frame.zig, ack_wait_us). IDF's default of
+    /// 108 symbols leaves no margin for a secured ACK with a 16-octet MIC, an
+    /// extended destination and header IEs.
+    const enhanced_ack_wait_symbols = 282;
+
     pub fn completion_wait_symbols(self: Config, frame_version: u2) u16 {
-        return if (frame_version == 2) @max(108, self.ack_wait_symbols) else self.ack_wait_symbols;
+        return if (frame_version == 2) @max(enhanced_ack_wait_symbols, self.ack_wait_symbols) else self.ack_wait_symbols;
     }
 
-    /// esp_ieee802154.h:set_ack_timeout documents the 1728 us default.
+    /// esp_ieee802154.h:set_ack_timeout documents a 1728 us default, the
+    /// floor for an immediate ACK.
     pub fn hardware_wait_symbols(self: Config, frame_version: u2) u16 {
         return @max(108, self.completion_wait_symbols(frame_version));
     }
@@ -286,17 +291,17 @@ const TimedAck_IO = struct {
     }
 };
 
-test "complete secured enhanced ACKs with IEs before timing out; preserve legacy window" {
+test "the version 2 window completes the longest enhanced ACK; the legacy window is unchanged" {
     const header = @import("ieee802154/header.zig");
     const security = header.security;
     const request = security.hex("29ec013412020000000000000001000000000000000d0500000007");
     var buffer: [125]u8 = undefined;
     const aux: security.Auxiliary = .{ .level = 5, .counter = 42, .id = .{ .mode = 1, .index = 7 } };
     const len = try header.ack(&buffer, &request, aux, &security.hex("010fee803f"));
-    try std.testing.expectEqual(@as(usize, 18), len);
+    try std.testing.expectEqual(@as(usize, 28), len);
     // From TX_DONE: 12-symbol turnaround + 6-octet PHY overhead + MAC/FCS.
     const finish_us = 12 * symbol_us + (6 + len + 2) * 2 * symbol_us;
-    try std.testing.expectEqual(@as(usize, 1024), finish_us);
+    try std.testing.expectEqual(@as(usize, 1344), finish_us);
     const config: Config = .{};
     var io: TimedAck_IO = .{ .complete_at = finish_us };
     try std.testing.expectEqual(Result.no_ack, try wait_for_completion(&io, true, config.completion_wait_symbols(1)));
@@ -314,7 +319,6 @@ test "complete secured enhanced ACKs with IEs before timing out; preserve legacy
     ies[81] = 0x3f;
     const long_aux: security.Auxiliary = .{ .level = 7, .counter = 43, .id = .{ .mode = 3, .index = 8 } };
     var long_request: [64]u8 = @splat(0);
-    // Suppressed sequence requires destination addressing in the ACK.
     @memcpy(long_request[0..20], &security.hex("29ed341202000000000000000100000000000000"));
     const long_request_len = 20 + try long_aux.encode(long_request[20..]);
     const longest = try header.ack(&buffer, long_request[0..long_request_len], long_aux, &ies);
@@ -322,13 +326,10 @@ test "complete secured enhanced ACKs with IEs before timing out; preserve legacy
     const longest_us = 12 * symbol_us + (6 + longest + 2) * 2 * symbol_us;
     try std.testing.expectEqual(@as(usize, 4416), longest_us);
     io = .{ .complete_at = longest_us };
-    try std.testing.expectEqual(Result.no_ack, try wait_for_completion(&io, true, config.completion_wait_symbols(2)));
-    const extended: Config = .{ .ack_wait_symbols = 298 };
-    io = .{ .complete_at = longest_us };
-    try std.testing.expectEqual(Result.ack_received, try wait_for_completion(&io, true, extended.completion_wait_symbols(2)));
+    try std.testing.expectEqual(Result.ack_received, try wait_for_completion(&io, true, config.completion_wait_symbols(2)));
     io = .{ .complete_at = longest_us, .suppress_ack = true };
-    try std.testing.expectEqual(Result.no_ack, try wait_for_completion(&io, true, extended.completion_wait_symbols(2)));
-    try std.testing.expectEqual(@as(u64, 4768), io.clock);
+    try std.testing.expectEqual(Result.no_ack, try wait_for_completion(&io, true, config.completion_wait_symbols(2)));
+    try std.testing.expectEqual(@as(u64, 4512), io.clock);
     try std.testing.expectEqual(@as(u16, 500), (Config{ .ack_wait_symbols = 500 }).completion_wait_symbols(2));
     try std.testing.expectEqual(@as(u16, 1), (Config{ .ack_wait_symbols = 1 }).completion_wait_symbols(0));
 }
@@ -340,14 +341,13 @@ test "TX security is disabled on TX_DONE before enhanced ACK validation" {
     try std.testing.expectEqual(@as(usize, 1), io.ack_checks);
 }
 
-test "hardware ACK timeout keeps IDF default unless caller explicitly extends it" {
+test "hardware ACK timeout keeps the IDF default for an immediate ACK and holds the longest enhanced ACK" {
     const config: Config = .{};
     try std.testing.expectEqual(@as(u16, 108), config.hardware_wait_symbols(1));
-    try std.testing.expectEqual(@as(u16, 108), config.hardware_wait_symbols(2));
-    // 40-byte ACK (without FCS), six PHY octets and 12-symbol turnaround.
-    const long_ack_symbols = 12 + (6 + 40 + 2) * 2;
-    try std.testing.expectEqual(@as(usize, 108), long_ack_symbols);
-    try std.testing.expectEqual(long_ack_symbols, config.hardware_wait_symbols(2));
+    // 125-byte ACK (without FCS), six PHY octets and 12-symbol turnaround.
+    const long_ack_symbols = 12 + (6 + 125 + 2) * 2;
+    try std.testing.expectEqual(@as(usize, 278), long_ack_symbols);
+    try std.testing.expect(long_ack_symbols < config.hardware_wait_symbols(2));
     try std.testing.expectEqual(@as(u16, 65535), (Config{ .ack_wait_symbols = 65535 }).hardware_wait_symbols(2));
     try std.testing.expectEqual(@as(u16, 500), (Config{ .ack_wait_symbols = 500 }).hardware_wait_symbols(0));
 }

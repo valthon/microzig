@@ -180,7 +180,7 @@ test "an admitted request reserves exactly one counter, carried by its ACK" {
     trace = .{ .level = 0, .received_counter = 0 };
     const unsecured = try prepare(&bench.ctx, &bench.out, &security.hex("61a8" ++ "07" ++ "3412" ++ "0200" ++ "0100" ++ "4d5a"), &.{}, 0x1234, &trace);
     try std.testing.expectEqual(@as(?usize, null), unsecured.key);
-    try std.testing.expectEqual(@as(?u7, 3), trace.ack_len);
+    try std.testing.expectEqual(@as(?u7, 7), trace.ack_len);
     try std.testing.expectEqual(@as(?u32, null), trace.ack_counter);
     try std.testing.expectEqual(@as(u32, 3), bench.keys[0].next_counter);
 }
@@ -189,15 +189,15 @@ test "smallest requests that reserve a counter, and their ACKs" {
     var bench: Bench = .{};
     bench.init();
     // A source is required for the sender lookup; PAN compressed, no
-    // destination, key identifier mode 0, empty payload. Sequence suppressed:
-    // the ACK carries the source back as its destination.
+    // destination, key identifier mode 0, empty payload. The ACK carries the
+    // source back as its destination. Sequence suppressed:
     const suppressed = security.hex("69a1" ++ "0100" ++ "0105000000" ++ "aabbccdd");
     try std.testing.expectEqual(@as(usize, 13), suppressed.len);
     try std.testing.expectEqual(@as(usize, 13), (try bench.run(&suppressed)).len);
-    // With a sequence number the ACK has no destination instead.
+    // With a sequence number both frames are one octet longer.
     const sequenced = security.hex("69a0" ++ "07" ++ "0100" ++ "0105000000" ++ "aabbccdd");
     try std.testing.expectEqual(@as(usize, 14), sequenced.len);
-    try std.testing.expectEqual(@as(usize, 12), (try bench.run(&sequenced)).len);
+    try std.testing.expectEqual(@as(usize, 14), (try bench.run(&sequenced)).len);
     // Level 4, when the context opts in, carries no MIC.
     bench.ctx.accept_unauthenticated = true;
     const unauthenticated = security.hex("69a1" ++ "0100" ++ "0405000000");
