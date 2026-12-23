@@ -181,8 +181,8 @@ static unsigned entry_state(const uint8_t* page, size_t index) {
 // any chunk of the key, so a chunk of the blob's other version is erased.
 // ESP-IDF's own writer leaves this state: a reset between a rewrite's last
 // chunk and its index, with an old chunk on the same page (state_fixture.cpp,
-// idf_state_tail_chunk.bin). ESP-IDF then reads neither version. This store
-// does not repeat that loss. Returns whether `image` is in that state for
+// idf_state_tail_chunk.bin). ESP-IDF then reads neither version, and
+// neither does this store. Returns whether `image` is in that state for
 // `key`: the active page's last item, as ESP-IDF finds it, is a BLOB_DATA of
 // the key, and an earlier BLOB_DATA of it with another chunk index is there.
 static bool idf_tail_chunk_loss(const Image& image, const Key& key) {
