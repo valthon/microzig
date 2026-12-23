@@ -341,7 +341,11 @@ pub const pcnt = switch (compatibility.chip) {
 
 pub const etm = if (compatibility.has_clic) clic_unported("etm") else @import("hal/etm.zig");
 
-pub const mcpwm = if (compatibility.has_clic) clic_unported("mcpwm") else @import("hal/mcpwm.zig");
+pub const mcpwm = switch (compatibility.chip) {
+    .esp32_s31 => @import("hal/mcpwm/esp32_s31.zig"),
+    .esp32_p4 => clic_unported("mcpwm"),
+    else => @import("hal/mcpwm.zig"),
+};
 
 pub const lp_io = unported("lp_io", if (compatibility.chip == .esp32_c6) if (lp_companion_enabled) @import("hal/lp_io.zig").CompanionApi else @import("hal/lp_io.zig") else void);
 

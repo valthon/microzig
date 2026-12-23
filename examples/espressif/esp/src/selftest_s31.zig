@@ -20,6 +20,7 @@ const rmt_checks = @import("s31_rmt_checks.zig").Checks(.interrupt22);
 const i2c_checks = @import("s31_i2c_checks.zig");
 const ledc_checks = @import("s31_ledc_checks.zig");
 const pcnt_checks = @import("s31_pcnt_checks.zig");
+const mcpwm_checks = @import("s31_mcpwm_checks.zig");
 const spi_checks = @import("s31_spi_checks.zig");
 const core_checks = @import("s31_multicore_checks.zig");
 const doorbell_queue = @import("s31_doorbell_queue.zig");
@@ -1058,6 +1059,9 @@ pub fn main() void {
 
     const counters = pcnt_checks.run();
     report.check("pcnt_edges", counters.passed, " stage={s} seen={s} group={d} unit={d} expected_count={?d} measured_count={?d}", .{ counters.stage, counters.seen, counters.group, counters.unit, counters.expected, counters.measured });
+
+    const motor_pwm = mcpwm_checks.run();
+    report.check("mcpwm_capture_fault", motor_pwm.passed, " stage={s} group={d} unit={d} seen={s} expected={?d} measured={?d}", .{ motor_pwm.stage, motor_pwm.group, motor_pwm.unit, motor_pwm.seen, motor_pwm.expected, motor_pwm.measured });
 
     const first = hal.rng.random_u32();
     var second: [4]u8 = undefined;

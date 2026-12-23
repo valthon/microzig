@@ -1,13 +1,13 @@
 # ESP32-S31 peripheral phase
 
-Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/pcnt/, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig, examples/espressif/esp/src/s31_ledc_checks.zig, examples/espressif/esp/src/s31_pcnt_checks.zig
+Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/pcnt/, port/espressif/esp/src/hal/mcpwm/, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig, examples/espressif/esp/src/s31_ledc_checks.zig, examples/espressif/esp/src/s31_pcnt_checks.zig, examples/espressif/esp/src/s31_mcpwm_checks.zig
 
 Status: reviewed design for [bring-up phase 4](esp32-s31.md#phases-2-and-later).
-Steps 1–10a implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
+The implemented steps cover `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
 GDMA on HP AHB, AXI and LP AHB, the four TIMG timers, RAM-mode RMT with
 the board LED, the HP I2C master with the portable adapters, the GPSPI2/3
 CPU-buffer master with `SPI_Device`, SPI transfers over AXI GDMA, LEDC
-fixed-duty PWM, and PCNT polled pulse counting.
+fixed-duty PWM, PCNT polled pulse counting and MCPWM with capture and one-shot braking.
 Later steps remain planned.
 
 ## Purpose
@@ -74,7 +74,7 @@ Paths in this table are relative to `port/espressif/esp/src/hal/`.
 | `twai/esp32_c6.zig`, `twai.zig` | Reuse classical frame validation and caller-facing concepts; new S31 backend for TWAI-FD registers, buffers and fault confinement. |
 | `i2s.zig` | Reuse audio format/divider validation; new S31 TX/RX clock and AHB DMA binding, initially standard stereo only. |
 | `pcnt/s31.zig`, `pcnt/esp32_s31.zig` | Pure configuration and register words, with a group owner for paused or counting units and polled watchpoints. |
-| `mcpwm.zig` | Reuse C6/H2 PWM configuration concepts and validation; S31 needs explicit instance selection, register bindings and guards. |
+| `mcpwm/s31.zig`, `mcpwm/esp32_s31.zig` | Pure configuration checks and register words, with a group owner for the PWM units, their fault brakes and the capture channels. The `s31_mcpwm_checks.zig` self-test exercises the GPIO matrix loopback. |
 
 No new `drivers/src/base/` interface is proposed. Existing
 `I2C_Device.zig` serves sensors/displays and the ESP I2C adapters;
@@ -170,7 +170,7 @@ the silicon lacks the remaining features. All unlisted interrupts stay masked.
 | TWAI | Two TWAI-FD controllers, three mask filters and one range filter. Controller and timer IRQ per instance; TX result, RX-not-empty/full, arbitration loss, warning, bus error, overrun and fault-confinement events (Caps:384–387; IRQ:37–40; TWAI-FD:59–81). | Classical CAN frames only initially, polled bring-up then interrupt queues. New backend; the old C3/C6 controller register model cannot be cast to `twaifd_dev_t`. Internal TX buffers/FIFO, not a GDMA client (TWAI-FD:657–808). FD frames rejected explicitly. |
 | I2S | Two version-2 instances, standard/TDM/PCM and PDM; APLL/XTAL/RC_FAST/external clocks, RX DMA recombination. Separate I2S0/1 IRQs; TX/RX completion/FIFO conditions described in TRM §27.7 (I2S:29–53; Caps:676–694; TRM §§27.3–27.5). | Finite standard stereo TX/RX, one AHB trigger per direction stream. PDM/TDM, recombination, APLL and continuous rings deferred. Separate RX/TX clock banks replace old peripheral-local clock fields (I2S:120–267,350–410,535–560). |
 | PCNT | Two instances, four units each, two channels/unit; threshold, limit, zero-cross and step notification; clear input, glitch filter. PCNT0/1 IRQs (PCNT:27–53; Caps:323–325; IRQ:133–134; TRM §§28.2–28.5). | Count/pause/clear/read and watchpoints; explicit group/unit/channel rather than C6 singleton registers. APB-clock filter arithmetic. No GDMA data attachment in the counter architecture (TRM §28.3). |
-| MCPWM | Four groups, three timers/group, three capture channels on one capture timer/group; operators, comparators, dead time, carrier, sync and faults. PWM0–3 IRQs (MCPWM:34–43; IRQ:33–36; TRM §§31.2–31.4). | Basic PWM, safe force-low stop, capture and fault latch; new group register map. Capture shares group clock on S31 (Caps:635). Advanced carrier/dead-time and ETM are deferred; no GDMA data attachment in this design (TRM §31.3). |
+| MCPWM | Four groups, three timers/group, three capture channels on one capture timer/group; operators, comparators, dead time, carrier, sync and faults. PWM0–3 IRQs (MCPWM:34–43; IRQ:33–36; TRM §§31.2–31.4). | Basic PWM, forced idle stop, capture and fault latch; new group register map. Capture shares group clock on S31 (Caps:635). Carrier, dead time and ETM are deferred; no GDMA data attachment in this design (TRM §31.3). |
 
 ### Clock, reset, matrix and DMA bindings
 
@@ -214,8 +214,8 @@ These six tables define a common contract, **instantiated for every peripheral
 by the event/entry binding table below**; they are not a proposal for a generic
 runtime driver framework. Even a polled peripheral has a hardware-owned phase.
 I2S uses one machine per direction plus an instance clock lease; GDMA one per
-bus/channel/direction. MCPWM uses child machines plus a group lease.
-LEDC and PCNT keep timer, channel and unit admission state in their group owner.
+bus/channel/direction. LEDC, PCNT and MCPWM keep timer, channel and unit
+admission state in their group owner.
 ADC initially has one controller owner covering both SAR units and the shared
 reference generator; calibration, one-shot and scan operations serialize on
 that owner. Merely choosing another SAR cannot bypass calibration/reset exclusion
@@ -253,7 +253,10 @@ TWAI additionally has `bus_off` and `recovering`, specified separately below.
 
 Each enabled event maps to a row here through the next table. `ack` means capture
 status/data first, then exact W1C or the documented FIFO-drain acknowledgement;
-it never means clearing an event needed by another direction/channel.
+it never means clearing an event needed by another direction/channel. PCNT and
+MCPWM capture acknowledge their own event first and read the data after it, with
+a second look at the flag where a mix matters (steps [10a](#pcnt-step-10a) and
+[10b](#mcpwm-step-10b)).
 
 | Event class | off | ready | active | draining | stopping | fault | Clear/ordering rule |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -284,10 +287,11 @@ bypass admission. Calling a blocking operation from ISR returns `Busy`.
 | recover/reset | Unavailable | run only exclusive/no unread result | Busy | Busy | Busy | run if exclusive; otherwise Failed |
 | internal ISR dispatch | park route, diagnose without peripheral MMIO | ack stale | reconcile bounded work | record/finalize without waits | record/finalize without waits | mask source, diagnostic |
 
-Every handle below except LEDC and PCNT has `claim`, `configure`, `poll`, `status`,
-`stop`, `recover` and `deinit`. LEDC and PCNT operations have no completion;
-[step 9](#ledc-step-9) and [step 10a](#pcnt-step-10a) define their entry points and
-admission instead of the table above. `claim` initializes caller-provided stationary storage in place,
+Every handle below except LEDC, PCNT and MCPWM has `claim`, `configure`, `poll`,
+`status`, `stop`, `recover` and `deinit`. LEDC, PCNT and MCPWM operations have no
+completion; steps [9](#ledc-step-9), [10a](#pcnt-step-10a) and
+[10b](#mcpwm-step-10b) define their entry points and admission instead of the
+table above. `claim` initializes caller-provided stationary storage in place,
 before publishing an ISR routing pointer; it does not return a movable owner.
 `poll` consumes queued events; `status` snapshots without consuming them.
 `recover` uses the exclusive reset rule; `deinit` never implicitly cancels.
@@ -305,7 +309,7 @@ These methods and all additional hardware methods below guard core 0 first.
 | TWAI `Controller` | `start`, `transmit`, `receive` | start = listen; transmit = submit on TX substate; receive = event drain |
 | I2S `Controller` with directional transfer handles | `start_tx`, `start_rx` | start on respective direction; controller deinit requires both released |
 | PCNT `Group` | `configure`, `start`, `stop`, `clear`, `count`, `take_event`, with unit selector | see [PCNT](#pcnt-step-10a): no terminal result, so no `poll`, `status` or `recover` |
-| MCPWM `Group` | `start`, `read_capture`, `clear_fault` | start; read_capture = snapshot; clear_fault = configure |
+| MCPWM `Group` | `configure`, `start`, `set_duty`, `stop`, `faulted`, `clear_fault`, `configure_capture`, `read_capture`, with unit or channel selector | see [MCPWM](#mcpwm-step-10b): no terminal result, so no `poll`, `status` or `recover` |
 
 Child timer/unit/channel resources are selected explicitly and cannot reset or
 release a live sibling. Low-level `connect_pins`, clock-source setters,
@@ -333,7 +337,7 @@ Hardware sources/semantics are those cited in the inventory and binding tables.
 | TWAI | Active includes listening and a possible TX. RX-not-empty progress; TX buffer terminal status, warning/arbitration/error/overrun/fault-state events. | All except snapshot; TX requires a free reserved terminal slot. One outstanding TX initially; listening continues after its result. See bus-off refinement below (TWAI-FD:59–81,657–808). |
 | I2S TX/RX | Active finite frame stream; descriptor EOF progress and final EOF plus peripheral idle terminal; descriptor/FIFO error stops affected direction. | All except snapshot; a direction can start only if shared clocks/format agree with its live peer. No live rate changes; stopping one direction preserves peer clocks (TRM §§27.5.5–27.8; I2S:120–267). |
 | PCNT | Counting; no IRQ and no terminal event. Limits, thresholds and zero are latched for a poll. | See [PCNT](#pcnt-step-10a); a changed configuration needs a stopped unit. |
-| MCPWM | Active waveform/capture; timer/capture events progress, fault event forces safe output and stopping. Draining waits for stopped timer and applied safe output. | All except submit; capture read uses snapshot family; reconfigure/sync/fault-clear only stopped. Never auto-resume after a fault (TRM §§31.3–31.4). |
+| MCPWM | Waveform and capture; no IRQ and no terminal event. A fault holds the outputs idle in hardware and is latched for a poll. | See [MCPWM](#mcpwm-step-10b). Duties change while active; `clear_fault` leaves the unit stopped, so it never resumes after a fault by itself (TRM §§31.3–31.4). |
 
 ### TWAI bus-off and recovery refinement
 
@@ -374,7 +378,7 @@ against SYSTIMER. No numeric rate is accepted just because a divider fits.
 
 | Driver / quantity | Bound or policy | Source and use |
 | --- | --- | --- |
-| Every transaction / stop / reset | Nonzero caller deadline plus iteration backstop; self-test uses a separate outer watchdog budget. Reject unrepresentable absolute deadlines. | Design policy; SYSTIMER bounded-read contract in [shared registers](esp-shared-registers.md). No masked wait. |
+| Every transaction / stop / reset | Nonzero caller deadline plus iteration backstop; self-test uses a separate outer watchdog budget. Reject unrepresentable absolute deadlines. | Design policy; SYSTIMER bounded-read contract in [shared registers](esp-shared-registers.md). No masked wait. LEDC, PCNT and MCPWM stop with register writes and no wait, and reset through the lease readback, so neither takes a deadline. |
 | I2C SCL and timeout | Derive low/high/setup/hold/filter/stretch values from selected source; reject rates not expressible in S31 fields. Timeout bounds the entire repeated-START transaction. | TRM §§26.4.3–26.4.9; I2C:189–235. Host `s31_i2c_timing_boundaries`. |
 | SPI shift / DMA | Compute bits/rate plus CS setup/hold for requested transaction; outer deadline may be longer but not used as a physical completion timestamp. CPU chunk ≤64 bytes. | SPI:41–47; `esp_hal_gpspi/esp32s31/spi_periph.c:15–69`. Host `s31_spi_dividers_and_lengths`. |
 | LEDC | Frequency = source / divider / counter period; validate 20-bit resolution and fractional divider before programming, reject duty outside selected period. | TRM §§30.4.3–30.4.4; LEDC:36–37. Host `s31_ledc_period_duty_boundaries`. |
@@ -386,7 +390,7 @@ against SYSTIMER. No numeric rate is accepted just because a divider fits.
 | TWAI | Search nominal BRP/PROP/PH1/PH2/SJW using actual leased source; reject unrepresentable sample point/rate, FD/BRS, and excessive classical payload. No bounded bus arbitration success promised. | TWAI-FD:17–31,819–849; TWAI:167–182. Host `s31_twai_timing_and_frame_validation`. |
 | I2S | Exact source → MCLK → BCLK → WS ratio for sample width/slot count; finite buffer must hold whole frames. ISR service budget < duration of buffers still owned by DMA; otherwise stop with underrun/overflow. | TRM §§27.5.1–27.5.5; I2S:535–560. Host `s31_i2s_clock_and_frame_boundaries`. |
 | PCNT | The counter returns to zero at a limit and the latch holds only the latest event, so a limit crossing can go unseen between polls. Only the finite hardware count is exposed, with no extended total. | TRM §§28.4–28.5. Host `s31_pcnt_limit_and_filter_boundaries`. |
-| MCPWM | Validate timer period/prescale/compare and capture rollover at selected group clock; fault-to-output latency has no measured board bound here. No safety-rated motor protection claim. | TRM §31.3; MCPWM:181–222; Caps:635. Host `s31_mcpwm_period_capture_wrap`. |
+| MCPWM | Validate timer period, divider and duty; capture differences wrap; fault-to-output latency has no measured board bound here. No safety-rated motor protection claim. | TRM §31.3; MCPWM:181–222; Caps:635. Host `s31_mcpwm_period_duty_boundaries`. |
 
 ### Spec rules
 
@@ -405,7 +409,7 @@ new portable interface and no protocol parser for formats outside its subset.
 | Classical CAN frame formatting, TWAI-FD:819–917 | Standard/extended ID bounds, ≤8 data bytes, RTR handling; reject FD/BRS, malformed DLC and incompatible flags. Arbitration loss is not TX success; bus-off closes admission. | `s31_twai_classic_frame_roundtrip_and_bus_off` |
 | I2S format, TRM §§27.5.1–27.5.4 | Slot width/data width/bit order and WS relationship explicit; reject incomplete frames and unsupported PDM/TDM. | `s31_i2s_standard_slots_and_partial_frame` |
 | PCNT, TRM §§28.4–28.5 | Signed count, edge and control actions, threshold order and filter range checked. | `s31_pcnt_edge_control_and_watchpoints` |
-| MCPWM, TRM §31.3 | Compare within period, output forced safe on fault, explicit restart after clearing fault while stopped. | `s31_mcpwm_fault_stop_and_restart` |
+| MCPWM, TRM §31.3 | Duty at most the period, outputs held idle on a fault, explicit restart after `clear_fault`. | Board check `mcpwm_capture_fault`; host `s31_mcpwm_force_brake_words` |
 | Shared lifecycle, this design | For every driver: completion/error while masked before cancel/reconfigure; stale event before restart; double claim; queue full; core-1 entry before metadata access. | `s31_peripheral_transition_matrix`, primary-guard panic harness per entry family |
 
 ### Board LED and RMT path
@@ -1488,6 +1492,160 @@ an input with the opposite idle level, which must not count; refusals; and one
 group released while the other counts. Host tests cover the configuration limits
 (`s31_pcnt_limit_and_filter_boundaries`) and the register words
 (`s31_pcnt_edge_control_and_watchpoints`).
+
+## MCPWM (step 10b)
+
+`hal.mcpwm` on S31 is `mcpwm.Group(.mcpwm0)` through `Group(.mcpwm3)`:
+stationary caller storage that owns one group. A group has three PWM units and
+three capture channels. Unit n is timer n with operator n, counting up, with
+outputs A and B that share a period and have their own duties, and an optional
+fault input. The capture channels share the group's free-running 32-bit capture
+timer (MCPWM:34–43,645–651; TRM §§31.3.2–31.3.4). There are no interrupts, dead
+time, carrier, synchronisation, up-down counting, cycle-by-cycle faults, events
+to other peripherals or sleep support. The pure contract (`mcpwm/s31.zig`) holds
+the configuration checks and register words.
+
+A unit's timer runs from `configure` until the group is released. `start` and
+`stop` only release and set the generator's force, which holds both outputs at
+the idle level. So no call waits for the timer, a stop has no completion, and
+the driver has no `poll`, `status` or `recover` and no generation.
+
+| Phase | Hardware doing | Entered by | Left by | Transition owner |
+| --- | --- | --- | --- | --- |
+| group off | Gates as found | boot, `deinit` | `init` | foreground |
+| group ready | Clocked; capture timer running; each unit and channel is in its own phase below | `init` | `deinit` | foreground |
+| group fault | Reset attempted but not confirmed by readback | failed `deinit` | repeated `deinit`; `init` returns `Busy` and every other entry `Unavailable` | foreground |
+| unit unconfigured | Timer stopped, no pads | `init` | `configure` | foreground |
+| unit stopped | Timer running, outputs forced idle | `configure`, `stop`, `clear_fault` | `start` | core-0 caller |
+| unit running | Generator drives the outputs from the next zero of the timer on; the Start rule covers the first interval; a trip holds them idle | `start` | `stop`, `clear_fault` | core-0 caller |
+| capture off, on | Channel disabled, or latching the selected edges | `configure_capture` | `configure_capture`, `deinit` | core-0 caller |
+
+A trip is not a phase. The hardware brakes the outputs and sets the unit's
+one-shot flag in `INT_RAW`; once the input is released, that flag is the record of the brake that the driver uses.
+
+| Field | Writer | Reader | Guard |
+| --- | --- | --- | --- |
+| group owner slot, clock lease, saved clock word | `init`, `deinit` | every entry | core-0 critical section |
+| phase, period, idle level, pads and failed clear of each unit | `configure`, `start`, `stop`, `clear_fault`, `deinit` | every unit entry, `configure` for pad conflicts in all groups | core-0 critical section |
+| compare, load mode and force words of a unit | `configure`, `start`, `set_duty`, `stop`, `clear_fault` | hardware | core-0 critical section |
+| one-shot flag of a unit (`INT_RAW`) | hardware sets; `configure` and `clear_fault` clear | `faulted`, `start` | exact-mask write to `INT_CLR`, order below |
+| capture value, edge and flag | hardware; `configure_capture` and `read_capture` clear the flag | `read_capture` | core-0 critical section, order below |
+
+| Event | Hardware latch | Seen by |
+| --- | --- | --- |
+| timer at zero | sets outputs with a duty above zero high; releases a queued force | not by software |
+| timer at period | loads both compare values | not by software |
+| fault input active | brakes both outputs at the idle level; one-shot flag | `faulted`, `start` |
+| selected capture edge | value and edge replace the last ones; channel flag | `read_capture` |
+
+| Entry | Admission | Hardware effect |
+| --- | --- | --- |
+| `init()` | `Busy` if the group has an owner or from an ISR | Leases the group (XTAL parent) and resets it, which needs the only lease; a failure releases the lease and leaves the group without an owner; saves the clock word and sets XTAL with divider one; enables shadow updates; starts the capture timer |
+| `configure(unit, Config)` | `Busy` for a configured unit, an output pad that a configured unit of any group has, or from an ISR; `InvalidConfig`, also for one pad on both outputs | Binds the operator to its timer; writes divider, period and actions; forces both outputs idle; routes the output pads, sets their mux to the GPIO matrix and enables their outputs; with a fault input, routes it, sets the brake level, clears the one-shot flag and enables the detector; starts the timer |
+| `start(unit, .{ a, b })` | `Unavailable` for an unconfigured unit; `Faulted` while the one-shot flag is set, the fault input is active or the last `clear_fault` failed, also for a running unit; `Busy` for a running one; `InvalidDuty`. A refusal changes nothing | Loads both duties immediately, sets later loads to the period event, queues the release of the force for the zero of the timer (Start rule) |
+| `set_duty(unit, output, duty)` | `Unavailable` unless running; `InvalidDuty` | Writes the compare value; it loads at the next period event |
+| `stop(unit)` | `Unavailable` for an unconfigured unit; otherwise idempotent | Forces both outputs idle at once, in one write, which also replaces a queued release |
+| `faulted(unit)` | `Unavailable` for an unconfigured unit | True while the one-shot flag is set, the fault input is active or the last `clear_fault` failed |
+| `clear_fault(unit)` | `Unavailable` for an unconfigured unit | Forces both outputs idle, so the unit is stopped whatever the result. Returns `Faulted` while the input is active; otherwise clears the flag, releases the brake and returns `Faulted` if the flag is set again or the input is active |
+| `configure_capture(channel, ?Capture)` | `Unavailable` without a ready group | Disables the channel, routes the input, clears its flag, enables the selected edges; null leaves it off |
+| `read_capture(channel)` | `Unavailable` for a channel that is off | Returns null if the flag is clear; otherwise the latest value and edge, or `Busy` while edges keep replacing them |
+| `deinit()` | from an ISR `Busy`; on a handle that does not own the group, success without touching hardware; `Busy` while a unit runs | Hands the pads of configured units to the GPIO at their idle level, resets the group, restores the clock word and releases the lease; `Busy` for another gate lease changes nothing; a failed reset readback keeps ownership and lease in `group fault` |
+
+Every entry requires core 0. Each is one critical section without a wait, so
+core-0 ISRs may call every entry other than `init`, `configure` and `deinit`. All arguments are
+checked before the first register write. An entry other than `init` and `deinit`
+on a handle that does not own its group returns `Unavailable`.
+
+`Config` holds the timer divider (1 to 256), the period in timer ticks (2 to
+65535), the idle level, two optional output pads and an optional fault input: a
+pin and its active level. The timer runs at 40 MHz divided by the divider. A
+duty is in ticks, 0 to the period; in steady state 0 is constantly low and
+the period constantly high. A capture setting is a pin and rising, falling or both edges. Capture
+values count at 40 MHz. The caller enables an input pad and its pulls, and a pad may
+drive an output and feed a capture channel at the same time. A pad that does not
+exist or that USB still uses is a caller error and panics, as in every S31
+driver, before the first register write.
+
+Rules:
+
+- **Configured once.** The divider loads only when a timer starts
+  (TRM §31.3.2.3), and the timers do not stop, so a unit keeps its divider and
+  period until the group is released.
+- **Waveform.** The output goes high at zero and low at its compare value. A
+  compare value of zero wins over the zero event, and one equal to the period
+  never matches (TRM §31.3.3.1).
+- **Duty loads at the period event.** With loads at zero, the change from a
+  partial duty to zero gives a short stray pulse on the ESP32-S31-Zero: the
+  output goes high before the new value is compared. A load one tick earlier
+  avoids it. When a change from full to one tick less than full loads,
+  the last tick of the period that is ending is already low. A change from one tick less than
+  full, whose falling edge meets the load, keeps that edge (ESP32-S31-Zero).
+- **Start.** Under the force, compare writes load at once and do not reach a
+  pad. The force ends at a zero of the timer, and the waveform begins there with
+  the new duties; an old duty cannot appear.
+  The release also acts for as long as the timer stands at zero. A start in that
+  tick is the one exception: it finds the zero event already past, and the outputs then keep the idle level
+  until the generator's next event, which is a falling edge at the compare value
+  or the next zero. So an output with duty zero and a high idle level stays
+  high for up to one more period, and one with a low idle level begins one
+  period later. No start gives an extra edge, whatever the phase and
+  for periods down to two ticks (ESP32-S31-Zero). A `set_duty` right after
+  `start` can already count for the first period.
+- **No deadlines.** Unlike the common rule, `stop` and the group reset take no
+  deadline: the force needs no wait, and the lease checks the reset by readback.
+- **Stop.** The force reaches the pads at once and may cut the current pulse
+  short. It works whether or not the timer runs (ESP32-S31-Zero).
+- **Fault.** The brake needs no software and no timer event. It holds after the
+  input goes inactive; `OST_ON` then reads zero although the outputs are still
+  held, so the driver uses the one-shot flag, which stays set
+  (ESP32-S31-Zero). The input must be active for two APB cycles and one group
+  clock cycle (TRM §31.3.3.4). An input that is active when the detector is
+  enabled trips at once.
+- **Clear.** `clear_fault` checks the live input, then clears the flag, then the
+  brake. A trip before the flag is cleared belongs to the fault being cleared.
+  A later one sets the flag again, whether or not the brake still holds. An
+  input that turns active between the check and the clear can lose its flag, so
+  `clear_fault` looks at the live input again, and the unit stays faulted until a
+  `clear_fault` succeeds. The idle force stays in place throughout, so
+  only `start` drives the pads again. Nothing resumes by itself.
+- **Pads.** A configured unit keeps its output pads until the group is released,
+  also while stopped, since it holds them at the idle level.
+  As in LEDC, the driver keeps the caller's drive strength, pulls and open-drain
+  setting. On an open-drain pad every high level here, also the idle level,
+  needs a pull-up.
+- **Capture.** Unlike the common rule, `read_capture` clears the flag first, reads value and edge, and checks
+  the flag again: an edge in between can pair the new edge bit with the old
+  value (ESP32-S31-Zero). It then repeats, a fixed number of times; with edges
+  faster than that it returns `Busy`, and the newest edge stays pending. Edges
+  that nobody read are overwritten. The time between two values is their
+  wrapping difference, valid for less than one full turn of the counter. The
+  flag outlives a disable, so `configure_capture` clears it.
+- **Clock.** The lease keeps both clock gates open while the group is owned. With
+  the group clock off a trip does not reach the pads (ESP32-S31-Zero).
+
+Not a safety function: the brake depends on this chip, its clock and its
+configuration, and the driver makes no claim for motor protection.
+
+Prior art: the C6/H2 driver (`hal/mcpwm.zig`) supplies the unit layout, the
+up-count waveform and the period and duty checks; it has one timer, no owner,
+capture or fault. Group ownership, the lease and the fault phase follow
+[LEDC](#ledc-step-9) and [PCNT](#pcnt-step-10a). LEDC cannot force an output and
+hands a stopped pad to the GPIO, so it must refuse an early restart; the force
+here removes that case. ESP-IDF's recovery call checks `OST_ON`
+(`esp_driver_mcpwm/src/mcpwm_oper.c:320–332`), which on this chip follows the
+input, not the brake.
+
+The `mcpwm_capture_fault` board check loops A and B of units in two groups into
+capture channels and counts the edges of each output in its own PCNT unit, so that a
+stray pulse that PCNT can resolve shows even if a capture misses it. The length of the first interval is measured apart from the count. It covers both idle levels; unequal duties, zero and full;
+duty changes between zero, partial and full; a stop inside a pulse; a stop
+right after a start; a restart with other duties, begun at different points of
+the period and at its zero, also with a very short period; a trip while running and
+while stopped, with the input held and released; the refusals of `start` and
+`clear_fault`; a restart after a clear; capture edge selection; and a second
+unit that keeps its timing throughout. Host tests cover the period and duty
+limits (`s31_mcpwm_period_duty_boundaries`) and the register words
+(`s31_mcpwm_force_brake_words`).
 
 ## Evidence
 
