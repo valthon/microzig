@@ -6,7 +6,7 @@ const admission = @import("ieee802154_admission.zig");
 const episode = @import("association_episode.zig");
 const wiring = @import("association_wiring.zig");
 const timer = @import("timer.zig");
-const fatal = @import("coex_fatal.zig");
+const fatal = @import("fatal.zig");
 const host_test = @import("callback_context.zig").host_test;
 const Radio = if (host_test) TestRadio else @import("ieee802154/portable.zig").Radio;
 

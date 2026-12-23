@@ -1,4 +1,4 @@
-const fatal = @import("radio/coex_fatal.zig");
+const fatal = @import("radio/fatal.zig");
 const Cutoff = @import("radio/ieee802154_coex.zig").Cutoff;
 /// ESP Wi-Fi drivers integration.
 ///
@@ -43,6 +43,11 @@ pub const Options = struct {
     radios: Radios = selection.default,
     interrupt: microzig.cpu.Interrupt = .interrupt30,
     wifi: wifi.Options = .{},
+    /// Stop through the radio fail-stop when an allocation for a closed blob
+    /// fails outside a blob call whose failure the HAL returns as a Zig
+    /// error, instead of handing the blob a null. IDF's
+    /// `HEAP_ABORT_WHEN_ALLOCATION_FAILS` for the blob-facing slots.
+    fail_stop_on_allocation_failure: bool = false,
 };
 
 const serialize_init = coex_enabled or (compatibility.chip == .esp32_c6 and microzig.options.hal.radio.radios.ble);
@@ -114,7 +119,9 @@ pub fn init_ble(
     else if (refcount.load(.monotonic) == 0)
         session_allocator
     else
-        osi.callback_allocator();
+        // The residency check applies to the allocator behind the
+        // recording callback route.
+        @import("radio/blob_osi.zig").gpa;
     try claim(context, effective_allocator);
     try init_radio(session_allocator, true);
 }
@@ -236,6 +243,19 @@ inline fn finish_start_step(result: InitError!void, gpa: Allocator, cutoff: ?Cut
         return err;
     };
 }
+
+/// The radio heap exhaustion record: failed allocations through the image's
+/// recording route (the shared heap, the single-radio callback allocator
+/// and the BLE NPL allocator), with the last failure's size and the return
+/// address its allocator received. Safe from task or ISR context, and with
+/// the flash cache off: it runs from RAM.
+pub fn heap_exhaustion() linksection(".ram_text") @import("radio/heap_record.zig").Snapshot {
+    return @import("radio/heap_record.zig").snapshot();
+}
+
+/// A bench root's `esp_radio_heap_fault` names the one allocation site it
+/// fails (docs/design/esp-radio.md, "Test plan").
+pub const HeapFaultSite = @import("radio/heap_record.zig").FaultSite;
 
 pub const DeinitError = error{WouldBlock};
 
@@ -444,6 +464,7 @@ test {
     _ = @import("radio/coex_abi.zig");
     _ = @import("radio/coex_timer_wait.zig");
     _ = @import("radio/tlsf.zig");
+    _ = @import("radio/heap_record.zig");
     _ = @import("radio/phy_modems.zig");
     _ = @import("radio/radios.zig");
     _ = @import("radio/shared_clocks.zig");

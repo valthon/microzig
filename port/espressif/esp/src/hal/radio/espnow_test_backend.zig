@@ -51,7 +51,23 @@ var pending_delivery: ?c_uint = null;
 var send_cb: ?Send = null;
 var receive_cb: ?Receive = null;
 pub var in_callback = false;
+/// Blob calls made outside a reported-call mark (`heap_record.begin_reported`).
+pub var unreported_calls: usize = 0;
+var reported = false;
+pub fn begin_reported() bool {
+    const saved = reported;
+    reported = true;
+    return saved;
+}
+pub fn end_reported(saved: bool) void {
+    reported = saved;
+}
+fn blob_call() void {
+    if (!reported) unreported_calls += 1;
+}
 pub fn reset() void {
+    unreported_calls = 0;
+    reported = false;
     peers = @splat(null);
     initialized = false;
     register_error = 0;
@@ -63,10 +79,12 @@ pub fn reset() void {
     send_cb = null;
 }
 pub fn esp_now_init() i32 {
+    blob_call();
     initialized = true;
     return 0;
 }
 pub fn esp_now_deinit() i32 {
+    blob_call();
     peers = @splat(null);
     initialized = false;
     receive_cb = null;
@@ -74,21 +92,26 @@ pub fn esp_now_deinit() i32 {
     return 0;
 }
 pub fn esp_now_get_version(version: *u32) i32 {
+    blob_call();
     version.* = 2;
     return 0;
 }
 pub fn esp_now_register_recv_cb(cb: Receive) i32 {
+    blob_call();
     if (register_error == 0) receive_cb = cb;
     return register_error;
 }
 pub fn esp_now_register_send_cb(cb: Send) i32 {
+    blob_call();
     if (register_error == 0) send_cb = cb;
     return register_error;
 }
 pub fn esp_now_set_pmk(_: *const [16]u8) i32 {
+    blob_call();
     return 0;
 }
 pub fn esp_now_set_wake_window(_: u16) i32 {
+    blob_call();
     return 0;
 }
 fn index(address: *const [6]u8) ?usize {
@@ -98,6 +121,7 @@ fn index(address: *const [6]u8) ?usize {
     return null;
 }
 pub fn esp_now_add_peer(peer: *const esp_now_peer_info_t) i32 {
+    blob_call();
     if (index(&peer.peer_addr) != null) return 0x306b;
     for (&peers) |*entry| if (entry.* == null) {
         entry.* = peer.*;
@@ -106,24 +130,29 @@ pub fn esp_now_add_peer(peer: *const esp_now_peer_info_t) i32 {
     return 0x3068;
 }
 pub fn esp_now_mod_peer(peer: *const esp_now_peer_info_t) i32 {
+    blob_call();
     const i = index(&peer.peer_addr) orelse return 0x3069;
     peers[i] = peer.*;
     return 0;
 }
 pub fn esp_now_del_peer(address: *const [6]u8) i32 {
+    blob_call();
     const i = index(address) orelse return 0x3069;
     peers[i] = null;
     return 0;
 }
 pub fn esp_now_get_peer(address: *const [6]u8, out: *esp_now_peer_info_t) i32 {
+    blob_call();
     const i = index(address) orelse return 0x3069;
     out.* = peers[i].?;
     return 0;
 }
 pub fn esp_now_is_peer_exist(address: *const [6]u8) bool {
+    blob_call();
     return index(address) != null;
 }
 pub fn esp_now_get_peer_num(out: *esp_now_peer_num_t) i32 {
+    blob_call();
     out.* = .{ .total_num = 0, .encrypt_num = 0 };
     for (peers) |peer| if (peer) |value| {
         out.total_num += 1;
@@ -132,6 +161,7 @@ pub fn esp_now_get_peer_num(out: *esp_now_peer_num_t) i32 {
     return 0;
 }
 pub fn esp_now_send(address: *const [6]u8, _: [*]const u8, _: usize) i32 {
+    blob_call();
     if (index(address) == null) return 0x3069;
     pending_delivery = delivery;
     if (!delay_completion) complete_send();

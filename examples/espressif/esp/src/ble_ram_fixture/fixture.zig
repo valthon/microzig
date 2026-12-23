@@ -125,7 +125,7 @@ fn register_retirement() linksection(".ram_text") callconv(.c) void {
 
 comptime {
     if (wifi_fixture or options.case == .missing_hci_drop_aliases) {
-        @export(&fault_reporter, .{ .name = "hal.radio.coex_fatal.panic" });
+        @export(&fault_reporter, .{ .name = "hal.radio.fatal.panic" });
         @export(&coex_osi, .{ .name = "hal.radio.coex.adapter" });
     }
     if (wifi_fixture) {

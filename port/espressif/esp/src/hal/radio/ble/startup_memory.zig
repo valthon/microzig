@@ -136,8 +136,7 @@ pub const StartupMemory = struct {
 };
 
 inline fn fail(comptime message: [:0]const u8) noreturn {
-    if (builtin.is_test) @panic(message);
-    @import("../coex_fatal.zig").panic(message);
+    @import("../fatal.zig").stop(message);
 }
 
 test "BLE restart allocation uses retired startup blocks with an exhausted heap" {

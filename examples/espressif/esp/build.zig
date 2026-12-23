@@ -1180,8 +1180,20 @@ pub fn build(b: *std.Build) void {
         .{ .name = "bench_coex_shared_reset", .file = "src/coex_ieee802154.zig", .chips = &.{.esp32_c6}, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
         .{ .name = "bench_coex_startup_admission", .file = "src/coex_ieee802154.zig", .chips = &.{.esp32_c6}, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
         .{ .name = "kv_store_reset", .file = "src/kv_store_reset.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
+        // Radio heap exhaustion bench faults (docs/design/esp-radio.md, "Test plan").
+        .{ .name = "bench_heap_fault_wifi_timer", .file = "src/bench_heap_fault.zig", .chips = &.{.esp32_c3}, .heap_fault = .{ .site = "timer_setfn", .radios = .wifi }, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_heap_fault_ble_eventq", .file = "src/bench_heap_fault.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .ble = true, .heap_fault = .{ .site = "npl_eventq_init", .radios = .ble }, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_heap_fault_triple_eventq", .file = "src/bench_heap_fault.zig", .chips = &.{.esp32_c6}, .heap_fault = .{ .site = "npl_eventq_init", .radios = .triple }, .features = .{ .image_boot_only = true, .flashless = false } },
+        .{ .name = "bench_heap_fault_triple_timer", .file = "src/bench_heap_fault.zig", .chips = &.{.esp32_c6}, .heap_fault = .{ .site = "timer_setfn", .radios = .triple }, .features = .{ .image_boot_only = true, .flashless = false } },
+        .{ .name = "bench_heap_fault_wifi_fail_stop", .file = "src/bench_heap_fault.zig", .chips = &.{.esp32_c6}, .heap_fault = .{ .site = "blob_malloc", .radios = .wifi, .fail_stop = true }, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_heap_fault_ble_eventq_fail_stop", .file = "src/bench_heap_fault.zig", .chips = &.{.esp32_c6}, .ble = true, .heap_fault = .{ .site = "npl_eventq_init", .radios = .ble, .fail_stop = true }, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_heap_fault_triple_eventq_fail_stop", .file = "src/bench_heap_fault.zig", .chips = &.{.esp32_c6}, .heap_fault = .{ .site = "npl_eventq_init", .radios = .triple, .fail_stop = true }, .features = .{ .image_boot_only = true, .flashless = false } },
+        // The RAM placement check on a Debug build, which inlines only what the source forces.
+        .{ .name = "bench_heap_fault_ble_eventq_fail_stop_debug", .file = "src/bench_heap_fault.zig", .chips = &.{.esp32_c6}, .ble = true, .heap_fault = .{ .site = "npl_eventq_init", .radios = .ble, .fail_stop = true, .debug = true }, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_espnow", .file = "src/selftest_espnow.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
-        .{ .name = "compile_wifi", .xiao_board = true, .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
+        .{ .name = "compile_wifi", .xiao_board = true, .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
+        // Every C3 layout: the radio fail-stop's RAM placement check covers each one.
+        .{ .name = "compile_wifi", .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{.esp32_c3} },
         .{ .name = "selftest_ieee802154_sec", .file = "src/selftest_ieee802154_sec.zig", .chips = &.{.esp32_c6}, .legacy_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154", .file = "src/selftest_ieee802154.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_iface", .file = "src/selftest_ieee802154_iface.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
@@ -1508,17 +1520,20 @@ pub fn build(b: *std.Build) void {
                 continue;
             }
             installed_selection = true;
-            // Keep symbols without pulling the Debug runtime into internal RAM.
-            const compact_debug = coex_peer != null and optimize == .debug;
+            // Keep symbols without pulling the Debug runtime into internal RAM. The H2 BLE
+            // images need it too: a Debug H2 SMP self-test leaves less DRAM than the boot stack needs.
+            const compact_debug = (coex_peer != null or (example.ble and target_enum.chip() == .esp32_h2)) and
+                optimize == .debug;
 
             // `add_firmware` basically works like addExecutable, but takes a
             // `microzig.Target` for target instead of a `std.zig.CrossTarget`.
             //
             // The target will convey all necessary information on the chip,
             // cpu and potentially the board as well.
+            const triple_heap_fault = if (example.heap_fault) |fault| fault.radios == .triple else false;
             const fw = mb.add_firmware(.{
                 .name = b.fmt("{s}_{s}", .{ target_desc.prefix, example.name }),
-                .target = if (coex_peer != null)
+                .target = if (coex_peer != null or triple_heap_fault)
                     mb.ports.esp.with_portable_ieee802154_coex(target_desc.target)
                 else if (example.portable_ieee802154)
                     mb.ports.esp.with_portable_ieee802154(target_desc.target)
@@ -1528,7 +1543,11 @@ pub fn build(b: *std.Build) void {
                     mb.ports.esp.with_ble(target_desc.target)
                 else
                     target_desc.target,
-                .optimize = if (compact_debug) .small else optimize,
+                // A heap fault bench is a ReleaseSmall image in every build mode,
+                // or a Debug one when it asks.
+                .optimize = if (example.heap_fault) |fault|
+                    (if (fault.debug) .debug else .small)
+                else if (compact_debug) .small else optimize,
                 .root_source_file = b.path(if (coex_154_peer and std.mem.eql(u8, example.name, "bench_turnaround"))
                     "src/ieee802154_coex_peer.zig"
                 else
@@ -1578,6 +1597,14 @@ pub fn build(b: *std.Build) void {
             // lookup), so leave the app partition for code.
             if ((coex_peer != null or std.mem.eql(u8, example.name, "selftest_coex_wifi_ble")) and optimize == .small)
                 fw.exe.root_module.unwind_tables = .none;
+            if (example.heap_fault) |fault| {
+                fw.exe.root_module.unwind_tables = .none;
+                const options = b.addOptions();
+                options.addOption([]const u8, "site", fault.site);
+                options.addOption([]const u8, "radios", @tagName(fault.radios));
+                options.addOption(bool, "fail_stop", fault.fail_stop);
+                fw.exe.root_module.addOptions("heap_fault_options", options);
+            }
             if (compact_debug) {
                 fw.exe.root_module.strip = false;
                 if (!wifi_pair) fw.core_mod.import_table.get("hal").?.optimize = .ReleaseSafe;
@@ -1649,7 +1676,14 @@ pub fn build(b: *std.Build) void {
             const usj_product_zero = std.mem.eql(u8, example.name, "selftest_usj_hold_product_zero");
             const usj_zero = usj_product_zero or std.mem.eql(u8, example.name, "selftest_usj_hold_zero");
             const usj_zero_image = usj_zero and (target_enum == .esp32_c3 or target_enum == .esp32_c6 or target_enum == .esp32_h2);
-            if ((ble_ram_image or scheduler_image or portable_image or portable_clock_image or usj_product or usj_zero_image or coex_peer != null) and optimize == .small) {
+            // The C3 Wi-Fi image class for the radio fail-stop roots, in each C3 layout.
+            const c3_wifi_image = target_enum.chip() == .esp32_c3 and std.mem.eql(u8, example.name, "compile_wifi");
+            // The heap fault benches: the option images link `slot_failed_stop`.
+            const heap_fault_image = example.heap_fault != null;
+            // A Debug bench checks the fail-stop and record roots alone: the
+            // scheduler and vendor-table roots still lean on ReleaseSmall inlining.
+            const debug_heap_fault = if (example.heap_fault) |fault| fault.debug else false;
+            if ((heap_fault_image or ble_ram_image or scheduler_image or portable_image or portable_clock_image or usj_product or usj_zero_image or coex_peer != null or c3_wifi_image) and optimize == .small) {
                 ram_placement_images += 1;
                 fw.exe.root_module.strip = false;
                 fw.exe.link_emit_relocs = true;
@@ -1671,6 +1705,10 @@ pub fn build(b: *std.Build) void {
                 if (use_coex_wifi and !release_fault_image) check.addArg("--wifi-table");
                 if (c6_ble_scan and target_enum == .esp32_c6_direct_boot) check.addArg("--direct-boot-copy");
                 if (fault_image) check.addArg("--fault-trap");
+                if (debug_heap_fault)
+                    check.addArg("--radio-fatal-only")
+                else if ((ble_ram_image or coex_peer != null or c3_wifi_image or heap_fault_image) and !fault_image)
+                    check.addArg("--radio-fatal");
                 ram_placement_step.dependOn(&check.step);
                 b.getInstallStep().dependOn(&check.step);
             }
@@ -2143,6 +2181,15 @@ const TargetDescription = struct {
 
 const CoexPeer = enum { wifi, ble, wifi_ble };
 
+const HeapFault = struct {
+    /// A `hal.radio.HeapFaultSite` tag.
+    site: []const u8,
+    radios: enum { wifi, ble, triple },
+    fail_stop: bool = false,
+    /// Build Debug instead of ReleaseSmall.
+    debug: bool = false,
+};
+
 const Example = struct {
     const Features = packed struct {
         flashless: bool = true,
@@ -2170,6 +2217,8 @@ const Example = struct {
     /// The standalone identity check compares these images.
     legacy_ieee802154: bool = false,
     coex_peer: ?CoexPeer = null,
+    /// A radio heap exhaustion bench: receives `heap_fault_options`.
+    heap_fault: ?HeapFault = null,
     ble: bool = false,
     /// Receives `-Dantenna` as module `antenna_options`.
     antenna_option: bool = false,

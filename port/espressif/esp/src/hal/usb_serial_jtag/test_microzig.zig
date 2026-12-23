@@ -51,6 +51,7 @@ pub const options = .{ .hal = .{
     .radio = .{
         .wifi = radio.wifi.Options{ .on_event = on_wifi_event, .on_packet_received = on_wifi_rx, .on_packet_transmitted = on_wifi_tx },
         .radios = radio.Radios{ .wifi = radio_options.wifi, .ble = radio_options.coex, .ieee802154 = radio_options.coex },
+        .fail_stop_on_allocation_failure = @hasDecl(radio_options, "fail_stop") and radio_options.fail_stop,
     },
     .rtos = .{
         .enable = true,

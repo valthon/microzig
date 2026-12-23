@@ -350,6 +350,16 @@ test "BLE controller admission by phase and context" {
     try Core.test_admission(.{ .cpu_clk_freq = 96_000_000, .ahb_clk_freq = 32_000_000, .apb_clk_freq = 32_000_000 });
 }
 
+test "BLE ExtFuncs malloc returns null and sets the record" {
+    if (@import("../compatibility.zig").chip != .esp32_h2) return error.SkipZigTest;
+    try Core.test_malloc_record();
+}
+
+test "BLE ExtFuncs task create records the hook's return address" {
+    if (@import("../compatibility.zig").chip != .esp32_h2) return error.SkipZigTest;
+    try Core.test_task_create_record();
+}
+
 test "BLE controller reports HCI loss before the receiver runs and wakes a blocked receiver" {
     try Core.test_hci_loss();
 }

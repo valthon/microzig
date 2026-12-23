@@ -37,6 +37,8 @@ pub fn Driver(comptime platform: type) type {
                 if (comptime microzig.options.hal.radio.radios.ble and !microzig.options.hal.radio.radios.wifi)
                     @compileError("ESP-NOW requires Wi-Fi; exclusive BLE mode is selected");
                 if (!microzig.options.hal.radio.radios.wifi) return error.UnsupportedRadioProtocol;
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 if (!wifi.get_sta_state().is_started() and wifi.get_ap_state() != .started) return error.WifiNotStarted;
                 {
                     const cs = microzig.interrupt.enter_critical_section();
@@ -64,6 +66,8 @@ pub fn Driver(comptime platform: type) type {
             pub fn deinit(self: *Session) Error!void {
                 if (platform.lifecycle_busy()) return error.Busy;
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 {
                     const cs = microzig.interrupt.enter_critical_section();
                     defer cs.leave();
@@ -91,38 +95,54 @@ pub fn Driver(comptime platform: type) type {
 
             pub fn set_pmk(self: *Session, key: Key) Error!void {
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 try state.check(c.esp_now_set_pmk(&key));
             }
             pub fn set_wake_window(self: *Session, milliseconds: u16) Error!void {
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 try state.check(c.esp_now_set_wake_window(milliseconds));
             }
             pub fn add_peer(self: *Session, peer: Peer) Error!void {
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 var raw = try encode_peer(peer);
                 try state.check(c.esp_now_add_peer(&raw));
             }
             pub fn modify_peer(self: *Session, peer: Peer) Error!void {
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 var raw = try encode_peer(peer);
                 try state.check(c.esp_now_mod_peer(&raw));
             }
             pub fn remove_peer(self: *Session, address: Mac) Error!void {
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 try state.check(c.esp_now_del_peer(&address));
             }
             pub fn get_peer(self: *Session, address: Mac) Error!Peer {
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 var raw: c.esp_now_peer_info_t = undefined;
                 try state.check(c.esp_now_get_peer(&address, &raw));
                 return decode_peer(raw);
             }
             pub fn has_peer(self: *Session, address: Mac) Error!bool {
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 return c.esp_now_is_peer_exist(&address);
             }
             pub fn peer_count(self: *Session) Error!Counts {
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 var raw: c.esp_now_peer_num_t = undefined;
                 try state.check(c.esp_now_get_peer_num(&raw));
                 if (raw.total_num < 0 or raw.encrypt_num < 0) return error.Internal;
@@ -134,6 +154,8 @@ pub fn Driver(comptime platform: type) type {
             /// callback confirms MAC delivery, not application acceptance or decryption.
             pub fn send(self: *Session, address: Mac, payload: []const u8) Error!void {
                 try self.require_owner();
+                const reported = platform.begin_reported();
+                defer platform.end_reported(reported);
                 {
                     const cs = microzig.interrupt.enter_critical_section();
                     defer cs.leave();
@@ -309,11 +331,38 @@ test "send immediate errors release reservation; callback result survives receiv
     try std.testing.expectEqualSlices(u8, &maximum, out.payload());
 }
 
+test "every ESP-NOW blob call is a reported blob call" {
+    // Each returns the blob's allocation failure as a Zig error, so the
+    // fail-stop option must not stop inside one.
+    const wifi: mock.wifi.Wifi = .{ .started = true };
+    mock.reset();
+    defer mock.reset();
+    var session: Driver(mock).Session = .{};
+    mock.register_error = 0x306a;
+    try std.testing.expectError(error.Internal, session.init(&wifi));
+    mock.register_error = 0;
+    try session.init(&wifi);
+    try session.set_pmk(@splat(7));
+    try session.set_wake_window(10);
+    try session.add_peer(.{ .address = broadcast });
+    try session.modify_peer(.{ .address = broadcast, .channel = 6 });
+    _ = try session.get_peer(broadcast);
+    _ = try session.has_peer(broadcast);
+    _ = try session.peer_count();
+    try session.send(broadcast, "x");
+    _ = try session.poll_delivery();
+    try session.remove_peer(broadcast);
+    try session.deinit();
+    try std.testing.expectEqual(0, mock.unreported_calls);
+}
+
 test "IEEE 802.15.4 selection rejects ESP-NOW before touching the blob" {
     const wifi_handle: mock.wifi.Wifi = .{ .started = true };
     const platform = struct {
         pub const c = mock;
         pub const lifecycle_busy = mock.lifecycle_busy;
+        pub const begin_reported = mock.begin_reported;
+        pub const end_reported = mock.end_reported;
         pub const wifi = mock.wifi;
         pub const microzig = struct {
             pub const interrupt = mock.microzig.interrupt;
@@ -331,6 +380,8 @@ test "a Wi-Fi + BLE selection runs ESP-NOW over Wi-Fi" {
     const platform = struct {
         pub const c = mock;
         pub const lifecycle_busy = mock.lifecycle_busy;
+        pub const begin_reported = mock.begin_reported;
+        pub const end_reported = mock.end_reported;
         pub const wifi = mock.wifi;
         pub const microzig = struct {
             pub const interrupt = mock.microzig.interrupt;

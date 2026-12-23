@@ -24,6 +24,7 @@ const assert = std.debug.assert;
 const Alignment = std.mem.Alignment;
 const microzig = @import("microzig");
 const host_test = @import("callback_context.zig").host_test;
+const heap_record = @import("heap_record.zig");
 
 const granule_log2 = 3;
 const granule = 1 << granule_log2;
@@ -155,6 +156,8 @@ pub const Tlsf = struct {
     }
 
     pub fn allocator(self: *Tlsf) std.mem.Allocator {
+        // Every allocator with this vtable comes from here, after the store.
+        @as(*volatile ?*const std.mem.Allocator.VTable, &heap_record.tlsf_vtable).* = &vtable;
         return .{ .ptr = self, .vtable = &vtable };
     }
 
@@ -182,18 +185,32 @@ pub const Tlsf = struct {
         return .{ .peak_used = self.pool_bytes - self.free_low_water, .pool = self.pool_bytes };
     }
 
-    const vtable: std.mem.Allocator.VTable = .{
+    /// Its address identifies a heap that writes the exhaustion record
+    /// (`heap_record.records`).
+    pub const vtable: std.mem.Allocator.VTable = .{
         .alloc = do_alloc,
         .resize = do_resize,
         .remap = std.mem.Allocator.noRemap,
         .free = do_free,
     };
 
-    fn do_alloc(ptr: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
+    /// Writes the radio exhaustion record when the pool cannot serve the
+    /// request, and closes its episode on success, inside the guard.
+    fn do_alloc(ptr: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8 {
         const self: *Tlsf = @ptrCast(@alignCast(ptr));
         self.mutex.lock();
         defer self.mutex.unlock();
-        return self.alloc_locked(len, @as(usize, 1) << @backingInt(alignment));
+        if (heap_record.fault_fires()) {
+            heap_record.write_failure_locked(len, ret_addr);
+            return null;
+        }
+        const before = heap_record.sequence_snapshot();
+        const result = self.alloc_locked(len, @as(usize, 1) << @backingInt(alignment)) orelse {
+            heap_record.write_failure_locked(len, ret_addr);
+            return null;
+        };
+        heap_record.close_episode_locked(before);
+        return result;
     }
 
     fn do_resize(ptr: *anyopaque, memory: []u8, _: Alignment, new_len: usize, _: usize) bool {

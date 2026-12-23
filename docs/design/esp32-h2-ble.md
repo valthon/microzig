@@ -223,7 +223,7 @@ The hook return values on both chips follow these IDF v6.1.1 sources.
 | HCI delivery | `bt/porting/transport/src/hci_transport.c` EVT and ACL controller TX and `hci_driver_standard.c` signal an unavailable receiver with -1. MicroZig also uses it when an event or ACL cannot be delivered and retains the sticky overflow flag. It accepts packets during controller startup as described above. |
 | NPL events and queues | `npl_os_freertos.c` `npl_freertos_event_init` and `npl_freertos_eventq_init` assert on allocation failure. `npl_freertos_eventq_get` returns null on empty or timeout. Other event and queue hooks return void, a Boolean state or an argument pointer. |
 | NPL mutexes and semaphores | `npl_os_freertos.c` `npl_freertos_mutex_*` and `npl_freertos_sem_*` return `BLE_NPL_INVALID_PARAM` (3) for missing objects or object allocation failure, `BLE_NPL_TIMEOUT` (6) on pend timeout, and `BLE_NPL_BAD_MUTEX` (5) on a release by a non-owner. A failed semaphore give asserts. |
-| NPL callouts | H2 follows the asserting pool paths in `npl_os_freertos.c:1014–1021` and `:255–266`. C6, BLE-only and coexistence, returns `BLE_NPL_ENOMEM` (`nimble_npl.h:36`) for either allocation and rolls back a partial allocation, where IDF returns -1 for the callout and asserts on its nested event. MicroZig serves callouts from its existing worker without creating a timer for each callout. `npl_freertos_callout_reset` maps invalid timer arguments to `BLE_NPL_INVALID_PARAM`. MicroZig uses this result for delays outside its signed millisecond range. Inactive or expired callout queries return zero as applicable. |
+| NPL callouts | H2 follows the asserting pool paths in `npl_os_freertos.c:1014–1021` and `:255–266` and stops through the radio fail-stop. C6, BLE-only and coexistence, returns `BLE_NPL_ENOMEM` (`nimble_npl.h:36`) for either allocation and rolls back a partial allocation, where IDF returns -1 for the callout and asserts on its nested event. MicroZig serves callouts from its existing worker without creating a timer for each callout. `npl_freertos_callout_reset` maps invalid timer arguments to `BLE_NPL_INVALID_PARAM`. MicroZig uses this result for delays outside its signed millisecond range. Inactive or expired callout queries return zero as applicable. |
 | Other NPL hooks | `npl_os_freertos.c` `npl_funcs_ro` leaves the optional ISR setter null and returns scheduler state, task ID, milliseconds or interrupt state. The ESP timer conversions are 32-bit millisecond identities and succeed for the full input range. |
 
 #### Callbacks in RAM
@@ -253,9 +253,15 @@ controller. IDF's `esp_bt_controller_init` also sizes the pool before controller
 it does so before enabling the BLE clocks. `event_init` keeps finding an existing event
 by handle address, since the blob can pass uninitialized storage. An event the blob abandons
 without `event_deinit` stays taken, so the pool turns that leak into exhaustion. Exhaustion in
-`event_init` panics, as IDF's `BLE_LL_ASSERT(event)` does. In `callout_init` it keeps the
-existing per-chip outcome of a failed event allocation: H2 panics, and C6 returns
-`BLE_NPL_ENOMEM` after releasing the callout.
+`event_init` stops through the [radio fail-stop](esp-radio.md#radio-fail-stop) with
+`BLE NPL event pool exhausted` in every image, as IDF's `BLE_LL_ASSERT(event)` aborts. A failed
+`eventq_init` allocation stops with `BLE NPL allocation failed`. In `callout_init` a failed
+callout or event allocation keeps its per-chip outcome: H2 stops through the fail-stop, and C6
+returns `BLE_NPL_ENOMEM` after releasing the callout. Heap failures on these paths also update
+the [exhaustion record](esp-radio.md#exhaustion-record): the controller wraps the allocator passed
+to `Controller.start` in the recording allocator before the NPL uses it, on H2 and on C6 alike.
+`ble/npl.zig:fail` is in `.ram_text` and stops through the radio fail-stop in every image, H2
+included, so an H2 or single-radio C6 image no longer reaches its panic handler for an NPL fault.
 
 For [#150](https://github.com/valthon/microzig/issues/150), the `ExtFuncs`
 `malloc` and `free` hooks run from RAM. Their inlined size-prefix operations are
@@ -538,11 +544,11 @@ keep while selecting a different output format.
   H2 HCI/NPL positive waits and callout polling at 100 Hz; callout expiry across millisecond
   boundaries; both callout queries across native timer rollover; reset and stop after queued
   expiry and NPL failure return codes on both chips; H2 allocation
-  panics through the NPL table with an H2 host configuration and C6 coexistence allocation
+  fail-stops through the NPL table with an H2 host configuration and C6 coexistence allocation
   rollback; and the RNG interleaving, stall and fallback
   cases. The BLE task tests schedule deletion at
   publication and detach and verify deferred reclamation after self-delete.
-- NPL event pool: host tests cover exhaustion in `event_init` (panic) and in `callout_init`
+- NPL event pool: host tests cover exhaustion in `event_init` (fail-stop) and in `callout_init`
   on each chip, re-initialization of a live handle without taking a block, and callout
   deinit returning the event. Hardware runs on C6 and H2 report the pool's lowest free
   count after scanning, connecting and the coexistence self-test.

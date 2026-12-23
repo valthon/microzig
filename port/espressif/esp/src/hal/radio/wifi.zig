@@ -8,6 +8,7 @@ const time = microzig.drivers.time;
 
 const radio = @import("../radio.zig");
 const callbacks = @import("callback_context.zig");
+const heap_record = @import("heap_record.zig");
 const osi = @import("osi.zig");
 const wifi_status = @import("wifi_status.zig");
 const rtos = @import("../rtos.zig");
@@ -39,16 +40,22 @@ pub const Options = struct {
 pub const CandidateScan = if (qualification_bench) struct {
     pub fn start(wifi: *const Wifi) ConfigError!void {
         try wifi.require_operational();
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try c_err(c.esp_wifi_scan_start(null, false));
     }
 
     pub fn stop(wifi: *const Wifi) ConfigError!void {
         try wifi.require_operational();
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try c_err(c.esp_wifi_scan_stop());
     }
 
     pub fn clear(wifi: *const Wifi) ConfigError!void {
         try wifi.require_operational();
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try c_err(c.esp_wifi_clear_ap_list());
     }
 } else void;
@@ -58,6 +65,8 @@ pub const CandidateTx = if (qualification_bench) struct {
     /// Return the boot-time sample at vendor entry when the vendor accepts it.
     /// The cutoff ends at vendor entry; the vendor owns subsequent TX scheduling.
     pub fn send_before(wifi: *Wifi, iface: Interface, data: []const u8, deadline_us: u64) InternalError!u64 {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         const length: u16 = @intCast(data.len);
         const cs = microzig.interrupt.enter_critical_section();
         var pending: ?microzig.interrupt.CriticalSection = cs;
@@ -303,6 +312,8 @@ pub const Wifi = struct {
     pub fn init(self: *Wifi, gpa: std.mem.Allocator, config: InitConfig) InitError!void {
         if (pair_selected and pair_admission.needs_owner())
             return pair_admission.run_on_owner(init, .{ self, gpa, config });
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         const already_owned = try self.claim_init(config);
         if (comptime !radio.coex_enabled and microzig.options.hal.radio.radios.ble)
             @compileError("Wi-Fi and BLE cannot run simultaneously: hal.radio.radios.ble selects exclusive BLE mode");
@@ -389,6 +400,8 @@ pub const Wifi = struct {
     /// from the driver deinit counts as done there too. Without a session it returns
     /// WifiNotInitialized, as IDF v5.5.1 wifi_init.c:267-269.
     pub fn deinit(self: *Wifi) DeinitError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.begin_stop(.deinit);
         var released = false;
         defer self.end_stop(.deinit, released);
@@ -491,6 +504,8 @@ pub const Wifi = struct {
     /// interface configuration, so no other lifecycle call runs between them. A configuration
     /// that fails validation returns `error.InvalidConfig` before the mode changes.
     pub fn apply(self: *Wifi, config: Config) ConfigError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         if (radio.coex_enabled) try self.begin_lifecycle() else try self.require_operational();
         defer if (radio.coex_enabled) self.finish_lifecycle();
         if (radio.coex_enabled) try require_running_session();
@@ -520,6 +535,8 @@ pub const Wifi = struct {
     }
 
     pub fn get_mode(self: *const Wifi) InternalError!WifiMode {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.require_operational();
         var mode: c.wifi_mode_t = undefined;
         try c_err(if (callbacks.host_test) HostWifi.esp_wifi_get_mode(&mode) else c.esp_wifi_get_mode(&mode));
@@ -529,6 +546,8 @@ pub const Wifi = struct {
     /// With a station or soft-AP started, a mode change stops and starts the
     /// affected interfaces and posts their events.
     pub fn set_mode(self: *Wifi, mode: WifiMode) InternalError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         if (radio.coex_enabled) try self.begin_lifecycle() else try self.require_operational();
         defer if (radio.coex_enabled) self.finish_lifecycle();
         if (radio.coex_enabled) try require_running_session();
@@ -541,6 +560,8 @@ pub const Wifi = struct {
     /// returns `error.WifiState` (`wifi_set_config_process+0x36..0x58`). Applied to a connected
     /// station, it was accepted and a `StaDisconnected` (reason 8) followed within milliseconds.
     pub fn apply_station_config(self: *const Wifi, config: Config.Station) ConfigError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.require_operational();
         try check_station_config(config);
 
@@ -584,11 +605,15 @@ pub const Wifi = struct {
     }
 
     pub fn set_power_save_mode(self: *const Wifi, mode: PowerSaveMode) PowerSaveError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.require_operational();
         try set_power_save_mode_internal(mode);
     }
 
     pub fn set_protocol(self: *const Wifi, protocols: []const Protocol) InternalError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         const mode = try self.get_mode();
         if (callbacks.host_test) unreachable; // Protocol changes are not modelled.
         var combined: u8 = 0;
@@ -617,6 +642,8 @@ pub const Wifi = struct {
     /// STA during inactive time, the softAP will force deauth the STA. Default is
     /// 300s. Must be at least 10s.
     pub fn set_inactive_time(self: *const Wifi, interface: Interface, inactive_time: u16) InternalError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.require_operational();
         if (callbacks.host_test) unreachable; // This blob operation is not modelled.
         try c_err(c.esp_wifi_set_inactive_time(
@@ -632,6 +659,8 @@ pub const Wifi = struct {
         if (radio.coex_enabled) try require_running_session();
         if (pair_selected) pair_admission.rf_transition.lock();
         defer if (pause.selected) pair_admission.unlock_rf_transition() else if (pair_selected) pair_admission.rf_transition.unlock();
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try c_err(if (callbacks.host_test) HostWifi.esp_wifi_start() else c.esp_wifi_start());
     }
 
@@ -687,6 +716,8 @@ pub const Wifi = struct {
     /// instead of waiting, and a stop that fails after stopping only the interfaces or only the
     /// hardware panics, since the driver can neither finish nor repeat it.
     pub fn stop(self: *Wifi) InternalError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         if (radio.coex_enabled) try self.begin_lifecycle();
         defer if (radio.coex_enabled) self.finish_lifecycle();
         if (radio.coex_enabled) try require_running_session();
@@ -722,12 +753,14 @@ pub const Wifi = struct {
             self.calls.connects += 1;
             break :blk self.calls.give_ups;
         };
+        const reported = heap_record.begin_reported();
         const status = if (callbacks.host_test)
             HostWifi.esp_wifi_connect_internal(give_ups)
         else if (pause.selected)
             ConnectIoctl.submit(give_ups)
         else
             c.esp_wifi_connect_internal();
+        heap_record.end_reported(reported);
         {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
@@ -778,6 +811,8 @@ pub const Wifi = struct {
     /// In a coexistence image it returns WouldBlock while a stop or deinit is
     /// stopping the driver (see `osi.DisconnectGate`).
     pub fn disconnect(self: *const Wifi) InternalError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         if (wifi_transition_enabled) {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
@@ -820,6 +855,8 @@ pub const Wifi = struct {
     /// RSSI in dBm of the access point the station is connected to
     /// (IDF v5.5.1 esp_wifi.h:1667 esp_wifi_sta_get_rssi).
     pub fn get_sta_rssi(self: *const Wifi) InternalError!i32 {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.require_operational();
         if (callbacks.host_test) unreachable; // This blob operation is not modelled.
         var rssi: c_int = 0;
@@ -838,6 +875,8 @@ pub const Wifi = struct {
     /// take. Returns `error.InvalidStationCount` if the count the blob reports is outside its
     /// list.
     pub fn get_ap_station_count(self: *const Wifi) (InternalError || error{InvalidStationCount})!usize {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.require_operational();
         if (callbacks.host_test) unreachable; // This blob operation is not modelled.
         var list: ApStationList = undefined;
@@ -846,6 +885,8 @@ pub const Wifi = struct {
     }
 
     pub fn send_packet(self: *const Wifi, iface: Interface, data: []const u8) (error{TooManyPacketsInFlight} || InternalError)!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.require_operational();
         if (callbacks.host_test) unreachable; // This blob operation is not modelled.
         try c_err(c.esp_wifi_internal_tx(@backingInt(iface), @ptrCast(@constCast(data.ptr)), @intCast(data.len)));
@@ -854,6 +895,8 @@ pub const Wifi = struct {
     /// Blocks until the scan is finished. The returned iterator must be deinited
     /// or consumed before another call to scan.
     pub fn scan(self: *const Wifi, config: ScanConfig) ConfigError!ScanResultsIterator {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.require_operational();
         if (callbacks.host_test) unreachable; // This blob operation is not modelled.
         const scan_time: c.wifi_scan_time_t = switch (config.type) {
@@ -1115,6 +1158,8 @@ const InitBackend = struct {
             .adapter => try install_boot_locks(),
             .driver => {
                 const init_config = make_init_config(config, &g_wifi_osi_funcs, c.g_wifi_default_wpa_crypto_funcs);
+                const reported = heap_record.begin_reported();
+                defer heap_record.end_reported(reported);
                 try c_err(c.esp_wifi_init_internal(&init_config));
             },
             .mode => try c_err(c.esp_wifi_set_mode(c.WIFI_MODE_NULL)),
@@ -1245,6 +1290,8 @@ fn configure_single(backend: anytype) InitError!void {
 }
 
 fn release_single(shutdown: *osi.WifiShutdown, backend: anytype) InternalError!void {
+    const reported = heap_record.begin_reported();
+    defer heap_record.end_reported(reported);
     backend.deinit_driver() catch |err| if (err != error.WifiNotInitialized) return err;
     backend.deinit_supplicant() catch |err| log.debug("supplicant teardown returned {t}", .{err});
     shutdown.join_worker(backend);
@@ -1981,12 +2028,16 @@ pub const ScanResultsIterator = struct {
     /// Blocks the current thread until the scan finishes and returns an
     /// iterator for the scan results.
     fn init(wifi: *const Wifi) InternalError!ScanResultsIterator {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         var ap_count: u16 = undefined;
         try c_err(c.esp_wifi_scan_get_ap_num(&ap_count));
         return .{ .wifi = wifi, .remaining = ap_count };
     }
 
     pub fn deinit(self: ScanResultsIterator) InternalError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.wifi.require_operational();
         // free any ap records that were not returned
         c_err(c.esp_wifi_clear_ap_list()) catch |err| {
@@ -1996,6 +2047,8 @@ pub const ScanResultsIterator = struct {
 
     /// SAFETY: AP_Record strings last until the next call to next.
     pub fn next(self: *ScanResultsIterator) InternalError!?AP_Record {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try self.wifi.require_operational();
         if (self.remaining == 0) {
             return null;
@@ -2778,6 +2831,9 @@ const HostWifi = struct {
     var on_adapter: ?*const fn () InitError!void = null;
     var on_country: ?*const fn () InitError!void = null;
     var on_driver: ?*const fn () InitError!void = null;
+    var on_deinit_driver: ?*const fn () InternalError!void = null;
+    // Whether a configuration ioctl gets the block it allocates; ESP_ERR_NO_MEM without it.
+    var on_config_ioctl: ?*const fn () bool = null;
 
     fn run(_: *@This(), comptime step: InitStep) InitError!void {
         switch (step) {
@@ -2881,6 +2937,7 @@ const HostWifi = struct {
     // posts wifi_set_config_process; the interface checks are not modelled.
     fn esp_wifi_set_config(interface: c.wifi_interface_t) i32 {
         if (!initialized) return not_init;
+        if (on_config_ioctl) |probe| if (!probe()) return no_mem;
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         configured[configured_len] = .{ .interface = interface, .claimed = owner.?.lifecycle_active.load(.acquire) };
@@ -2890,6 +2947,7 @@ const HostWifi = struct {
 
     fn esp_wifi_set_mode(new: c.wifi_mode_t) i32 {
         if (!initialized) return not_init; // esp_wifi_set_mode+0x10
+        if (on_config_ioctl) |probe| if (!probe()) return no_mem;
         const old = mode;
         if (started and old != new) {
             // wifi_set_mode_process+0x50: wifi_stop_old_mode, then
@@ -2992,6 +3050,7 @@ const HostWifi = struct {
     pub fn deinit_supplicant() InternalError!void {}
     pub fn unregister_wpa() InternalError!void {}
     pub fn deinit_driver() InternalError!void {
+        if (on_deinit_driver) |probe| try probe();
         if (started) return c_err(not_stopped);
         // A full PP queue fails the deinit ioctl with 0x3012
         // (ieee80211_ioctl+0x15a..0x18e); the driver stays initialized.
@@ -4040,6 +4099,86 @@ test "public Wi-Fi deinit releases the radio when the driver is already deinitia
     HostWifi.deinit_driver_gone = false;
     // The radio was released, so a new session starts and ends.
     try wifi.init(host_session_allocator, .{});
+    try wifi.deinit();
+    try std.testing.expect(osi.wifi_shutdown.stage == .off);
+}
+
+test "the fail-stop option leaves init and the retried deinit ioctl as error.OutOfMemory" {
+    const record = @import("heap_record.zig");
+    record.reset_for_test();
+    const Probe = struct {
+        var refuse = true;
+
+        // esp_wifi_init_internal and esp_wifi_deinit_internal take a block
+        // from the blob heap and report ESP_ERR_NO_MEM without it.
+        fn blob_block() bool {
+            var route: @import("blob_osi.zig").TestCallbackRoute = .{};
+            route.install(if (refuse) .failing else std.testing.allocator);
+            defer route.restore();
+            const block = osi.malloc(24) orelse return false;
+            osi.free(block);
+            return true;
+        }
+        fn on_driver() InitError!void {
+            if (!blob_block()) return error.OutOfMemory;
+        }
+        fn on_deinit_driver() InternalError!void {
+            if (!blob_block()) return c_err(HostWifi.no_mem);
+        }
+    };
+    var wifi: Wifi = .{};
+    const saved = EventLog.install();
+    defer saved.restore();
+    errdefer EventLog.end_failed_session(&wifi);
+    HostWifi.on_driver = Probe.on_driver;
+    defer HostWifi.on_driver = null;
+    try std.testing.expectError(error.OutOfMemory, wifi.init(host_session_allocator, .{}));
+    try std.testing.expectEqual(1, record.snapshot().count);
+    try std.testing.expect(osi.wifi_shutdown.stage == .off);
+
+    Probe.refuse = false;
+    try wifi.init(host_session_allocator, .{});
+    HostWifi.on_deinit_driver = Probe.on_deinit_driver;
+    defer HostWifi.on_deinit_driver = null;
+    Probe.refuse = true;
+    try std.testing.expectError(error.OutOfMemory, wifi.deinit());
+    try std.testing.expectEqual(2, record.snapshot().count);
+    // A coexistence session keeps the driver step pending for the retry.
+    if (radio.coex_enabled) try std.testing.expect(osi.wifi_shutdown.stage == .driver);
+    Probe.refuse = false;
+    try wifi.deinit();
+    try std.testing.expect(osi.wifi_shutdown.stage == .off);
+}
+
+test "the fail-stop option leaves a failed configuration ioctl as error.OutOfMemory" {
+    const record = @import("heap_record.zig");
+    record.reset_for_test();
+    const Probe = struct {
+        // esp_wifi_set_mode and esp_wifi_set_config post an ioctl block
+        // from the blob heap and report ESP_ERR_NO_MEM without it.
+        fn blob_block() bool {
+            var route: @import("blob_osi.zig").TestCallbackRoute = .{};
+            route.install(.failing);
+            defer route.restore();
+            const block = osi.malloc(24) orelse return false;
+            osi.free(block);
+            return true;
+        }
+    };
+    var wifi: Wifi = .{};
+    const saved = EventLog.install();
+    defer saved.restore();
+    errdefer EventLog.end_failed_session(&wifi);
+    try wifi.init(host_session_allocator, .{});
+    HostWifi.on_config_ioctl = Probe.blob_block;
+    defer HostWifi.on_config_ioctl = null;
+    try std.testing.expectError(error.OutOfMemory, wifi.set_mode(.sta));
+    try std.testing.expectEqual(1, record.snapshot().count);
+    try std.testing.expectError(error.OutOfMemory, wifi.apply(.{ .sta = .{ .ssid = "net" } }));
+    try std.testing.expectEqual(2, record.snapshot().count);
+    try std.testing.expectError(error.OutOfMemory, wifi.apply_station_config(.{ .ssid = "net" }));
+    try std.testing.expectEqual(3, record.snapshot().count);
+    HostWifi.on_config_ioctl = null;
     try wifi.deinit();
     try std.testing.expect(osi.wifi_shutdown.stage == .off);
 }

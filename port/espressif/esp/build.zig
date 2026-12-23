@@ -914,7 +914,7 @@ pub fn build(b: *std.Build) void {
         const pair_options = b.createModule(.{
             .root_source_file = b.path("src/hal/radio/pair_lifecycle_host_options.zig"),
         });
-        const HostRadios = enum { coex, paired_lifecycle, portable_phy, wifi_disabled, wifi_only, ble_only, h2_ble_only };
+        const HostRadios = enum { coex, paired_lifecycle, portable_phy, wifi_disabled, wifi_only, ble_only, h2_ble_only, fail_stop, fail_stop_wifi_only };
         for (std.enums.values(HostRadios)) |radios| {
             const ble_only = radios == .ble_only or radios == .h2_ble_only;
             const host_microzig = b.createModule(.{
@@ -934,8 +934,9 @@ pub fn build(b: *std.Build) void {
                 } else {
                     const options = b.addOptions();
                     options.addOption(bool, "wifi", radios != .wifi_disabled);
-                    options.addOption(bool, "coex", radios != .wifi_only);
+                    options.addOption(bool, "coex", radios != .wifi_only and radios != .fail_stop_wifi_only);
                     options.addOption(bool, "portable_phy", radios == .portable_phy);
+                    options.addOption(bool, "fail_stop", radios == .fail_stop or radios == .fail_stop_wifi_only);
                     host_microzig.addOptions("test-radio-options", options);
                 }
                 host_microzig.addImport("core-allocator", b.createModule(.{ .root_source_file = b.path("../../../core/src/allocator.zig") }));
@@ -960,9 +961,13 @@ pub fn build(b: *std.Build) void {
                         "timer worker rescans",
                         "timer worker dispatches",
                         "timer worker stops",
+                        "a failed blob task create",
                     },
-                    .ble_only => &.{ "BLE-only ", "BLE controller " },
-                    .h2_ble_only => &.{ "BLE controller ", "BLE-only NPL" },
+                    .ble_only => &.{ "BLE-only ", "BLE controller ", "BLE ExtFuncs malloc", "BLE ExtFuncs task create", "BLE NPL mutex and semaphore init" },
+                    .h2_ble_only => &.{ "BLE controller ", "BLE-only NPL", "BLE ExtFuncs malloc", "BLE ExtFuncs task create", "BLE NPL mutex and semaphore init" },
+                    // The coexistence and the Wi-Fi-only image with
+                    // fail_stop_on_allocation_failure set.
+                    .fail_stop, .fail_stop_wifi_only => &.{ "fail-stop option", "fail-stop mark" },
                 },
             });
             host_microzig.addImport("hal-under-test", unit_tests.root_module);
@@ -989,9 +994,12 @@ pub fn build(b: *std.Build) void {
                 .{ "rejects both stops", "Wi-Fi stop: the PP queue rejected the interface stop and the hardware stop (ESP_ERR_WIFI_POST)" },
                 .{ "fails after the interfaces stopped", "Wi-Fi stop failed after the interfaces stopped" },
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
-                .{ "timer setfn panics when allocation fails", "radio timer_setfn: out of memory" },
                 .{ "public raw TX honors the claim and rejects a nested blocking write", "" },
-                .{ "BLE-only NPL event init panics when the event pool is exhausted", "BLE NPL event pool exhausted" },
+                .{ "BLE NPL event init fail-stops when the event pool is exhausted", "BLE NPL event pool exhausted" },
+                .{ "blob malloc returns null, sets the record and logs once per episode", "" },
+                .{ "the bench fault fails only the arming task's allocation, once", "" },
+                .{ "the bench fault site disarms after its allocation returns", "" },
+                .{ "the shared heap consumes the armed bench fault without touching its pool", "" },
             } else if (radios == .paired_lifecycle) &.{
                 .{ "paired restore panics when local recovery cannot rearm RX", "shared radio 802.15.4 rearm failed" },
                 .{ "paired park settlement panics after unverified local recovery", "shared radio 802.15.4 park retirement failed" },
@@ -1006,24 +1014,70 @@ pub fn build(b: *std.Build) void {
                 .{ "paired NPL backstop panics when it ends a blocking wait in the scheduler", "shared radio BLE NPL semaphore pend passed the reset backstop" },
                 .{ "paired NPL delay panics when it would end past the backstop", "shared radio BLE NPL delay ends past the reset backstop" },
             } else if (radios == .h2_ble_only) &.{
-                .{ "H2 callout init panics when the callout allocation fails", "BLE NPL allocation failed" },
-                .{ "BLE-only NPL event init panics when the event pool is exhausted", "BLE NPL event pool exhausted" },
+                .{ "BLE NPL event init fail-stops when the event pool is exhausted", "BLE NPL event pool exhausted" },
                 .{ "BLE-only NPL callout init handles event pool exhaustion", "BLE NPL event pool exhausted" },
             } else if (radios == .ble_only) &.{
-                .{ "BLE-only NPL event init panics when the event pool is exhausted", "BLE NPL event pool exhausted" },
+                .{ "BLE NPL event init fail-stops when the event pool is exhausted", "BLE NPL event pool exhausted" },
+            } else if (radios == .fail_stop or radios == .fail_stop_wifi_only) &.{
+                .{ "the bench blob_malloc fault does not arm inside a reported blob call", "" },
             } else &.{
                 .{ "timer worker cannot release its own final reference", "radio timer worker cannot release its own final reference" },
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
                 .{ "ISR queue send and yield are silent with OSI debug logging enabled", "" },
+                .{ "blob malloc returns null, sets the record and logs once per episode", "" },
+            };
+            // Probes whose third word is the runner's scenario: `record ...`
+            // requires the fail-stop to pass the exhaustion record.
+            const ScenarioProbe = [3][]const u8;
+            const scenario_probes: []const ScenarioProbe = switch (radios) {
+                .coex => &.{
+                    .{ "timer_setfn fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
+                    .{ "the Wi-Fi timer slot fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
+                    .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
+                    .{ "the bench fault at timer_setfn skips a HAL registration and stops the blob's", "radio timer_setfn: out of memory", "record reached" },
+                    .{ "the bench fault at NPL eventq init takes the NPL fail-stop", "BLE NPL allocation failed", "record reached" },
+                },
+                .wifi_only => &.{
+                    .{ "timer_setfn fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
+                    .{ "the Wi-Fi timer slot fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
+                    .{ "the bench fault at timer_setfn skips a HAL registration and stops the blob's", "radio timer_setfn: out of memory", "record reached" },
+                },
+                .ble_only => &.{
+                    .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
+                    .{ "the bench fault at NPL eventq init takes the NPL fail-stop", "BLE NPL allocation failed", "record reached" },
+                },
+                .h2_ble_only => &.{
+                    .{ "H2 callout init fail-stops when the callout allocation fails", "BLE NPL allocation failed", "record caller" },
+                    .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
+                    .{ "the bench fault at NPL eventq init takes the NPL fail-stop", "BLE NPL allocation failed", "record reached" },
+                },
+                .fail_stop => &.{
+                    .{ "the fail-stop option stops on the first failed blob slot allocation", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a failed NPL mutex init", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a failed blob task create", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a slot failure in an ISR that interrupted a marked task", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on another task's slot failure during a marked call", "radio heap allocation failed", "record" },
+                    .{ "the bench fault at blob malloc takes the fail-stop option's stop", "radio heap allocation failed", "record reached" },
+                },
+                .fail_stop_wifi_only => &.{
+                    .{ "the fail-stop option stops on the first failed blob slot allocation", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a failed blob task create", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a slot failure in an ISR that interrupted a marked task", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on another task's slot failure during a marked call", "radio heap allocation failed", "record" },
+                    .{ "the bench fault at blob malloc takes the fail-stop option's stop", "radio heap allocation failed", "record reached" },
+                },
+                else => &.{},
             };
             const scheduler_probe = "RTOS invalid scheduler entry points panic";
             const timer_probe = "legacy ISR timer slots reject registration and deletion";
             const raw_tx_probe = "public raw TX without lock_tx rejects the caller";
             const usj_activation_probe = "interrupt activation rejects a live call-driven transfer";
             const usj_recovery_test = "held bounded raw TX recovers a previous timeout within the next deadline";
-            const probe_filters = b.allocator.alloc([]const u8, probes.len + @as(usize, if (radios == .coex) 5 else 0)) catch @panic("out of memory");
+            const named = probes.len + scenario_probes.len;
+            const probe_filters = b.allocator.alloc([]const u8, named + @as(usize, if (radios == .coex) 5 else 0)) catch @panic("out of memory");
             for (probes, probe_filters[0..probes.len]) |probe, *filter| filter.* = probe[0];
-            if (radios == .coex) probe_filters[probes.len..][0..5].* = .{ scheduler_probe, timer_probe, raw_tx_probe, usj_activation_probe, usj_recovery_test };
+            for (scenario_probes, probe_filters[probes.len..named]) |probe, *filter| filter.* = probe[0];
+            if (radios == .coex) probe_filters[named..][0..5].* = .{ scheduler_probe, timer_probe, raw_tx_probe, usj_activation_probe, usj_recovery_test };
             const probe_tests = b.addTest(.{
                 .name = b.fmt("radio-probes-{s}", .{@tagName(radios)}),
                 .root_module = unit_tests.root_module,
@@ -1031,6 +1085,11 @@ pub fn build(b: *std.Build) void {
                 .test_runner = .{ .path = b.path("src/hal/radio/stop_panic_runner.zig"), .mode = .simple },
             });
             for (probes) |case| {
+                const run = b.addRunArtifact(probe_tests);
+                run.addArgs(&case);
+                test_step.dependOn(&run.step);
+            }
+            for (scenario_probes) |case| {
                 const run = b.addRunArtifact(probe_tests);
                 run.addArgs(&case);
                 test_step.dependOn(&run.step);

@@ -10,12 +10,16 @@ const s31 = @hasDecl(microzig, "config") and !host_test and @import("../compatib
 pub const STACK_ALIGN: std.mem.Alignment = .@"16";
 pub const EXTRA_STACK_SIZE = @max(@sizeOf(TrapFrame), 32 * @sizeOf(usize));
 /// Allocate a task off the ready queue. The owner must make it ready or
-/// detach and reclaim it.
+/// detach and reclaim it. `caller` is the return address the allocator
+/// receives: this function is inline, so it cannot read a useful one itself.
+/// `null` keeps `alignedAlloc`, whose return address is inside its caller:
+/// `rtos.spawn` passes it, so images without a radio keep their code.
 pub inline fn prepare_task(
     gpa: std.mem.Allocator,
     comptime function: anytype,
     args: std.meta.ArgsTuple(@TypeOf(function)),
     options: rtos.SpawnOptions,
+    caller: ?usize,
 ) !*rtos.Task {
     if (comptime s31) rtos.require_task_context();
     const Args = @TypeOf(args);
@@ -55,7 +59,10 @@ pub inline fn prepare_task(
     const stack_end = STACK_ALIGN.backward(padded_end);
 
     const alloc_size = stack_end;
-    const raw_alloc = try gpa.alignedAlloc(u8, alloc_align, alloc_size);
+    const raw_alloc = if (caller) |ret_addr|
+        try gpa.allocAdvancedWithRetAddr(u8, alloc_align, alloc_size, ret_addr)
+    else
+        try gpa.alignedAlloc(u8, alloc_align, alloc_size);
 
     const task: *rtos.Task = @ptrCast(@alignCast(raw_alloc));
 

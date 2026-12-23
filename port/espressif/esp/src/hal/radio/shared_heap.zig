@@ -78,19 +78,33 @@ pub fn attached_for_test() ?*SharedHeap {
 }
 
 /// Host tests: route every allocation that reads this route (radio init and
-/// the callbacks) to the allocator `install` is given, until `restore`.
+/// the callbacks) to the allocator `install` is given, until `restore`. The
+/// route records exhaustion as the single-radio callback allocator does: an
+/// allocator that does not record is wrapped in `heap_record.Recording`.
+/// The route points into this value, so it stays in place while installed.
 pub const TestRoute = struct {
     previous: ?Allocator = null,
+    wrapped: Allocator = undefined,
 
     pub fn install(self: *TestRoute, test_allocator: Allocator) void {
         comptime std.debug.assert(host_test);
         self.previous = test_override;
-        test_override = test_allocator;
+        self.reroute(test_allocator);
+    }
+
+    /// Install `heap_allocator` as the attached heap's own allocator, which
+    /// records itself and is never wrapped: for a test that stands in a
+    /// fake vtable for the shared heap, such as the BLE residency check.
+    pub fn install_as_heap(self: *TestRoute, heap_allocator: Allocator) void {
+        comptime std.debug.assert(host_test);
+        self.previous = test_override;
+        test_override = heap_allocator;
     }
 
     /// Route to another allocator without restoring in between.
-    pub fn reroute(_: *TestRoute, test_allocator: Allocator) void {
-        test_override = test_allocator;
+    pub fn reroute(self: *TestRoute, test_allocator: Allocator) void {
+        self.wrapped = test_allocator;
+        test_override = @import("heap_record.zig").over(&self.wrapped);
     }
 
     pub fn restore(self: *TestRoute) void {

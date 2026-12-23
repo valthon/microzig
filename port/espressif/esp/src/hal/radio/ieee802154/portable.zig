@@ -14,6 +14,7 @@ const lifecycle = @import("portable_lifecycle.zig");
 const variant = @import("portable_variant.zig");
 const pause = @import("../ieee802154_pause.zig");
 const callbacks = @import("../callback_context.zig");
+const heap_record = @import("../heap_record.zig");
 const pair_admission = @import("../ieee802154_admission.zig");
 pub const has_crc_injection = variant.has_crc_injection;
 pub const CompareTrial = mac.CompareTrial;
@@ -187,6 +188,8 @@ pub const Radio = struct {
             }
         }
         if (variant.pair and @import("../callback_context.zig").active()) return error.WouldBlock;
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
@@ -415,7 +418,7 @@ pub const Radio = struct {
     fn require_park_clock(self: *Radio, comptime step: []const u8) void {
         if (!self.executor.clock_fault) return;
         self.state.finish_clock_observation(&self.executor);
-        @import("../coex_fatal.zig").panic("shared radio 802.15.4 park clock failed at " ++ step);
+        @import("../fatal.zig").panic("shared radio 802.15.4 park clock failed at " ++ step);
     }
 
     pub fn park_for_peer(budget: ParkBudget) error{Busy}!PeerPark {
@@ -433,7 +436,7 @@ pub const Radio = struct {
         const candidate = owner;
         const needs_park = if (candidate) |handle| try handle.state.needs_peer_park(handle.rf.enabled) else false;
         const clock = @import("../ieee802154_coex.zig").lifecycle_now;
-        const started = clock() catch @import("../coex_fatal.zig").panic("shared radio 802.15.4 park clock failed");
+        const started = clock() catch @import("../fatal.zig").panic("shared radio 802.15.4 park clock failed");
         const cutoff = started.add(ParkBudget.ordinary.ticks());
         if (!needs_park) {
             if (coex_diagnostics_types.bench_diagnostics and candidate == null) unowned_park_timeout = null;
@@ -859,7 +862,7 @@ pub const Radio = struct {
 
     pub fn pause_sleep_locked(self: *Radio) void {
         as_void(self.settle_locked(.sleep)) catch {
-            if (!pause.cleanup_owned_locked(self)) @import("../coex_fatal.zig").panic("association pause Sleep failed");
+            if (!pause.cleanup_owned_locked(self)) @import("../fatal.zig").panic("association pause Sleep failed");
         };
     }
 
@@ -869,11 +872,11 @@ pub const Radio = struct {
         else
             as_void(self.settle_locked(.{ .enable = true }));
         result catch {
-            if (!pause.cleanup_owned_locked(self)) @import("../coex_fatal.zig").panic("association pause Enable failed");
+            if (!pause.cleanup_owned_locked(self)) @import("../fatal.zig").panic("association pause Enable failed");
             return;
         };
         if (idle) as_void(self.settle_locked(.{ .setting = .{ .idle = true } })) catch {
-            if (!pause.cleanup_owned_locked(self)) @import("../coex_fatal.zig").panic("association pause idle RX restore failed");
+            if (!pause.cleanup_owned_locked(self)) @import("../fatal.zig").panic("association pause idle RX restore failed");
         };
     }
 

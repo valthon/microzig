@@ -7,6 +7,7 @@ const security_hardware = @import("smp_hardware.zig");
 const rtos = @import("../../rtos.zig");
 const rng = @import("../../rng.zig");
 const blob_osi = @import("../blob_osi.zig");
+const heap_record = @import("../heap_record.zig");
 const shared_heap = @import("../shared_heap.zig");
 const callbacks = @import("../callback_context.zig");
 const host_test = callbacks.host_test;
@@ -115,6 +116,8 @@ pub fn Core(comptime Chip: type) type {
             /// full cache-off path. Custom allocators must keep that path, their
             /// state and their storage in internal RAM.
             pub fn start(self: *Controller, allocator: std.mem.Allocator) Error!void {
+                const reported = heap_record.begin_reported();
+                defer heap_record.end_reported(reported);
                 comptime {
                     @export(&blob_putchar, .{ .name = "_putchar" });
                     @import("os_mempool.zig").export_symbols();
@@ -216,7 +219,7 @@ pub fn Core(comptime Chip: type) type {
                 }
                 pin_admission(admission);
                 self.queue = .init(&self.storage);
-                self.npl_state = .{ .allocator = allocator };
+                self.npl_state.init_in_place(allocator);
                 active = self;
                 @atomicStore(Phase, &self.phase, .starting, .release);
                 return admission;
@@ -253,12 +256,16 @@ pub fn Core(comptime Chip: type) type {
             /// Serialize commands and observe HCI command credits at the host layer.
             pub fn send_command(self: *Controller, data: []const u8) Error!void {
                 try self.check_phase(true);
+                const reported = heap_record.begin_reported();
+                defer heap_record.end_reported(reported);
                 try send_command_admitted(data);
             }
 
             /// ACL header + payload, without H4 type byte. The host owns ACL credits.
             pub fn send_acl(self: *Controller, data: []const u8) Error!void {
                 try self.check_phase(true);
+                const reported = heap_record.begin_reported();
+                defer heap_record.end_reported(reported);
                 try send_acl_admitted(data);
             }
 
@@ -458,7 +465,7 @@ pub fn Core(comptime Chip: type) type {
                     try expect(0, Probe.pins);
                     if (coex_enabled) {
                         var route: shared_heap.TestRoute = .{};
-                        route.install(.{ .ptr = alloc.ptr, .vtable = @ptrFromInt(@alignOf(std.mem.Allocator.VTable)) });
+                        route.install_as_heap(.{ .ptr = alloc.ptr, .vtable = @ptrFromInt(@alignOf(std.mem.Allocator.VTable)) });
                         defer route.restore();
                         const ram: RAM_Range = .{ .start = 4096, .end = std.math.maxInt(usize) };
                         try expect_error(error.AllocatorNotResident, candidate.prepare_start(alloc, ram, Probe.admit, Probe.pin, null));
@@ -697,6 +704,46 @@ pub fn Core(comptime Chip: type) type {
             try expect(null, stale);
         }
 
+        pub fn test_malloc_record() !void {
+            if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
+            const record = @import("../heap_record.zig");
+            record.reset_for_test();
+            blob_osi.gpa = std.mem.Allocator.failing;
+            defer blob_osi.gpa = undefined;
+            const before = record.here();
+            const result = ext_funcs.malloc(16);
+            const after = record.here();
+            try std.testing.expectEqual(null, result);
+            try record.expect_failure_between(1, blob_osi.prefixed_len(16).?, before, after);
+        }
+
+        pub fn test_task_create_record() !void {
+            if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
+            const record = @import("../heap_record.zig");
+            record.reset_for_test();
+            const Entry = struct {
+                fn run(_: ?*anyopaque) callconv(.c) noreturn {
+                    unreachable; // The allocation fails before the task exists.
+                }
+            };
+            blob_osi.gpa = std.mem.Allocator.failing;
+            defer blob_osi.gpa = undefined;
+            var instance: Controller = .{};
+            active = &instance;
+            defer active = null;
+            var current: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+            rtos.TestScheduler.init(&current);
+            var handle: ?*anyopaque = null;
+            const entry: *anyopaque = @ptrCast(@constCast(&Entry.run));
+            const before = record.here();
+            const result = ext_funcs.task_create(entry, "ble", 512, null, 1, @ptrCast(&handle), 0);
+            const after = record.here();
+            try std.testing.expectEqual(-1, result);
+            try record.expect_failure_between(1, null, before, after);
+            try std.testing.expectEqual(null, handle);
+            try std.testing.expectEqual(null, instance.live_tasks);
+        }
+
         pub fn test_hci_loss() !void {
             if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
             const expect = std.testing.expectEqual;
@@ -841,9 +888,9 @@ pub fn Core(comptime Chip: type) type {
             }
         }.handler };
 
-        noinline fn fail(comptime message: []const u8) noreturn {
+        noinline fn fail(comptime message: []const u8) linksection(".ram_text") noreturn {
             @branchHint(.cold);
-            @panic(message);
+            @import("../fatal.zig").stop(message);
         }
 
         pub fn random() linksection(".ram_text") callconv(.c) u32 {
@@ -891,7 +938,7 @@ pub fn Core(comptime Chip: type) type {
                 self.next_task_handle = std.math.add(usize, next, 2) catch return task_create_failed;
                 break :reserve @ptrFromInt(next);
             };
-            const task = blob_osi.spawn_task(entry, name, stack, arg, priority, true) orelse return task_create_failed;
+            const task = blob_osi.spawn_task(entry, name, stack, arg, priority, true, @returnAddress()) orelse return task_create_failed;
 
             const enabled = rtos.interrupts_enabled();
             const cs = cs_enter();

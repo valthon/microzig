@@ -8,6 +8,17 @@ const host_scheduler = host_test or @hasDecl(microzig, "rtos_host_probe");
 const rtos_options = microzig.options.hal.rtos;
 const radios = microzig.options.hal.radio.radios;
 const coex_enabled = if (s31_fp) false else radios.coexistence();
+/// `hal.radio.fail_stop_on_allocation_failure`. A CLIC chip's radio options
+/// have no such field.
+pub const radio_fail_stop = blk: {
+    const radio_options = microzig.options.hal.radio;
+    // A host test root can give the options as a namespace.
+    const present = if (@TypeOf(radio_options) == type)
+        @hasDecl(radio_options, "fail_stop_on_allocation_failure")
+    else
+        @hasField(@TypeOf(radio_options), "fail_stop_on_allocation_failure");
+    break :blk present and radio_options.fail_stop_on_allocation_failure;
+};
 
 const system = if (s31_fp) @import("system/esp32_s31.zig") else @import("system.zig");
 const systimer = @import("systimer.zig");
@@ -95,7 +106,7 @@ const paired_radio = @import("radio/radios.zig").ieee802154_coex_selected;
 
 noinline fn fail(comptime message: []const u8) noreturn {
     @branchHint(.cold);
-    if (comptime paired_radio) @import("radio/coex_fatal.zig").panic(message);
+    if (comptime paired_radio) @import("radio/fatal.zig").stop(message);
     @panic(message);
 }
 
@@ -456,11 +467,35 @@ pub fn spawn(
     args: std.meta.ArgsTuple(@TypeOf(function)),
     options: SpawnOptions,
 ) !*Task {
+    const task = try spawn_with(gpa, function, args, options, null);
+    return task;
+}
+
+/// `spawn` with the return address the allocator receives as `caller`, for
+/// the radio adapters that create a task on a blob's behalf.
+pub inline fn spawn_at(
+    gpa: std.mem.Allocator,
+    comptime function: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(function)),
+    options: SpawnOptions,
+    caller: usize,
+) !*Task {
+    return spawn_with(gpa, function, args, options, caller);
+}
+
+/// `null` keeps the allocator's own return address, as `spawn` always had.
+inline fn spawn_with(
+    gpa: std.mem.Allocator,
+    comptime function: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(function)),
+    options: SpawnOptions,
+    caller: ?usize,
+) !*Task {
     if (comptime s31_fp) require_core0();
     require_task_context();
     assert(options.priority != .idle);
     if (comptime portable_phy) require_application_priority(options.priority);
-    const task = try task_prepare.prepare_task(gpa, function, args, options);
+    const task = try task_prepare.prepare_task(gpa, function, args, options, caller);
     if (comptime paired_radio or portable_phy) {
         start_prepared(task);
         return task;
@@ -1312,6 +1347,9 @@ pub const Task = struct {
     wait: WaitRegistration = .none,
     allocation_alignment: std.mem.Alignment = STACK_ALIGN,
     ble: if (radios.ble) Ble else void = if (radios.ble) .{} else {},
+    /// Set inside a blob call whose allocation failure the radio HAL reports
+    /// as a Zig error (`hal.radio.fail_stop_on_allocation_failure`).
+    reports_allocation_failure: if (radio_fail_stop) bool else void = if (radio_fail_stop) false else {},
 
     /// What is the deal with this task right now?
     state: State = .none,
@@ -3841,7 +3879,7 @@ test "RTOS wait_and_free joins and reaps targets from each live state" {
         TestTasks.ready(&driver);
         const target = try task_prepare.prepare_task(allocator, Interleave.task_entry, .{}, .{
             .priority = TestTasks.middle,
-        });
+        }, @returnAddress());
         switch (state) {
             .none => {},
             .ready => TestTasks.ready(target),
