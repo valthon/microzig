@@ -184,9 +184,7 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
 
     const sysclk = SYSTEM.SYSCLK_CONF.read();
     if (sysclk.SOC_CLK_SEL > 1) return error.UnsupportedClock;
-    const cpu_mhz: u32 = if (sysclk.SOC_CLK_SEL == 0)
-        (40_000_000 / (@as(u32, sysclk.PRE_DIV_CNT) + 1)) / 1_000_000
-    else if (SYSTEM.CPU_PER_CONF.read().CPUPERIOD_SEL == 0) 80 else 160;
+    const rom_cpu_ticks_per_us = rom.functions.ets_get_cpu_frequency();
     const disconnected = if (!host_test and config.usb_policy == .disconnect_and_reenumerate)
         try usb_serial_jtag.Disconnect.begin(config.usb_reattach)
     else
@@ -225,7 +223,7 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
     defer {
         config.mark(.restore_cpu_clock);
         SYSTEM.SYSCLK_CONF.write(sysclk);
-        rom.functions.ets_update_cpu_frequency(cpu_mhz);
+        rom.functions.ets_update_cpu_frequency(rom_cpu_ticks_per_us);
     }
 
     // §9.4.2/Table 9.4-1 and §9.5: retain CPU context without retention DMA.
@@ -392,6 +390,8 @@ test "C3 light sleep leaves no interrupt from an already high wake pin" {
     const trigger: @TypeOf(GPIO.PIN[0].read()) = .{ .PIN_INT_TYPE = 1, .PIN_INT_ENA = 1 };
     for ([_]enum { timer_expired, rejected, woken }{ .timer_expired, .rejected, .woken }) |outcome| {
         microzig.reset();
+        const rom_ticks_per_us = 41;
+        microzig.rom_cpu_ticks_per_us = rom_ticks_per_us;
         microzig.seed(&GPIO.IN, bit);
         microzig.seed(&GPIO.PIN[4], @as(u32, @bitCast(trigger)));
         microzig.sleep_status = if (outcome == .rejected) 2 else 1;
@@ -404,6 +404,7 @@ test "C3 light sleep leaves no interrupt from an already high wake pin" {
             .rejected => try expect.expectError(error.Rejected, result),
             .woken => _ = try result,
         }
+        try expect.expectEqual(@as(u32, rom_ticks_per_us), microzig.rom_cpu_ticks_per_us);
         try expect.expectEqual(@as(u32, 0), microzig.peek(&GPIO.STATUS));
         try expect.expectEqual(@as(u32, @bitCast(trigger)), microzig.peek(&GPIO.PIN[4]));
 

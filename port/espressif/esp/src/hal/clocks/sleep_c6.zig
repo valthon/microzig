@@ -14,9 +14,15 @@ pub const Saved = struct {
     sys: @TypeOf(p.PCR.SYSCLK_CONF.read()),
     cpu: @TypeOf(p.PCR.CPU_FREQ_CONF.read()),
     ahb: @TypeOf(p.PCR.AHB_FREQ_CONF.read()),
+    rom_cpu_ticks_per_us: u32,
 
     pub fn capture() Saved {
-        return .{ .sys = p.PCR.SYSCLK_CONF.read(), .cpu = p.PCR.CPU_FREQ_CONF.read(), .ahb = p.PCR.AHB_FREQ_CONF.read() };
+        return .{
+            .sys = p.PCR.SYSCLK_CONF.read(),
+            .cpu = p.PCR.CPU_FREQ_CONF.read(),
+            .ahb = p.PCR.AHB_FREQ_CONF.read(),
+            .rom_cpu_ticks_per_us = rom.ets_get_cpu_frequency(),
+        };
     }
     pub fn to_xtal(_: Saved) void {
         diag.milestone(0x20, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
@@ -40,27 +46,27 @@ pub const Saved = struct {
             calibration = analog.calibrate_pll();
         }
         diag.milestone(0x23, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
+        // A genuinely uncalibrated PLL must not be selected. Restore the PLL
+        // dividers either way, but on failure keep the undivided XTAL that
+        // to_xtal left, so the ROM delay rate stays an exact integer, and
+        // report Timeout.
+        calibration catch |err| {
+            diag.milestone(0x29, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
+            p.PCR.AHB_FREQ_CONF.modify(.{ .AHB_HS_DIV_NUM = self.ahb.AHB_HS_DIV_NUM });
+            diag.milestone(0x29, @intFromPtr(&p.PCR.CPU_FREQ_CONF));
+            p.PCR.CPU_FREQ_CONF.modify(.{ .CPU_HS_DIV_NUM = self.cpu.CPU_HS_DIV_NUM, .CPU_HS_120M_FORCE = self.cpu.CPU_HS_120M_FORCE });
+            rom.ets_update_cpu_frequency(clocks.xtal_clk_freq / 1_000_000);
+            return err;
+        };
         // On XTAL, slow AHB first, then CPU, and select the saved source last.
         diag.milestone(0x29, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
         p.PCR.AHB_FREQ_CONF.modify(.{ .AHB_LS_DIV_NUM = self.ahb.AHB_LS_DIV_NUM, .AHB_HS_DIV_NUM = self.ahb.AHB_HS_DIV_NUM });
         diag.milestone(0x29, @intFromPtr(&p.PCR.CPU_FREQ_CONF));
         p.PCR.CPU_FREQ_CONF.modify(.{ .CPU_LS_DIV_NUM = self.cpu.CPU_LS_DIV_NUM, .CPU_HS_DIV_NUM = self.cpu.CPU_HS_DIV_NUM, .CPU_HS_120M_FORCE = self.cpu.CPU_HS_120M_FORCE });
         diag.milestone(0x29, @intFromPtr(&p.PCR.SYSCLK_CONF));
-        // Complete the divider restoration even if the analog bus failed.
-        // A genuinely uncalibrated PLL must not be selected: retain XTAL and
-        // report Timeout, with ROM delay timing updated for the saved divider.
-        calibration catch |err| {
-            rom.ets_update_cpu_frequency(clocks.xtal_clk_freq / (@as(u32, self.cpu.CPU_LS_DIV_NUM) + 1) / 1_000_000);
-            return err;
-        };
         p.PCR.SYSCLK_CONF.modify(.{ .SOC_CLK_SEL = self.sys.SOC_CLK_SEL });
-        const hz = if (self.sys.SOC_CLK_SEL == 0)
-            clocks.xtal_clk_freq / (@as(u32, self.cpu.CPU_LS_DIV_NUM) + 1)
-        else if (self.cpu.CPU_HS_120M_FORCE != 0)
-            120_000_000
-        else
-            160_000_000 / (@as(u32, self.cpu.CPU_HS_DIV_NUM) + 1);
-        rom.ets_update_cpu_frequency(hz / 1_000_000);
+        // The caller's exact ROM value returns with its clock.
+        rom.ets_update_cpu_frequency(self.rom_cpu_ticks_per_us);
     }
 };
 

@@ -1,5 +1,7 @@
 //! H2 native USB bench. Reopen after every detach or reset. Send S once at
 //! ARMED?, then USJ? and ACK <nonce> after each sleep or reset.
+//! The light-test summary includes the ROM rate check from the first (96 MHz)
+//! timer sleep: "SELFTEST sleep_h2_light rom_rate: PASS|FAIL before=<n> after=<n>".
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
@@ -31,16 +33,27 @@ const test_name = switch (stage) {
     else => @compileError("Unknown H2 sleep test"),
 };
 
-fn report(result: bool) noreturn {
+const RomRate = struct { before: u32, after: u32, ok: bool };
+
+fn report(result: bool, rom_rate: ?RomRate) noreturn {
     while (true) {
-        std.log.info("SELFTEST {s} DONE pass={d} fail={d}", .{ test_name, @intFromBool(result), @intFromBool(!result) });
+        var pass: usize = @intFromBool(result);
+        var fail_count: usize = @intFromBool(!result);
+        if (rom_rate) |rate| {
+            pass += @intFromBool(rate.ok);
+            fail_count += @intFromBool(!rate.ok);
+            std.log.info("SELFTEST {s} rom_rate: {s} before={d} after={d}", .{
+                test_name, if (rate.ok) "PASS" else "FAIL", rate.before, rate.after,
+            });
+        }
+        std.log.info("SELFTEST {s} DONE pass={d} fail={d}", .{ test_name, pass, fail_count });
         hal.rom.delay_us(3_000_000);
     }
 }
 
 fn fail(err: anyerror) noreturn {
     std.log.err("SELFTEST {s} {s}", .{ test_name, @errorName(err) });
-    report(false);
+    report(false, null);
 }
 
 var probe_ok = true;
@@ -86,7 +99,7 @@ const SavedClocks = struct {
     }
 };
 
-fn light_test(periods: Periods, attachment: *usj.Attachment, us: u32) !void {
+fn light_test(periods: Periods, attachment: *usj.Attachment, us: u32, rom_rate: ?*?RomRate) !void {
     const before = try SavedClocks.capture();
     var canary = hal.rng.random_u32();
     const retained: *volatile u32 = &canary;
@@ -98,7 +111,22 @@ fn light_test(periods: Periods, attachment: *usj.Attachment, us: u32) !void {
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
     const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
-    const result = sleep.enter_light_sleep(.{ .timer_ticks = delay, .bench = .{ .watchdog_runs = true }, .diagnostics = &d });
+    const config: sleep.Config = .{ .timer_ticks = delay, .bench = .{ .watchdog_runs = true }, .diagnostics = &d };
+    const result = if (rom_rate) |rate| probe_rate: {
+        const rom = hal.rom.functions;
+        const real_rate = rom.ets_get_cpu_frequency();
+        const sentinel = real_rate + 1;
+        rom.ets_update_cpu_frequency(sentinel);
+        const wake = sleep.enter_light_sleep(config);
+        const after = rom.ets_get_cpu_frequency();
+        rom.ets_update_cpu_frequency(real_rate);
+        rate.* = .{
+            .before = sentinel,
+            .after = after,
+            .ok = if (wake) |cause| cause.raw == 16 and after == sentinel else |_| false,
+        };
+        break :probe_rate wake;
+    } else sleep.enter_light_sleep(config);
     const reset = usb.finish();
     usb_cs.leave();
     try console.check_usb();
@@ -221,7 +249,7 @@ pub fn main() void {
         std.log.info("SELFTEST {s} reset=0x{x} wake=0x{x} armed={} guard={?} elapsed={d} target={d}", .{
             test_name, @backingInt(boot.reset), boot.wake.raw, armed, guard, elapsed, delay,
         });
-        report(ok);
+        report(ok, null);
     }
 
     var attachment: usj.Attachment = .{};
@@ -237,12 +265,22 @@ pub fn main() void {
         csr.mpcmr.write(.{ .count_en = 1 });
         const hz = [_]u32{ 96_000_000, 8_000_000, 16_000_000, 64_000_000 };
         const us = [_]u32{ 250_000, 100_000, 250_000, 500_000 };
-        for (hz, us) |frequency, duration| {
-            (hal.clocks.Config.init(frequency) catch |err| fail(err)).apply();
-            light_test(periods, &attachment, duration) catch |err| fail(err);
-            reject_test(periods, &attachment) catch |err| fail(err);
-        }
-        report(true);
+        var rom_rate: ?RomRate = null;
+        const passed = run_light_tests: {
+            for (hz, us, 0..) |frequency, duration, i| {
+                (hal.clocks.Config.init(frequency) catch |err| fail(err)).apply();
+                light_test(periods, &attachment, duration, if (i == 0) &rom_rate else null) catch |err| {
+                    std.log.err("SELFTEST {s} {s}", .{ test_name, @errorName(err) });
+                    break :run_light_tests false;
+                };
+                reject_test(periods, &attachment) catch |err| {
+                    std.log.err("SELFTEST {s} {s}", .{ test_name, @errorName(err) });
+                    break :run_light_tests false;
+                };
+            }
+            break :run_light_tests true;
+        };
+        report(passed, rom_rate);
     }
     const periods = hal.clocks.calibrate_lp() catch |err| fail(err);
     boot_test(periods, &attachment) catch |err| fail(err);
