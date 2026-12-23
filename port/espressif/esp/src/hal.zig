@@ -75,7 +75,7 @@ pub const wdt = if (compatibility.has_clic) struct {
 } else if (lp_companion_enabled) @import("hal/wdt.zig").CompanionApi else @import("hal/wdt.zig");
 pub const time = @import("hal/time.zig");
 pub const temperature = if (compatibility.has_clic) clic_unported("temperature") else @import("hal/temperature.zig");
-pub const twai = if (compatibility.has_clic) clic_unported("twai") else @import("hal/twai.zig");
+pub const twai = if (compatibility.chip == .esp32_s31) @import("hal/twai/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("twai") else @import("hal/twai.zig");
 pub const uart = @import("hal/uart.zig");
 pub const usb_serial_jtag = @import("hal/usb_serial_jtag.zig");
 fn unported(comptime name: []const u8, comptime module: type) type {

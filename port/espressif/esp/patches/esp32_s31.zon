@@ -3111,4 +3111,31 @@
             } },
         },
     } },
+    // ESP-IDF v6.1.1 twaifd_struct.h, txt_mem_cell[0].
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-S31",
+        .name = "TWAI0_TX_BUFFER1",
+        .base_address = 0x20394000,
+        .registers = .{
+            .{ .name = "WORD0", .offset_bytes = 0x100, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD1", .offset_bytes = 0x104, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD2", .offset_bytes = 0x108, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD3", .offset_bytes = 0x10c, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD4", .offset_bytes = 0x110, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD5", .offset_bytes = 0x114, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+        },
+    } },
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-S31",
+        .name = "TWAI1_TX_BUFFER1",
+        .base_address = 0x20395000,
+        .registers = .{
+            .{ .name = "WORD0", .offset_bytes = 0x100, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD1", .offset_bytes = 0x104, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD2", .offset_bytes = 0x108, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD3", .offset_bytes = 0x10c, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD4", .offset_bytes = 0x110, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "WORD5", .offset_bytes = 0x114, .size_bits = 32, .fields = .{.{ .name = "DATA", .offset_bits = 0, .size_bits = 32 }} },
+        },
+    } },
 }

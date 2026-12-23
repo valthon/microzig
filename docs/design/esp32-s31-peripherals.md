@@ -1,6 +1,6 @@
 # ESP32-S31 peripheral phase
 
-Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/regi2c_s31.zig, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/pcnt/, port/espressif/esp/src/hal/mcpwm/, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig, examples/espressif/esp/src/s31_ledc_checks.zig, examples/espressif/esp/src/s31_pcnt_checks.zig, examples/espressif/esp/src/s31_mcpwm_checks.zig, examples/espressif/esp/src/s31_adc_checks.zig
+Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/regi2c_s31.zig, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/pcnt/, port/espressif/esp/src/hal/mcpwm/, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig, examples/espressif/esp/src/s31_ledc_checks.zig, examples/espressif/esp/src/s31_pcnt_checks.zig, examples/espressif/esp/src/s31_mcpwm_checks.zig, examples/espressif/esp/src/s31_adc_checks.zig, examples/espressif/esp/src/s31_twai_checks.zig
 
 Status: reviewed design for [bring-up phase 4](esp32-s31.md#phases-2-and-later).
 The implemented steps cover `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
@@ -8,7 +8,8 @@ GDMA on HP AHB, AXI and LP AHB, the four TIMG timers, RAM-mode RMT with
 the board LED, the HP I2C master with the portable adapters, the GPSPI2/3
 CPU-buffer master with `SPI_Device`, SPI transfers over AXI GDMA, LEDC
 fixed-duty PWM, PCNT polled pulse counting, MCPWM with capture and one-shot braking,
-and ADC one-shot and finite scans with internal calibration.
+ADC one-shot and finite scans with internal calibration, and polled classical
+CAN on both TWAI instances.
 Later steps remain planned.
 
 ## Purpose
@@ -46,6 +47,7 @@ choices. The IDF split `esp_hal_*` directories contain the target-specific HAL;
 | ADC | `esp_hal_ana_conv/esp32s31/include/hal/adc_ll.h` |
 | TWAI | `esp_hal_twai/esp32s31/include/hal/twai_ll.h` |
 | TWAI-FD | `esp_hal_twai/esp32s31/include/hal/twaifd_ll.h` |
+| TWAI-FD-reg | `soc/esp32s31/register/soc/twaifd_reg.h` (cited by register and field) |
 | I2S | `esp_hal_i2s/esp32s31/include/hal/i2s_ll.h` |
 | PCNT | `esp_hal_pcnt/esp32s31/include/hal/pcnt_ll.h` |
 | MCPWM | `esp_hal_mcpwm/esp32s31/include/hal/mcpwm_ll.h` |
@@ -124,7 +126,8 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    claim, its teardown or an exclusive recovery, with the only lease on that
    block and nothing active in it; ordinary channel acquisition cannot reset a
    sibling. ADC arm and teardown follow [step 11b](#adc-scan-step-11b).
-   Failed init unwinds leases once idle is proven.
+   See [step 12](#twai-cleanup) for the TWAI cleanup reset
+   fallback. Failed init unwinds leases once idle is proven.
    Shared parents remain enabled while any dependent is claimed. CPU/parent
    retuning returns `Busy` while any configured peripheral
    holds a rate lease; do not silently change SCL, bit rate or PWM.
@@ -143,7 +146,8 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    Prove idle and clear stale peripheral/DMA/CLIC pending state before releasing ownership.
    Timeout retains the lease and buffers in `fault` if idle cannot be proven.
    Recovery resets an exclusively owned block or an independently resettable
-   direction, as in SPI DMA. Otherwise require system reset. A new generation
+   direction, as in SPI DMA. Otherwise require system reset. TWAI bus-off recovery
+   follows [step 12](#twai-entries). A new generation
    cannot inherit an old completion.
 8. Transfers use a caller deadline and a finite iteration backstop. These bound
    failure handling even if the time source stalls. A completion observed after
@@ -155,6 +159,7 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    SPI DMA relaxes the reporting: see [its result contract](#result-contract).
    ADC one-shot accepts done on its final check ([step 11a](#adc-one-shot-step-11a)).
    ADC scan uses [step 11b](#adc-scan-step-11b) for bounds and result precedence.
+   TWAI uses [step 12](#twai-budgets) for its transfer observation points.
 9. Register fixes go in `patches/esp32_s31.zon`; never edit generated registers
    or vendor inputs. Compare offsets, access types, widths and reset values
    against IDF before enabling a peripheral namespace.
@@ -175,7 +180,7 @@ the silicon lacks the remaining features. All unlisted interrupts stay masked.
 | TIMG | Two groups with two 54-bit GPTimers each, alarm/reload, watchdog and clock calibration. Separate T0/T1 alarm IRQ per group (TIMG-group:20–23; TIMG:25–29; `esp_hal_timg/esp32s31/timer_periph.c:9–33`; TRM §§7.2–7.6). | Read/count/alarm with bounded snapshot; preserve watchdog boot policy. Add timer-1 register selection. No GPIO matrix or GDMA data attachment (TRM §§7.3–7.5). |
 | GDMA | HP AHB: five TX/RX pairs; HP AXI: three; LP AHB: two. Independent directional IRQs for done/EOF, descriptor errors/empty and FIFO errors. AHB descriptor alignment 4 bytes; AXI 8 (GDMA:27–63; `esp_hal_dma/esp32s31/gdma_periph.c:9–74`). | Finite internal-SRAM chains and M2M on each bus; client attachment is a typed `(bus, trigger, direction)`, not old C3/C6 trigger numbers. AXI/AHB registers have separate backends (`esp_hal_dma/esp32s31/include/hal/axi_dma_ll.h:23–95`, `ahb_dma_ll.h:21–30`). No GPIO signals. |
 | ADC | Two SARs, 16-entry pattern tables, single-ended/differential, scan/software/ETM trigger, filters/threshold monitors, DMA. Seven aggregated done/threshold/FIFO-overflow interrupts, routed as `LP_ADC` (TRM §§36.1–36.10; IRQ:163). Public IDF channels are eight/unit with 17-bit raw data; raw comparator vector differs from weighted code (Caps:150–169; ADC:202–215). | Bounded one-shot and internal calibration in [11a](#adc-one-shot-step-11a). [11b](#adc-scan-step-11b) adds bounded single-SAR scans into DMA SRAM and decodes their words with the same weights and fit. Pin mapping follows TRM §36.2.1 and IDF `esp_hal_ana_conv/esp32s31/adc_periph.c:10–22`; do not treat differential pairs as eight independent differential channels per SAR. |
-| TWAI | Two TWAI-FD controllers, three mask filters and one range filter. Controller and timer IRQ per instance; TX result, RX-not-empty/full, arbitration loss, warning, bus error, overrun and fault-confinement events (Caps:384–387; IRQ:37–40; TWAI-FD:59–81). | Classical CAN frames only initially, polled bring-up then interrupt queues. New backend; the old C3/C6 controller register model cannot be cast to `twaifd_dev_t`. Internal TX buffers/FIFO, not a GDMA client (TWAI-FD:657–808). FD frames rejected explicitly. |
+| TWAI | Two TWAI-FD controllers, three mask filters and one range filter. Controller and timer IRQ per instance; TX result, RX-not-empty/full, arbitration loss, warning, bus error, overrun and fault-confinement events (Caps:384–387; IRQ:37–40; TWAI-FD:59–81). | Classical CAN only, polled with one TX buffer and the hardware RX FIFO. See [step 12](#twai-step-12) for timing, admission and recovery (TWAI-FD:657–808). |
 | I2S | Two version-2 instances, standard/TDM/PCM and PDM; APLL/XTAL/RC_FAST/external clocks, RX DMA recombination. Separate I2S0/1 IRQs; TX/RX completion/FIFO conditions described in TRM §27.7 (I2S:29–53; Caps:676–694; TRM §§27.3–27.5). | Finite standard stereo TX/RX, one AHB trigger per direction stream. PDM/TDM, recombination, APLL and continuous rings deferred. Separate RX/TX clock banks replace old peripheral-local clock fields (I2S:120–267,350–410,535–560). |
 | PCNT | Two instances, four units each, two channels/unit; threshold, limit, zero-cross and step notification; clear input, glitch filter. PCNT0/1 IRQs (PCNT:27–53; Caps:323–325; IRQ:133–134; TRM §§28.2–28.5). | Count/pause/clear/read and watchpoints; explicit group/unit/channel rather than C6 singleton registers. APB-clock filter arithmetic. No GDMA data attachment in the counter architecture (TRM §28.3). |
 | MCPWM | Four groups, three timers/group, three capture channels on one capture timer/group; operators, comparators, dead time, carrier, sync and faults. PWM0–3 IRQs (MCPWM:34–43; IRQ:33–36; TRM §§31.2–31.4). | Basic PWM, forced idle stop, capture and fault latch; new group register map. Capture shares group clock on S31 (Caps:635). Carrier, dead time and ETM are deferred; no GDMA data attachment in this design (TRM §31.3). |
@@ -237,7 +242,6 @@ ADC uses the controller phases and admission in [step 11a](#adc-one-shot-step-11
 `ready` after a transaction is not admission permission until its reserved
 terminal slot is drained. Completion handling may finalize draining/stopping
 inside a bounded ISR if no wait/copy is required; otherwise `poll` finalizes it.
-TWAI additionally has `bus_off` and `recovering`, specified separately below.
 
 ### Ownership
 
@@ -292,12 +296,12 @@ bypass admission. Calling a blocking operation from ISR returns `Busy`.
 | recover/reset | Unavailable | run only exclusive/no unread result | Busy | Busy | Busy | run if exclusive; otherwise Failed |
 | internal ISR dispatch | park route, diagnose without peripheral MMIO | ack stale | reconcile bounded work | record/finalize without waits | record/finalize without waits | mask source, diagnostic |
 
-Every handle below except LEDC, PCNT, MCPWM and ADC has `claim`, `configure`, `poll`,
+Every handle below except LEDC, PCNT, MCPWM, ADC and TWAI has `claim`, `configure`, `poll`,
 `status`, `stop`, `recover` and `deinit`. LEDC, PCNT and MCPWM operations have no
 completion, and ADC reads and scans return their results directly; steps [9](#ledc-step-9),
-[10a](#pcnt-step-10a), [10b](#mcpwm-step-10b), [11a](#adc-one-shot-step-11a)
-and [11b](#adc-scan-step-11b) define their entry points and admission instead of the
-table above. `claim` initializes caller-provided stationary storage in place,
+[10a](#pcnt-step-10a), [10b](#mcpwm-step-10b), [11a](#adc-one-shot-step-11a),
+[11b](#adc-scan-step-11b) and [12](#twai-step-12) define their entry points and
+admission instead of the table above. `claim` initializes caller-provided stationary storage in place,
 before publishing an ISR routing pointer; it does not return a movable owner.
 `poll` consumes queued events; `status` snapshots without consuming them.
 `recover` uses the exclusive reset rule; `deinit` never implicitly cancels.
@@ -312,7 +316,7 @@ These methods and all additional hardware methods below guard core 0 first.
 | TIMG `Group` | `start`, `read`, `set_alarm`, with timer selector | start; read = snapshot; set_alarm = configure |
 | GDMA `Channel` | `attach`, `start`, with bus/channel/direction fixed by claim | attach = configure; start; M2M claims both directions first |
 | ADC `Controller` | `init`, `read(unit, channel)`, `scan`, `decode_scan_word`, `deinit` | [Step 11a](#adc-one-shot-step-11a) owns admission. |
-| TWAI `Controller` | `start`, `transmit`, `receive` | start = listen; transmit = submit on TX substate; receive = event drain |
+| TWAI `Instance(n).Controller` | `init`, `start_transmit`, `poll_transmit`, `wait_transmit`, `transmit`, `abort_transmit`, `receive`, `clear_receive`, `error_counters`, `recover`, `stop`, `deinit` | [Step 12](#twai-step-12) owns admission. Init joins in the selected mode. One TX result may be outstanding. |
 | I2S `Controller` with directional transfer handles | `start_tx`, `start_rx` | start on respective direction; controller deinit requires both released |
 | PCNT `Group` | `configure`, `start`, `stop`, `clear`, `count`, `take_event`, with unit selector | see [PCNT](#pcnt-step-10a): no terminal result, so no `poll`, `status` or `recover` |
 | MCPWM `Group` | `configure`, `start`, `set_duty`, `stop`, `faulted`, `clear_fault`, `configure_capture`, `read_capture`, with unit or channel selector | see [MCPWM](#mcpwm-step-10b): no terminal result, so no `poll`, `status` or `recover` |
@@ -340,40 +344,10 @@ Hardware sources/semantics are those cited in the inventory and binding tables.
 | TIMG | Active counter/alarm; alarm is progress for periodic mode or terminal for one-shot. Snapshot-valid is a bounded poll, not a public completion. | All families; count reads are non-destructive. Alarm target/reload changes require stopped state, no implicit shared-group reset (TRM §§7.4.2–7.4.4,7.6). |
 | GDMA | Active descriptor walk; done/OUT EOF are progress, successful RX EOF/TX total completion terminal as required by the selected LL; descriptor/FIFO/empty errors stop. Draining requires link idle and ownership return. | All except snapshot. Finite chains only; never relink a hardware-owned descriptor; independent IN/OUT sources (GDMA:27–38; `esp_hal_dma/esp32s31/gdma_periph.c:9–74`). |
 | ADC | Polled SAR done in [11a](#adc-one-shot-step-11a), RX status and sticky FIFO overflow in [11b](#adc-scan-step-11b). IRQs stay masked. | The ADC phase table governs entry to and exit from fault. |
-| TWAI | Active includes listening and a possible TX. RX-not-empty progress; TX buffer terminal status, warning/arbitration/error/overrun/fault-state events. | All except snapshot; TX requires a free reserved terminal slot. One outstanding TX initially; listening continues after its result. See bus-off refinement below (TWAI-FD:59–81,657–808). |
+| TWAI | Polls the selected TX buffer, RX FIFO and fault state. Controller and timer IRQ delivery stay disabled. | [Step 12](#twai-entries). RX stays independent while running. `clear_receive()` writes one command and reads back RX status. A live TX or unread result blocks another submit, stop and bus-off recovery. |
 | I2S TX/RX | Active finite frame stream; descriptor EOF progress and final EOF plus peripheral idle terminal; descriptor/FIFO error stops affected direction. | All except snapshot; a direction can start only if shared clocks/format agree with its live peer. No live rate changes; stopping one direction preserves peer clocks (TRM §§27.5.5–27.8; I2S:120–267). |
 | PCNT | Counting; no IRQ and no terminal event. Limits, thresholds and zero are latched for a poll. | See [PCNT](#pcnt-step-10a); a changed configuration needs a stopped unit. |
 | MCPWM | Waveform and capture; no IRQ and no terminal event. A fault holds the outputs idle in hardware and is latched for a poll. | See [MCPWM](#mcpwm-step-10b). Duties change while active; `clear_fault` leaves the unit stopped, so it never resumes after a fault by itself (TRM §§31.3–31.4). |
-
-### TWAI bus-off and recovery refinement
-
-A TX result releases its software payload after the hardware buffer is no longer
-in use, but does not stop the RX controller. Active TWAI therefore has an
-`rx_enabled` flag and a separate optional TX generation/terminal reservation.
-All admission checks inspect both. RX queue space is caller-provided; exhaustion
-reports explicit loss, drains hardware safely, and does not overwrite a TX result.
-
-| Phase | Hardware / entry | Exit and owner |
-| --- | --- | --- |
-| bus_off | Fault-confinement state says bus-off; reconcile pending TX as failed once, keep RX/error diagnostics | Foreground `recover` → recovering; `stop` → stopping |
-| recovering | Controller recovery requested; TX admission closed | Observed active state → active/listening; caller deadline → stopping; bus-off remains → keep waiting within bound |
-
-| Event or entry | bus_off | recovering | Clearing / restriction |
-| --- | --- | --- | --- |
-| RX / error / TX status | Drain diagnostics, reconcile old generation once | Same; no new TX result | Capture buffer/status before interrupt clear |
-| fault-state change | Record actual state | Active permits listening, bus-off stays recovering | Reconcile state register, not ISR delivery order |
-| deadline | No implicit retry | Enter stopping | No automatic controller reset or retransmit |
-| init/configure/start/transmit/deinit | Busy | Busy | Deinit only after stop and consumed results |
-| status/poll/drain | run | run | Primary guard first |
-| stop/cancel | run → stopping | run → stopping | Abort TX, reconcile already-successful buffer first |
-| recover | run → recovering | Busy | Explicit user request only |
-
-Controller enable joins after recessive-bit synchronization; disable flushes RX
-and empties TX buffers. Capture pending results **before** disabling
-(TWAI-FD:111–123). Bound IDF's otherwise-unbounded fault-state-change wait
-(TWAI-FD:96–99). The initial API exposes no deadline-qualified wire timestamp;
-a later timestamp API must specify SOF versus valid-frame EOF and rollover
-(TWAI-FD:88–90,931–943).
 
 ### Timing budget
 
@@ -393,7 +367,7 @@ against SYSTIMER. No numeric rate is accepted just because a divider fits.
 | TIMG | Counter width 54, prescaler width 16; validate reload/target and counter wrap with checked arithmetic; bounded snapshot. | TRM §§7.4.1–7.4.4. Host `s31_timg_wrap_and_snapshot_timeout`. |
 | GDMA | Check each bus's descriptor alignment/length/address encoding and total transfer length; never truncate pointer bits. Completion requires peripheral drain as well. | GDMA:57–63; bus-specific LLs cited above. Host `s31_dma_descriptor_boundaries_and_bus_routes`. |
 | ADC one-shot / scan | See the driver-specific bounds. | [One-shot conversion](#adc-one-shot-step-11a) and [scan drain, capture and shutdown](#adc-scan-step-11b). |
-| TWAI | Search nominal BRP/PROP/PH1/PH2/SJW using actual leased source; reject unrepresentable sample point/rate, FD/BRS, and excessive classical payload. No bounded bus arbitration success promised. | TWAI-FD:17–31,819–849; TWAI:167–182. Host `s31_twai_timing_and_frame_validation`. |
+| TWAI | Exact nominal rate from leased XTAL, bounded waits and a caller RX service budget. | [Step 12 quantities](#twai-quantities). |
 | I2S | Exact source → MCLK → BCLK → WS ratio for sample width/slot count; finite buffer must hold whole frames. ISR service budget < duration of buffers still owned by DMA; otherwise stop with underrun/overflow. | TRM §§27.5.1–27.5.5; I2S:535–560. Host `s31_i2s_clock_and_frame_boundaries`. |
 | PCNT | The counter returns to zero at a limit and the latch holds only the latest event, so a limit crossing can go unseen between polls. Only the finite hardware count is exposed, with no extended total. | TRM §§28.4–28.5. Host `s31_pcnt_limit_and_filter_boundaries`. |
 | MCPWM | Validate timer period, divider and duty; capture differences wrap; fault-to-output latency has no measured board bound here. No safety-rated motor protection claim. | TRM §31.3; MCPWM:181–222; Caps:635. Host `s31_mcpwm_period_duty_boundaries`. |
@@ -412,7 +386,6 @@ new portable interface and no protocol parser for formats outside its subset.
 | TIMG, TRM §§7.4.2–7.4.4 | Snapshot coherence; one-shot versus reload alarm semantics; preserve sibling/watchdog state. | `s31_timg_alarm_and_sibling_reset` |
 | GDMA bus contract, GDMA:27–63; DMA-map:10–66 | Correct bus/trigger/direction; descriptor ownership and exact terminal result; no reuse after failed stop. | `s31_dma_latched_eof_cancel_and_failed_stop` |
 | ADC, TRM §§36.3–36.8; ADC:202–215 | Fold the 17 raw bits before voltage fitting. See the [ordered scan result](#adc-scan-step-11b). | `s31_adc_weight_fold` and the scan admission, packing and word tests in `adc/s31.zig` |
-| Classical CAN frame formatting, TWAI-FD:819–917 | Standard/extended ID bounds, ≤8 data bytes, RTR handling; reject FD/BRS, malformed DLC and incompatible flags. Arbitration loss is not TX success; bus-off closes admission. | `s31_twai_classic_frame_roundtrip_and_bus_off` |
 | I2S format, TRM §§27.5.1–27.5.4 | Slot width/data width/bit order and WS relationship explicit; reject incomplete frames and unsupported PDM/TDM. | `s31_i2s_standard_slots_and_partial_frame` |
 | PCNT, TRM §§28.4–28.5 | Signed count, edge and control actions, threshold order and filter range checked. | `s31_pcnt_edge_control_and_watchpoints` |
 | MCPWM, TRM §31.3 | Duty at most the period, outputs held idle on a fault, explicit restart after `clear_fault`. | Board check `mcpwm_capture_fault`; host `s31_mcpwm_force_brake_words` |
@@ -466,8 +439,7 @@ failures. Nothing in this list authorizes implementation before design review.
 | 10b | MCPWM basic PWM/capture/fault | Capture and forced-safe-output tests; no advanced waveform modes. |
 | 11a | ADC one-shot/internal weight calibration | Internal-reference calibration, result decoding and cleanup tests; no external accuracy claim. |
 | 11b | [ADC finite LP-DMA scans](#adc-scan-step-11b) | Check both SARs, exact EOF and tags, decode parity on GPIO54, cadence, descriptor boundaries and SRAM guards. Exercise pattern aliasing, RX timeout, delayed-stop overflow and fresh, exact-length restarts after each dirty exit using distinct tags and input levels. |
-| 12a | TWAI classical mode, bounded polled init/transfer | Internal loopback/filter tests; FD remains rejected. |
-| 12b | TWAI queued IRQ/bus-off recovery | Completion/cancel/fault-confinement transition tests; no FD or external-bus qualification claim. |
+| 12 | TWAI classical CAN, polled TX/RX, abort and bus-off recovery | Same-pad loopback and cleanup on both instances. A terminated bus checks ACK, arbitration, recovery and the 1 Mbit/s polling budget. |
 | 13 | I2S finite standard stereo AHB-DMA TX/RX | Internal data/clock loopback, frame format and under/overrun checks; no APLL/PDM/TDM/cyclic rings. |
 | 14 | Optional RMT DMA and interrupt-refill extension | Separate latency review and measured admission bound; no implicit acceptance merely because the LED works. |
 
@@ -1831,6 +1803,277 @@ admission and analog setup. Stay busy through cleanup.
 | Capture | `timeout_us > (N + 1) * period_us` plus headroom for descriptor fill, timer enable and DMA service. The budget starts in `Channel.start` before fill. Nonzero `poll_limit` covers both `poll` and `status`. | Step 3, `gdma/esp32_s31.zig` |
 | Shutdown | Fresh driver-owned 1 ms bounds with iteration backstops for SAR idle and RX stop. | Driver policy |
 
+## TWAI (step 12)
+
+Every hardware entry calls `primary_guard.require_primary` first, then returns `Busy` if
+`microzig.cpu.interrupt.dispatch_masked()` reports ISR or masked context. Next check the
+stationary owner and phase using the [entry table](#twai-entries), then arguments and
+any required budget before operation writes or FIFO reads. A non-owner gets `Unavailable`
+except for `init` admission and `deinit` success without hardware access. The caller
+serializes calls and lends unheld pads exclusively until the handle returns to `off`.
+Each pad starts with its output disabled and with non-inverted OE if GPIO controls it.
+Guard ownership and shared writes with short core-0 critical sections and wait unmasked.
+
+Poll buffer 1 and the RX FIFO on either bank for classical CAN only. Foreground owns
+the phase, TX reservation, RX alignment inhibit and recovery marker.
+(S31 datasheet §4.2.2.9; TRM §5.3.5, Table 5.3-2.)
+
+### Claim and setup
+
+- Use `Instance(n).Controller` and the instance-zero `Controller` alias. `init` takes
+  `self: *Controller` in caller storage initialized to `.{}`. Before claiming, return
+  `InvalidConfig` for bad timing, filters or pads. Require one unwired shared TX/RX
+  pad for `.self_test` feedback and distinct pads in the other modes. Check bondedness,
+  USB ownership and pulls with the effective USB pin swap, using the predicates in
+  `require_pin` and `assert_usb_disabled` as fallible checks. Return `Busy` for a bank
+  owner or a pad held by the other TWAI instance.
+  (S31 datasheet §§2.3.4–2.3.5, `hal/gpio/esp32_s31.zig`.)
+- Hold one guard from the conflict checks through the first setup write. Check the
+  budget before claiming because the first lease can open the gates. Use
+  `PeripheralLease.claim` for `.twai0` or `.twai1` with `.xtal`. Claim may share the
+  gate and can return `Busy`, `ClockUpdateTimeout`, `UnsupportedRate` or
+  `ReadbackFailed`. A failed first gate readback attempts to close
+  its newly opened gates without verifying rollback. After claim, `check_reset` checks
+  membership (`Unavailable` if missing) and sole ownership (`Busy` if shared). Check
+  `config.timing.source_hz` against `lease.rate_hz` (`UnsupportedRate` on mismatch).
+  `readback` checks membership, gate bits and reset deassertion. Map false to
+  `ReadbackFailed`.
+  Save the fields named in [release](#twai-cleanup) and recheck the budget before
+  publishing the bank and pad reservations. A refusal before setup drops only the
+  provisional lease via `deinit` and returns the original error in `off`.
+  (`hal/clocks/esp32_s31.zig`; [PCNT](#pcnt-step-10a) and [MCPWM](#mcpwm-step-10b).)
+- Start setup with the selected bank's lease `reset` and verify `readback` before bank
+  access. Require ENA and DOR clear and a nonzero `TXT_BUFFER_COUNT`, or unwind with
+  `ReadbackFailed`. Recheck the budget before programming the bank.
+  Use generated `Mmio` and add buffer 1 at `0x100` in `patches/esp32_s31.zon`.
+  While disabled, select XTAL (mux 0) and PMU control with RAM low-power enable clear.
+  Program `BTR`, the operating mode and filters, set `RXBAM` and `TBFBO`, and clear
+  FDE, time-triggered TX and the retransmission limit.
+  Disable controller and timer interrupt enables and clear stale flags. Recheck the
+  budget before routing and again before setting ENA. The guarded routing step
+  records whether the routes were installed before it releases the guard. After
+  setting ENA, require a post-write sample with ENA set and BOF clear in budget.
+  Any failure from the reset write onward enters `fault` and uses
+  [cleanup and release](#twai-cleanup).
+  (TWAI:57–72,135–202; TWAI-FD:101–190,254–317,657–660;
+  IDF `twaifd_struct.h`, `twaifd_dev_t.txt_mem_cell`.)
+- Under the guard, clear GPIO OE on each pad with `set_output_enabled` and preload
+  the TX latch high with `put`. Stage each pad's non-inverted GPIO output route with
+  non-inverted, GPIO-controlled OE via `set_output_signal`. Set TX push-pull with
+  `set_open_drain`, then use `set_mux` for the active HP GPIO matrix mux, including
+  the LP-to-HP handoff on GPIO0–7. Enable input on RX, disable input on a distinct
+  TX pad and disable input filters. Use a pull-up on the shared pad and disable
+  both pulls on distinct pads. Route non-inverted RX with `set_input_signal`.
+  Use BMM+ROM with GPIO TX held recessive in `.listen_only`. In `.normal` and
+  `.self_test`, select non-inverted TWAI TX with the same OE control. Enable GPIO
+  OE on TX last. Self-test uses STM for ACK bypass and ILBP for self-reception.
+  (Matrix:172–179; TWAI-FD:124–149; `hal/gpio/esp32_s31.zig`;
+  IDF S31 `io_mux_reg.h`, `lp_system_reg.h` and `gpio_ll.h`.)
+- Keep AFM enabled. Accept-all uses A with a zero mask and both classical formats.
+  `Filter.standard`, `Filter.extended` and `Filter.dual_standard` use format-specific
+  enables and A or A/B. A set mask bit compares an ID bit, at 28:18 for standard
+  and 28:0 for extended. Both data and RTR can pass. Disable unused filters and both
+  FD classes. Filtering applies to self-reception, so use FIFO occupancy to check
+  delivery. (TWAI-FD:192–206,492–645; TWAI-FD-reg `FILTER_A_MASK`, `FILTER_A_VAL`,
+  `FILTER_CONTROL_FILTER_STATUS`; S31-Zero TWAI filter probe.)
+
+### TWAI budgets
+
+Use the bounded SYSTIMER unit 0 clock of PCNT and ADC one-shot. Take the extended
+tick sample in a short critical section with
+`systimer.Unit.unit0.try_read_extended_masked(null, &ticks)`. Interpret the absolute
+`Deadline` in boot microseconds.
+Reject `Deadline.no_deadline` as `InvalidDeadline` before sampling. If the deadline
+is at or before the sampled boot microsecond, return `Timeout` before subtraction.
+Pass the remaining whole microseconds and the sample rounded down to its microsecond
+boundary (low 52 bits) to `hal/gdma/s31.zig`'s `Budget.init` using
+`systimer.ticks_per_us()`. An unrepresentable span is `InvalidDeadline`. Subsequent
+checks use `systimer.unit(0).try_read()` and `Budget.expired`. Expiry, snapshot failure
+or poll exhaustion gives `Timeout`. Use one budget per composed call, with one poll
+per budgeted tick capped at `maxInt(u32)`.
+See the [shared clock contract](esp-shared-registers.md#timing-budget).
+
+### TWAI TX
+
+For one admission attempt, return `Busy` if the slot is reserved. Require a valid
+frame with `self_receive` set exactly in `.self_test` or return `InvalidFrame`.
+Check enabled BOF and any supplied budget before changing the buffer. For a retired
+terminal, issue `TXB1 | TXCE` once from the observed terminal state to prevent
+replay. Require the empty state before writing frame words. If empty is unproved on
+readback, record the pending proof and return `Busy` without reserving. A later
+attempt checks for empty without repeating the command and clears the marker once
+empty is observed.
+
+Write six aligned 32-bit words in order. Word 0 is format, word 1 is identifier,
+words 2 and 3 are zero timestamp words, and words 4 and 5 are little-endian payload.
+Zero unused payload bytes, including both payload words for RTR. Record the
+`TX_FR_CTR` baseline. Order the writes, recheck the budget when supplied and enabled
+BOF, then reserve and write `TXB1 | TXCR`. At that write the frame is accepted and
+the caller can reuse it. Observe immediately and cache any terminal for collection.
+(TWAI-FD:657–724,819–855; TWAI-FD-reg `TX_COMMAND_TXTB_INFO`, `TX_FR_CTR`;
+IDF S31 `twaifd_struct.h`, `twaifd_frame_buffer_t`; S31-Zero TWAI command probe.)
+
+For a live reservation, observation reads `TX_STATUS.TXTB0_STATE` then enabled BOF
+and updates the bus phase. If BOF is set and the first status is live, reread TX
+status and use the second sample. Observation never writes a command. Commands and
+W1C writes use exact masks. (TWAI-FD:254–265,280–317; TWAI-FD-reg `TX_STATUS`,
+`MODE_SETTINGS.TBFBO`.)
+
+| Observed status and enabled BOF | Result | Reservation and next state |
+| --- | --- | --- |
+| Ready or transmitting | `Pending` | Live |
+| Abort in progress, either BOF | `Pending` | Live with abort requested |
+| TX OK, either BOF | Success | Latch terminal. Keep the reconciled bus phase |
+| TX failed, BOF clear | `TxFailed` | Latch terminal. Keep the reconciled bus phase |
+| TX failed, BOF set | Read `TX_FR_CTR` after status and BOF. Success if different from baseline, else `BusOff` | Latch terminal in `bus_off` |
+| TX aborted, either BOF | `Aborted` | Latch terminal. Keep the reconciled bus phase |
+| Any other status after the ready command, including empty | `Failed`, transfer outcome unknown | Latch terminal and enter `fault` |
+
+Only poll or wait collects a latched terminal, clearing the reservation exactly once.
+Without a reservation, poll, wait and abort return `NotTransmitting` in `running`,
+`bus_off` and `recovering`. An abort request leaves the reservation in place and
+succeeds if already requested or if a terminal is cached.
+
+The abort request is the sole writer of `TXB1 | TXCA`. After observation it writes
+only for a ready or transmitting slot with no previous request, then records the
+request. Explicit abort preflights a fixed 1 ms SYSTIMER budget. Wait preflights
+its caller budget before observation. After successful preflight, wait may request
+one abort for enabled BOF with TX still live, or for a live TX when the wait budget
+runs out. The preflight of composed `transmit` covers the same one abort even if
+its budget expires immediately after the ready command. A standalone wait that
+fails preflight leaves the reservation untouched.
+
+Wait observes and checks the budget before collecting. On expiry after preflight
+it returns `Timeout` with the reservation still collectable, including a terminal
+already cached. Composed `transmit` reports this post-admission timeout as
+`TransmitPending`, which requires a later poll or wait. A `Timeout` from
+`transmit` leaves no new reservation.
+
+### TWAI RX
+
+`receive` returns a frame by value. Use aligned 32-bit `RX_DATA` reads with RXBAM
+(TWAI-FD:182–190,753–808,865–898; TWAI-FD-reg `STATUS.DOR`, `RX_STATUS_RX_SETTINGS`,
+`RX_DATA`; IDF `twaifd_frame_buffer_t`).
+
+1. On each attempt reconcile enabled BOF, then check alignment inhibit or `RXMOF`,
+   then DOR. Return respectively `BusOff`, `AlignmentLost` (set alignment inhibit),
+   or `Overrun`, with zero words consumed. DOR can persist with an empty FIFO.
+2. Check `RXFRC` and the budget immediately before the first word. If the budget fails,
+   return `Timeout` with zero words consumed. With no frame, repeat from item 1.
+3. Read the format word. Follow `RWCNT` only from 3 to 19, reading the remaining
+   words while `RXMOF` indicates the same record and requiring it clear at the end.
+   An impossible count or failed boundary proof sets alignment inhibit and returns
+   `AlignmentLost` after consuming an unproved partial record. Once the first word
+   is read, finish this bounded read and proof even if the budget expires.
+4. With one complete record consumed, return the first applicable outcome: `Overrun`
+   for post-read DOR, `InvalidFrame` for a count inconsistent with DLC and RTR or a
+   record with FD/BRS flags, then `BusOff` for enabled BOF, otherwise the frame.
+   Sample DOR and update the bus phase even if parsing fails. Classical counts are
+   3 following words for RTR or zero bytes, 4 for 1–4 bytes, and 5 for 5–8 bytes.
+   Those counts include the
+   identifier and two timestamp words. Preserve the raw DLC, copy only the logical
+   payload, and zero-fill the remainder. Classical IDs are 11 or 29 bits, data carries
+   `min(dlc, 8)` bytes and RTR carries none.
+   ([ESP32-C6 TRM §§33.2.2.1, 33.4.4.2–33.4.4.4](https://documentation.espressif.com/esp32-c6_technical_reference_manual_en.pdf#page=1065).)
+
+After entry checks, `clear_receive()` writes `COMMAND.RRB` alone once, reads
+`RX_STATUS_RX_SETTINGS` once and discards the value, clears alignment inhibit and
+returns success. `RRB` is write-only and resets the FIFO pointers and clears DOR
+(TWAI-FD-reg `COMMAND.RRB`, `STATUS.DOR`). A frame being received during the flush
+can be lost. The next receive reports any fresh overrun as usual.
+
+### TWAI cleanup
+
+For stop, deinit from fault and failed-init cleanup, the caller deadline governs
+admission only. Failed init has already passed admission if setup began. Use a
+driver-owned 1 ms SYSTIMER allowance for the first cleanup attempt and a fresh 1 ms
+allowance for the single reset attempt, each with the poll limit above.
+
+1. Stopped release goes directly to item 4 without a budget check. For release
+   from fault, verify the owner, pad reservations and saved settings under the guard.
+   Check `lease.check_reset` and `lease.readback`. Propagate `Busy` or `Unavailable`
+   from lease admission and return `ReadbackFailed` for false gate readback. A refusal
+   leaves the phase and claims intact. Check the caller budget for fault teardown
+   before entering item 2 unless unwinding a failed init.
+2. Check `lease.readback` before bank access. Check any outstanding TX empty proof
+   and go to item 3 if it fails. Check the fixed budget before clearing ENA if set.
+   Require ENA clear on readback and all implemented TX slots empty. If DOR is set,
+   check the remaining fixed budget and write `COMMAND.RRB` alone once. Read RX
+   status and require RX empty and aligned and DOR clear.
+   Check the fixed budget before accepting the proof and clearing stale controller
+   and timer flags, including DOI after DOR clears. For installed routes, preload
+   the GPIO TX latch high with `put` before handing TX to the non-inverted GPIO
+   output with non-inverted GPIO OE. Tie RX to recessive with `set_input_constant`.
+   (TWAI-FD:109–121,306–317; TWAI-FD-reg `COMMAND.RRB`, `STATUS.DOR`,
+   `INT_STAT.DOI_INT_ST`, `TIMER_INT_CLR`; S31-Zero TWAI disable probe.)
+3. On failure of item 2, start the fresh allowance. Under the guard, check
+   `lease.check_reset` and the fixed budget before one bank `reset`. Hand off any
+   installed routes to recessive GPIO TX and constant RX before resetting. Verify
+   `lease.readback`, discard the pre-reset command markers and repeat item 2 within
+   the same fresh bound. A refused reset or failed proof returns `CleanupFailed`
+   in `fault` with claims retained.
+4. After a successful proof, clear alignment inhibit and the command markers.
+   Stop returns in `stopped`. For release, check the item 1 preflight under the
+   guard without a budget check. Keep the guard and lease through restore and unlink.
+   Restore saved clock source and RAM control fields. For installed routes, disable
+   GPIO OE, then restore the saved RX selector, latches, drive mode and muxes,
+   including changed `LP_SYS.PADCTRL.PAD_MUX_SEL`
+   bits for GPIO0–7. Restore the output matrix words with `set_output_routing`,
+   then restore GPIO OE last. Call `lease.deinit`, clear the reservations and owner,
+   and reset the handle to `.{}`. Lease teardown
+   silently succeeds for a missing member and closes only its originally opened gates
+   on last release. (See `hal/clocks/esp32_s31.zig` and `hal/gpio/esp32_s31.zig`.)
+
+Once setup begins, a failed init returns its original error in `off` if cleanup and
+release succeed. If either fails, return that error in `fault` with the claims
+retained so `deinit` can retry.
+
+### TWAI entries
+
+For an owner in `running`, `bus_off` or `recovering`, each entry except `init` samples
+`EWL_ERP_FAULT_STATE.BOF` qualified by ENA before choosing its row outcome. Enabled BOF
+moves `running` to `bus_off`. BOF clear with ENA set moves `recovering` to `running`
+and clears the marker. Disable also sets BOF (TWAI-FD:109–121).
+
+| Entry | Off / stopped | Running | Bus-off / recovering | Fault |
+| --- | --- | --- | --- | --- |
+| `init(self, config, deadline)` | Off → [claim and join](#claim-and-setup), then running. A failed unwind with retained claims leaves `fault`. Stopped → `Busy` | `Busy` | `Busy` | `Busy` |
+| `start_transmit(frame, self_receive)` | `Unavailable` | `ListenOnly` in listen-only. Otherwise [TX admission](#twai-tx). The ready command commits success and reserves one result for poll or wait. An error leaves no new reservation | `BusOff` | `Failed` |
+| `transmit(frame, self_receive, deadline)` | `Unavailable` | Same admission as start. After the ready command, enter wait with the same budget, including for a result already cached | `BusOff` | `Failed` |
+| `poll_transmit()`, `wait_transmit(deadline)`, `abort_transmit()` | `Unavailable` | [TX observation and result handling](#twai-tx) | Same | A cached terminal uses the same rules without bank access. Otherwise `Failed` |
+| `receive(deadline)`, `clear_receive()` | `Unavailable` | [RX rules](#twai-rx), independent of TX. The deadline applies only to `receive` | `BusOff` | `Failed` |
+| `error_counters()` | `Unavailable` | Read both 9-bit counters together. Return `tx`, `rx` and enabled `bus_off` (TWAI-FD-reg `REC_TEC`, `EWL_ERP_FAULT_STATE`) | Same | `Failed` |
+| `recover(deadline)` | `Unavailable` | Success with no effect or budget check | Reconcile TX, then `Busy` if reserved. Check budget. With ENA set and BOF still set, write `ERCRST` alone and mark `recovering`, or resume waiting if already requested. Require a fresh sample of ENA set and BOF clear within budget. Timeout after the write keeps the marker and claims. Preserve FIFO and RX health | `Failed` |
+| `stop(deadline)` | Off → `Unavailable`. Stopped → success | Observe TX, then `Busy` if reserved. Check budget and sole lease ownership under the guard before [cleanup](#twai-cleanup) without release. A refusal retains the phase and claims | Same | `Failed` |
+| `deinit(deadline)` | Off → success. Stopped → [release](#twai-cleanup) | `Busy` | `Busy` | `Busy` if a terminal is reserved. Otherwise [cleanup and release](#twai-cleanup) |
+
+### TWAI quantities
+
+| Quantity | Value and source |
+| --- | --- |
+| Nominal timing | `Tq = BRP / lease.rate_hz`, `N = 1 + PROP + PH1 + PH2`, rate `lease.rate_hz / (BRP * N)`, sample point `(1 + PROP + PH1) / N`. Require BRP 1–255, PROP 0–127, PH1 and PH2 1–63, and SJW 1–31 and no greater than either phase (TWAI-FD-reg `BTR`; TWAI-FD:17–31,319–336) |
+| Presets | `Timing` holds actual `BTR` values (BRP, PROP, PH1, PH2 and SJW) and `source_hz`. `Timing.init(source_hz, bitrate)` requires exact divisibility and field fit. Use 20 Tq at 80% or 16 Tq at 81.25%, SJW 1 Tq and IDF's three-quarter PH1 split (TWAI-FD:319–336; IDF `esp_driver_twai/esp_twai.c`:46–58; `hal/twai.zig` for preset API) |
+| RX at 1 Mbit/s | 128 words, up to 6 per classical record, at least 47 bit times between frame completions including intermission. With a frame in flight, the conservative service bound from empty is `(floor(128 / 6) - 1) × 47 µs = 940 µs`. Target visits at most 800 µs apart and drains under 47 µs per record. Interleave nonblocking TX with RX service (S31 datasheet §4.2.2.9; ESP32-C6 TRM §§33.2.2.1, 33.2.2.3) |
+| Join and recovery | Join takes 11 consecutive recessive bits. `ERCRST` reintegrates after 128 occurrences of 11 consecutive recessive bits and resets TEC/REC. Budget at least 1408 bit times for reintegration on an idle bus (TWAI-FD:109–121; TWAI-FD-reg `COMMAND.ERCRST`) |
+
+### TWAI checks
+
+- Host fixtures cover timing, identifier masks, TX word layout, RX boundaries,
+  defensive FD/BRS parsing, immediate TX results and the budget arithmetic. The
+  board check passes expired deadlines and compares the clock, pad and TX state. Check ownership after every refused claim and failed cleanup.
+- Exercise both banks for loopback, abort, reuse and reset isolation while the peer
+  transmits. Through the public API, clear clean RX, queued frames, overrun and a
+  partial record. Check for stale or damaged records when reception overlaps the
+  flush, then verify intact subsequent frames and fresh overrun reporting. A live
+  TX must retain its collectable result. Check restoration of LP mux and released
+  peripheral-controlled OE settings.
+- Refuse release during failed-init unwind and verify that `deinit` can retry from
+  `fault` and release the retained claims once the refusal is removed.
+- On a terminated bus with an ACK-capable peer, check timing, arbitration, listen-only
+  RX, electrical handoff, completion across bus-off and reintegration without replay.
+  Check on-wire FD behavior separately from API delivery and confirm no FD delivery.
+  Exercise the service target with both banks under representative load.
+
 
 ## Evidence
 
@@ -1861,7 +2104,7 @@ flash/PSRAM and other board-connected nets by the Waveshare schematic page 1.
 | `spi_fifo_loopback`, `spi_dma_loopback` | MOSI output and MISO input on same unused pad, TX/RX pattern, all modes at conservative rates, lengths across FIFO/descriptor boundaries, both instances | External device CS/setup/hold behavior, high-speed pad timing, electrical multi-line operation |
 | `ledc_edges` | Route each group's PWM to a test pad, RMT RX observes edge count/high-low duration; duty endpoints, stop and group isolation | LED load response, analog output quality, unimplemented fades |
 | `adc_all` | One frame per scan on either SAR, tag order and total scan time, SRAM guards, `Overflow` after a stop deliberately delayed past EOF, a clean next frame with a different pattern, and comparison with one-shot on a driven pad | Absolute analog accuracy or a known voltage on floating pads |
-| `twai_internal_loopback` | Self-test/internal-loopback mode, classical frames/ID filters/RTR/payload limits, queued completion and RX overflow (TWAI-FD:127–150,819–917) | ACK by another node, real arbitration, physical bus-off/recovery timing, transceiver drive/common-mode behavior; needs transceivers and terminated bus |
+| `twai_loopback` | Same-pad loopback with no transceiver on both instances. Verify framing, filters, FIFO overrun, RX flush and cleanup through the public API. | [Step 12 terminated-bus checks](#twai-checks) |
 | `i2s_finite_loopback` | Share selected TX BCLK/WS with RX through test-owned pads and feed TX data pad to RX input; verify slot alignment, exact frames, paired stop and underrun/overflow handling (Matrix:64–87; TRM §§27.5–27.8) | Audio analog fidelity, external codec interoperability, APLL quality, PDM microphone operation |
 | `pcnt_edges` | GPIO pulses into each group, signed edge/control modes, filters, limits and watchpoints polled through `take_event`, also after a stop | External encoder noise tolerance or sustained maximum edge rate |
 | `mcpwm_capture_fault` | PWM pad into same group's capture input, measured period/duty and safe stopped level; route a controlled pad to fault input and require explicit restart (Matrix:184–282; TRM §31.3) | Power-stage dead time, motor safety, fault-pin electrical latency under real loads |
