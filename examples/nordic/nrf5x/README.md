@@ -34,6 +34,7 @@ the port. If your terminal does not set DTR, press a key.
 | `accelerometer` | Stream the accelerometer through its FIFO and report acceleration in mg, rate, losses, taps and orientation changes over CDC |
 | `neopixels` | Turn a color wheel around the ten NeoPixels at a low brightness and count the frames over CDC |
 | `speaker` | Play a tune through the speaker when a terminal opens the port and after each key |
+| `voice_recorder` | Hold button A to record up to five seconds from the microphone, and release it to hear the recording. Button B plays it again |
 | `touch` | Report the raw counts of the touch pads A1 to A6 and TX, and each press and release, over CDC |
 | `hardware_probe` | Measure what the datasheets leave open about the accelerometer, the touch pads and the audio output, one step per key over CDC |
 | `selftest` | Run the checks below and repeat the report over CDC |
@@ -53,6 +54,17 @@ The `speaker` example toggles the speaker pin at the frequency of each note, whi
 is loud and clear. Nothing filters the input of the amplifier, so sampled sound,
 which needs a PWM carrier, comes with a hiss, also during silence. The amplifier
 is on only while the tune plays.
+
+The `voice_recorder` example works without a terminal.
+The red LED is on while it records. For the first two seconds after a reset it
+does not react to the buttons, because the microphone has to settle. Release A
+only after the last word: the last fraction of a second is cut off, and with it
+the click of the button. If the recording is full, the LED goes out and playback
+waits for the release. Before that the example takes out everything below 300 Hz,
+which is mostly breath and rumble, and brings quiet and loud speech to the same
+level, within a limit so that a silent room does not turn into noise. After each
+playback it reports over CDC the length, the range of the gain and the underruns.
+The steady hiss under the recording comes from the amplifier, not from the microphone.
 
 The `touch` example learns each pad's baseline when it starts, so keep your
 hands off the pads then. A reading is the discharge time of a pad in ticks of

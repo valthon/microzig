@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
         }) });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
-    for ([_][]const u8{ "bootloader_request", "change_log", "color_wheel", "commands", "fifo_order", "handover", "light_steps", "menu", "pad_reading", "probe_log", "reset_cause", "stream_stats", "terminal", "tone_detector", "tones", "touch_stats" }) |name| {
+    for ([_][]const u8{ "bootloader_request", "change_log", "color_wheel", "commands", "fifo_order", "handover", "light_steps", "loudness", "menu", "pad_reading", "probe_log", "reset_cause", "stream_stats", "terminal", "tone_detector", "tones", "touch_stats" }) |name| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/circuit_playground_bluefruit/{s}.zig", .{name})),
             .target = b.graph.host,
@@ -148,6 +148,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_accelerometer", .file = "src/circuit_playground_bluefruit/accelerometer.zig" },
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_neopixels", .file = "src/circuit_playground_bluefruit/neopixels.zig" },
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_speaker", .file = "src/circuit_playground_bluefruit/speaker.zig" },
+        .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_voice_recorder", .file = "src/circuit_playground_bluefruit/voice_recorder.zig" },
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_touch", .file = "src/circuit_playground_bluefruit/touch.zig" },
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_hardware_probe", .file = "src/circuit_playground_bluefruit/hardware_probe.zig" },
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_selftest", .file = "src/selftest/circuit_playground.zig" },
