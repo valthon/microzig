@@ -14,6 +14,9 @@ const Features = struct {
 };
 
 pub fn build(b: *std.Build) void {
+    // The module imports the microzig of its image, so images with otherwise equal options need
+    // separate instances of this package.
+    _ = b.option([]const u8, "image", "Name of the image, to give it its own module");
     const fixture_profile = b.option(u8, "test_profile", "Isolate the modules of each port's host fixture") orelse 0;
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});

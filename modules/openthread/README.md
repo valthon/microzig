@@ -60,6 +60,9 @@ it. Set `commissioner = true` on a device that admits joiners.
 which the `log level` command controls, and the MAC filter. For a complete node, see
 `examples/nordic/nrf5x/src/openthread_cli.zig`.
 
+The module imports the microzig of its image. A build that makes several images with the same
+options passes a different `image` name for each, so that each gets a module of its own.
+
 An image that already links `snprintf` and `vsnprintf`, as a vendor's radio library can, passes
 `platform_printf = true`.
 
