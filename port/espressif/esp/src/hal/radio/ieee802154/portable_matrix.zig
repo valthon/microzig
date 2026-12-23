@@ -82,10 +82,12 @@ const Scenario = struct {
     }
 
     fn dispatch(self: *Scenario, call: ?Call, script: []const Input) !reference.Reply {
+        const before = if (core.enhanced) self.ideal else {};
         const expected = self.ideal.dispatch(call, script) catch |err| {
             std.debug.print("model step {d} {s} at injection {d}\n", .{ self.mac.calls + 1, call_name(call), self.ideal.cursor });
             return err;
         };
+        if (core.enhanced) try self.check_other_arms(&before, call, script, expected);
         self.mac.expected = self.ideal.actions();
         self.mac.checkpoints = self.ideal.checkpoints[0..self.ideal.checkpoint_count];
         const actual = try self.mac.dispatch(call, script);
@@ -96,6 +98,29 @@ const Scenario = struct {
             return err;
         };
         return actual;
+    }
+
+    /// The stale-arm test finds an arm that serves no window only in a
+    /// service on behalf of a Close, or after `receive_after` applied. That
+    /// Close then leaves what it leaves when it stops the arm itself
+    /// (esp-openthread.md proposal 15).
+    fn check_other_arms(self: *const Scenario, before: *const reference.Model, call: ?Call, script: []const Input, reply: reference.Reply) !void {
+        const model = &self.ideal;
+        if (!model.retired_other_arm or model.receive_after_applied) return;
+        switch (call orelse return error.StaleArm) {
+            .sleep, .disable, .deinit => {},
+            else => return error.StaleArm,
+        }
+        var base = before.*;
+        base.window_arms_only = true;
+        try std.testing.expectEqualDeep(try base.dispatch(call, script), reply);
+        try std.testing.expect(!base.retired_other_arm);
+        try std.testing.expectEqual(base.phase(), model.phase());
+        try std.testing.expectEqualDeep(base.ledger(), model.ledger());
+        inline for (.{
+            "settings",     "channel", "request", "window",  "reception", "sender",   "deadline",    "tokens",           "leases",
+            "idle_started", "sticky",  "queued",  "current", "next",      "borrowed", "tx_dma_live", "own_ack_dma_live", "quarantined",
+        }) |field| try std.testing.expectEqualDeep(@field(base, field), @field(model, field));
     }
 
     fn compare(self: *Scenario, expected: reference.Reply, actual: reference.Reply) !void {
@@ -130,6 +155,12 @@ const Scenario = struct {
             try std.testing.expectEqual(request.id, state.explicit.?.sequence);
         }
         try std.testing.expectEqual(if (model.window) |window| @as(?u8, window.channel) else null, state.response);
+        try std.testing.expectEqual(model.settings.idle and model.idle_started, settings.idle and state.idle_requested);
+        try std.testing.expectEqual(model.reception == null, state.data == null);
+        if (model.reception) |reception| {
+            try std.testing.expectEqual(reception.channel, state.data.?.channel);
+            try std.testing.expectEqualStrings(@tagName(reception.origin), @tagName(state.data.?.origin));
+        }
         if (model.len != state.queue.len) return error.FifoLength;
         try std.testing.expectEqual(model.credits(), state.queue.used(state.data != null));
         try std.testing.expectEqual(model.tokens.values, state.queue.credits);
@@ -6266,4 +6297,535 @@ test "TX result timestamps: the end-based estimate of a timed TX" {
     try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
     try std.testing.expectEqual(Column.T, scenario.ideal.column());
     try expect_abort_estimate(&scenario, data.len);
+}
+
+fn long_scan(duration: u32) Call {
+    return .{ .scan = .{ .channel = 18, .duration = duration } };
+}
+
+/// The channel measurement that the last step armed, and its watchdog.
+fn armed_measurement(scenario: *const Scenario) !struct { duration: u32, watchdog: u64 } {
+    var watchdog: ?u64 = null;
+    for (scenario.mac.trace[0..scenario.mac.trace_len]) |obligation| switch (obligation) {
+        .watchdog => |deadline| watchdog = deadline,
+        .arm_measurement => |arm| return .{ .duration = arm.duration, .watchdog = watchdog orelse return error.Unbounded },
+        else => {},
+    };
+    return error.NoMeasurement;
+}
+
+test "an energy scan accepts the longest duration that OpenThread asks for" {
+    const longest: u32 = if (core.enhanced) 65_535_000 else Radio.max_portable_scan_us;
+    for ([_]u32{ 1, 65_535, 65_536, longest }) |duration| {
+        if (duration > longest) continue;
+        for ([_]bool{ true, false }) |completes| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.I);
+            const start = scenario.mac.now;
+            try std.testing.expectEqual(reference.Reply.ok, try scenario.dispatch(long_scan(duration), &.{}));
+            const armed = try armed_measurement(&scenario);
+            try std.testing.expectEqual(duration, armed.duration);
+            // RX ramp, whole symbols and the base guard.
+            const symbols: u64 = std.math.divCeil(u32, duration, 16) catch unreachable;
+            try std.testing.expectEqual(start + 146 + symbols * 16 + 320, armed.watchdog);
+            if (completes) {
+                try scenario.step(null, &.{
+                    at(.read, .{ .time = start + 146 + duration }),
+                    at(.read, .{ .measurement = .{ .peak = -61, .clear = false } }),
+                    latch(.read, .ed_end),
+                });
+                try expect_scan_result(&scenario, -61);
+            } else {
+                try scenario.step(null, &.{ at(.read, .{ .time = armed.watchdog }), latch(.read, .watchdog) });
+                const reply = try scenario.dispatch(.{ .poll = .drain }, &.{});
+                try std.testing.expectEqual(Radio.FaultReason.radio_timeout, reply.event.?.fault.reason);
+                try expect_scan_result(&scenario, error.Aborted);
+            }
+        }
+    }
+    for ([_]u32{ 0, longest + 1, std.math.maxInt(u32) }) |duration| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        try std.testing.expectEqual(
+            reference.Reply{ .failure = error.InvalidArgument },
+            try scenario.dispatch(long_scan(duration), &.{}),
+        );
+        try std.testing.expectEqual(.R, scenario.mac.state.phase);
+    }
+}
+
+test "coexistence can end an energy scan early or late, once and without a retry" {
+    const duration: u32 = if (core.enhanced) 2_000_000 else Radio.max_portable_scan_us;
+    for ([_]u8{ 24, 26 }) |code| for ([_]u32{ 0, 146 + duration - 16 }) |elapsed| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(long_scan(duration), &.{});
+        try scenario.step(null, &.{
+            at(.read, .{ .time = scenario.mac.now + elapsed }),
+            // The peak so far does not cover the requested time.
+            at(.read, .{ .measurement = .{ .peak = -40, .clear = false } }),
+            reason(.read, .rx_abort, code),
+        });
+        try std.testing.expectEqual(.I, scenario.mac.state.phase);
+        try expect_scan_result(&scenario, error.Aborted);
+        try std.testing.expectEqual(null, (try scenario.dispatch(.{ .poll = .drain }, &.{})).event);
+    };
+}
+
+fn expect_scan_result(scenario: *Scenario, expected: Radio.Error!i8) !void {
+    const event = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event orelse return error.NoResult;
+    try std.testing.expectEqualDeep(if (expected) |peak|
+        Radio.Event{ .energy_scan_done = peak }
+    else |err|
+        Radio.Event{ .energy_scan_failed = err }, event);
+}
+
+// ---- RX after a transmission (esp-openthread.md proposal 15) ----
+
+/// The RX intent that a TX on channel 12 finds.
+const Prior = enum { off, idle, explicit, window };
+
+/// How that TX ends: untimed, timed, or by a fault.
+const Ending = enum {
+    sent,
+    acked,
+    acked_pending,
+    no_ack,
+    busy_cca,
+    exhausted_backoff,
+    timed_sent,
+    timed_busy_cca,
+    missed,
+    skew_missed,
+    skew_failed,
+    fault,
+    sent_then_fault,
+
+    fn timed(self: Ending) bool {
+        return switch (self) {
+            .timed_sent, .timed_busy_cca, .missed, .skew_missed, .skew_failed => true,
+            else => false,
+        };
+    }
+
+    fn status(self: Ending) Radio.TxStatus {
+        return switch (self) {
+            .sent, .timed_sent, .sent_then_fault => .sent,
+            .acked, .acked_pending => .acked,
+            .no_ack => .no_ack,
+            .busy_cca, .exhausted_backoff, .timed_busy_cca => .channel_access_failure,
+            .missed, .skew_missed => .missed,
+            .skew_failed, .fault => .failed,
+        };
+    }
+};
+
+fn setup_prior(scenario: *Scenario, prior: Prior) !void {
+    try scenario.setup(.I);
+    switch (prior) {
+        .off, .explicit, .window => try scenario.step(.{ .setting = .{ .idle = false } }, &.{}),
+        .idle => try scenario.step(.{ .receive = 11 }, &.{}),
+    }
+    if (prior == .explicit) try scenario.step(.{ .receive = 14 }, &.{});
+    if (prior == .window) try scenario.step(.{ .receive_at = long_window }, &.{});
+}
+
+fn with_receive_after(call: Call) Call {
+    var changed = call;
+    changed.tx.receive_after = true;
+    return changed;
+}
+
+fn start_ending(scenario: *Scenario, ending: Ending) !void {
+    const call = switch (ending) {
+        .sent, .fault, .sent_then_fault => tx(&data, 12, false, 0),
+        .acked, .no_ack => tx(&requesting, 12, false, 0),
+        .acked_pending => tx(&data_request, 12, false, 0),
+        .busy_cca => tx(&data, 12, true, 0),
+        .exhausted_backoff => tx(&data, 12, true, 1),
+        .timed_sent, .missed, .skew_missed, .skew_failed => timed_tx(&data, 12, false, queued_at),
+        .timed_busy_cca => timed_tx(&data, 12, true, queued_at),
+    };
+    try std.testing.expectEqual(reference.Reply.ok, try scenario.dispatch(with_receive_after(call), &.{}));
+}
+
+/// Ends the TX of `start_ending` without a call.
+fn finish_ending(scenario: *Scenario, ending: Ending) !void {
+    const start = scenario.ideal.now;
+    switch (ending) {
+        .sent => try finish_direct(scenario),
+        .acked, .acked_pending => {
+            try finish_direct(scenario);
+            try scenario.step(null, &.{ peer(.read, if (ending == .acked) &ack else &pending_ack, 12), latch(.read, .peer_ack) });
+        },
+        .no_ack => {
+            try finish_direct(scenario);
+            try scenario.step(null, &.{reason(.read, .tx_abort, 16)});
+        },
+        .busy_cca => try scenario.step(null, &.{reason(.read, .tx_abort, 25)}),
+        // A frame owns the backoff arm at both slots and ends after the last.
+        .exhausted_backoff => {
+            if (scenario.ideal.sender.?.slot == null) return error.NoSlot;
+            try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+            while (scenario.ideal.sender.?.slot) |slot|
+                try scenario.step(null, &.{at(.mask, .{ .time = slot })});
+            try std.testing.expectEqual(Column.B, scenario.ideal.column());
+            try scenario.step(null, &.{ packet(.read, &data, 12), latch(.read, .rx_end) });
+            const received = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event orelse return error.NoFrame;
+            try std.testing.expectEqual(@as(u8, 12), received.rx.channel);
+        },
+        .timed_sent => {
+            try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+            try finish_direct(scenario);
+        },
+        .timed_busy_cca => {
+            try scenario.step(null, &.{at(.mask, .{ .time = far_of(true) })});
+            try scenario.step(null, &.{ at(.read, .{ .time = tick_of(true) }), reason(.read, .tx_abort, 25) });
+        },
+        .missed => try scenario.step(null, &.{at(.mask, .{ .time = direct_tick })}),
+        .skew_missed, .skew_failed => {
+            // Under a stopped arm the SFD would answer to its STOP.
+            const late = [_]Input{
+                at(.mask, .{ .time = direct_far }), at(.mask, .{ .launch_skew_ticks = reference.launch_skew_ticks + 1 }), at(.mask, .{ .launch_latch = ending == .skew_failed }),
+                at(.status, .tx_sfd),               latch(.status, .tx_sfd),
+            };
+            try scenario.step(null, if (ending == .skew_failed) &late else late[0..3]);
+        },
+        .fault => try scenario.step(null, &.{at(.read, .{ .fault = .radio_timeout })}),
+        .sent_then_fault => try scenario.step(null, &.{
+            at(.read, .{ .time = start + 500 }), at(.read, .tx_end), latch(.read, .tx_end), at(.read, .{ .fault = .radio_timeout }),
+        }),
+    }
+}
+
+/// An ordinary arm on `channel` for idle RX, or no arm but a window's.
+fn expect_listening(scenario: *const Scenario, channel: ?u8) !void {
+    const state = &scenario.mac.state;
+    if (channel) |wanted| {
+        try std.testing.expectEqual(core.Phase.R, state.phase);
+        try std.testing.expectEqual(wanted, state.data.?.channel);
+        try std.testing.expectEqual(.ordinary, state.data.?.origin);
+        try std.testing.expectEqual(Radio.State.receive, state.logical_state());
+    } else if (state.data) |arm| {
+        try std.testing.expectEqual(.window, arm.origin);
+    } else {
+        try std.testing.expectEqual(core.Phase.I, state.phase);
+    }
+}
+
+test "receive after a TX starts idle RX on the TX channel at every terminal, whatever the RX intent was" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (std.enums.values(Prior)) |prior| for (std.enums.values(Ending)) |ending| {
+        // The skew STOP under a listening arm is another STOP's evidence.
+        if (ending == .skew_failed and prior != .off) continue;
+        errdefer std.debug.print("{s} after {s}\n", .{ @tagName(ending), @tagName(prior) });
+        var scenario: Scenario = .{};
+        try setup_prior(&scenario, prior);
+        try start_ending(&scenario, ending);
+        try std.testing.expectEqual(prior == .idle, scenario.mac.state.settings().idle);
+        try finish_ending(&scenario, ending);
+        const state = &scenario.mac.state;
+        if (ending == .fault or ending == .sent_then_fault) {
+            // No RX survives a fault, and Enable starts none.
+            try std.testing.expectEqual(core.Phase.D, state.phase);
+            try std.testing.expectEqual(ending == .sent_then_fault or prior == .idle, state.settings().idle);
+            try expect_tx(&scenario, ending.status());
+            try scenario.step(.{ .enable = true }, &.{});
+            try expect_listening(&scenario, null);
+            continue;
+        }
+        try expect_listening(&scenario, 12);
+        try std.testing.expect(state.settings().idle);
+        try std.testing.expect(state.explicit == null and state.response == null);
+        try expect_tx(&scenario, ending.status());
+        // A receive window waits for idle RX to end.
+        try std.testing.expectEqual(prior == .window, state.extension().timed.current != null);
+        // It stays on: one frame does not end it.
+        try scenario.step(null, &.{ packet(.read, &data, 12), latch(.read, .rx_end) });
+        try expect_listening(&scenario, 12);
+    };
+}
+
+test "a poll that finds a TX's end serves it and starts receive after it" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Prior{ .off, .idle }) |prior| for ([_]Ending{ .sent, .no_ack }) |ending| {
+        errdefer std.debug.print("{s} after {s}\n", .{ @tagName(ending), @tagName(prior) });
+        var scenario: Scenario = .{};
+        try setup_prior(&scenario, prior);
+        try start_ending(&scenario, ending);
+        try scenario.step(null, &.{ at(.read, .tx_sfd), latch(.read, .tx_sfd) });
+        const started = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event orelse return error.NoStart;
+        try std.testing.expect(started == .tx_started);
+        const end = [_]Input{ at(.read, .tx_end), latch(.read, .tx_end) };
+        if (ending == .no_ack) try scenario.step(null, &end);
+        // The interrupt has not run when the poll reads the MAC.
+        const polled = try scenario.dispatch(.{ .poll = .drain }, if (ending == .no_ack) &.{reason(.read, .tx_abort, 16)} else &end);
+        const event = polled.event orelse return error.NoTxDone;
+        try std.testing.expectEqual(ending.status(), event.tx_done.status);
+        try expect_listening(&scenario, 12);
+    };
+}
+
+test "a call after the terminal finds ordinary idle RX" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Call{ .sleep, .disable, .{ .setting = .{ .idle = false } }, .{ .setting = .{ .idle = true } }, .{ .receive = 14 }, tx(&data, 13, false, 0) }) |call| {
+        for ([_]Prior{ .off, .window }) |prior| {
+            errdefer std.debug.print("{s} after {s}\n", .{ call_name(call), @tagName(prior) });
+            var scenario: Scenario = .{};
+            try setup_prior(&scenario, prior);
+            try start_ending(&scenario, .acked);
+            try finish_ending(&scenario, .acked);
+            try expect_tx(&scenario, .acked);
+            try scenario.step(call, &.{});
+            const state = &scenario.mac.state;
+            switch (call) {
+                .disable => try std.testing.expectEqual(core.Phase.D, state.phase),
+                .sleep => try expect_listening(&scenario, null),
+                .receive => try expect_listening(&scenario, 14),
+                .tx => {
+                    // This TX asks for nothing, and idle RX is still on.
+                    try finish_direct(&scenario);
+                    try expect_listening(&scenario, 12);
+                },
+                .setting => |setting| try expect_listening(&scenario, if (setting.idle) 12 else null),
+                else => unreachable,
+            }
+        }
+    }
+}
+
+test "sleep, disable and set_rx_on_when_idle supersede receive after a TX, other calls do not" {
+    if (!core.enhanced) return error.SkipZigTest;
+    const calls = [_]Call{
+        .{ .setting = .{ .idle = false } },
+        .{ .setting = .{ .idle = true } },
+        .sleep,
+        .disable,
+        .{ .setting = .{ .power = 3 } },
+        .{ .setting = .{ .pan = 0x1234 } },
+        .{ .receive = 14 },
+        .{ .receive_at = .{ .channel = 16, .start = 900_000, .duration = 1_000 } },
+        .{ .poll = .drain },
+    };
+    for (calls) |call| for (std.enums.values(Prior)) |prior| for (std.enums.values(Ending)) |ending| {
+        if (ending == .skew_failed and prior != .off) continue;
+        if (ending == .fault or ending == .sent_then_fault) continue;
+        errdefer std.debug.print("{s} before {s} after {s}\n", .{ call_name(call), @tagName(ending), @tagName(prior) });
+        var scenario: Scenario = .{};
+        try setup_prior(&scenario, prior);
+        try start_ending(&scenario, ending);
+        const reply = try scenario.dispatch(call, &.{});
+        const state = &scenario.mac.state;
+        switch (call) {
+            .sleep, .disable => {
+                // It ends the TX and leaves the policy.
+                try std.testing.expectEqual(prior == .idle, state.settings().idle);
+                if (call == .disable) {
+                    try std.testing.expectEqual(core.Phase.D, state.phase);
+                } else try expect_listening(&scenario, null);
+                try expect_tx(&scenario, .aborted);
+                continue;
+            },
+            .receive => try std.testing.expectEqual(reference.Reply{ .failure = error.Busy }, reply),
+            .poll => {},
+            else => try std.testing.expectEqual(reference.Reply.ok, reply),
+        }
+        try finish_ending(&scenario, ending);
+        if (call != .setting or call.setting != .idle) {
+            try expect_listening(&scenario, 12);
+            try std.testing.expect(state.settings().idle);
+            continue;
+        }
+        try std.testing.expectEqual(call.setting.idle, state.settings().idle);
+        if (!call.setting.idle and ending == .acked_pending) {
+            try std.testing.expectEqual(.response, state.data.?.origin);
+            try std.testing.expectEqual(@as(?u8, 12), state.response);
+        } else try expect_listening(&scenario, switch (prior) {
+            // The policy was already false, so the call leaves an explicit
+            // request as it leaves one without a TX.
+            .explicit => 14,
+            .off, .idle, .window => if (call.setting.idle) 11 else null,
+        });
+    };
+}
+
+test "a Close that settles an earned terminal applies no receive after it" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Call{ .sleep, .disable, .deinit, .{ .setting = .{ .idle = false } }, .{ .setting = .{ .idle = true } } }) |call| {
+        for ([_]Prior{ .off, .idle }) |prior| for ([_]bool{ false, true }) |waits| {
+            errdefer std.debug.print("{s} after {s}, ACK wait {}\n", .{ call_name(call), @tagName(prior), waits });
+            var scenario: Scenario = .{};
+            try setup_prior(&scenario, prior);
+            if (waits) {
+                // W ends `no_ack` in the Close.
+                try start_ending(&scenario, .no_ack);
+                try finish_direct(&scenario);
+                try std.testing.expectEqual(Column.W, scenario.ideal.column());
+                try scenario.step(call, &.{});
+            } else {
+                // The hardware latched the end before the call.
+                try start_ending(&scenario, .sent);
+                try scenario.step(call, &.{ at(.read, .tx_end), latch(.read, .tx_end) });
+            }
+            const state = &scenario.mac.state;
+            if (call == .setting) {
+                try std.testing.expectEqual(call.setting.idle, state.settings().idle);
+                if (!waits) try expect_listening(&scenario, if (call.setting.idle) 11 else null);
+                continue;
+            }
+            try std.testing.expectEqual(prior == .idle, state.settings().idle);
+            try std.testing.expect(state.data == null);
+        };
+    }
+}
+
+test "a retry and a backoff do not start receive after a TX" {
+    if (!core.enhanced) return error.SkipZigTest;
+    var scenario: Scenario = .{};
+    try setup_prior(&scenario, .off);
+    var call = with_receive_after(tx(&requesting, 12, true, 2));
+    call.tx.max_frame_retries = 1;
+    try scenario.step(call, &.{});
+    const state = &scenario.mac.state;
+    for ([_]bool{ true, false }) |busy| {
+        try scenario.step(null, &.{latch(.read, .deadline)});
+        if (busy) {
+            // A busy assessment waits for another slot.
+            try scenario.step(null, &.{reason(.read, .tx_abort, 25)});
+            try std.testing.expectEqual(Column.B, scenario.ideal.column());
+            try std.testing.expect(!state.settings().idle);
+            try scenario.step(null, &.{latch(.read, .deadline)});
+        }
+        try std.testing.expectEqual(Column.C, scenario.ideal.column());
+        try std.testing.expect(!state.settings().idle and !state.idle_requested);
+        try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end), reason(.read, .tx_abort, 16) });
+    }
+    try expect_listening(&scenario, 12);
+    try expect_tx(&scenario, .no_ack);
+}
+
+test "receive after a TX waits for a free RX slot and starts at the poll that frees it" {
+    if (!core.enhanced) return error.SkipZigTest;
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    while (scenario.ideal.len < 14)
+        try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+    try start_ending(&scenario, .sent);
+    try finish_ending(&scenario, .sent);
+    const state = &scenario.mac.state;
+    try std.testing.expect(state.data == null);
+    try std.testing.expectEqual(core.Phase.R, state.phase);
+    // The first poll lends a slot and returns none.
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try expect_listening(&scenario, 12);
+}
+
+/// The arm that a queued TX on channel 12 finds still listening.
+const QuietArm = enum { idle, idle_same_channel, explicit, explicit_same_channel, window, window_same_channel, response, response_same_channel };
+
+fn setup_quiet_arm(scenario: *Scenario, which: QuietArm) !void {
+    const same = switch (which) {
+        .idle_same_channel, .explicit_same_channel, .window_same_channel, .response_same_channel => true,
+        else => false,
+    };
+    const channel: u8 = if (same) 12 else 15;
+    switch (which) {
+        .idle, .idle_same_channel => {
+            try scenario.setup(.I);
+            try scenario.step(.{ .receive = channel }, &.{});
+        },
+        .explicit, .explicit_same_channel => {
+            try setup_prior(scenario, .off);
+            try scenario.step(.{ .receive = channel }, &.{});
+        },
+        .window, .window_same_channel => {
+            try setup_prior(scenario, .off);
+            try scenario.step(.{ .receive_at = .{ .channel = channel, .start = window_lead, .duration = 200_000 } }, &.{});
+        },
+        .response, .response_same_channel => {
+            try setup_prior(scenario, .off);
+            try scenario.step(tx(&data_request, channel, false, 0), &.{});
+            try finish_direct(scenario);
+            try scenario.step(null, &.{ peer(.read, &pending_ack, channel), latch(.read, .peer_ack) });
+            while ((try scenario.dispatch(.{ .poll = .drain }, &.{})).event != null) {}
+            try std.testing.expectEqual(.response, scenario.mac.state.data.?.origin);
+        },
+    }
+    try std.testing.expectEqual(channel, scenario.mac.state.data.?.channel);
+    try scenario.step(with_receive_after(timed_tx(&data, 12, false, queued_at)), &.{});
+    try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+}
+
+/// The far stage passes under an arm that a park's restore started, so the
+/// TX ends `missed` without the launch stage that would retire the arm.
+fn miss_under_arm(scenario: *Scenario) !void {
+    scenario.ideal.far_blocked = true;
+    scenario.mac.state.extension().timed.far_blocked = true;
+    try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+    try std.testing.expectEqual(null, scenario.ideal.queued);
+}
+
+test "a queued TX that is missed under a listening arm keeps only an ordinary arm on its channel" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (std.enums.values(QuietArm)) |which| {
+        errdefer std.debug.print("quiet arm {s}\n", .{@tagName(which)});
+        var scenario: Scenario = .{};
+        try setup_quiet_arm(&scenario, which);
+        const arm = scenario.mac.state.arm;
+        try miss_under_arm(&scenario);
+        try expect_listening(&scenario, 12);
+        const kept = which == .idle_same_channel or which == .explicit_same_channel;
+        try std.testing.expectEqual(kept, arm == scenario.mac.state.arm);
+        try expect_tx(&scenario, .missed);
+        // An explicit request does not end idle RX with its first frame.
+        try scenario.step(null, &.{ packet(.read, &data, 12), latch(.read, .rx_end) });
+        try expect_listening(&scenario, 12);
+    }
+}
+
+test "a frame that owns the arm at a missed TX ends first, then idle RX starts on the TX channel" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (std.enums.values(QuietArm)) |which| {
+        for ([_]enum { delivered, acked, rejected }{ .delivered, .acked, .rejected }) |end| {
+            errdefer std.debug.print("owned arm {s}, frame {s}\n", .{ @tagName(which), @tagName(end) });
+            var scenario: Scenario = .{};
+            try setup_quiet_arm(&scenario, which);
+            const channel = scenario.mac.state.data.?.channel;
+            try scenario.step(null, &.{ at(.mask, .{ .time = direct_far - 50 }), at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+            try miss_under_arm(&scenario);
+            try std.testing.expectEqual(channel, scenario.mac.state.data.?.channel);
+            try std.testing.expect(scenario.mac.state.data.?.owned);
+            const bytes: []const u8 = switch (end) {
+                .delivered => &data,
+                .acked => &requesting,
+                .rejected => &foreign,
+            };
+            try scenario.step(null, &.{ packet(.read, bytes, channel), latch(.read, .rx_end) });
+            if (end == .acked) {
+                try std.testing.expectEqual(Column.A, scenario.ideal.column());
+                try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+            }
+            try expect_listening(&scenario, 12);
+        }
+    }
+}
+
+test "a Close finds the arm of a response window that ended in its own service or under a frame" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Call{ .sleep, .disable, .deinit }) |call| for ([_]bool{ false, true }) |under_frame| {
+        errdefer std.debug.print("{s}, under a frame {}\n", .{ call_name(call), under_frame });
+        var scenario: Scenario = .{};
+        try start_response(&scenario);
+        while ((try scenario.dispatch(.{ .poll = .drain }, &.{})).event != null) {}
+        const until = scenario.ideal.window.?.until;
+        if (under_frame) {
+            try scenario.step(null, &.{ at(.mask, .{ .time = until - 50 }), at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+            try scenario.step(null, &.{at(.mask, .{ .time = until })});
+            try std.testing.expect(scenario.mac.state.data != null and scenario.mac.state.response == null);
+            try scenario.step(call, &.{reason(.read, .rx_abort, 5)});
+        } else try scenario.step(call, &.{at(.mask, .{ .time = until })});
+        try std.testing.expect(scenario.ideal.retired_other_arm);
+        try std.testing.expect(scenario.mac.state.data == null);
+    };
 }

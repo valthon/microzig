@@ -294,6 +294,7 @@ fn service_locked() void {
             handle.pause_notify_locked();
             handle.pause_sleep_locked();
             if (state.status.phase == .fault_cleanup) return;
+            if (comptime Radio.pause_can_owe_idle) if (handle.pause_idle_owed_locked()) state.owe_idle();
             state.quiet(live_clock());
             handle.pause_notify_locked();
         }
@@ -321,8 +322,12 @@ fn service_locked() void {
 // worker, wait queue, transition predicates and deadline bookkeeping.
 const TestRadio = struct {
     var incumbent: ?*TestRadio = null;
+    /// Idle RX at the claim, and owed by a TX that the pause's Sleep ended.
+    idle: bool = true,
+    owes_idle: bool = false,
     sleeps: usize = 0,
     resumes: usize = 0,
+    restored_idle: ?bool = null,
 
     fn pause_incumbent_locked() ?*TestRadio {
         return incumbent;
@@ -332,8 +337,8 @@ const TestRadio = struct {
         return true;
     }
 
-    pub fn pause_idle_locked(_: *const TestRadio) bool {
-        return true;
+    pub fn pause_idle_locked(self: *const TestRadio) bool {
+        return self.idle;
     }
 
     pub fn pause_notify_locked(_: *const TestRadio) void {}
@@ -342,8 +347,15 @@ const TestRadio = struct {
         self.sleeps += 1;
     }
 
-    fn pause_resume_locked(self: *TestRadio, _: bool) void {
+    const pause_can_owe_idle = true;
+
+    fn pause_idle_owed_locked(self: *const TestRadio) bool {
+        return self.sleeps != 0 and self.owes_idle;
+    }
+
+    fn pause_resume_locked(self: *TestRadio, idle: bool) void {
         self.resumes += 1;
+        self.restored_idle = idle;
     }
 
     pub fn pause_cleanup_rf(_: *TestRadio) void {
@@ -554,4 +566,28 @@ test "a failed deadline clock read keeps the first failure's flag" {
     state.status.phase = .available;
     try t.expect(deadline_prompt_locked(.{ .episode = .{ .session = 0, .sequence = 0, .set_us = 0 }, .at_us = 0 }, null));
     try t.expect(clock_failed);
+}
+
+test "a pause restores idle RX that a TX ended by its Sleep asked for" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+
+    for ([_]bool{ false, true }) |idle| for ([_]bool{ false, true }) |owes_idle| for ([_]bool{ false, true }) |client_sleeps| {
+        errdefer std.debug.print("idle {} owed {} client sleeps {}\n", .{ idle, owes_idle, client_sleeps });
+        var worker: TestWorker = .{ .mac = .{ .idle = idle, .owes_idle = owes_idle } };
+        worker.init();
+        defer worker.deinit();
+        TestWorker.set_time(100);
+        const request = connect_requested_locked(true, false).?;
+        try TestWorker.step();
+        try t.expectEqual(episode.Phase.paused, state.status.phase);
+        if (client_sleeps) held_state_locked(&worker.mac).?.withdraw_idle();
+        TestWorker.set_time(200);
+        connect_failed_locked(request);
+        try TestWorker.settle_stop();
+        try t.expectEqual(@as(usize, 1), worker.mac.resumes);
+        try t.expectEqual(@as(?bool, (idle or owes_idle) and !client_sleeps), worker.mac.restored_idle);
+    };
 }

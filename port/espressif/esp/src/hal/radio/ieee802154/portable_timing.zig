@@ -13,7 +13,7 @@ pub inline fn symbols(us: u32) u32 {
     return us / symbol_us + @intFromBool(us % symbol_us != 0);
 }
 
-pub inline fn rounded_symbols_us(us: u16) u32 {
+pub inline fn rounded_symbols_us(us: u32) u32 {
     return symbols(us) * symbol_us;
 }
 
@@ -28,7 +28,7 @@ pub inline fn compare_us(now: u64, target: u64) ?u32 {
 }
 
 test "ED and ACK use whole symbols and timers use microseconds" {
-    for ([_]u16{ 1, 16, 17, 128, 129, 65535 }, [_]u32{ 1, 1, 2, 8, 9, 4096 }) |us, count| {
+    for ([_]u32{ 1, 16, 17, 128, 129, 65_535, 65_536, 65_535_000 }, [_]u32{ 1, 1, 2, 8, 9, 4096, 4096, 4_095_938 }) |us, count| {
         try std.testing.expectEqual(count, symbols(us));
         try std.testing.expectEqual(count * 16, rounded_symbols_us(us));
     }

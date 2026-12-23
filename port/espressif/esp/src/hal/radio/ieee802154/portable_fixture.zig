@@ -215,6 +215,7 @@ pub const Mac = struct {
                 .timed = if (core.enhanced) tx.tx_at_us else tx.tx_at_us != null,
                 .power = tx.tx_power,
                 .entropy = self.entropy,
+                .receive_after = if (core.enhanced) tx.receive_after else {},
             } },
             .scan => |scan| .{ .scan = .{ .channel = scan.channel, .duration = scan.duration } },
             .cca => .cca,

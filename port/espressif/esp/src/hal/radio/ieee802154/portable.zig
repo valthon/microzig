@@ -7,6 +7,7 @@ const common = @import("../../radio.zig");
 const core = @import("portable_core.zig");
 const fault_record_types = @import("portable_fault_record.zig");
 const Operation = @import("portable_queue.zig").Operation;
+const calls = @import("portable_calls.zig");
 const enhanced_mac = @import("portable_enhanced.zig");
 const entropy = @import("portable_entropy.zig");
 const rng = @import("../../rng.zig");
@@ -44,6 +45,7 @@ pub const tx_command_late_tolerance_us = enhanced_mac.tx_command_late_tolerance_
 pub const tx_launch_steps_us = enhanced_mac.tx_launch_steps_us;
 pub const window_open_lead_us = enhanced_mac.window_open_lead_us;
 pub const window_close_latency_us = enhanced_mac.window_close_latency_us;
+pub const rx_ramp_us = enhanced_mac.rx_ramp_us;
 pub const TickSpan = mac.TickSpan;
 /// What can keep the driver Busy, for the timed-launch bench.
 pub const Occupancy = struct {
@@ -879,6 +881,33 @@ pub const Radio = struct {
         return self.executor.launch_bench_state.tx_abort;
     }
 
+    /// The first RX abort in a measurement since the last call.
+    pub fn bench_take_scan_abort(self: *Radio) ?LaunchBench.ScanAbort {
+        if (!mac.launch_bench) @compileError("select the timed-launch bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer self.executor.launch_bench_state.scan_abort = null;
+        return self.executor.launch_bench_state.scan_abort;
+    }
+
+    /// The times of the last measurement, once.
+    pub fn bench_take_scan(self: *Radio) ?LaunchBench.Scan {
+        if (!mac.launch_bench) @compileError("select the timed-launch bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer self.executor.launch_bench_state.scan = null;
+        return self.executor.launch_bench_state.scan;
+    }
+
+    /// The MAC's energy level register while a measurement runs. The driver
+    /// reads it only at the measurement's end.
+    pub fn bench_energy_level(self: *Radio) ?i8 {
+        if (!mac.launch_bench) @compileError("select the timed-launch bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return if (self.state.phase == .M) self.executor.bench_energy_level() else null;
+    }
+
     /// Let launches past the driver's skew limit and start the launch stage
     /// earlier. A launch made with either says nothing about the driver.
     pub fn bench_override_launch(self: *Radio, skew_limit_us: ?u32, extra_lead_us: u32) void {
@@ -907,6 +936,15 @@ pub const Radio = struct {
         defer cs.leave();
         defer self.executor.launch_bench_state.probe.open = null;
         return self.executor.launch_bench_state.probe.open;
+    }
+
+    /// The first start of RX that is not a receive window's since the last call.
+    pub fn bench_take_receive(self: *Radio) ?LaunchProbe.Receive {
+        if (!mac.launch_probe) @compileError("select the timed-launch measurement");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer self.executor.launch_bench_state.probe.receive = null;
+        return self.executor.launch_bench_state.probe.receive;
     }
 
     /// The last untimed command that waited for its CSL time, once.
@@ -1088,10 +1126,21 @@ pub const Radio = struct {
 
     pub fn pause_sleep_locked(self: *Radio) void {
         // Windows open no RX while the pause holds (esp-openthread.md proposal 12).
-        if (comptime core.enhanced) self.state.extension().timed.hold_windows = true;
+        if (comptime core.enhanced) {
+            const timed = &self.state.extension().timed;
+            timed.hold_windows = true;
+            timed.idle_owed = false;
+        }
         as_void(self.settle_locked(.sleep)) catch {
             if (!pause.cleanup_owned_locked(self)) @import("../fatal.zig").panic("association pause Sleep failed");
         };
+    }
+
+    pub const pause_can_owe_idle = core.enhanced;
+
+    /// The pause's Sleep ended a TX that asked for idle RX after it.
+    pub fn pause_idle_owed_locked(self: *Radio) bool {
+        return self.state.extension().timed.idle_owed;
     }
 
     pub fn pause_resume_locked(self: *Radio, idle: bool) void {
@@ -1141,13 +1190,13 @@ pub const Radio = struct {
         return self.state.dispatch(&self.executor, &call, &unused);
     }
 
-    fn observe(self: *Radio, call: core.Call) core.Reply {
+    pub fn observe(self: *Radio, call: core.Call) core.Reply {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         return self.dispatch_locked(call);
     }
 
-    fn dispatch(self: *Radio, call: core.Call) core.Reply {
+    pub fn dispatch(self: *Radio, call: core.Call) core.Reply {
         if (comptime pause.selected) return self.dispatch_pause(call);
         defer self.release_idle_rf();
         const cs = microzig.interrupt.enter_critical_section();
@@ -1275,7 +1324,7 @@ pub const Radio = struct {
         return rng.random_u32_checked(arm_word_ready);
     }
 
-    fn transmit(self: *Radio, request: *const Interface.TxRequest) Interface.Error!void {
+    pub fn transmit(self: *Radio, request: *const Interface.TxRequest) Interface.Error!void {
         return self.submit_tx(request, false, {});
     }
 
@@ -1295,28 +1344,8 @@ pub const Radio = struct {
             }
             try self.state.check_tx_staging(variant.pair and self.executor.is_parked());
         }
-        // The only writer of this staging slot is this task. With no
-        // admitted TX the ISR can't hand it to DMA before the reducer commits.
-        // An oversized frame is not copied; dispatch reports it after its
-        // phase checks.
-        const copied: ?u8 = self.state.copy_tx(request.bytes) catch null;
-        const len = copied orelse 255;
-        const security = if (comptime core.enhanced) try enhanced_mac.codec.keys.TxPlan.prepare(request.bytes, request.security) else {};
-        const csma_entropy = if (copied != null and request.csma_ca and request.max_csma_backoffs != 0)
-            variant.entropy()
-        else
-            1;
-        const call: core.Call = .{ .tx = .{
-            .len = len,
-            .channel = request.channel,
-            .cca = request.csma_ca,
-            .max_backoffs = request.max_csma_backoffs,
-            .retries = request.max_frame_retries,
-            .timed = if (core.enhanced) request.tx_at_us else request.tx_at_us != null,
-            .power = if (request.tx_power) |dbm| variant.effective_power(dbm) else null,
-            .entropy = csma_entropy,
-            .security = security,
-        } };
+        var call: core.Call = undefined;
+        try Table.stage_tx(self, request, &call);
         if (observe_echo) {
             defer self.release_idle_rf();
             const cs = microzig.interrupt.enter_critical_section();
@@ -1329,7 +1358,7 @@ pub const Radio = struct {
         return as_void(self.dispatch(call));
     }
 
-    fn poll(self: *Radio, mode: Interface.PollMode) ?Interface.Event {
+    pub fn poll(self: *Radio, mode: Interface.PollMode) ?Interface.Event {
         if (variant.pair) self.service_coex_lifecycle();
         defer self.release_idle_rf();
         const cs = microzig.interrupt.enter_critical_section();
@@ -1351,212 +1380,43 @@ pub const Radio = struct {
         return event;
     }
 
-    fn typed_setting(self: *Radio, setting: core.Setting) Interface.Error!void {
-        return as_void(self.dispatch(.{ .setting = setting }));
-    }
-
-    fn rssi(self: *Radio) Interface.Error!i8 {
+    pub fn rssi(self: *Radio) Interface.Error!i8 {
         defer self.release_idle_rf();
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         self.executor.read_rssi = true;
         defer self.executor.read_rssi = false;
-        return as_sample(self.dispatch_locked(.rssi));
+        return calls.as_sample(self.dispatch_locked(.rssi));
     }
 };
 
-fn from(ptr: *anyopaque) *Radio {
-    return @ptrCast(@alignCast(ptr));
-}
-
 const as_void = lifecycle.as_void;
-
-fn as_sample(reply: core.Reply) Interface.Error!i8 {
-    return switch (reply) {
-        .failure => |err| err,
-        .sample => |n| n,
-        else => unreachable,
-    };
-}
-
-fn effect(comptime call: core.Call) *const fn (*anyopaque) Interface.Error!void {
-    return &struct {
-        fn run(ptr: *anyopaque) Interface.Error!void {
-            return as_void(from(ptr).dispatch(call));
-        }
-    }.run;
-}
-
-fn setter(comptime tag: std.meta.Tag(core.Setting)) *const fn (*anyopaque, @FieldType(core.Setting, @tagName(tag))) void {
-    return &struct {
-        fn run(ptr: *anyopaque, value: @FieldType(core.Setting, @tagName(tag))) void {
-            _ = from(ptr).dispatch(.{ .setting = @unionInit(core.Setting, @tagName(tag), value) });
-        }
-    }.run;
-}
-
-fn typed_setter(comptime tag: std.meta.Tag(core.Setting)) *const fn (*anyopaque, @FieldType(core.Setting, @tagName(tag))) Interface.Error!void {
-    return &struct {
-        fn run(ptr: *anyopaque, value: @FieldType(core.Setting, @tagName(tag))) Interface.Error!void {
-            return from(ptr).typed_setting(@unionInit(core.Setting, @tagName(tag), value));
-        }
-    }.run;
-}
 
 const LifecycleEntry = if (variant.pair) struct {
     const enable = Radio.enable_pair;
     const disable = Radio.disable_pair;
 } else Lifecycle;
 
-const vtable: Interface.VTable = .{
-    .capabilities = Adapter.capabilities,
-    .now_us = Adapter.now_us,
-    .state = Adapter.state,
-    .receive_sensitivity = Adapter.sensitivity,
-    .enable = LifecycleEntry.enable,
-    .disable = LifecycleEntry.disable,
-    .sleep = effect(.sleep),
-    .receive = Adapter.receive,
-    .transmit = Adapter.transmit,
-    .energy_scan = Adapter.scan,
-    .cca = effect(.cca),
-    .rssi = Adapter.rssi,
-    .poll = Adapter.poll,
-    .fault_pending = Adapter.fault_pending,
-    .set_notify = Adapter.notify,
-    .set_pan_id = setter(.pan),
-    .set_short_address = setter(.short),
-    .set_extended_address = setter(.extended),
-    .set_pan_coordinator = if (core.enhanced) Adapter.set_coordinator else setter(.coordinator),
-    .set_promiscuous = setter(.promiscuous),
-    .get_promiscuous = Adapter.promiscuous,
-    .set_rx_on_when_idle = typed_setter(.idle),
-    .set_tx_power = Adapter.set_power,
-    .get_tx_power = Adapter.power,
-    .set_cca_threshold = typed_setter(.threshold),
-    .get_cca_threshold = Adapter.threshold,
-    .set_src_match_enabled = setter(.match_enabled),
-    .add_src_match = typed_setter(.match_add),
-    .remove_src_match = typed_setter(.match_remove),
-    .clear_src_match = setter(.match_clear),
-    .set_mac_keys = if (core.enhanced) Adapter.set_mac_keys else null,
-    .raise_frame_counter = if (core.enhanced) Adapter.raise_frame_counter else null,
-    .set_csl = if (core.enhanced) Adapter.set_csl else null,
-    .set_csl_sample_time = if (core.enhanced) Adapter.set_csl_sample_time else null,
-    .clock_accuracy = if (core.enhanced) Adapter.clock_accuracy else null,
-    .tx_at_lateness_us = if (enhanced_mac.tx_at_lateness_us != null) Adapter.tx_at_lateness_us else null,
-    .set_ack_probing = if (core.enhanced) Adapter.set_ack_probing else null,
-    .set_accept_unaddressed = if (core.enhanced) Adapter.set_accept_unaddressed else null,
-    .receive_at = if (core.enhanced) Adapter.receive_at else null,
-};
+const Table = calls.Table(Radio, struct {
+    pub const enable = LifecycleEntry.enable;
+    pub const disable = LifecycleEntry.disable;
+    pub const mask = microzig.interrupt.enter_critical_section;
+    pub const sensitivity_dbm = variant.sensitivity_dbm;
+    pub const clock_accuracy = option.clock_accuracy;
+    pub const effective_power = variant.effective_power;
+    pub const entropy = variant.entropy;
 
-const untimed_vtable = qualification.untimed(vtable);
-
-const Adapter = struct {
-    fn receive_at(ptr: *anyopaque, channel: u8, start_us: u64, duration_us: u32) Interface.Error!void {
-        return as_void(from(ptr).dispatch(.{ .receive_at = .{ .channel = channel, .start = start_us, .duration = duration_us } }));
+    pub inline fn owns(self: *const Radio) bool {
+        return owner == self;
     }
 
-    fn set_coordinator(ptr: *anyopaque, enabled: bool) void {
-        _ = from(ptr).dispatch(.{ .setting = .{ .coordinator = .{ .enabled = enabled } } });
+    pub inline fn state(self: *Radio) *core.State {
+        return &self.state;
     }
+});
 
-    fn set_accept_unaddressed(ptr: *anyopaque, enabled: bool) void {
-        _ = from(ptr).dispatch(.{ .setting = .{ .coordinator = .{ .enabled = enabled, .accept_unaddressed = true } } });
-    }
-
-    fn set_mac_keys(ptr: *anyopaque, keys: *const Interface.MacKeys) Interface.Error!void {
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
-        const self = from(ptr);
-        if (owner != self) return error.InvalidState;
-        try self.state.extension().security.keys.install(keys);
-    }
-
-    fn raise_frame_counter(ptr: *anyopaque, counter: u32) void {
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
-        const self = from(ptr);
-        if (owner == self) self.state.extension().security.keys.raise(counter);
-    }
-
-    fn set_csl(ptr: *anyopaque, csl: ?Interface.Csl) Interface.Error!void {
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
-        const self = from(ptr);
-        if (owner != self) return error.InvalidState;
-        self.state.extension().security.csl = if (csl != null and csl.?.period != 0) csl else null;
-    }
-
-    fn set_csl_sample_time(ptr: *anyopaque, sample: u64) void {
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
-        const self = from(ptr);
-        if (owner == self) self.state.extension().security.sample_us = sample;
-    }
-
-    fn clock_accuracy(_: *anyopaque) Interface.ClockAccuracy {
-        return option.clock_accuracy;
-    }
-
-    fn tx_at_lateness_us(_: *anyopaque) u16 {
-        return enhanced_mac.tx_at_lateness_us.?;
-    }
-
-    fn set_ack_probing(ptr: *anyopaque, peer: Interface.Peer, metrics: Interface.LinkMetrics) Interface.Error!void {
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
-        const self = from(ptr);
-        if (owner != self) return error.InvalidState;
-        try self.state.extension().security.set_probe(peer, metrics);
-    }
-
-    fn capabilities(ptr: *anyopaque) Interface.Capabilities {
-        return if (core.enhanced) from(ptr).state.reported_capabilities() else core.State.capabilities;
-    }
-    fn now_us(ptr: *anyopaque) u64 {
-        return from(ptr).observe(.now_us).time;
-    }
-    fn state(ptr: *anyopaque) Interface.State {
-        return from(ptr).observe(.state).state;
-    }
-    fn sensitivity(_: *anyopaque) i8 {
-        return variant.sensitivity_dbm;
-    }
-    fn receive(ptr: *anyopaque, channel: u8) Interface.Error!void {
-        return as_void(from(ptr).dispatch(.{ .receive = channel }));
-    }
-    fn transmit(ptr: *anyopaque, request: *const Interface.TxRequest) Interface.Error!void {
-        return from(ptr).transmit(request);
-    }
-    fn scan(ptr: *anyopaque, channel: u8, duration: u32) Interface.Error!void {
-        return as_void(from(ptr).dispatch(.{ .scan = .{ .channel = channel, .duration = duration } }));
-    }
-    fn rssi(ptr: *anyopaque) Interface.Error!i8 {
-        return from(ptr).rssi();
-    }
-    fn poll(ptr: *anyopaque, mode: Interface.PollMode) ?Interface.Event {
-        return from(ptr).poll(mode);
-    }
-    fn fault_pending(ptr: *anyopaque) Interface.FaultPending {
-        return from(ptr).observe(.fault_pending).fault;
-    }
-    fn notify(ptr: *anyopaque, hook: ?Interface.Notify) void {
-        _ = from(ptr).dispatch(.{ .notify = hook });
-    }
-    fn promiscuous(ptr: *anyopaque) bool {
-        return from(ptr).observe(.get_promiscuous).value;
-    }
-    fn set_power(ptr: *anyopaque, dbm: i8) Interface.Error!void {
-        return from(ptr).typed_setting(.{ .power = variant.effective_power(dbm) });
-    }
-    fn power(ptr: *anyopaque) i8 {
-        return from(ptr).observe(.get_tx_power).sample;
-    }
-    fn threshold(ptr: *anyopaque) Interface.Error!i8 {
-        return as_sample(from(ptr).observe(.get_cca_threshold));
-    }
-};
+const vtable: Interface.VTable = Table.vtable;
+const untimed_vtable: Interface.VTable = Table.untimed_vtable;
 
 const coex_diagnostics_types = @import("../ieee802154_coex.zig");
 const reset_transaction = @import("../coex_reset_transaction.zig");
