@@ -10,7 +10,7 @@ test "secondary caller sources match the reviewed ownership trace" {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(@embedFile("selftest_s31.zig"), &digest, .{});
         var buffer: [32]u8 = undefined;
-        const expected = std.fmt.hexToBytes(&buffer, "5b74756b741d20d0a66e91251b49bf70cbc7b8e22c126ad003ec404f13adfd58") catch unreachable;
+        const expected = std.fmt.hexToBytes(&buffer, "dd9799ddf4fa5ece8dbb99c7957c3b9b676011136551b33dae2b544e7cf59ec7") catch unreachable;
         try std.testing.expectEqualSlices(u8, expected, &digest);
     }
     {
@@ -51,4 +51,22 @@ test "S31 timer and RMT completion helpers reject late observations" {
         const accept = std.mem.indexOf(u8, body, "if (completion) |value| return value;") orelse return error.TestUnexpectedResult;
         try std.testing.expect(expiry < accept);
     }
+}
+
+test "S31 SPI DMA completion helper rejects late observations" {
+    const source = @embedFile("s31_spi_checks.zig");
+    const start = std.mem.indexOf(u8, source, "fn wait_dma(").?;
+    const body = source[start..];
+    const expiry = std.mem.indexOf(u8, body, "if (now -% start >= limit) break;").?;
+    const accept = std.mem.indexOf(u8, body, "if (observed) |completion|") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(expiry < accept);
+}
+
+test "S31 SPI terminal wait helper rejects late observations" {
+    const source = @embedFile("s31_spi_checks.zig");
+    const start = std.mem.indexOf(u8, source, "fn wait_terminal_or_fault(").?;
+    const body = source[start..];
+    const expiry = std.mem.indexOf(u8, body, "if (now -% start >= limit) break;").?;
+    const accept = std.mem.indexOf(u8, body, "if (phase == .ready) return .ready;") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(expiry < accept);
 }

@@ -206,6 +206,12 @@ pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direct
             }
         }
 
+        /// Two channels must not select one peripheral (TRM §3.4.2). IDF's
+        /// `axi_dma_ll_rx_disconnect_all` and the AHB twin use the same value.
+        fn disconnect() void {
+            set(prefix ++ "_PERI_SEL", "PERI_" ++ prefix ++ "_SEL_CH", @as(u6, 0x3f));
+        }
+
         fn clear_events() void {
             register(prefix ++ "_INT_CLR").write_raw(event_mask);
         }
@@ -252,6 +258,8 @@ pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direct
             try self.machine.configure();
             if (self.memory_mode or !idle()) return error.Busy;
             try state.routes.attach(self, selector, direction);
+            // `arm` selects the new peripheral.
+            disconnect();
             self.selector = selector;
         }
 
@@ -437,6 +445,44 @@ pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direct
             }
         }
 
+        /// End an AXI direction after its peripheral has disabled requests.
+        /// TRM §3.4.4 and registers 3.130–131; IDF axi_dma_ll.h:205–208,
+        /// 319–322, 466–469, 590–593. No AXI block reset is needed.
+        pub fn abort(self: *Self, poll_limit: u32) Error!void {
+            guard.require_primary();
+            if (bus != .axi) @compileError("Channel.abort requires AXI GDMA");
+            if (irq.current_level() != 0) return error.Busy;
+            if (poll_limit == 0) return error.InvalidDeadline;
+            const avail = prefix ++ "_RESET_AVAIL";
+            const disable = prefix ++ "_CMD_DISABLE_CH";
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+                self.machine.phase = .fault;
+                register(prefix ++ "_INT_ENA").write_raw(0);
+                set(prefix ++ "_CONF0", disable, @as(u1, 1));
+            }
+            for (0..poll_limit) |_| {
+                if (@field(register(avail).read(), field_name(avail, avail ++ "_CH")) == 0) continue;
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                // An ISR may have recovered or released the channel meanwhile.
+                try self.owned();
+                if (self.machine.phase != .fault) return error.Failed;
+                // reset_direction clears CMD_DISABLE after pulsing reset.
+                reset_direction();
+                clear_events();
+                if (self.interrupt) |line| irq.clear_pending(line);
+                asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+                self.descriptors = &.{};
+                self.stop_sent = false;
+                self.machine = .{ .phase = .ready, .generation = self.machine.generation };
+                return;
+            }
+            return error.Failed;
+        }
+
         pub fn recover(self: *Self) Error!void {
             guard.require_primary();
             const cs = microzig.interrupt.enter_critical_section();
@@ -471,6 +517,7 @@ pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direct
                 irq.set_priority(line, self.previous_priority);
                 interrupt_owners[@backingInt(line)] = null;
             }
+            disconnect();
             state.routes.release(self);
             try state.channels.release(index, direction, self);
             if (state.channels.count == 0) try state.clock.deinit();

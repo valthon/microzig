@@ -263,3 +263,348 @@ pub fn run() Result {
     result.passed = true;
     return result;
 }
+
+// --- spi_dma_loopback ------------------------------------------------------
+
+/// Lengths across the CPU buffer (64) and the 4092-byte descriptor.
+const dma_lengths = [_]usize{ 1, 63, 64, 65, 4092, 4093, 8185 };
+const dma_max = 8185;
+
+pub const DMA_Result = struct {
+    passed: bool = false,
+    stage: []const u8 = "off",
+    instance: []const u8 = "-",
+    seen: []const u8 = "-",
+    length: usize = 0,
+    index: usize = 0,
+    expected: u8 = 0,
+    got: u8 = 0,
+    /// Bus outcome and the last observed channel outcomes.
+    outcome: []const u8 = "-",
+    tx_outcome: []const u8 = "-",
+    rx_outcome: []const u8 = "-",
+    transferred: usize = 0,
+    raw: u32 = 0,
+    cmd: u32 = 0,
+    dma_conf: u32 = 0,
+};
+
+// Statics: DMA SRAM (0x2f000000..0x2f07ffff), retained if a stop fails.
+var other_bus: spi.Bus = .{};
+const guard_byte = 0xa5;
+const guard_len = 4;
+var dma_tx: [dma_max]u8 align(4) = undefined;
+var dma_rx: [dma_max + guard_len]u8 align(4) = undefined;
+var dma_output: [3]spi.DMA_Descriptor = undefined;
+var dma_input: [3]spi.DMA_Descriptor = undefined;
+/// Constant data stays in flash, which DMA must refuse.
+const flash_bytes: [16]u8 = @splat(0x5a);
+
+fn dma_capture(result: *DMA_Result) void {
+    const snapshot = bus.diagnostics() catch return;
+    result.raw = snapshot.raw;
+    result.cmd = snapshot.cmd;
+    result.dma_conf = snapshot.dma_conf;
+    if (snapshot.dma_tx) |completion| result.tx_outcome = @tagName(completion.outcome);
+    if (snapshot.dma_rx) |completion| result.rx_outcome = @tagName(completion.outcome);
+}
+
+fn dma_fail(result: *DMA_Result, stage: []const u8, seen: []const u8) bool {
+    result.stage = stage;
+    result.seen = seen;
+    dma_capture(result);
+    return false;
+}
+
+fn dma_expect(result: *DMA_Result, comptime stage: []const u8, outcome: anytype, comptime expected: anyerror) bool {
+    if (outcome) |_| {
+        return dma_fail(result, stage, "success");
+    } else |err| {
+        if (err == expected) return true;
+        return dma_fail(result, stage, @errorName(err));
+    }
+}
+
+/// Twice the wire time at 1 MHz (8 µs a byte) plus 10 ms.
+fn wire_budget_us(len: usize) u32 {
+    return @intCast(16 * len + 10_000);
+}
+
+/// Wait for the transfer's terminal, bounded by `wire_budget_us` and by
+/// iterations; a fault is reported, never waited out.
+fn wait_dma(result: *DMA_Result, comptime stage: []const u8, len: usize) ?spi.Completion {
+    const start = systimer.unit(0).try_read() catch {
+        _ = dma_fail(result, stage, "systimer");
+        return null;
+    };
+    const limit = @as(u64, wire_budget_us(len)) * systimer.ticks_per_us();
+    var polls: u32 = 0;
+    while (polls < 5_000_000) : (polls += 1) {
+        const phase = bus.status() catch |err| {
+            _ = dma_fail(result, stage, @errorName(err));
+            return null;
+        };
+        if (phase == .fault) {
+            _ = dma_fail(result, stage, "fault");
+            return null;
+        }
+        const observed = bus.poll() catch |err| {
+            _ = dma_fail(result, stage, @errorName(err));
+            return null;
+        };
+        const now = systimer.unit(0).try_read() catch break;
+        if (now -% start >= limit) break;
+        if (observed) |completion| {
+            result.outcome = @tagName(completion.outcome);
+            result.transferred = completion.transferred;
+            return completion;
+        }
+    }
+    _ = dma_fail(result, stage, "deadline");
+    return null;
+}
+
+fn dma_fill(seed: usize) void {
+    for (&dma_tx, 0..) |*byte, index| byte.* = @truncate((index * 29 + seed * 7) ^ 0x3c);
+}
+
+fn dma_compare(result: *DMA_Result, comptime stage: []const u8, want: []const u8) bool {
+    for (want, dma_rx[0..want.len], 0..) |sent, read, index| {
+        if (sent != read) {
+            result.index = index;
+            result.expected = sent;
+            result.got = read;
+            return dma_fail(result, stage, "mismatch");
+        }
+    }
+    return dma_guard(result, want.len);
+}
+
+fn dma_guard(result: *DMA_Result, len: usize) bool {
+    for (dma_rx[len..][0..guard_len], len..) |got, index| {
+        if (got != guard_byte) {
+            result.index = index;
+            result.expected = guard_byte;
+            result.got = got;
+            return dma_fail(result, "rx_guard", "overwritten");
+        }
+    }
+    return true;
+}
+
+/// One full-duplex DMA transaction of `len` bytes, data compared.
+fn dma_loopback(result: *DMA_Result, comptime stage: []const u8, len: usize, seed: usize) bool {
+    result.length = len;
+    dma_fill(seed);
+    @memset(&dma_rx, guard_byte);
+    const generation = bus.transfer_dma(dma_tx[0..len], dma_rx[0..len], &dma_output, &dma_input, wire_budget_us(len), 5_000_000) catch |err| return dma_fail(result, stage, @errorName(err));
+    const completion = wait_dma(result, stage, len) orelse return false;
+    if (completion.generation != generation or completion.outcome != .done) return dma_fail(result, stage, "outcome");
+    if (completion.transferred != len) return dma_fail(result, stage, "count");
+    return dma_compare(result, stage, dma_tx[0..len]);
+}
+
+fn run_dma_instance(result: *DMA_Result, instance: spi.Instance) bool {
+    result.instance = @tagName(instance);
+    bus.claim(instance, .{ .frequency = frequency }) catch |err| return dma_fail(result, "claim", @errorName(err));
+    const passed = run_dma_claimed(result, instance);
+    var released = true;
+    bus.deinit() catch {
+        bus.recover() catch {};
+        _ = bus.poll() catch {};
+        bus.deinit() catch {
+            released = false;
+        };
+    };
+    // Static storage keeps any loan whose cleanup could not prove idle.
+    if (!released) return if (passed) dma_fail(result, "cleanup_retained", "deinit") else false;
+    return passed;
+}
+
+fn run_dma_claimed(result: *DMA_Result, instance: spi.Instance) bool {
+    bus.connect_pins(.{ .sck = sck, .mosi = data, .miso = data }) catch |err| return dma_fail(result, "pins", @errorName(err));
+    data.set_pull(.up);
+    if (!routed(instance)) return dma_fail(result, "routing", "readback");
+    if (!dma_expect(result, "unattached", bus.transfer_dma(dma_tx[0..4], dma_rx[0..4], &dma_output, &dma_input, 10_000, 1_000), error.Unavailable)) return false;
+    bus.claim_dma(0) catch |err| return dma_fail(result, "claim_dma", @errorName(err));
+    if (!dma_expect(result, "claim_twice", bus.claim_dma(1), error.Busy)) return false;
+
+    // Refusals leave the bus ready: flash source, in-place duplex, short
+    // descriptor list, unequal and empty lengths.
+    if (!dma_expect(result, "flash", bus.transfer_dma(&flash_bytes, dma_rx[0..16], &dma_output, &dma_input, 10_000, 1_000), error.InvalidMemory)) return false;
+    if (!dma_expect(result, "in_place", bus.transfer_dma(dma_tx[0..64], dma_tx[0..64], &dma_output, &dma_input, 10_000, 1_000), error.OverlappingMemory)) return false;
+    if (!dma_expect(result, "descriptors", bus.transfer_dma(dma_tx[0..4093], dma_rx[0..4093], dma_output[0..1], &dma_input, 10_000, 1_000), error.InsufficientDescriptors)) return false;
+    if (!dma_expect(result, "lengths", bus.transfer_dma(dma_tx[0..4], dma_rx[0..5], &dma_output, &dma_input, 10_000, 1_000), error.InvalidLength)) return false;
+    if (!dma_expect(result, "empty", bus.transfer_dma(dma_tx[0..0], dma_rx[0..0], &dma_output, &dma_input, 10_000, 1_000), error.InvalidLength)) return false;
+
+    if (!dma_expect(result, "descriptor_overlap", bus.transfer_dma(dma_tx[0..4], dma_rx[0..4], &dma_output, &dma_output, 10_000, 1_000), error.OverlappingMemory)) return false;
+    if (!dma_expect(result, "invalid_deadline", bus.transfer_dma(dma_tx[0..4], dma_rx[0..4], &dma_output, &dma_input, 0, 1_000), error.InvalidDeadline)) return false;
+
+    // Full duplex across the CPU-buffer and descriptor boundaries.
+    for (dma_lengths, 0..) |len, seed| {
+        if (!dma_loopback(result, "loopback", len, seed)) return false;
+    }
+
+    // Buffers at every byte alignment, guarded on both sides.
+    for (1..4) |offset| {
+        for ([_]usize{ 1, 3, 65, 4093 }) |len| {
+            if (!dma_unaligned(result, offset, len)) return false;
+        }
+    }
+
+    // One direction each: transmit only, then a read of the idle-high
+    // MOSI line (D_POL = 1, spi_ll.h:936-943) through the pull-up.
+    result.length = 4093;
+    dma_fill(11);
+    const sent = bus.transfer_dma(dma_tx[0..4093], dma_rx[0..0], &dma_output, &dma_input, wire_budget_us(4093), 5_000_000) catch |err| return dma_fail(result, "tx_only", @errorName(err));
+    const tx_done = wait_dma(result, "tx_only", 4093) orelse return false;
+    if (tx_done.generation != sent or tx_done.outcome != .done or tx_done.transferred != 4093) return dma_fail(result, "tx_only", "outcome");
+    @memset(&dma_rx, guard_byte);
+    const read = bus.transfer_dma(dma_tx[0..0], dma_rx[0..4093], &dma_output, &dma_input, wire_budget_us(4093), 5_000_000) catch |err| return dma_fail(result, "rx_only", @errorName(err));
+    const rx_done = wait_dma(result, "rx_only", 4093) orelse return false;
+    if (rx_done.generation != read or rx_done.outcome != .done or rx_done.transferred != 4093) return dma_fail(result, "rx_only", "outcome");
+    for (dma_rx[0..4093], 0..) |got, index| {
+        if (got != 0xff) {
+            result.index = index;
+            result.expected = 0xff;
+            result.got = got;
+            return dma_fail(result, "idle_read", "mismatch");
+        }
+    }
+
+    if (!dma_guard(result, 4093)) return false;
+
+    // DMA requests end with the transaction: the CPU buffer path follows.
+    const cpu = bus.handle();
+    result.length = 65;
+    fill(4);
+    @memset(&rx, 0);
+    cpu.transceive_blocking(tx[0..65], rx[0..65]) catch |err| return dma_fail(result, "cpu_after", @errorName(err));
+    for (tx[0..65], rx[0..65], 0..) |want, got, index| {
+        if (want != got) {
+            result.index = index;
+            result.expected = want;
+            result.got = got;
+            return dma_fail(result, "cpu_after", "mismatch");
+        }
+    }
+
+    // A stop never cuts the one transaction: requested while CMD.USR reads
+    // 1, the transfer still completes with every byte.
+    result.length = dma_max;
+    dma_fill(13);
+    @memset(&dma_rx, guard_byte);
+    const long = bus.transfer_dma(dma_tx[0..dma_max], dma_rx[0..dma_max], &dma_output, &dma_input, wire_budget_us(dma_max), 5_000_000) catch |err| return dma_fail(result, "stop_start", @errorName(err));
+    const shifting = (bus.diagnostics() catch return dma_fail(result, "stop_window", "diagnostics")).cmd & (1 << 24) != 0;
+    if (!shifting) return dma_fail(result, "stop_window", "idle");
+    if (!dma_expect(result, "active_configure", bus.configure(.{}), error.Busy)) return false;
+    if (!dma_expect(result, "active_pins", bus.connect_pins(.{}), error.Busy)) return false;
+    if (!dma_expect(result, "active_claim", bus.claim_dma(1), error.Busy)) return false;
+    if (!dma_expect(result, "active_cpu", bus.transfer(&.{dma_tx[0..4]}, &.{}), error.Busy)) return false;
+    if (!dma_expect(result, "active_dma", bus.transfer_dma(dma_tx[0..4], &.{}, &dma_output, &.{}, 10_000, 1_000), error.Busy)) return false;
+    if (!dma_expect(result, "active_blocking", cpu.write_blocking(dma_tx[0..4], .single_two_wires), error.IoError)) return false;
+    if (!dma_expect(result, "active_empty", cpu.write_blocking(&.{}, .single_two_wires), error.IoError)) return false;
+    bus.cancel() catch |err| return dma_fail(result, "cancel", @errorName(err));
+    bus.stop(wire_budget_us(dma_max), 5_000_000) catch |err| return dma_fail(result, "stop", @errorName(err));
+    const whole = (bus.poll() catch |err| return dma_fail(result, "stop_poll", @errorName(err))) orelse return dma_fail(result, "stop_poll", "none");
+    result.outcome = @tagName(whole.outcome);
+    result.transferred = whole.transferred;
+    if (whole.generation != long or whole.outcome != .done or whole.transferred != dma_max) return dma_fail(result, "stop_outcome", @tagName(whole.outcome));
+    if (!dma_compare(result, "stop_data", dma_tx[0..dma_max])) return false;
+
+    const other: spi.Instance = if (instance == .spi2) .spi3 else .spi2;
+    other_bus.claim(other, .{ .frequency = frequency }) catch |err| return dma_fail(result, "other_claim", @errorName(err));
+    const passed = dma_deadline(result);
+    other_bus.deinit() catch |err| return dma_fail(result, "other_deinit", @errorName(err));
+    return passed;
+}
+
+fn dma_deadline(result: *DMA_Result) bool {
+    if (!dma_expect(result, "pair_busy", other_bus.claim_dma(0), error.Busy)) return false;
+    other_bus.claim_dma(1) catch |err| return dma_fail(result, "other_pair", @errorName(err));
+    // A 1 ms deadline expires during the 65 ms shift. Recovery may only
+    // reset this bus and its own channels while the other pair is claimed.
+    dma_fill(17);
+    const began = systimer.unit(0).try_read() catch return dma_fail(result, "deadline_clock", "systimer");
+    const short = bus.transfer_dma(dma_tx[0..dma_max], dma_rx[0..dma_max], &dma_output, &dma_input, 1_000, 5_000_000) catch |err| return dma_fail(result, "deadline_start", @errorName(err));
+    const live = (bus.diagnostics() catch return dma_fail(result, "deadline_window", "diagnostics")).cmd & (1 << 24) != 0;
+    if (!live) return dma_fail(result, "deadline_window", "idle");
+    const ended = wait_terminal_or_fault(result) orelse return false;
+    if (ended != .fault) return dma_fail(result, "deadline_fault", "ready");
+    const faulted = systimer.unit(0).try_read() catch return dma_fail(result, "deadline_clock", "systimer");
+    if (faulted -% began < 1_000 * systimer.ticks_per_us()) return dma_fail(result, "deadline_fault", "early");
+    // SPI_DMA_CONF DMA_RX_ENA and DMA_TX_ENA (IDF spi_reg.h:939–952).
+    const dma_enable = (1 << 27) | (1 << 28);
+    const fault = bus.diagnostics() catch |err| return dma_fail(result, "deadline_conf", @errorName(err));
+    if (fault.dma_conf & dma_enable != 0) return dma_fail(result, "deadline_conf", "DMA requests enabled");
+    bus.recover() catch |err| return dma_fail(result, "deadline_recover", @errorName(err));
+    const failed = (bus.poll() catch |err| return dma_fail(result, "deadline_poll", @errorName(err))) orelse return dma_fail(result, "deadline_poll", "none");
+    result.outcome = @tagName(failed.outcome);
+    result.transferred = failed.transferred;
+    dma_capture(result);
+    if (failed.generation != short or (failed.outcome != .dma_fault and failed.outcome != .timeout) or failed.transferred != 0)
+        return dma_fail(result, "deadline_outcome", @tagName(failed.outcome));
+    if ((bus.poll() catch |err| return dma_fail(result, "deadline_repoll", @errorName(err))) != null)
+        return dma_fail(result, "deadline_repoll", "duplicate");
+    return dma_loopback(result, "after", 4093, 19);
+}
+
+const Ended = enum { ready, fault };
+
+fn dma_unaligned(result: *DMA_Result, offset: usize, len: usize) bool {
+    const stage = "unaligned";
+    result.length = len;
+    dma_fill(offset + len);
+    @memset(&dma_rx, guard_byte);
+    const want = dma_tx[offset..][0..len];
+    const generation = bus.transfer_dma(want, dma_rx[offset..][0..len], &dma_output, &dma_input, wire_budget_us(len), 5_000_000) catch |err| return dma_fail(result, stage, @errorName(err));
+    const completion = wait_dma(result, stage, len) orelse return false;
+    if (completion.generation != generation or completion.outcome != .done or completion.transferred != len) return dma_fail(result, stage, "outcome");
+    for (dma_rx[0 .. offset + len + guard_len], 0..) |got, index| {
+        const expected = if (index >= offset and index < offset + len) want[index - offset] else guard_byte;
+        if (got != expected) {
+            result.index = index;
+            result.expected = expected;
+            result.got = got;
+            return dma_fail(result, stage, "mismatch");
+        }
+    }
+    return true;
+}
+
+/// Service until the bus is ready with a result or faulted: at most 1 s
+/// and 5000000 iterations.
+fn wait_terminal_or_fault(result: *DMA_Result) ?Ended {
+    const start = systimer.unit(0).try_read() catch {
+        _ = dma_fail(result, "deadline_wait", "systimer");
+        return null;
+    };
+    const limit = 1_000_000 * systimer.ticks_per_us();
+    var polls: u32 = 0;
+    while (polls < 5_000_000) : (polls += 1) {
+        const phase = bus.status() catch |err| {
+            _ = dma_fail(result, "deadline_wait", @errorName(err));
+            return null;
+        };
+        const now = systimer.unit(0).try_read() catch break;
+        if (now -% start >= limit) break;
+        if (phase == .fault) return .fault;
+        if (phase == .ready) return .ready;
+    }
+    _ = dma_fail(result, "deadline_wait", "deadline");
+    return null;
+}
+
+/// `spi_dma_loopback`: both controllers in turn on AXI pair 0, same pads
+/// as `run`.
+pub fn run_dma() DMA_Result {
+    var result: DMA_Result = .{};
+    const saved = save_pads();
+    defer restore_pads(saved);
+    for ([_]spi.Instance{ .spi2, .spi3 }) |instance| {
+        if (!run_dma_instance(&result, instance)) return result;
+    }
+    result.stage = "done";
+    result.passed = true;
+    return result;
+}

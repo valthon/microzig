@@ -6,14 +6,16 @@
 //! (SPI_CLOCK); esp_driver_spi/src/gpspi/spi_master.c:409-425,684-688
 //! (pre-divider choice).
 const std = @import("std");
+const gdma = @import("../gdma/s31.zig");
 
 pub const Instance = enum { spi2, spi3 };
 pub const Phase = enum { off, ready, active, draining, stopping, fault };
 /// `done`: every byte shifted and, for RX, read back. `stopped`: cancelled
 /// at a chunk boundary. `fifo_error`: a FIFO or async-FIFO error event.
-/// `timeout`: a stop that could not prove the shift ended.
-pub const Outcome = enum { done, stopped, fifo_error, timeout };
-/// Bytes of the chunks that completed.
+/// `timeout`: a deadline expired. `dma_fault`: a channel failed.
+pub const Outcome = enum { done, stopped, fifo_error, timeout, dma_fault };
+/// Bytes of the CPU chunks that completed, or the full length of a
+/// successful DMA transfer. Failed DMA transfers report zero bytes.
 pub const Completion = struct { generation: u64, outcome: Outcome, transferred: usize = 0 };
 pub const Error = error{ Busy, Unavailable, Failed, GenerationExhausted, InvalidLength, InvalidConfig, StartExpired };
 
@@ -98,6 +100,31 @@ pub fn check_lengths(tx_total: usize, rx_total: usize) Error!usize {
     return len;
 }
 
+/// SPI_MS_DLEN bears the bit count minus one in 18 bits (spi_ll.h:995–1000).
+pub const max_dma_bytes = (1 << 18) / 8;
+
+pub fn validate_dma(tx: gdma.Region, rx: gdma.Region, output: usize, output_count: usize, input: usize, input_count: usize) (Error || gdma.Error)!void {
+    if (try check_lengths(tx.bytes, rx.bytes) > max_dma_bytes) return error.InvalidLength;
+    var regions: [4]gdma.Region = undefined;
+    var count: usize = 0;
+    for ([_]gdma.Region{ tx, rx }, [_]usize{ output, input }, [_]usize{ output_count, input_count }) |buffer, address, capacity| {
+        if (buffer.bytes == 0) continue;
+        const descriptors: gdma.Region = .{
+            .address = address,
+            .bytes = gdma.descriptor_count(buffer.bytes) * @sizeOf(gdma.AxiDescriptor),
+        };
+        _ = try gdma.validate(.axi, descriptors, buffer, capacity);
+        regions[count..][0..2].* = .{ buffer, descriptors };
+        count += 2;
+    }
+    try gdma.validate_disjoint(regions[0..count]);
+}
+
+pub fn dma_events(transmit: bool, receive: bool) u32 {
+    return events.trans_done | events.rx_afifo_wfull_err | events.tx_afifo_rempty_err |
+        (if (receive) events.infifo_full_err else 0) | (if (transmit) events.outfifo_empty_err else 0);
+}
+
 /// SCK periods plus one per chunk for CS and setup, in microseconds.
 pub fn wire_us(bytes: usize, hz: u32) u64 {
     const chunks = std.math.divCeil(usize, bytes, fifo_bytes) catch unreachable;
@@ -151,6 +178,11 @@ pub const Machine = struct {
     chunk: usize = 0,
     chunk_open: bool = false,
 
+    // Retain the DMA loan through fault and through an unread terminal.
+    dma: bool = false,
+    dma_tx: ?gdma.Completion = null,
+    dma_rx: ?gdma.Completion = null,
+
     inhibit_load: bool = false,
 
     pub fn claim(self: *Machine) Error!void {
@@ -177,6 +209,8 @@ pub const Machine = struct {
         const len = try self.check_submit(tx_total, rx_total, false);
         self.generation += 1;
         self.outcome = null;
+        self.dma_tx = null;
+        self.dma_rx = null;
         self.total = len;
         self.transmit = tx_total != 0;
         self.receive = rx_total != 0;
@@ -185,6 +219,70 @@ pub const Machine = struct {
         self.chunk_open = true;
         self.phase = .active;
         return self.generation;
+    }
+
+    pub fn refuse_active_dma(self: *const Machine) Error!void {
+        if (self.dma and self.phase == .active) return error.Busy;
+    }
+
+    /// The first successful channel start commits the generation. The
+    /// caller may trigger the SPI shift only if all requested starts worked.
+    pub fn start_dma(self: *Machine, tx: usize, rx: usize, io: anytype) !u64 {
+        _ = try self.check_submit(tx, rx, false);
+        if (rx != 0) try io.start_channel(.rx) else try io.start_channel(.tx);
+        const generation = self.start(tx, rx) catch unreachable; // Admission above, same foreground entry.
+        self.chunk_open = false;
+        self.dma = true;
+        if (rx != 0 and tx != 0) io.start_channel(.tx) catch {
+            self.dma_fault(.dma_fault, io);
+        };
+        return generation;
+    }
+
+    pub fn dma_fault(self: *Machine, cause: Outcome, io: anytype) void {
+        io.disable_dma_requests();
+        self.outcome = cause;
+        self.phase = .fault;
+    }
+
+    pub fn service_dma(self: *Machine, expired: bool, io: anytype) void {
+        if (expired) return self.dma_fault(.timeout, io);
+        var failed = false;
+        if (self.receive and self.dma_rx == null) {
+            self.dma_rx = io.poll_channel(.rx) catch blk: {
+                failed = true;
+                break :blk null;
+            };
+        }
+        if (self.transmit and self.dma_tx == null) {
+            self.dma_tx = io.poll_channel(.tx) catch blk: {
+                failed = true;
+                break :blk null;
+            };
+        }
+        const snapshot = io.dma_snapshot();
+        if (snapshot.fifo_error) return self.dma_fault(.fifo_error, io);
+        if (failed) return self.dma_fault(.dma_fault, io);
+        for ([_]?gdma.Completion{ self.dma_rx, self.dma_tx }) |maybe| {
+            if (maybe) |result| {
+                if (result.outcome != .success or result.valid_bytes != self.total)
+                    return self.dma_fault(.dma_fault, io);
+            }
+        }
+        if (snapshot.done and !snapshot.shifting and
+            (!self.receive or self.dma_rx != null) and (!self.transmit or self.dma_tx != null))
+        {
+            io.disable_dma_requests();
+            self.transferred = self.total;
+            self.outcome = .done;
+            self.finish();
+        }
+    }
+
+    pub fn recover_dma(self: *Machine, io: anytype) !void {
+        try io.abort_channel(.rx);
+        try io.abort_channel(.tx);
+        try self.recover(true);
     }
 
     pub fn reconcile(self: *Machine, snapshot: Snapshot) Step {
@@ -249,6 +347,14 @@ pub const Machine = struct {
         self.phase = .fault;
     }
 
+    pub fn expire_stop(self: *Machine, io: anytype) void {
+        if (self.dma) {
+            self.dma_fault(.timeout, io);
+        } else {
+            self.failed_stop();
+        }
+    }
+
     pub fn failed_stop(self: *Machine) void {
         if (self.phase == .active or self.phase == .draining or self.phase == .stopping) {
             self.outcome = .timeout;
@@ -283,7 +389,10 @@ pub const Machine = struct {
     pub fn poll(self: *Machine) ?Completion {
         const result = self.terminal;
         self.terminal = null;
-        if (result != null) self.outcome = null;
+        if (result != null) {
+            self.outcome = null;
+            self.dma = false;
+        }
         return result;
     }
 
@@ -556,4 +665,162 @@ test "SPI tolerance uses the exact divider rate" {
     try std.testing.expectEqual(@as(u32, 6_666_666), clock.hz);
     try std.testing.expectEqual(@as(u32, 2), clock.register & 0x3f);
     try std.testing.expectError(error.InvalidConfig, calculate_clock(20_000_000, 7_111_112));
+}
+
+const Test_DMA = struct {
+    starts: [2]gdma.Direction = undefined,
+    started: usize = 0,
+    tx_start_fails: bool = false,
+    rx_aborts: usize = 0,
+    tx_abort_fails: bool = false,
+    requests: bool = true,
+    polls: usize = 0,
+    fifo_on_poll: bool = false,
+    snapshot: Snapshot = .{},
+    tx: ?gdma.Completion = null,
+    rx: ?gdma.Completion = null,
+
+    pub fn start_channel(self: *Test_DMA, comptime direction: gdma.Direction) error{Failed}!void {
+        self.starts[self.started] = direction;
+        self.started += 1;
+        if (direction == .tx and self.tx_start_fails) return error.Failed;
+    }
+
+    pub fn poll_channel(self: *Test_DMA, comptime direction: gdma.Direction) error{}!?gdma.Completion {
+        self.polls += 1;
+        if (self.fifo_on_poll) self.snapshot.fifo_error = true;
+        return if (direction == .tx) self.tx else self.rx;
+    }
+
+    pub fn disable_dma_requests(self: *Test_DMA) void {
+        self.requests = false;
+    }
+
+    pub fn dma_snapshot(self: *Test_DMA) Snapshot {
+        return self.snapshot;
+    }
+
+    pub fn abort_channel(self: *Test_DMA, comptime direction: gdma.Direction) error{Failed}!void {
+        if (direction == .rx) self.rx_aborts += 1;
+        if (direction == .tx and self.tx_abort_fails) return error.Failed;
+    }
+};
+
+test "DMA refuses with TRANS_DONE latched and completes only after all three conditions" {
+    const good: gdma.Completion = .{ .generation = 1, .outcome = .success, .valid_bytes = 9 };
+    var machine: Machine = .{ .phase = .ready };
+    var io: Test_DMA = .{ .rx = good, .tx = good };
+    const generation = try machine.start_dma(9, 9, &io);
+    try std.testing.expectEqualSlices(gdma.Direction, &.{ .rx, .tx }, io.starts[0..io.started]);
+    machine.service_dma(false, &io);
+    try std.testing.expectEqual(.active, machine.phase); // No TRANS_DONE.
+    io.snapshot = .{ .done = true, .shifting = true };
+    try std.testing.expectError(error.Busy, machine.refuse_active_dma());
+    try std.testing.expectError(error.Busy, machine.configure());
+    try std.testing.expectError(error.Busy, machine.start_dma(9, 9, &io));
+    try std.testing.expectEqual(@as(usize, 2), io.started);
+    machine.service_dma(false, &io);
+    try std.testing.expectEqual(.active, machine.phase); // USR still set.
+    io.snapshot.shifting = false;
+    machine.service_dma(false, &io);
+    try std.testing.expectEqual(Completion{ .generation = generation, .outcome = .done, .transferred = 9 }, machine.poll().?);
+    try std.testing.expectEqual(@as(usize, 2), io.polls);
+    try std.testing.expect(!io.requests);
+}
+
+test "DMA waits for every used channel and checks its full length" {
+    var machine: Machine = .{ .phase = .ready };
+    var io: Test_DMA = .{ .snapshot = .{ .done = true }, .rx = .{ .generation = 1, .outcome = .success, .valid_bytes = 9 } };
+    _ = try machine.start_dma(9, 9, &io);
+    machine.service_dma(false, &io);
+    try std.testing.expectEqual(.active, machine.phase);
+    io.tx = .{ .generation = 1, .outcome = .success, .valid_bytes = 8 };
+    machine.service_dma(false, &io);
+    try std.testing.expectEqual(.fault, machine.phase);
+    try std.testing.expectEqual(Outcome.dma_fault, machine.outcome.?);
+    try std.testing.expectEqual(@as(usize, 3), io.polls);
+}
+
+test "DMA samples FIFO last and ignores unused directions" {
+    var machine: Machine = .{ .phase = .ready };
+    var io: Test_DMA = .{
+        .snapshot = .{ .done = true },
+        .rx = .{ .generation = 1, .outcome = .success, .valid_bytes = 9 },
+        .fifo_on_poll = true,
+    };
+    _ = try machine.start_dma(0, 9, &io);
+    machine.service_dma(false, &io);
+    try std.testing.expectEqual(@as(usize, 1), io.started);
+    try std.testing.expectEqual(@as(usize, 1), io.polls);
+    try std.testing.expectEqual(.fault, machine.phase);
+    try std.testing.expectEqual(Outcome.fifo_error, machine.outcome.?);
+    try std.testing.expect(!io.requests);
+}
+
+test "DMA stop expiry keeps loans until a successful retry of recovery" {
+    var machine: Machine = .{ .phase = .ready };
+    var io: Test_DMA = .{ .tx_abort_fails = true };
+    const generation = try machine.start_dma(9, 9, &io);
+    machine.expire_stop(&io);
+    try std.testing.expectEqual(.fault, machine.phase);
+    try std.testing.expect(!io.requests);
+    try std.testing.expect(machine.dma);
+    try std.testing.expectEqual(null, machine.poll());
+    try std.testing.expectError(error.Failed, machine.recover_dma(&io));
+    try std.testing.expectEqual(.fault, machine.phase);
+    try std.testing.expect(machine.dma);
+    try std.testing.expectEqual(null, machine.poll());
+    io.tx_abort_fails = false;
+    try machine.recover_dma(&io);
+    try std.testing.expectEqual(@as(usize, 2), io.rx_aborts);
+    try std.testing.expect(machine.dma);
+    try std.testing.expectEqual(Completion{ .generation = generation, .outcome = .timeout }, machine.poll().?);
+    try std.testing.expect(!machine.dma);
+    try std.testing.expectEqual(null, machine.poll());
+}
+
+test "DMA refusing admission starts nothing, but TX failure after RX faults the generation" {
+    var machine: Machine = .{ .phase = .ready };
+    var io: Test_DMA = .{ .tx_start_fails = true };
+    try std.testing.expectError(error.InvalidLength, machine.start_dma(0, 0, &io));
+    try std.testing.expectError(error.InvalidLength, machine.start_dma(8, 9, &io));
+    machine.generation = std.math.maxInt(u64);
+    try std.testing.expectError(error.GenerationExhausted, machine.start_dma(9, 9, &io));
+    try std.testing.expectEqual(@as(usize, 0), io.started);
+    machine.generation = 0;
+    const generation = try machine.start_dma(9, 9, &io);
+    try std.testing.expectEqualSlices(gdma.Direction, &.{ .rx, .tx }, io.starts[0..io.started]);
+    try std.testing.expectEqual(.fault, machine.phase);
+    try std.testing.expect(!io.requests);
+    try std.testing.expectEqual(null, machine.poll());
+    try machine.recover_dma(&io);
+    try std.testing.expectEqual(Completion{ .generation = generation, .outcome = .dma_fault }, machine.poll().?);
+}
+
+test "DMA validates every used region before a channel can start" {
+    const tx: gdma.Region = .{ .address = 0x2f000000, .bytes = 4093 };
+    const rx: gdma.Region = .{ .address = 0x2f002000, .bytes = 4093 };
+    const output = 0x2f004000;
+    const input = output + 32;
+    try validate_dma(tx, rx, output, 2, input, 2);
+    try validate_dma(tx, .{ .address = 0, .bytes = 0 }, output, 2, 0, 0);
+    try std.testing.expectError(error.InvalidLength, validate_dma(.{ .address = tx.address, .bytes = max_dma_bytes + 1 }, .{ .address = 0, .bytes = 0 }, output, 9, 0, 0));
+    try std.testing.expectError(error.InvalidMemory, validate_dma(tx, .{ .address = 0x2f07ffff, .bytes = rx.bytes }, output, 2, input, 2));
+    try std.testing.expectError(error.InvalidMemory, validate_dma(tx, rx, output + 1, 2, input, 2));
+    try std.testing.expectError(error.InsufficientDescriptors, validate_dma(tx, rx, output, 2, input, 1));
+    try std.testing.expectError(error.OverlappingMemory, validate_dma(tx, tx, output, 2, input, 2));
+    try std.testing.expectError(error.OverlappingMemory, validate_dma(tx, rx, output, 2, output + 8, 2));
+    try std.testing.expectError(error.OverlappingMemory, validate_dma(tx, rx, rx.address, 2, input, 2));
+}
+
+test "DMA deadline faults before any channel poll or controller sample" {
+    var machine: Machine = .{ .phase = .ready };
+    var io: Test_DMA = .{ .snapshot = .{ .done = true, .fifo_error = true } };
+    _ = try machine.start_dma(9, 9, &io);
+    machine.service_dma(true, &io);
+    try std.testing.expectEqual(.fault, machine.phase);
+    try std.testing.expectEqual(Outcome.timeout, machine.outcome.?);
+    try std.testing.expectEqual(@as(usize, 0), io.polls);
+    try std.testing.expect(!io.requests);
+    try std.testing.expect(machine.dma);
 }
