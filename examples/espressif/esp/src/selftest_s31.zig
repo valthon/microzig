@@ -17,6 +17,8 @@ const timer_checks = @import("s31_timer_checks.zig");
 const timg0_checks = timer_checks.Checks(.timg0, .interrupt18, .interrupt19);
 const timg1_checks = timer_checks.Checks(.timg1, .interrupt20, .interrupt21);
 const rmt_checks = @import("s31_rmt_checks.zig").Checks(.interrupt22);
+const i2c_checks = @import("s31_i2c_checks.zig");
+const spi_checks = @import("s31_spi_checks.zig");
 const core_checks = @import("s31_multicore_checks.zig");
 const doorbell_queue = @import("s31_doorbell_queue.zig");
 const clic_checks = @import("s31_clic_checks.zig");
@@ -1042,6 +1044,10 @@ pub fn main() void {
     }
     const led = rmt_checks.run();
     report.check("rmt_led_loopback", led.passed, " stage={s} frames={d} rx_items={d} error_items={d} interrupts={d} stop_window={s} rx_outcome={s} items={?d} int_raw=0x{x} ch4status=0x{x} latched={} tx_active={} gap_us={?d} idle_us={d}.{d:0>3}", .{ led.stage, led.frames, led.rx_items, led.error_items, led.interrupts, led.stop_window, led.outcome, led.items, led.raw, led.channel_status, led.latched, led.tx_active, led.gap_us, led.idle_ns / 1000, led.idle_ns % 1000 });
+    const bus = i2c_checks.run();
+    report.check("i2c_no_peer", bus.passed, " stage={s} i2c={s} seen={s} nacks={d} timeout={s} int_raw=0x{x} sr=0x{x} cmd_done=0x{x} fsm_resets={d} sda={d} scl={d}", .{ bus.stage, bus.instance, bus.seen, bus.nacks, bus.timeout_path, bus.raw, bus.status, bus.commands, bus.resets, bus.sda_level, bus.scl_level });
+    const loop = spi_checks.run();
+    report.check("spi_fifo_loopback", loop.passed, " stage={s} spi={s} seen={s} mode={d} len={d} at={d} sent=0x{x} read=0x{x} stopped={d} dma_int_raw=0x{x} cmd=0x{x} chunks={d} clock=0x{x} clk_gate=0x{x} sck={d}", .{ loop.stage, loop.instance, loop.seen, loop.mode, loop.length, loop.index, loop.expected, loop.got, loop.stopped, loop.raw, loop.cmd, loop.chunks, loop.clock, loop.clk_gate, loop.sck_level });
 
     const first = hal.rng.random_u32();
     var second: [4]u8 = undefined;

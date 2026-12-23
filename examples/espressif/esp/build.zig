@@ -352,7 +352,7 @@ pub fn build(b: *std.Build) void {
         ),
     });
     test_step.dependOn(&s31_wrapped_entries.exe.step);
-    for ([_][]const u8{ "i2c", "radio", "spi" }) |api| {
+    for ([_][]const u8{"radio"}) |api| {
         const unsupported = mb.add_firmware(.{
             .name = b.fmt("s31-unsupported-{s}", .{api}),
             .target = mb.ports.esp.chips.esp32_s31,

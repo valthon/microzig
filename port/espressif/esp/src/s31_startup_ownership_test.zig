@@ -125,6 +125,64 @@ test "S31 RMT hardware entries guard before handle or registry access" {
     try std.testing.expect(std.mem.indexOf(u8, source, "pub const start = if (direction == .tx) start_tx else start_rx;") != null);
 }
 
+test "S31 I2C cancel reconciles inside the transition mask" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    const start = std.mem.indexOf(u8, source, "pub fn cancel(self: *Bus)").?;
+    const end = std.mem.indexOfPos(u8, source, start, "pub fn stop(").?;
+    const body = source[start..end];
+    const masked = std.mem.indexOf(u8, body, "defer cs.leave();").?;
+    const snapshot = std.mem.indexOf(u8, body, "self.record_locked(launch);").?;
+    const cancel = std.mem.indexOf(u8, body, "try self.machine.cancel();").?;
+    try std.testing.expect(masked < snapshot and snapshot < cancel);
+}
+
+test "S31 I2C hardware entries guard before handle or registry access" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    var offset: usize = 0;
+    var entries: usize = 0;
+    while (std.mem.indexOfPos(u8, source, offset, "pub fn ")) |start| {
+        const signature_end = std.mem.indexOfPos(u8, source, start, "{").? + 1;
+        offset = signature_end;
+        const body = std.mem.trimStart(u8, source[signature_end..], " \r\n");
+        try std.testing.expect(std.mem.startsWith(u8, body, "guard.require_primary();"));
+        entries += 1;
+    }
+    // Bus: claim, configure, connect_pins, transaction, diagnostics, status,
+    // poll, cancel, stop, recover, deinit, handle; I2C: six blocking aliases.
+    try std.testing.expect(entries >= 18);
+    // The private blocking core is reached only from the guarded aliases.
+    try std.testing.expect(std.mem.indexOf(u8, source, "pub fn blocking(") == null);
+}
+
+test "S31 SPI cancel reconciles inside the transition mask" {
+    const source = @embedFile("hal/spi/esp32_s31.zig");
+    const start = std.mem.indexOf(u8, source, "pub fn cancel(self: *Bus)").?;
+    const end = std.mem.indexOfPos(u8, source, start, "pub fn stop(").?;
+    const body = source[start..end];
+    const masked = std.mem.indexOf(u8, body, "defer cs.leave();").?;
+    const snapshot = std.mem.indexOf(u8, body, "self.record_locked();").?;
+    const cancel = std.mem.indexOf(u8, body, "try self.machine.cancel();").?;
+    try std.testing.expect(masked < snapshot and snapshot < cancel);
+}
+
+test "S31 SPI hardware entries guard before handle or registry access" {
+    const source = @embedFile("hal/spi/esp32_s31.zig");
+    var offset: usize = 0;
+    var entries: usize = 0;
+    while (std.mem.indexOfPos(u8, source, offset, "pub fn ")) |start| {
+        const signature_end = std.mem.indexOfPos(u8, source, start, "{").? + 1;
+        offset = signature_end;
+        const body = std.mem.trimStart(u8, source[signature_end..], " \r\n");
+        try std.testing.expect(std.mem.startsWith(u8, body, "guard.require_primary();"));
+        entries += 1;
+    }
+    // Bus: claim, configure, connect_pins, transfer, diagnostics, status,
+    // poll, cancel, stop, recover, deinit, handle; SPI: six blocking aliases.
+    try std.testing.expect(entries >= 18);
+    // The private blocking core is reached only from the guarded aliases.
+    try std.testing.expect(std.mem.indexOf(u8, source, "pub fn blocking(") == null);
+}
+
 fn expect_first(source: []const u8, signature: []const u8, first: []const u8) !void {
     const offset = std.mem.indexOf(u8, source, signature) orelse return error.MissingEntry;
     const body = std.mem.trimStart(u8, source[offset + signature.len ..], " \r\n");
@@ -303,6 +361,22 @@ test "S31 PSRAM holds MPLL calibration stopped before power-up" {
     try std.testing.expect(stop < strobe and stop < active);
 }
 
+test "blocking deadlines precede hardware submission" {
+    const i2c = @embedFile("hal/i2c/esp32_s31.zig");
+    const spi = @embedFile("hal/spi/esp32_s31.zig");
+    const cases = .{
+        .{ i2c, "    fn blocking(", "self.submit(" },
+        .{ i2c, "    pub fn recover(", "self.reset_fsm()" },
+        .{ spi, "    fn blocking(", "self.transfer_inner(" },
+        .{ spi, "fn update(", "r.SPI_CMD.modify(" },
+    };
+    inline for (cases) |case| {
+        const start = std.mem.indexOf(u8, case[0], case[1]).?;
+        const source = case[0][start..];
+        try std.testing.expect(std.mem.indexOf(u8, source, "Budget.init(").? < std.mem.indexOf(u8, source, case[2]).?);
+    }
+}
+
 fn entry_body(source: []const u8, signature: []const u8) ![]const u8 {
     const start = std.mem.indexOf(u8, source, signature) orelse return error.MissingEntry;
     const open = std.mem.indexOfPos(u8, source, start + signature.len, "{").?;
@@ -313,6 +387,76 @@ fn entry_body(source: []const u8, signature: []const u8) ![]const u8 {
         if (source[end] == '}') depth -= 1;
     }
     return source[open + 1 .. end - 1];
+}
+
+test "S31 foreground context refusal precedes all storage access" {
+    const cases = .{
+        .{ @embedFile("hal/spi/esp32_s31.zig"), .{ "claim", "configure", "connect_pins", "transfer", "status", "poll", "cancel", "stop", "recover" } },
+        .{ @embedFile("hal/i2c/esp32_s31.zig"), .{ "claim", "configure", "connect_pins", "transaction", "stop", "recover" } },
+    };
+    inline for (cases) |case| inline for (case[1]) |name| {
+        var offset: usize = 0;
+        const signature = "pub fn " ++ name ++ "(";
+        while (std.mem.indexOfPos(u8, case[0], offset, signature)) |start| {
+            const body = try entry_body(case[0][start..], signature);
+            try std.testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, body, " \n"), "guard.require_primary();\n"));
+            const rest = std.mem.trimStart(u8, std.mem.trimStart(u8, body, " \n")["guard.require_primary();".len..], " \n");
+            try std.testing.expect(std.mem.startsWith(u8, rest, "if (irq.current_level() != 0) return error.Busy;"));
+            offset = start + signature.len;
+        }
+    };
+}
+
+test "S31 portable aliases reject ISR before even empty requests" {
+    inline for (.{ .{ "spi", "IoError" }, .{ "i2c", "UnknownAbort" } }) |case| {
+        const source = @embedFile("hal/" ++ case[0] ++ "/esp32_s31.zig");
+        var offset: usize = 0;
+        var entries: usize = 0;
+        while (std.mem.indexOfPos(u8, source, offset, "pub fn ")) |start| {
+            const signature_end = std.mem.indexOfPos(u8, source, start, "{").?;
+            offset = signature_end;
+            if (std.mem.indexOf(u8, source[start..signature_end], "_blocking(") == null) continue;
+            const body = std.mem.trimStart(u8, source[signature_end + 1 ..], " \n");
+            try std.testing.expect(std.mem.startsWith(u8, body, "guard.require_primary();"));
+            const rest = std.mem.trimStart(u8, body["guard.require_primary();".len..], " \n");
+            try std.testing.expect(std.mem.startsWith(u8, rest, "if (irq.current_level() != 0) return error." ++ case[1] ++ ";"));
+            entries += 1;
+        }
+        try std.testing.expectEqual(6, entries);
+    }
+}
+
+test "S31 recovery hardware waits release the admission mask" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    const body = try entry_body(source, "pub fn recover(");
+    const wait = std.mem.indexOf(u8, body, "while (r.SCL_SP_CONF").?;
+    const reserve = std.mem.indexOf(u8, body, "self.recovering = true;") orelse return error.MissingReservation;
+    const release = std.mem.indexOfPos(u8, body, reserve, "\n        }") orelse return error.MissingRelease;
+    try std.testing.expect(reserve < release and release < wait);
+    const owned = try entry_body(source, "fn owned(");
+    const deinit = try entry_body(source, "pub fn deinit(");
+    inline for (.{ owned, deinit }) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, entry, "if (self.recovering) return error.Busy;") != null);
+    }
+    // IRQ-callable observation/cancellation must pass the same reservation.
+    inline for (.{ "pub fn diagnostics(", "fn service(", "fn cancel_locked(" }) |signature| {
+        const entry = try entry_body(source, signature);
+        try std.testing.expect(std.mem.indexOf(u8, entry, "try self.owned();") != null);
+    }
+}
+
+test "S31 recovery faults before changing hardware" {
+    inline for (.{
+        .{ @embedFile("hal/i2c/esp32_s31.zig"), "pub fn recover(", "self.machine.phase = .fault;" },
+        .{ @embedFile("hal/spi/esp32_s31.zig"), "fn recover_inner(", "self.machine.hardware_fault();" },
+    }) |case| {
+        const body = try entry_body(case[0], case[1]);
+        const fault = std.mem.indexOf(u8, body, case[2]) orelse return error.MissingFault;
+        const reset = std.mem.indexOf(u8, body, "self.lease.reset()").?;
+        const proof = std.mem.indexOf(u8, body, "self.machine.recover(true)").?;
+        const admission = std.mem.indexOf(u8, body, "try self.lease.check_reset();") orelse return error.MissingResetAdmission;
+        try std.testing.expect(admission < fault and fault < reset and reset < proof);
+    }
 }
 
 test "S31 TIMG and RMT reset failures block new work" {
@@ -340,6 +484,14 @@ fn expect_reset_admission(source: []const u8, signature: []const u8, lease: []co
     try std.testing.expect(std.mem.indexOf(u8, body[admission..publish], "cs.leave()") == null);
 }
 
+test "S31 I2C reset refusal preserves phase" {
+    try expect_reset_admission(@embedFile("hal/i2c/esp32_s31.zig"), "pub fn recover(", "try self.lease.check_reset();", "self.machine.phase = .fault;");
+}
+
+test "S31 SPI reset refusal preserves phase" {
+    try expect_reset_admission(@embedFile("hal/spi/esp32_s31.zig"), "fn recover_inner(", "try self.lease.check_reset();", "self.machine.hardware_fault();");
+}
+
 test "S31 TIMG reset refusal preserves phase" {
     try expect_reset_admission(@embedFile("hal/timer/esp32_s31.zig"), "pub fn recover(", "try self.leases[index].check_reset();", "machine.phase = .fault;");
 }
@@ -349,9 +501,9 @@ test "S31 RMT reset refusal preserves group" {
 }
 
 // These helpers reach polling through SYSTIMER snapshots, TIMG latches,
-// or foreground service. Check callers as well as loop sites.
+// SPI UPDATE, or foreground service. Check callers as well as loop sites.
 test "S31 masked scopes never call polling helpers" {
-    inline for (.{ "rmt", "timer" }) |driver| {
+    inline for (.{ "i2c", "spi", "rmt", "timer" }) |driver| {
         const source = @embedFile("hal/" ++ driver ++ "/esp32_s31.zig");
         var scopes: [64]bool = @splat(false);
         var depth: usize = 0;
@@ -362,9 +514,13 @@ test "S31 masked scopes never call polling helpers" {
             var masked = false;
             for (scopes[0 .. depth + 1]) |active| masked = masked or active;
             if (masked) {
-                inline for (.{ "tick(", ".try_read(", "latch(", "finish_update(", "Budget.init(" }) |helper|
+                inline for (.{ "tick(", ".try_read(", "latch(", "finish_update(", "Budget.init(", "deadline_expired(" }) |helper|
                     try std.testing.expect(std.mem.indexOf(u8, code, helper) == null);
-                if (comptime std.mem.eql(u8, driver, "timer")) {
+                if (comptime std.mem.eql(u8, driver, "spi")) {
+                    // shared.update is a register operation, not SPI UPDATE.
+                    try std.testing.expect(std.mem.indexOf(u8, code, "update(regs(") == null);
+                }
+                if (comptime std.mem.eql(u8, driver, "spi") or std.mem.eql(u8, driver, "timer")) {
                     inline for (.{ ".service(", ".status_inner(", ".poll_inner(", ".cancel_inner(", ".stop_inner(" }) |helper|
                         try std.testing.expect(std.mem.indexOf(u8, code, helper) == null);
                 }
@@ -402,6 +558,27 @@ test "S31 RMT stop deadline exclude ISR lifecycle replacement" {
     }
 }
 
+test "S31 I2C stop timeout revalidates ownership and generation" {
+    const body = try entry_body(@embedFile("hal/i2c/esp32_s31.zig"), "pub fn stop(");
+    const expiry = body[std.mem.indexOf(u8, body, "if (budget.expired(now))").?..];
+    const publication = std.mem.indexOf(u8, expiry, "self.machine.failed_stop();").?;
+    const validation = expiry[0..publication];
+    try std.testing.expect(std.mem.indexOf(u8, validation, "try self.owned();") != null);
+    try std.testing.expect(std.mem.indexOf(u8, validation, "self.machine.generation != generation") != null);
+    try std.testing.expect(std.mem.indexOf(u8, validation, "self.record_locked(.expired);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, validation, "if (self.machine.phase == .ready) return;") == null);
+}
+
+test "S31 spi stop rejects late ready in 1 paths" {
+    const source = @embedFile("hal/spi/esp32_s31.zig");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "if (budget.expired(stop_now)) return error.Failed;"));
+}
+
+test "S31 i2c stop rejects late ready in 1 paths" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "if (budget.expired(stop_now)) return error.Failed;"));
+}
+
 test "S31 timer stop rejects late ready in 1 paths" {
     const source = @embedFile("hal/timer/esp32_s31.zig");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "if (budget.expired(stop_now)) return error.Failed;"));
@@ -423,11 +600,56 @@ test "S31 rmt stop rejects late ready in 1 paths" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "if (budget.expired(stop_now)) return error.Failed;"));
 }
 
+test "S31 spi blocking deadline precedes observed completion" {
+    const body = try entry_body(@embedFile("hal/spi/esp32_s31.zig"), "fn blocking(");
+    const expiry = std.mem.indexOf(u8, body, "if (budget.expired(now))") orelse return error.TestUnexpectedResult;
+    const accept = std.mem.indexOf(u8, body, "if (observed) |value| break value;") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(expiry < accept);
+    try std.testing.expect(std.mem.indexOf(u8, body[expiry..accept], "return error.Timeout;") != null);
+}
+
+test "S31 i2c blocking deadline precedes observed completion" {
+    const body = try entry_body(@embedFile("hal/i2c/esp32_s31.zig"), "fn blocking(");
+    const expiry = std.mem.indexOf(u8, body, "if (budget.expired(now))") orelse return error.TestUnexpectedResult;
+    const accept = std.mem.indexOf(u8, body, "if (observed) |value| break value;") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(expiry < accept);
+    try std.testing.expect(std.mem.indexOf(u8, body[expiry..accept], "return error.Timeout;") != null);
+}
+
+test "S31 SPI cancel discards loaded untriggered chunk" {
+    const body = try entry_body(@embedFile("hal/spi/esp32_s31.zig"), "fn cancel_inner(");
+    const cancel = std.mem.indexOf(u8, body, "try self.machine.cancel();").?;
+    const discard = std.mem.indexOf(u8, body, "if (self.pending_update)") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(cancel < discard);
+    try std.testing.expect(std.mem.indexOf(u8, body[discard..], "self.pending_update = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body[discard..], "self.machine.chunk_open = false;") != null);
+}
+
 test "S31 TIMG latch checks deadline before accepting snapshot" {
     const body = try entry_body(@embedFile("hal/timer/s31.zig"), "pub fn latch(");
     const expiry = std.mem.indexOf(u8, body, "port.expired()") orelse return error.TestUnexpectedResult;
     const accept = std.mem.indexOf(u8, body, "if (!pending) break;") orelse return error.TestUnexpectedResult;
     try std.testing.expect(expiry < accept);
+}
+
+test "S31 cancellation inhibits continuation before reconciliation" {
+    inline for (.{
+        .{ @embedFile("hal/spi/esp32_s31.zig"), "fn cancel_inner(" },
+        .{ @embedFile("hal/i2c/esp32_s31.zig"), "fn cancel_locked(" },
+    }) |entry| {
+        const body = try entry_body(entry[0], entry[1]);
+        const inhibit = std.mem.indexOf(u8, body, "self.machine.inhibit_load = true;").?;
+        const record = std.mem.indexOf(u8, body, "self.record_locked(").?;
+        try std.testing.expect(inhibit < record);
+    }
+}
+
+test "S31 SPI and I2C masked copies retain vector cursors" {
+    inline for (.{ @embedFile("hal/spi/esp32_s31.zig"), @embedFile("hal/i2c/esp32_s31.zig") }) |source| {
+        try std.testing.expect(std.mem.indexOf(u8, source, ".tx_cursor.copy(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, source, ".rx_cursor.copy(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, source, ".admitted_total(") != null);
+    }
 }
 
 test "S31 TIMG cancel suppresses periodic rearm" {
@@ -551,4 +773,146 @@ test "S31 GDMA copy checks both routes before claiming either channel" {
     try expect_before(body, "try self.tx.check_claim(tx_interrupt);", "state.memory_selectors.claim(");
     try expect_before(body, "try self.rx.check_claim(rx_interrupt);", "state.memory_selectors.claim(");
     try expect_before(body, "if (tx_interrupt != null and tx_interrupt == rx_interrupt) return error.Busy;", "state.memory_selectors.claim(");
+}
+
+test "S31 I2C reserves blocking completion across wait and timeout cleanup" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    const submit = try entry_body(source, "fn submit(");
+    try expect_order(submit, &.{ "enter_critical_section()", "self.machine.start(", "self.blocking_generation = generation;", "self.load(" });
+
+    const public_poll = try entry_body(source, "pub fn poll(");
+    try expect_order(public_poll, &.{"self.poll_generation(null, .untimed)"});
+    const poll = try entry_body(source, "fn poll_generation(");
+    try expect_order(poll, &.{ "enter_critical_section()", "if (generation != reserved) return error.Busy;", "pending.generation != expected", "self.machine.poll()" });
+
+    const blocking = try entry_body(source, "fn blocking(");
+    try expect_order(blocking, &.{ "tx_total, rx_total, &budget)", "defer self.release_blocking();", "self.poll_generation(generation, launch)", "self.stop(", "self.poll_generation(generation, .untimed)", "self.recover()", "self.poll_generation(generation, .untimed)" });
+    const release = try entry_body(source, "fn release_blocking(");
+    try expect_order(release, &.{ "enter_critical_section()", "self.blocking_generation = null;" });
+}
+
+test "S31 I2C blocking read shortcut and SPI empty and duplex checks use checked totals" {
+    const i2c = @embedFile("hal/i2c/esp32_s31.zig");
+    const spi = @embedFile("hal/spi/esp32_s31.zig");
+    try expect_order(try entry_body(i2c, "pub fn readv_blocking("), &.{"self.bus.blocking(address, &.{}, chunks, timeout, true)"});
+    try expect_order(try entry_body(i2c, "fn blocking("), &.{ "logic.admitted_total(writes)", "logic.admitted_total(reads)", "if (read_only and rx_total == 0)", "tx_total, rx_total, &budget)" });
+    try expect_order(try entry_body(spi, "pub fn transceivev_blocking("), &.{"self.bus.blocking(src, dst, .single_two_wires, true)"});
+    try expect_order(try entry_body(spi, "fn blocking("), &.{ "vectors.admitted_total(tx)", "vectors.admitted_total(rx)", "(tx_length catch 1) == 0", "self.admit_transfer()", "if (duplex and tx_total != rx_total)", "self.transfer_inner(tx, rx, tx_total, rx_total)" });
+}
+
+test "S31 I2C drains a reconciled RX count before committing completion" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    const record = try entry_body(source, "fn record_locked(");
+    try expect_order(record, &.{ "next.record(", "bus_status.RXFIFO_CNT", "bytes[0..step.drain]", "r.DATA.read()", "self.rx_cursor.copy(bytes[0..step.drain])", "self.machine = next;" });
+    try expect_order(try entry_body(source, "fn blocking("), &.{".execution_incomplete => error.ExecutionIncomplete"});
+}
+
+test "S31 portable writev submits display vectors through checked preparation" {
+    const i2c = @embedFile("hal/i2c/esp32_s31.zig");
+    const spi = @embedFile("hal/spi/esp32_s31.zig");
+    try expect_order(try entry_body(i2c, "pub fn writev_blocking("), &.{"self.bus.blocking(address, chunks, &.{}, timeout, false)"});
+    try expect_order(try entry_body(i2c, "fn submit("), &.{ "tx_cursor.prepare(writes,", "enter_critical_section()", "self.tx_cursor = tx_cursor;", "self.load(" });
+    try expect_order(try entry_body(spi, "pub fn writev_blocking("), &.{"self.bus.blocking(chunks, &.{}, bit_mode, false)"});
+    try expect_order(try entry_body(spi, "fn transfer_inner("), &.{ "tx_cursor.prepare(tx,", "enter_critical_section()", "self.tx_cursor = tx_cursor;", "self.load();" });
+    try expect_order(try entry_body(i2c, "fn submit("), &.{ "rx_cursor.prepare(reads,", "enter_critical_section()", "self.rx_cursor = rx_cursor;", "self.load(" });
+    try expect_order(try entry_body(i2c, "fn record_locked("), &.{ "next.continue_at_end()", "self.tx_cursor.prepare(", "self.rx_cursor.prepare(", "self.load(" });
+    try expect_order(try entry_body(spi, "fn record_locked("), &.{ "self.rx_cursor.prepare(", "self.tx_cursor.prepare(", "self.rx_cursor.copy(", "self.machine = next;" });
+}
+
+fn expect_order(body: []const u8, parts: []const []const u8) !void {
+    var offset: usize = 0;
+    for (parts) |part| {
+        const index = std.mem.indexOfPos(u8, body, offset, part) orelse return error.UnexpectedSource;
+        offset = index + part.len;
+    }
+}
+
+test "S31 I2C requires hardware evidence before committing segment counts" {
+    const source = @embedFile("hal/i2c/s31.zig");
+    const body = try entry_body(source, "pub fn record(");
+    try expect_order(body, &.{
+        "snapshot.fifo_error",
+        "snapshot.commands_done",
+        "snapshot.complete and (!segment.final or missing_write)",
+        "@min(segment.read_len, snapshot.rx_available)",
+        "self.plan.commit(segment, step.drain)",
+        "if (step.shortfall != 0)",
+        "self.outcome = .execution_incomplete;",
+    });
+}
+
+test "S31 I2C samples before atomic admission and launch" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    try expect_order(try entry_body(source, "fn submit("), &.{ "tx_cursor.prepare(writes,", "deadline_expired(limit)", "enter_critical_section()", "self.owned()", "self.record_locked(.untimed)", "self.machine.check_submit(", "self.machine.start(", "self.load(" });
+    try expect_order(try entry_body(source, "fn load("), &.{ "CONF_UPGATE", "TRANS_START = 1" });
+    try expect_order(try entry_body(source, "fn blocking("), &.{ "deadline_expired(&budget)", "self.poll_generation(generation, launch)" });
+    try expect_order(try entry_body(source, "pub fn stop("), &.{ "self.cancel_locked(if (deadline_expired(&budget))", "const launch: Launch = if (deadline_expired(&budget))", "self.record_locked(launch)" });
+    try expect_order(try entry_body(source, "pub fn transaction("), &.{ "self.owned()", "self.record_locked(.untimed)", "self.machine.configure()", "logic.admitted_total(writes)" });
+}
+
+test "S31 I2C ISR cancellation has no staged-list refusal" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    const cancel = try entry_body(source, "fn cancel_locked(");
+    try expect_order(cancel, &.{ "enter_critical_section()", "self.machine.inhibit_load = true", "self.record_locked(launch)", "self.machine.cancel()" });
+    try std.testing.expect(std.mem.indexOf(u8, cancel, "return error.Busy") == null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "pending_start") == null);
+}
+
+test "S31 SPI admits before expiry and checks SYSTIMER before USR" {
+    const source = @embedFile("hal/spi/esp32_s31.zig");
+    try expect_order(try entry_body(source, "pub fn transfer("), &.{ "self.enter()", "self.admit_transfer()", "vectors.admitted_total(tx)" });
+    try expect_order(try entry_body(source, "pub fn claim("), &.{ "owners[", "self.machine.phase != .off", "logic.calculate_clock(" });
+    try expect_order(try entry_body(source, "fn admit_transfer("), &.{ "self.owned()", "self.record_locked()", "self.machine.configure()" });
+    try expect_order(try entry_body(source, "fn transfer_inner("), &.{ "tx_cursor.prepare(tx,", "self.deadline_expired()", "self.owned()", "self.machine.check_submit(", "self.machine.start(" });
+    try expect_order(try entry_body(source, "fn finish_update("), &.{ "update(regs(instance))", "self.deadline_expired()", "enter_critical_section()", "if (!self.pending_update) return;", "if (expired)", "SPI_USR = 1" });
+}
+
+test "S31 bus stop checks fault before deadline validation" {
+    const i2c = @embedFile("hal/i2c/esp32_s31.zig");
+    const spi = @embedFile("hal/spi/esp32_s31.zig");
+    for ([_][]const u8{ try entry_body(i2c, "pub fn stop("), try entry_body(spi, "fn stop_inner(") }) |body| {
+        try expect_order(body, &.{ "try self.owned()", "if (self.machine.phase == .fault) return error.Failed;", "Budget.init(" });
+    }
+}
+
+test "S31 I2C continuation acknowledges only its snapshot and checks errors at start" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    const load = try entry_body(source, "fn load(");
+    try std.testing.expect(std.mem.indexOf(u8, load, "INT_CLR") == null);
+    try std.testing.expect(std.mem.indexOf(u8, load,
+        \\if (kind == .continuation and !self.machine.confirm_continuation(r.INT_RAW.raw)) return;
+        \\        r.CTR.modify(.{ .TRANS_START = 1 });
+        \\        self.diagnostic.segments +|= 1;
+    ) != null);
+    try expect_order(try entry_body(source, "fn submit("), &.{
+        "INT_CLR.write_raw(logic.events.all)", "self.load(self.machine.segment, .first)",
+    });
+
+    const record = try entry_body(source, "fn record_locked(");
+    try expect_order(record, &.{
+        "const raw = r.INT_RAW.raw & logic.events.master;",
+        "next.record(logic.Snapshot.decode(raw,",
+        "self.diagnostic.raw |= raw;",
+        "r.INT_CLR.write_raw(raw);",
+        "self.load(self.machine.segment, .continuation);",
+    });
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, record, "INT_CLR.write_raw(raw)"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, record, "INT_CLR"));
+}
+
+test "S31 I2C public contract requires a single controller" {
+    const source = @embedFile("hal/i2c/esp32_s31.zig");
+    try std.testing.expect(std.mem.indexOf(u8, source, "/// Use on a single-controller bus.\npub const Bus") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "/// Use on a single-controller bus.\npub const I2C") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "`ArbitrationLost` is unexpected") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, ".ARBITRATION_EN = 0") != null);
+}
+
+test "S31 I2C commits RX before the launch deadline gate" {
+    const record = try entry_body(@embedFile("hal/i2c/esp32_s31.zig"), "fn record_locked(");
+    try expect_order(record, &.{
+        "self.rx_cursor.copy(bytes[0..step.drain])",
+        "self.machine = next;",
+        "if (launch == .expired or (launch == .untimed and self.blocking_generation != null)) return;",
+    });
 }

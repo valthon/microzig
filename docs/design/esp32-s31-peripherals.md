@@ -1,11 +1,12 @@
 # ESP32-S31 peripheral phase
 
-Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig
+Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig
 
 Status: reviewed design for [bring-up phase 4](esp32-s31.md#phases-2-and-later).
-Steps 1–5 implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
-GDMA on HP AHB, AXI and LP AHB, the four TIMG timers, and RAM-mode RMT with
-the board LED. Later steps remain planned.
+Steps 1–7 implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
+GDMA on HP AHB, AXI and LP AHB, the four TIMG timers, RAM-mode RMT with
+the board LED, the HP I2C master with the portable adapters, and the
+GPSPI2/3 CPU-buffer master with `SPI_Device`. Later steps remain planned.
 
 ## Purpose
 
@@ -138,6 +139,8 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    the deadline cannot establish an exact on-wire completion time. Report
    `Timeout` with unknown transfer outcome unless a documented event timestamp
    proves otherwise. Do not use ISR arrival order as a timestamp.
+   This rule covers transfer completion; a bounded wait for a self-clearing
+   handshake bit accepts the bit observed clear after the deadline.
 9. Register fixes go in `patches/esp32_s31.zon`; never edit generated registers
    or vendor inputs. Compare offsets, access types, widths and reset values
    against IDF before enabling a peripheral namespace.
@@ -834,6 +837,257 @@ idle threshold of 2,000 ticks (50 us). Driver snapshot and stop waits retain the
 caller poll budgets;
 TIMG final-count service also has bounded latch polls and attempts.
 
+## I2C (step 6)
+
+`hal.i2c` on S31 is `i2c.Bus`: stationary caller storage for HP I2C0 or
+I2C1 in master mode, polled, with 7-bit addresses. Each bus supports a
+single controller. Arbitration detection stays disabled (TRM Register
+26.11). The shared `ArbitrationLost` error is unexpected in this
+configuration. `Bus.handle()` returns
+`i2c.I2C`, a by-value reference that carries the blocking and vectored
+aliases `hal.drivers.I2C_Device` and `I2C_DatagramDevice` call, so S31
+enables `hal.drivers` with the C3/C6/H2 adapter code unchanged; no adapter
+claims or initializes the bus. The pure contract (`i2c/s31.zig`) holds the
+event bits, timing (the H2 model of `i2c_logic.zig`, which matches
+I2C:186–220), the segment plan, vectored gather/scatter, address checks and
+the machine; it reuses `i2c_logic.Command` and `read_commands`. Slave mode,
+LP I2C, 10-bit addresses, an interrupt line and DMA are not implemented.
+
+| Entry | Admission | Hardware effect |
+| --- | --- | --- |
+| `Bus.claim(instance, config)` | off only; ISR or an owned instance → `Busy`; a rate the fields cannot express → `InvalidConfig` | Leases `.i2c0`/`.i2c1` (XTAL parent) and resets the controller; saves the `I2Cn_CTRL0` source and divider fields, selects XTAL with the integer divider of the timing (I2C:226–245,843–857); master mode, open-drain outputs, arbitration off, MSB first, FIFO mode (`i2c_hal.c:39-50`), SCL/SDA filter, bus timing as `i2c.zig:set_timing`, `TO` from the SCL period, every event masked and cleared, FIFO resets, `CONF_UPGATE` |
+| `configure(config)` | configure family | Recomputes timing at the leased APB rate and programs it again |
+| `connect_pins(sda, scl)` | configure family | Open-drain pads with pull-ups, output and input enabled, matrix outputs and inputs 68–71 (Matrix:148–155); the pads stay with the caller at deinit |
+| `transaction(address, writes, reads)` | submit family; reserved address → `TargetAddressReserved` | Starts the first segment: FIFO resets, events cleared, address byte and write bytes into `DATA`, the segment's commands into `COMD0–7`, `CONF_UPGATE` then `TRANS_START` (`i2c_hal.c:98-102`) |
+| `status`, `poll` | every claimed phase; public `poll` returns `Busy` during a blocking generation | Record and acknowledge master events, drain read bytes of a finished segment, load the next segment or a cancellation list, reset the FSM after timeout, arbitration loss or a FIFO fault; publish once the bus is idle |
+| `diagnostics()` | every claimed phase | Reads only: events seen in the generation, `SR`, `COMMANDn_DONE`, segment and FSM-reset counts, RX shortfall |
+| `cancel`, `stop(timeout_us, poll_limit)` | stop family; `stop` from ISR → `Busy` | Record latched events, then cancel the machine and record again; a running segment is not cut (see below); `stop` drives status to ready or fails on the deadline |
+| `recover()` | ready without unread result, or fault | Exclusive lease reset, configuration again, FSM reset with nine SCL pulses (I2C:782–820), bounded wait for the pulses; returns `Failed` and stays in fault unless both pads read high (or, without pins, `BUS_BUSY` is 0) |
+| `deinit()` | idempotent when unowned; ready without unread result | Masks and clears every event, restores the clock fields, releases the lease |
+| `I2C.write_blocking` and the other five aliases | submit family with a reserved generation, then poll privately to completion | See the blocking rules below |
+
+Segments: the hardware has 8 command registers and a 32-byte FIFO
+(I2C:28–30). The first write segment carries RSTART, WRITE of the address
+and up to 31 data bytes; a continuation carries WRITE of up to 32 bytes. A
+read starts with RSTART and WRITE of the read address, then up to 31 bytes
+from `read_commands`, the last byte NACKed. A segment ends in END (the
+transaction continues) or STOP (the last one). No writes and no reads is an
+address-only probe: RSTART, WRITE of the address, STOP. Opcodes follow
+I2C:54–58.
+
+Events: END_DETECT (3), ARBITRATION_LOST (5), TRANS_COMPLETE (7), TIME_OUT
+(8), NACK (10), SCL_ST_TO (13) and SCL_MAIN_ST_TO (14), asserted against the
+generated `INT_RAW` layout. Nothing is enabled in `INT_ENA`. The first
+list clears stale events. Continuations, including cancellation lists, acknowledge
+only the bits recorded by the service snapshot. A timeout can release
+SCL at END and return the controller to idle (TRM §§26.4.9–26.4.10).
+After programming the next list, read `INT_RAW` once immediately before
+`TRANS_START`. A pending master error skips the trigger and leaves the
+list unstarted. The next service step records the error through the
+normal failure path. An error arriving between the last read and the
+trigger remains latched for that same failure path.
+
+END_DETECT and TRANS_COMPLETE are progress until the STOP segment
+completes. Failure priority follows I2C:1079–1100: arbitration
+loss, then NACK, then timeout; the first failure is kept. A failure closes
+the segment and moves to stopping: after NACK the controller sends STOP
+itself (`i2c_master.c:588-605`). Timeout, arbitration loss, TX FIFO
+underflow and RX FIFO overflow require an FSM reset and nine SCL pulses.
+So does an error, including NACK, after a cancellation list was issued or an
+automatic STOP was expected. Service resets the FSM at most once per
+generation and checks idle in a later snapshot because the timeout
+itself can leave the controller idle (TRM §26.4.9). FIFO transfer
+errors report `execution_incomplete` (TRM §26.7). A STOP before a nonfinal
+list's END also ends it with that outcome. Check the WRITE command's
+DONE bit for address and payload writes (TRM Register 26.26 and following). Before
+draining reads, cap the count to `SR.RXFIFO_CNT` (TRM Register 26.18).
+A short read scatters and counts the available prefix, ends the operation
+with `execution_incomplete`, and issues the same cancellation list as a full read at END.
+Every generation, success or
+failure, publishes only when `SR.BUS_BUSY` is 0 and no SCL pulse train is
+running: the bus-idle proof of draining.
+
+Refinements of the planning tables:
+
+- A running command list cannot be cut without an FSM reset. `cancel` while
+  a segment runs records `stopped` and waits: an END boundary is followed by
+  a cancellation list, the last segment's own STOP ends it, and an error ends
+  it as above. After a write END the list is bare STOP. After a read END it
+  clocks one byte with NACK before STOP (TRM §26.6.8, UM10204 §3.1.6).
+  That byte stays in the FIFO until it is reset and does not contribute to
+  the caller's buffer or count. An error during either cancellation list
+  follows the same single-reset recovery rule.
+- A completed segment is drained and counted before deciding whether to
+  launch at END. That includes a segment whose END and a timeout latch
+  together, because SCL held low at END can time out before the next
+  service (TRM §26.6.4.1). An expired stop leaves that progress available on recovery.
+  Untimed service during a blocking generation records the same progress
+  and leaves the boundary pending for the next deadline-checked service.
+- The pause at an END boundary lasts until the next `status`/`poll`, so the
+  caller's service cadence bounds it; the hardware `TO` and SCL state
+  timeouts may end a transaction whose caller stops servicing.
+- Blocking aliases: a null timeout waits `default_timeout_us` (1 s); the
+  deadline bounds the whole repeated-START transaction. On expiry they call
+  `stop` with room for one segment and return `Timeout`; if that stop fails
+  they attempt `recover`. A bus in fault is recovered before the next
+  transaction, as `i2c_master.c:682-683` does after a timeout; an unread
+  terminal that recovery publishes for another caller stays for that
+  caller, and the submission returns `UnknownAbort`. A zero-length read
+  sends nothing. `write_then_read` with an empty write is a plain read, not
+  an address write followed by a read. Outcomes map to `NoAcknowledge`,
+  `ArbitrationLost`, `Timeout`, and `ExecutionIncomplete` for the
+  corresponding machine failures. Admission results (`Busy`,
+  `Unavailable`, `Failed`) map to `UnknownAbort`, the only general error the
+  portable set has. Calling an alias from an ISR is `UnknownAbort`.
+
+The `i2c_no_peer` check runs both controllers in turn on GPIO35 (SDA) and
+GPIO54 (SCL) with the internal pull-ups and no peer, at 100 kHz. It checks
+the matrix output and input selects and open-drain bits by readback, waits
+(bounded in time and reads) for both pads high, and requires NACK from an
+address-only probe, a 3-byte write, a 40-byte write spanning two segments, a
+4-byte read and a combined write/read to an absent address, then NACK
+through `hal.drivers.I2C_Device` and `IoError` through
+`I2C_DatagramDevice` over the same handle: success fails the check. It
+then requires `TargetAddressReserved` for 0x78, routes GPIO54
+to a GPIO output driving low (confirmed by reading the pad), requires
+`Timeout` from a write and reports whether a controller timeout event or the
+deadline stop ended it, releases the pad, requires `recover` to succeed and
+a NACK again. On failure it prints the stage, instance, the error seen,
+events seen, `SR`, `COMMANDn_DONE`, FSM resets and both pad levels. The pad
+IO MUX, matrix and output registers and inputs 68–71 are restored. It cannot
+prove an acknowledged transfer, a repeated START against a real target,
+clock stretching or arbitration; acknowledged transfers and their cancellation have
+host tests only. The check runs only in primary `main` before secondary launch.
+
+## SPI (step 7)
+
+`hal.spi` on S31 is `spi.Bus`: stationary caller storage for GPSPI2 or
+GPSPI3 in master mode, polled, single-line MOSI/MISO through the CPU data
+buffer. `Bus.handle()` returns `spi.SPI`, a by-value reference with the
+blocking and vectored aliases `hal.drivers.SPI_Device` calls
+(`write_blocking`, `writev_blocking`, `read_blocking`, `readv_blocking`,
+`transceive_blocking`, `transceivev_blocking`), and `spi.BitMode` has the
+C3/C6/H2 members, so `SPI_Device` compiles unchanged. The pure contract
+(`spi/s31.zig`) holds the event bits, the SPI_CLOCK divider search, mode
+bits, length admission, chunk planning, data-buffer packing and the
+machine; the leaf reuses the I2C contract's vectored `gather`/`scatter`.
+TRM v0.2 has no SPI chapter (chapter 41 is "to be added later"), so every
+register fact below cites IDF. Chip-select outputs, dual/quad/octal lines,
+3-wire (SIO) mode, slave mode and an interrupt line are not
+implemented; CS is a GPIO that `SPI_Device` drives. DMA is step 8.
+
+| Entry | Admission | Hardware effect |
+| --- | --- | --- |
+| `Bus.claim(instance, config)` | off only; ISR or an owned instance → `Busy`; an unreachable rate → `InvalidConfig` | Leases `.gpspi2`/`.gpspi3` (XTAL parent) and resets the controller; saves the `GPSPIn_CTRL0` source and divider fields and selects XTAL, HS ÷1, MST ÷2: a 20 MHz functional clock, as `spi_master.c:409-425,684-688` choose (SPI:233–241) an even source pre-division of at least 2. Then `spi_ll_master_init` (SPI:256–282), every event masked and cleared, data lines idle high (SPI:48,937–943), CS0–2 disabled, mode and bit order, `SPI_CLOCK`, and `CMD.UPDATE` with a bounded wait. A wait that expires releases the claim and returns `Failed` |
+| `configure(config)` | configure family | Programs rate, mode and bit order again; an expired `UPDATE` wait faults the bus |
+| `connect_pins(pins)` | configure family | SCK and MOSI as push-pull matrix outputs, MISO as a matrix input (SPI2 53/55/54, SPI3 47/49/48; Matrix:103–147). MOSI and MISO may be the same pad: output and input are then both enabled. SCK keeps its input enabled so its level can be read. The pads stay with the caller at deinit |
+| `transfer(tx, rx)` | submit family; empty, or both sides non-empty with unequal totals → `InvalidLength` | Loads the first chunk of at most 64 bytes: events cleared, CPU FIFOs reset (SPI:388–403), `W0–W15` written little-endian (SPI:493–501), `USER` (full duplex when both sides are non-empty, MOSI and MISO phases per side), `MS_DLEN` = bits − 1 (SPI:995–1000), `UPDATE`, then `USR` (SPI:343–355) |
+| `status`, `poll` | every claimed phase | Record and acknowledge events, read the finished chunk's RX bytes from `W0–W15` (SPI:545–556), load the next chunk; publish after the last chunk |
+| `diagnostics()` | every claimed phase | Reads only: events seen, `SPI_CMD`, chunk count, `UPDATE` timeouts, the programmed `SPI_CLOCK` and `SPI_CLK_GATE` |
+| `cancel`, `stop(timeout_us, poll_limit)` | stop family; `stop` from ISR → `Busy` | Record latched events, cancel the machine, record again; the shifting chunk completes and counts, no chunk follows; `stop` drives status to ready or fails on the deadline |
+| `recover()` | ready without unread result, or fault | Exclusive lease reset, source clock and configuration again; returns `Failed` unless `UPDATE` clears and `USR` reads 0 |
+| `deinit()` | idempotent when unowned; ready without unread result | Masks and clears every event, restores the clock fields, releases the lease |
+| `SPI.write_blocking` and the other five aliases | submit family through `transfer`, then `poll` to completion | See the blocking rules below |
+
+Clock: the divider search is `spi_ll_master_cal_clock` (SPI:832–905) at 50 %
+duty over N 2–64 and pre 1–16, restricted to rates at or below the request:
+the bus never runs faster than asked. The exact source-to-divider ratio
+must be within 1/16 of the request before the reported rate is rounded down
+to whole Hz. Zero, rates above 20 MHz and rates below 20 MHz / 1024 return
+`InvalidConfig`. A request of exactly 20 MHz sets `CLK_EQU_SYSCLK`.
+
+Events: `DMA_INT_RAW` TRANS_DONE (12) and the master async-FIFO errors
+RX_AFIFO_WFULL (17) and TX_AFIFO_REMPTY (18), asserted against the generated
+layout; nothing is enabled in `DMA_INT_ENA`. A chunk ends when TRANS_DONE
+has latched and `CMD.USR` reads 0; TRANS_DONE is not acknowledged while
+`USR` still reads 1, so a completion is never lost between the two reads.
+A FIFO error moves the transfer to stopping, ends it once the shift has
+ended, and replaces `stopped` or `done`; the failing chunk does not count.
+Without DMA, draining is the instant after the last chunk's RX bytes are
+read: there is no second direction to wait for.
+
+Refinements of the planning tables:
+
+- A transfer longer than 64 bytes is a series of CPU-buffer transactions;
+  SCK pauses between chunks until the next `status`/`poll`, so the caller's
+  service cadence bounds the gap. A device that needs one continuous
+  transaction longer than 64 bytes needs the DMA path (step 8).
+- A one-direction read drives no MOSI data; the line idles high
+  (`SPI_LL_MOSI_FREE_LEVEL`, SPI:48).
+- Blocking aliases: a lane mode other than `single_two_wires` returns
+  `Unsupported`; an empty transfer returns at once, as `hal.spi` on
+  C3/C6/H2. The deadline is twice the wire time of the transfer (8 SCK
+  periods a byte plus one per chunk) plus 1 ms and 20 µs per chunk; on
+  expiry they `stop` with room for one chunk and return `Timeout`, and if
+  that stop fails they attempt `recover`. A bus in fault is recovered before
+  the next transfer; an unread terminal that recovery publishes for another
+  caller stays for that caller, and the submission returns `IoError`. Admission errors, mismatched duplex lengths and FIFO
+  errors map to `IoError`, the portable set's general error; calling an
+  alias from an ISR is `IoError`.
+
+The `spi_fifo_loopback` check runs both controllers in turn with SCK on
+GPIO35 and MOSI and MISO on GPIO54 with its pull-up, at 1 MHz. It checks
+the matrix output and input selects by readback. For each of modes 0–3 it
+waits (bounded in time and reads) for SCK to read its idle level, then
+requires full-duplex loopback of 1, 4, 63, 64, 65 and 200 bytes and SCK at
+its idle level afterwards. It then requires a 65-byte LSB-first loopback,
+`write` and `writev` through `hal.drivers.SPI_Device`, a 70-byte `readv` of
+all 0xff (MOSI idle high), `Unsupported` for quad and one-wire lanes,
+`IoError` for unequal duplex lengths, `InvalidLength` for unequal and empty
+transfers and `InvalidConfig` for 1 kHz. Last, it starts a 200-byte
+transfer, confirms `CMD.USR` reads 1, stops it and requires a `stopped`
+result of exactly 64 correct bytes, then a fresh 65-byte loopback. On
+failure it prints the stage, instance, mode, length, the first mismatching
+index with the bytes sent and read, the stopped byte count, events seen,
+`SPI_CMD`, chunk count, `SPI_CLOCK`, `SPI_CLK_GATE` and the SCK level. The
+pad IO MUX, matrix and output registers and inputs 48 and 54 are restored.
+It cannot prove CS timing, an external device's sampling, high-speed pad
+timing or multi-line operation. The check runs only in primary `main`
+before secondary launch.
+
+### Entry context
+
+Every hardware entry of the I2C and SPI buses first calls
+`primary_guard.require_primary`, before inspecting storage. It then samples
+`irq.current_level()` before any other work. A disallowed ISR entry returns
+`Busy` without reading the handle, owner tables, clock or MMIO. This
+context restriction applies before the phase-family tables above, which
+still determine foreground admission. `Bus.handle` is a guarded reference
+constructor with no ownership or MMIO read.
+
+| Type | Public entries | ISR contract | Phase family / serialization |
+| --- | --- | --- | --- |
+| SPI `Bus` | `claim`, `configure`, `connect_pins`, `transfer`, `status`, `poll`, `cancel`, `stop`, `recover` | No: `Busy` | Earlier families; foreground-only servicing |
+| SPI `Bus` | `diagnostics` | Yes | Claimed, non-consuming snapshot under mask |
+| SPI `Bus` | `deinit` | Yes | Release family; `Busy` while an entry holds the bus |
+| SPI `Bus` | `handle` | Yes | Return adapter reference; no lifecycle change |
+| I2C `Bus` | `claim`, `configure`, `connect_pins`, `transaction`, `stop`, `recover` | No: `Busy` | Earlier families; configuration/recovery may require a handshake |
+| I2C `Bus` | `status`, `poll`, `cancel` | Yes | Owner check and bounded FIFO/register reconciliation. Public `poll` returns `Busy` while a blocking caller owns the generation. |
+| I2C `Bus` | `diagnostics`, `deinit`, `handle` | Yes | Snapshot, release family, reference constructor respectively |
+
+Portable SPI aliases `write_blocking`, `writev_blocking`, `read_blocking`,
+`readv_blocking`, `transceive_blocking` and `transceivev_blocking` refuse ISR
+calls with `IoError`. I2C aliases `write_blocking`, `writev_blocking`,
+`read_blocking`, `readv_blocking`, `write_then_read_blocking` and
+`writev_then_readv_blocking` refuse them with `UnknownAbort`. Apply the
+context check even to an empty request, before any no-op shortcut. Adapter
+vtables retain their existing error translations. No portable error set
+changes. These explicit errors refine the generic blocking-ISR `Busy` rule.
+
+Critical sections use `microzig.interrupt.enter_critical_section()` with
+an immediate `defer cs.leave()`. The outermost section remains held across
+nested locked helpers; no helper restores interrupts behind its caller.
+Sections exclude every core-0 ISR, including nesting. Core 1 still faults
+and parks; these are not multicore locks. Never hold a mask across a wait,
+variable-length copy or callback.
+
+SPI pins its bus with `entry_active`, set under the mask, while an entry
+works outside it (the `UPDATE` handshake, servicing, stop and recovery).
+The pin is not a lock an ISR waits on: competing state-changing entries,
+including deinit, return `Busy`, and snapshot-only diagnostics may read it.
+Every return clears the pin under the mask, including timeout and fault
+returns.
+
 ## Evidence
 
 Host tests cover state transitions, arithmetic and register words. The
@@ -859,7 +1113,7 @@ flash/PSRAM and other board-connected nets by the Waveshare schematic page 1.
 | `gdma_ahb/axi/lp_m2m` | SRAM patterns/guards, multiple descriptors, IN/OUT IRQ routing, cancellation/restart and no stale completion per bus | PSRAM/cache coherency, peak bus bandwidth, external peripheral handshakes |
 | `timg_all` | Four independent counters versus SYSTIMER, reload/one-shot alarms, IRQ acknowledgement, snapshot timeout, sibling/watchdog policy | Absolute crystal accuracy and worst ISR latency under untested workloads |
 | `rmt_led_loopback` | Route TX0 to GPIO60, RX0 from same pad; validate finite item durations/levels and done/error delivery. Red/green/blue/off sequence is observable by a human. | Automated proof of LED color/light, Q1 rise times or 5 V signal integrity; optical sensor/scope required |
-| `i2c_no_peer` | SCL/SDA routing/readback, idle pull state, missing-slave NACK and stuck-line timeout/recovery using a test-owned driven pad; no accidental success | Successful addressed transaction, repeated START against a real slave, clock stretching/arbitration with another device. The check uses no I2C slave. |
+| `i2c_no_peer` | SCL/SDA routing/readback, idle pull state, missing-slave NACK and stuck-line timeout/recovery using a test-owned driven pad; no accidental success | Successful addressed transaction, repeated START against a real slave, clock stretching with a real target. The check uses no I2C slave. |
 | `spi_fifo_loopback`, `spi_dma_loopback` | MOSI output and MISO input on same unused pad, TX/RX pattern, all modes at conservative rates, lengths across FIFO/descriptor boundaries, both instances | External device CS/setup/hold behavior, high-speed pad timing, electrical multi-line operation |
 | `ledc_edges` | Route each group's PWM to a test pad, PCNT/RMT observes edge count/high-low duration; duty endpoints, stop and group isolation | LED load response, analog output quality, unimplemented fades |
 | `adc_internal_reference` | Select internal reference (`ADC:84,192–215`), run the internal raw-calibration polarity/bit-mask sequence with done deadlines, histogram counts and deterministic host-checked weight folding. IDF documents this as internal calibration, not user-channel conversion (`esp_hal_ana_conv/adc_hal_sw_weight.c:109–150`; target configs `esp_hal_ana_conv/esp32s31/adc_periph.c:24–47`). Restore normal mode on failure. | An absolute measurement of the internal reference voltage or calibrated external input accuracy. A selectable reference is not itself an exposed ADC measurement channel. External known voltage/differential source is required. |
@@ -884,7 +1138,49 @@ are not substituted for board evidence.
 - Quantify internal ADC calibration acceptance ranges on revision v0.0; initial tests prove sequencing, sample completeness and cleanup, not an unspecified voltage tolerance.
 - PSRAM/TCM DMA access, cache maintenance, FD CAN frames, LP-core ownership, ETM automation and sleep retention require separate designs before implementation.
 
+### Submission and recovery completion guards
+
+Blocking I2C and CPU-buffer SPI validate their deadline budgets before
+submission. After initial descriptor preparation they recheck expiry before
+admission, and recheck at each hardware trigger, including after SPI UPDATE.
+The owning foreground entry samples SYSTIMER before the bounded masked
+launch step or SPI's USR trigger, with bounded masked work and interrupt
+delay after the sample covered by the late-completion timeout rule.
+
+A zero I2C timeout returns `UnknownAbort` without borrowing vectors or
+starting a transaction. Explicit I2C recovery validates its budget before
+resetting the controller or starting SCL pulses.
+
+An I2C blocking submission reserves its generation under the service mask
+before starting hardware. The reservation extends through deadline stop
+and recovery, and only the blocking caller can consume that generation
+until it releases the reservation. ISR status and cancellation can still
+reconcile the hardware. SPI poll already requires foreground context, and
+calls from different tasks follow invariant 3.
+
+An I2C reconciliation requesting FSM reset cannot publish a completion
+from that snapshot's idle bit. The machine stays stopping until a later
+snapshot proves idle, including the end of the hardware SCL pulse train.
+While a device still holds SCL low, no snapshot proves idle: a blocking
+alias's deadline stop then faults the bus and the alias returns `Timeout`.
+
+A blocking I2C or SPI alias that returns without consuming its own
+generation (its stop and recovery both failed) remembers it. Once an
+explicit `recover` publishes that generation's terminal, the next blocking
+submission consumes it instead of being refused as `Busy`. A terminal of
+any other generation stays for its own caller.
+
 ### Recovery reservations and failure admission
+
+I2C recovery reserves the owned bus under the core-0 mask before reset.
+The reservation remains set through the SCL pulse wait and final idle
+proof, and is cleared under the mask on every exit. All competing
+hardware entries, including ISR diagnostics, status, poll, cancel and
+deinit, return Busy while reserved. Handle creation does not touch
+hardware. Other owner claims remain excluded by the published owner slot.
+The pulse deadline remains twice nine SCL periods plus 100 us with the
+existing finite poll backstop; interrupts are restored throughout the
+wait. Register setup and final reconciliation alone run under the mask.
 
 Every lease-reset recovery checks non-mutating reset admission under the
 same core-0 critical section as fault publication and reset. An unavailable
@@ -894,6 +1190,13 @@ change; the reset repeats its admission check while that mask remains held.
 TIMG reuses an already validated divider, so divider conversion after reset
 cannot fail for the accepted configuration.
 
+I2C and SPI recovery enter fault before controller reset, retaining any
+pending generation and result. Every later failure, including pulse
+timeout, failed idle proof or SPI configuration handshake failure, leaves
+admission faulted. Only successful recovery publishes ready. SPI retains
+its existing entry reservation across its unmasked configuration
+handshake.
+
 TIMG recovery faults the selected timer before group reset; its existing
 ownership remains held on failure.
 RMT group recovery retains a fault flag on reset failure; group status
@@ -902,10 +1205,12 @@ or group teardown. Reset admission still requires no claimed channels.
 These reset paths contain fixed register operations and idle snapshots,
 with no hardware wait under the mask.
 
-The SYSTIMER snapshot helper itself polls hardware, so a deadline sample
-and budget creation run outside the mask. The no-wait rule includes
-polling helpers called by a masked scope, not just loops written directly
-in it.
+Recovery reserves I2C before sampling its deadline clock. The SYSTIMER
+snapshot helper itself polls hardware, so that sample and budget creation
+run outside the mask, before reset or any recovery hardware change.
+A budget failure clears the reservation without faulting a ready bus.
+The same no-wait rule includes polling helpers called by a masked scope,
+not just loops written directly in it.
 
 ### TIMG and RMT lifecycle context amendment
 
@@ -927,12 +1232,27 @@ TIMG `rate_hz`, `ticks_from_us`, `interrupts_seen` and pure `source` are ISR-cal
 The first three validate ownership under the mask. RMT channel `diagnostics`; group `rate_hz`, `status`, `interrupts_seen`, `recover`, `deinit` remain
 ISR-callable under their existing masks and phase admission (group reset
 and teardown require no claimed channel). Group `init` remains foreground
-only. Internal handlers remain ISR-only dispatch.
+only. Internal handlers remain ISR-only dispatch. SPI retains its
+`entry_active` reservation across servicing gaps; I2C status/poll/cancel
+retain a single mask through reconciliation and publication.
 
-Deadline reconciliation samples the clock after servicing hardware, before
-accepting completion or ready; expiry wins even when a later observation
-shows completion. TIMG snapshot completion and the self-test's completion
-helpers follow this rule.
+I2C stop deadline publication revalidates the owner and admitted generation
+under the mask after sampling the clock. It reconciles late completion
+before faulting: an ISR may have completed, consumed and released the bus
+in that gap. A released owner returns `Unavailable`; a completed owned
+stop returns successfully instead of faulting a ready bus.
+
+Deadline reconciliation for blocking aliases and helpers samples the clock
+after servicing hardware, before accepting completion or ready. Expiry wins
+even when stop subsequently proves idle; I2C's completed STOP cannot turn an
+expired transaction into success. The prohibition on starting hardware after
+expiry applies only to the blocking call or stop in its own context, so
+deadline-free ISR service of an asynchronous I2C transfer may advance payload
+until foreground cancellation takes effect or issue the STOP list after the
+foreground deadline, with the foreground still faulting the bus and requiring
+recovery if it cannot prove idle. TIMG snapshot completion follows the same
+rule. SPI cancellation discards a loaded CPU chunk whose UPDATE has not yet
+triggered USR, without counting its bytes; only the shifting chunk counts.
 
 ### RMT RAM transfers
 
@@ -965,7 +1285,31 @@ The caller serializes foreground calls across the group throughout each
 transfer. Channel claim, configure, start, recover and deinit, and group
 init, also reject ISR entry.
 
-### Cancellation reconciliation
+### Cancellation reconciliation and vector service bounds
+
+SPI and I2C cancellation inhibit continuation before the first hardware
+reconciliation. Latched final completion and errors retain their precedence;
+a partial completion drains and counts only the segment already started.
+I2C may issue the STOP required to release the bus, but no new payload.
+SPI stop uses the same cancellation entry.
+
+SPI and I2C accept empty entries anywhere as no-ops. A zero-total list
+keeps the existing empty-transfer semantics. Both blocking and asynchronous
+entry points use overflow-checked totals in foreground, before the
+blocking empty-transfer and duplex checks.
+
+Independent TX and RX cursors cache nonempty spans for the next hardware
+copy. Initial TX preparation runs in foreground before submission. Each
+masked service step visits at most one FIFO's worth of vector descriptors
+per direction, then copies at most one FIFO's worth of bytes per direction.
+If a run of empty entries exceeds the step budget, the cursor resumes on
+the next service step. I2C prepares RX spans before starting each list,
+including the first read-only list in foreground, so END can always
+scatter its received bytes before publishing progress. SPI leaves the
+hardware event latched until preparation finishes. A very long run of empty entries may cause a timeout: I2C holds
+SCL low at END (TRM §26.6.4.1), and SPI descriptor preparation consumes
+time from the blocking transfer budget. Callers retain vectors and buffers
+under the existing borrowing contract.
 
 TIMG cancel suppresses periodic alarm rearming during both snapshots;
 latched alarms still count. RMT reconciliation never schedules another payload.
