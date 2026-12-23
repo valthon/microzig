@@ -62,6 +62,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | Doc | Covers |
 | --- | --- |
 | [Interrupt handling and ISR routing](interrupts.md) | core interrupt API, vector tables, singleton routing |
+| [Cortex-M main stack protection](cortex-m-stack-protection.md) | stack limit register or MPU guard, linker bounds, heap claims, second core |
 | [ESP Wi-Fi handle](esp-wifi-handle.md) | Wi-Fi ownership, lifecycle and vendor event routing |
 | [ESP USB Serial/JTAG logger](usb_serial_jtag_logger.md) | logger queue, reattach hold, and replay |
 | [ESP32-C3 deep sleep](esp32c3-sleep.md) | RTC timer and GPIO wake, boot cause, retained memory, and recovery |
@@ -84,6 +85,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [nRF52840 Bluetooth LE](nrf-ble.md) | SoftDevice Controller glue, MPSL ownership, the BLE host's internal operation rules |
 | [nRF52840 Bluetooth LE and IEEE 802.15.4 coexistence](nrf-ble-ieee802154-coex.md) | MPSL timeslots for the 802.15.4 driver, resource moves, preemption outcomes |
 | [ESP shared registers and the SYSTIMER counter read](esp-shared-registers.md) | atomic updates of multi-owner ESP registers, bounded counter snapshot |
+| [ESP RAM placement check](esp-ram-placement.md) | linked-image check for flash references in code that runs with the flash cache off |
 | [ESP flash, partition table and NVS](esp-flash-nvs.md) | cache-safe flash access, image protection, ESP-IDF-compatible NVS and its power-loss order |
 | [Key-value flash store](kv-store.md) | power-loss-safe store on raw flash, flash backends per port |
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |
@@ -111,3 +113,4 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [RP2xxx sleep, dormant and POWMAN low power](rp2xxx-low-power.md) | RP2040/RP2350 sleep and dormant entry, clock restore, wake sources, POWMAN P1 restart and wake reason |
 | [WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN](ch32v-peripherals.md) | CH32V20x/V30x HAL drivers, family differences, USBD and CAN sharing |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
+| [CI selection and image comparison](ci.md) | when jobs run, port selection from the build files, package cache, firmware image comparison |
