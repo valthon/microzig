@@ -425,6 +425,7 @@ pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direct
                 try self.owned();
             }
             var budget = try Budget.init(tick() catch 0, timeout_us, poll_limit, microzig.hal.systimer.ticks_per_us());
+            self.stop_polls = budget.polls;
             try self.cancel();
             while (true) {
                 try self.service();
@@ -443,6 +444,60 @@ pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direct
                     return error.Failed;
                 }
             }
+        }
+
+        pub fn adc_rx_parked(self: *Self) Error!bool {
+            guard.require_primary();
+            if (bus != .lp_ahb or index != 0 or direction != .rx) @compileError("ADC uses LP AHB RX0");
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try self.owned();
+            return idle();
+        }
+
+        /// Internal to the ADC, whose drain or capture can end before EOF. TRM
+        /// registers 3.63 and 3.66: a partially filled RX descriptor may still
+        /// have OWNER set at PARK, so a channel reset ends the loan instead.
+        pub fn stop_adc(self: *Self, timeout_us: u32, poll_limit: u32) Error!void {
+            guard.require_primary();
+            if (bus != .lp_ahb or index != 0 or direction != .rx) @compileError("ADC uses LP AHB RX0");
+            if (irq.current_level() != 0) return error.Busy;
+            var budget = try Budget.init(tick() catch 0, timeout_us, poll_limit, microzig.hal.systimer.ticks_per_us());
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+                self.record_locked(false);
+                try self.machine.cancel();
+                self.record_locked(false);
+            }
+
+            while (true) {
+                const now = tick() catch budget.start +% budget.ticks;
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                if (self.machine.phase == .ready) return;
+                self.record_locked(false);
+                if (idle()) {
+                    const reset_bit = comptime field_name("IN_CONF0", "IN_RST_CH");
+                    register("IN_CONF0").modify_one(reset_bit, 1);
+                    const asserted = @field(register("IN_CONF0").read(), reset_bit) == 1;
+                    register("IN_CONF0").modify_one(reset_bit, 0);
+                    if (asserted and @field(register("IN_CONF0").read(), reset_bit) == 0 and idle()) {
+                        self.record_locked(false);
+                        clear_events();
+                        asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+                        self.machine.reconcile(.{ .idle = true, .returned = true }, false);
+                        return;
+                    }
+                    break;
+                }
+                if (budget.expired(now)) break;
+            }
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            self.machine.failed_stop();
+            return error.Failed;
         }
 
         /// End an AXI direction after its peripheral has disabled requests.

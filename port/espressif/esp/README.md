@@ -58,12 +58,16 @@ and the [Waveshare ESP32-S31-Zero schematic, page 1](https://github.com/waveshar
 
 The phase-1 HAL covers HP core 0 startup, HP clocks, the interrupt matrix and CLIC,
 SYSTIMER and time, GPIO and the GPIO matrix, UART0/1, USB Serial/JTAG, eFuse MAC and revision,
-TRNG, and watchdog shutdown at boot. Other HAL modules report "not ported to ESP32-S31"
+TRNG, and watchdog shutdown at boot. Unsupported HAL modules report "not ported to ESP32-S31"
 at compile time. The [phase-1 design](../../../docs/design/esp32-s31.md) and
 [CLIC design](../../../docs/design/esp-clic.md) give the startup order and register sources.
 `patches/esp32_s31.zon` adds the CLIC, CLINT, interrupt matrix, LP_SYS and CNNT_SYS.
 It supplies corrected PMU and eFuse register views and fixes repeated GPIO matrix and
 AHB DMA register names.
+
+| HAL | ESP32-S31 support |
+| --- | --- |
+| `adc` | Calibrated single-ended reads and finite LP AHB DMA scans on either SAR. |
 
 The target boots behind the ESP-IDF second-stage bootloader at flash offset `0x2000`.
 The packaged app uses chip ID `0x20`, revisions v0.0 through v0.99, and a 16 MiB DIO

@@ -1,6 +1,20 @@
 // esp-pacs 13ec0a86 S31 patches: _clic, _interrupt, _clint (clint_dualcore),
 // _lp_sys, _cnnt_sys and _pmu. Expand dimensions for regz add_peripheral.
 .{
+    // ESP-IDF v6.1.1 soc/esp32s31/register/soc/adc_reg.h: DMA_CONF.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-S31",
+        .name = "ADC_DMA",
+        .base_address = 0x20815074,
+        .registers = .{
+            .{ .name = "CONF", .offset_bytes = 0, .size_bits = 32, .reset_value = 0xff, .fields = .{
+                .{ .name = "APB_ADC_EOF_NUM", .offset_bits = 0, .size_bits = 16 },
+                .{ .name = "DMA_EOF_NUM_CLR", .offset_bits = 16, .size_bits = 1, .access = .write_only },
+                .{ .name = "APB_ADC_RESET_FSM", .offset_bits = 30, .size_bits = 1 },
+                .{ .name = "APB_ADC_TRANS", .offset_bits = 31, .size_bits = 1 },
+            } },
+        },
+    } },
     .{ .add_peripheral = .{
         .device_name = "ESP32-S31",
         .name = "CLIC",

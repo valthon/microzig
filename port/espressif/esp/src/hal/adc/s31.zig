@@ -1,4 +1,5 @@
-const testing = @import("std").testing;
+const std = @import("std");
+const testing = std.testing;
 
 test "s31_adc_weight_fold" {
     var differences: Differences = @splat(@splat(0));
@@ -83,4 +84,70 @@ fn decode_fit(field: u21) ?Fit {
         .k = @as(i32, k) + 8500,
         .b = if (field >> 20 == 0) magnitude else -@as(i32, magnitude),
     };
+}
+
+pub fn scan_target(channels: usize, words: usize, period_us: u32, timeout_us: u32, poll_limit: u32) error{ InvalidPattern, InvalidFrame, InvalidPeriod, InvalidDeadline }!u12 {
+    if (channels == 0 or channels > 16) return error.InvalidPattern;
+    if (words == 0 or words > 65535) return error.InvalidFrame;
+    if (period_us < 40 or period_us > 1023) return error.InvalidPeriod;
+    if (timeout_us <= (words + 1) * period_us or poll_limit == 0) return error.InvalidDeadline;
+    return @intCast(4 * period_us);
+}
+
+// ESP-IDF v6.1.1 adc_ll.h: adc_ll_digi_set_pattern_table.
+pub fn pack_pattern(channels: []const u3) [4]u24 {
+    var registers: [4]u24 = @splat(0);
+    for (channels, 0..) |channel, i| {
+        registers[i / 4] |= @as(u24, channel) << @as(u5, @intCast(20 - 6 * (i % 4)));
+    }
+    return registers;
+}
+
+// ESP-IDF v6.1.1 esp_hal_ana_conv/include/hal/adc_types.h: adc_digi_output_data_t.
+pub const ScanWord = struct {
+    raw: u17,
+    channel: u3,
+    unit: u1,
+
+    pub fn decode(word: u32) error{InvalidFrame}!ScanWord {
+        const channel: u4 = @truncate(word >> 17);
+        return .{
+            .raw = @truncate(word),
+            .channel = std.math.cast(u3, channel) orelse return error.InvalidFrame,
+            .unit = @truncate(word >> 21),
+        };
+    }
+};
+
+pub fn check_frame(unit: u1, channels: []const u3, words: []const u32) error{InvalidFrame}!void {
+    for (words, 0..) |word, i| {
+        const sample = try ScanWord.decode(word);
+        if (sample.unit != unit or sample.channel != channels[i % channels.len]) return error.InvalidFrame;
+    }
+}
+
+test "scan admission bounds and strict deadline" {
+    try testing.expectEqual(160, try scan_target(1, 1, 40, 81, 1));
+    try testing.expectEqual(4092, try scan_target(16, 65535, 1023, 65536 * 1023 + 1, 1));
+    try testing.expectError(error.InvalidPattern, scan_target(0, 1, 40, 81, 1));
+    try testing.expectError(error.InvalidPattern, scan_target(17, 1, 40, 81, 1));
+    try testing.expectError(error.InvalidFrame, scan_target(1, 0, 40, 81, 1));
+    try testing.expectError(error.InvalidFrame, scan_target(1, 65536, 40, 81, 1));
+    try testing.expectError(error.InvalidPeriod, scan_target(1, 1, 39, 81, 1));
+    try testing.expectError(error.InvalidPeriod, scan_target(1, 1, 1024, 4000, 1));
+    try testing.expectError(error.InvalidDeadline, scan_target(1, 1, 40, 80, 1));
+    try testing.expectError(error.InvalidDeadline, scan_target(1, 1, 40, 81, 0));
+}
+
+test "scan packs single-ended entries from the high end" {
+    try testing.expectEqual([4]u24{ 0x41c204, 0x30c30c, 0x000000, 0x00001c }, pack_pattern(&.{ 4, 7, 2, 1, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 7 }));
+}
+
+test "scan word tags, reserved bits and repeated partial pattern" {
+    const word = 0xffe9abcd;
+    try testing.expectEqual(ScanWord{ .unit = 1, .channel = 4, .raw = 0x1abcd }, try ScanWord.decode(word));
+    try testing.expectError(error.InvalidFrame, ScanWord.decode(8 << 17));
+    try check_frame(1, &.{ 4, 2 }, &.{ word, 0x240000, word });
+    try testing.expectError(error.InvalidFrame, check_frame(0, &.{ 4, 2 }, &.{word}));
+    try testing.expectError(error.InvalidFrame, check_frame(1, &.{ 4, 2 }, &.{ word, word }));
 }

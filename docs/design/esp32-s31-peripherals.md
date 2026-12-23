@@ -8,7 +8,7 @@ GDMA on HP AHB, AXI and LP AHB, the four TIMG timers, RAM-mode RMT with
 the board LED, the HP I2C master with the portable adapters, the GPSPI2/3
 CPU-buffer master with `SPI_Device`, SPI transfers over AXI GDMA, LEDC
 fixed-duty PWM, PCNT polled pulse counting, MCPWM with capture and one-shot braking,
-and ADC one-shot with internal calibration.
+and ADC one-shot and finite scans with internal calibration.
 Later steps remain planned.
 
 ## Purpose
@@ -76,7 +76,7 @@ Paths in this table are relative to `port/espressif/esp/src/hal/`.
 | `i2s.zig` | Reuse audio format/divider validation; new S31 TX/RX clock and AHB DMA binding, initially standard stereo only. |
 | `pcnt/s31.zig`, `pcnt/esp32_s31.zig` | Pure configuration and register words, with a group owner for paused or counting units and polled watchpoints. |
 | `mcpwm/s31.zig`, `mcpwm/esp32_s31.zig` | Pure configuration checks and register words, with a group owner for the PWM units, their fault brakes and the capture channels. The `s31_mcpwm_checks.zig` self-test exercises the GPIO matrix loopback. |
-| `adc/s31.zig`, `adc/esp32_s31.zig` | Pure weight calibration and voltage fitting, with a polled controller that owns both SARs and their reference. |
+| `adc/s31.zig`, `adc/esp32_s31.zig` | Reuse weight folding and voltage fitting for reads and DMA words. The controller owns both SARs and their reference, and keeps the LP AHB GDMA RX channel from first claim until teardown. |
 | `regi2c_s31.zig` | Shared masked analog-bus transactions for ADC and PSRAM. |
 | `s31_adc_checks.zig` | No-wire GPIO voltage, controller lifecycle and TRNG health checks. |
 
@@ -123,11 +123,11 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
 4. Lease gates independently from reset. Reset a whole block only on its first
    claim, its teardown or an exclusive recovery, with the only lease on that
    block and nothing active in it; ordinary channel acquisition cannot reset a
-   sibling. The ADC teardown is an exception: it resets the block to stop a
-   conversion ([step 11a](#adc-one-shot-step-11a)). Failed init unwinds leases;
-   only the ADC keeps its lease when that teardown reset fails. Shared parents remain enabled while any
-   dependent is claimed. CPU/parent retuning returns `Busy` while any configured
-   peripheral holds a rate lease; do not silently change SCL, bit rate or PWM.
+   sibling. ADC arm and teardown follow [step 11b](#adc-scan-step-11b).
+   Failed init unwinds leases once idle is proven.
+   Shared parents remain enabled while any dependent is claimed. CPU/parent
+   retuning returns `Busy` while any configured peripheral
+   holds a rate lease; do not silently change SCL, bit rate or PWM.
 5. Validate all arguments and reserve a completion slot before starting hardware.
    Each accepted finite operation has a generation and exactly one terminal
    result. An ISR records events; foreground drains them. No callback under a
@@ -138,14 +138,14 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    flash, PSRAM, TCM and overlapping RX/TX buffers. Do not infer DMA access from
    CPU readability or phase-2 cache mappings. AXI and AHB descriptor layouts
    and address widths are separately validated against their LL registers.
-7. Stop reconciles latched completion/error events before deciding cancellation;
-   then disables requests, stops the DMA direction, establishes idle, clears
-   stale peripheral/DMA/CLIC pending state and only then releases ownership.
+7. Stop reconciles latched completion/error events before deciding cancellation.
+   DMA clients follow the request shutdown order in [step 3](#axi-lp-ahb-and-attachments-step-3).
+   Prove idle and clear stale peripheral/DMA/CLIC pending state before releasing ownership.
    Timeout retains the lease and buffers in `fault` if idle cannot be proven.
    Recovery resets an exclusively owned block or an independently resettable
    direction, as in SPI DMA. Otherwise require system reset. A new generation
    cannot inherit an old completion.
-8. Every poll has a caller deadline and a finite iteration backstop. These bound
+8. Transfers use a caller deadline and a finite iteration backstop. These bound
    failure handling even if the time source stalls. A completion observed after
    the deadline cannot establish an exact on-wire completion time. Report
    `Timeout` with unknown transfer outcome unless a documented event timestamp
@@ -153,8 +153,8 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    This rule covers transfer completion; a bounded wait for a self-clearing
    handshake bit accepts the bit observed clear after the deadline.
    SPI DMA relaxes the reporting: see [its result contract](#result-contract).
-   The ADC has a fixed bound instead of a caller deadline and accepts a
-   conversion seen done after it: see [step 11a](#adc-one-shot-step-11a).
+   ADC one-shot accepts done on its final check ([step 11a](#adc-one-shot-step-11a)).
+   ADC scan uses [step 11b](#adc-scan-step-11b) for bounds and result precedence.
 9. Register fixes go in `patches/esp32_s31.zon`; never edit generated registers
    or vendor inputs. Compare offsets, access types, widths and reset values
    against IDF before enabling a peripheral namespace.
@@ -174,7 +174,7 @@ the silicon lacks the remaining features. All unlisted interrupts stay masked.
 | RMT | One group, four TX plus four RX channels, 48 words/channel; carrier, filtering, RX ping-pong, TX loops and DMA. Shared `RMT` IRQ: TX/RX done, threshold/error, TX loop end (RMT:32–57; Caps:300–305; TRM §§32.2–32.4; IRQ:41). | Finite RAM TX/RX; whole-buffer done/error IRQs after polled bring-up. New channel count, event bit positions, RAM binding and clock/power setup. ISR refill and DMA only in the separately scoped extension below. |
 | TIMG | Two groups with two 54-bit GPTimers each, alarm/reload, watchdog and clock calibration. Separate T0/T1 alarm IRQ per group (TIMG-group:20–23; TIMG:25–29; `esp_hal_timg/esp32s31/timer_periph.c:9–33`; TRM §§7.2–7.6). | Read/count/alarm with bounded snapshot; preserve watchdog boot policy. Add timer-1 register selection. No GPIO matrix or GDMA data attachment (TRM §§7.3–7.5). |
 | GDMA | HP AHB: five TX/RX pairs; HP AXI: three; LP AHB: two. Independent directional IRQs for done/EOF, descriptor errors/empty and FIFO errors. AHB descriptor alignment 4 bytes; AXI 8 (GDMA:27–63; `esp_hal_dma/esp32s31/gdma_periph.c:9–74`). | Finite internal-SRAM chains and M2M on each bus; client attachment is a typed `(bus, trigger, direction)`, not old C3/C6 trigger numbers. AXI/AHB registers have separate backends (`esp_hal_dma/esp32s31/include/hal/axi_dma_ll.h:23–95`, `ahb_dma_ll.h:21–30`). No GPIO signals. |
-| ADC | Two SARs, 16-entry pattern tables, single-ended/differential, scan/software/ETM trigger, filters/threshold monitors, DMA. Seven aggregated done/threshold/FIFO-overflow interrupts, routed as `LP_ADC` (TRM §§36.1–36.10; IRQ:163). Public IDF channels are eight/unit with 17-bit raw data; raw comparator vector differs from weighted code (Caps:150–169; ADC:202–215). | Bounded one-shot plus internal calibration first; finite LP-DMA scan later. Replace C6 analog setup/result assumptions; return the weighted code and the calibrated voltage. Pin mapping follows TRM §36.2.1 and IDF `esp_hal_ana_conv/esp32s31/adc_periph.c:10–22`; do not treat differential pairs as eight independent differential channels per SAR. |
+| ADC | Two SARs, 16-entry pattern tables, single-ended/differential, scan/software/ETM trigger, filters/threshold monitors, DMA. Seven aggregated done/threshold/FIFO-overflow interrupts, routed as `LP_ADC` (TRM §§36.1–36.10; IRQ:163). Public IDF channels are eight/unit with 17-bit raw data; raw comparator vector differs from weighted code (Caps:150–169; ADC:202–215). | Bounded one-shot and internal calibration in [11a](#adc-one-shot-step-11a). [11b](#adc-scan-step-11b) adds bounded single-SAR scans into DMA SRAM and decodes their words with the same weights and fit. Pin mapping follows TRM §36.2.1 and IDF `esp_hal_ana_conv/esp32s31/adc_periph.c:10–22`; do not treat differential pairs as eight independent differential channels per SAR. |
 | TWAI | Two TWAI-FD controllers, three mask filters and one range filter. Controller and timer IRQ per instance; TX result, RX-not-empty/full, arbitration loss, warning, bus error, overrun and fault-confinement events (Caps:384–387; IRQ:37–40; TWAI-FD:59–81). | Classical CAN frames only initially, polled bring-up then interrupt queues. New backend; the old C3/C6 controller register model cannot be cast to `twaifd_dev_t`. Internal TX buffers/FIFO, not a GDMA client (TWAI-FD:657–808). FD frames rejected explicitly. |
 | I2S | Two version-2 instances, standard/TDM/PCM and PDM; APLL/XTAL/RC_FAST/external clocks, RX DMA recombination. Separate I2S0/1 IRQs; TX/RX completion/FIFO conditions described in TRM §27.7 (I2S:29–53; Caps:676–694; TRM §§27.3–27.5). | Finite standard stereo TX/RX, one AHB trigger per direction stream. PDM/TDM, recombination, APLL and continuous rings deferred. Separate RX/TX clock banks replace old peripheral-local clock fields (I2S:120–267,350–410,535–560). |
 | PCNT | Two instances, four units each, two channels/unit; threshold, limit, zero-cross and step notification; clear input, glitch filter. PCNT0/1 IRQs (PCNT:27–53; Caps:323–325; IRQ:133–134; TRM §§28.2–28.5). | Count/pause/clear/read and watchpoints; explicit group/unit/channel rather than C6 singleton registers. APB-clock filter arithmetic. No GDMA data attachment in the counter architecture (TRM §28.3). |
@@ -196,7 +196,7 @@ is rejected until its parent is explicitly enabled, measured/read back and lease
 | RMT | `rmt_ctrl0`: SYS/function gates, reset, integer/fractional divider; XTAL/RC_FAST/REF_F80M select 0/1/2. RAM power sequence before access (RMT:80–200). | TX outputs/RX inputs 246–249, directional IDs, not eight interchangeable channels (Matrix:496–503; RMT:32–35). AHB trigger 10 (DMA-map:20,53); RAM-only first. |
 | TIMG | `timergrp0/1_ctrl0`: APB gate/group reset; separate T0/T1 gates and XTAL/REF_F80M/RC_FAST selections. Group reset re-enables flash-boot watchdog protection; disable that mode under the watchdog unlock protocol before returning (TIMG:104–158; TIMG-group:35–75). | No matrix signal or DMA used; retain SYSTIMER as deadline source (TRM §§7.3–7.5). |
 | GDMA | `ahb_pdma_ctrl0` / `axi_pdma_ctrl0`: SYS gate/reset. LP uses `LP_PERI_CLKRST.ahb_dma_ctrl` gate/reset (GDMA:123–163). | No matrix. Keep AHB/AXI/LP trigger spaces distinct; memory-to-memory is a mode, not peripheral ID −1 written to hardware (DMA-map:10–66; `esp_hal_dma/esp32s31/include/hal/axi_dma_ll.h:26–27`). |
-| ADC | `LP_PERI_CLKRST.adc_ctrl`: clock gate/reset, integer divider and XTAL/RC_FAST selection; `ADC.CTRL_DATE.CLK_EN` for register clock (ADC:123–147,535–568; TRM §36.2.2). Analog setup uses serialized REGI2C; never copy C6 attenuation writes (ADC:182–215). | Analog pads bypass matrix; see channel table above. LP AHB trigger 0 (DMA-map:34,65), not HP GDMA. |
+| ADC | `LP_PERI_CLKRST.adc_ctrl`: clock gate/reset, integer divider and XTAL/RC_FAST selection; `ADC.CTRL_DATE.CLK_EN` for register clock (ADC:123–147,535–568; TRM §36.2.2). Analog setup uses serialized REGI2C; never copy C6 attenuation writes (ADC:182–215). | Analog pads bypass the matrix. [Scan](#adc-scan-step-11b) uses LP AHB RX trigger 0 (DMA-map:34,65). |
 | TWAI | `twai0/1_ctrl0`: APB/function gate, reset and XTAL/REF_F80M source (TWAI:42–45,144–202). | RX0/TX0 80/80; RX1/TX1 **81/83**, not a symmetric pair (Matrix:172–179). No GDMA used. |
 | I2S | `i2s0/1_ctrl0` APB gate/reset; distinct TX/RX function gates, dividers and source fields. XTAL/APLL/RC_FAST/external select 0/1/2/3; master clock sharing must be explicit (I2S:120–267,350–410,535–560). | I2S0 TX BCK/MCLK/WS/data 25/26/27/28, RX BCK/WS/data 29/30/28; I2S1 corresponding 31/32/33/34 and 35/36/34; extra I2S0 data 43–45 (Matrix:64–105). AHB stream triggers 1–4 / 5–8; start with CH0 (DMA-map:12–19,45–52). |
 | PCNT | Shared `pcnt_ctrl0`, separate APB/reset fields, APB functional source; filter uses this rate (PCNT:53–70,502–518; TRM §28.4.2). | Group 0 pulse inputs 141–148, controls 149–156, clears 63–66; group 1 pulses 204–211, controls 72–79, clears 37–40 (Matrix:88–96,139–170,291–321,416–430). No DMA used. |
@@ -216,18 +216,14 @@ minimum waits with a free-running timer; a tick-rounded sleep may be too short.
 Do not assume a clock/reset readback alone proves any of these RAM/analog
 blocks operational.
 
-### Phases (applied independently to every handle)
+### Phases (applied independently to each handle using the common contract)
 
-These six tables define a common contract, **instantiated for every peripheral
-by the event/entry binding table below**; they are not a proposal for a generic
+These tables define a common contract with peripheral bindings below; they are not a proposal for a generic
 runtime driver framework. Even a polled peripheral has a hardware-owned phase.
 I2S uses one machine per direction plus an instance clock lease; GDMA one per
 bus/channel/direction. LEDC, PCNT and MCPWM keep timer, channel and unit
 admission state in their group owner.
-ADC initially has one controller owner covering both SAR units and the shared
-reference generator; calibration, one-shot and scan operations serialize on
-that owner. Merely choosing another SAR cannot bypass calibration/reset exclusion
-(ADC:577–614; TRM §§36.1,36.5).
+ADC uses the controller phases and admission in [step 11a](#adc-one-shot-step-11a).
 
 | Phase | Hardware doing | Entered by | Left by | Transition owner |
 | --- | --- | --- | --- | --- |
@@ -235,7 +231,7 @@ that owner. Merely choosing another SAR cannot bypass calibration/reset exclusio
 | ready | Claimed, configured, requests stopped | init, consumed terminal result | submit/start → active; deinit → off | foreground |
 | active | Transaction, sampling, counting or waveform progressing | start | completion → draining; error/cancel → stopping | ISR or foreground reconciliation |
 | draining | Terminal boundary reached; peripheral/DMA may still own data | completion | idle proof and terminal publication → ready | ISR records; foreground finalizes |
-| stopping | Requests disabled; ownership retained while quiescing | cancel, deadline, error | idle proof → ready with result; failed idle proof → fault | foreground, ISR records late events |
+| stopping | Ownership retained while quiescing; DMA request shutdown follows [step 3](#axi-lp-ahb-and-attachments-step-3) | cancel, deadline, error | idle proof → ready with result; failed idle proof → fault | foreground, ISR records late events |
 | fault | Ownership retained; no new work | failed quiescence | exclusive recover → ready; otherwise system reset | foreground |
 
 `ready` after a transaction is not admission permission until its reserved
@@ -251,10 +247,11 @@ TWAI additionally has `bus_off` and `recovering`, specified separately below.
 | requested configuration | foreground in ready | foreground | Immutable while active; distinct from applied configuration |
 | applied configuration, parent-rate lease, group/child claim bits | foreground | foreground/ISR | Core-0 mask and shared-register guard; release only after last child stops |
 | callback routing pointer | foreground init/deinit | ISR | Stationary caller handle; install before unmask, remove after idle and pending clear; reject second owner |
-| TX payload / RX destination | caller before start, then hardware | hardware, then caller | Caller loans until terminal consumption; CPU does not touch DMA-owned payload |
+| DMA payload and used descriptors | caller before start, then driver and DMA | driver and DMA, then caller | Peripheral clients retain the caller's loan through the [joined idle proof](#axi-lp-ahb-and-attachments-step-3) and terminal consumption. See the [ADC fault rule](#adc-scan-step-11b) for retained loans. |
 | descriptor status/owner bits | CPU before publication, DMA while running | opposite side after ownership handoff | Bus-specific layout, I/O fence before start and after observed completion; no atomic RAM operations on MMIO |
 | completion slot and bounded RX queue | ISR or foreground reconciler | foreground | Masked updates; reserve one terminal slot per accepted TX/finite operation; RX overflow is explicit and sticky |
-| ADC weights/calibration histograms | `init` calibration | foreground conversion | ADC instance lease; written before the first read |
+| ADC weights and voltage coefficients | `init` | foreground read and scan decode | ADC instance lease, immutable until teardown |
+| ADC scan RX channel and drain storage | `scan`, `deinit`, DMA | `scan`, `deinit` | Stationary channel and attachment held through RX teardown. Scratch storage stays with the driver through cleanup ([11b](#adc-scan-step-11b)). |
 | counter accumulator/capture samples/watchpoints | ISR and foreground | foreground | Mask snapshot; distinguish requested clear from applied clear; overflow never silently wraps a software total |
 
 ### Events × phases
@@ -269,10 +266,10 @@ a second look at the flag where a mix matters (steps [10a](#pcnt-step-10a) and
 | Event class | off | ready | active | draining | stopping | fault | Clear/ordering rule |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | progress / RX data / watchpoint | masked | discard stale, diagnose | record/drain bounded batch | record preceding terminal | reconcile before stop result | diagnostic only | Ack after capture; bounded batch leaves remaining FIFO work pending |
-| terminal success | masked | stale, cannot complete next generation | record, enter draining | merge same generation, no second terminal | success wins if boundary already latched | retain diagnostic | Clear stale before start; ack after status/ownership capture |
-| hardware error / overflow / underrun | masked | diagnose; prevent start until clean | latch error, enter stopping | error wins over apparent success for affected data | retain first failure, continue stop | retain diagnostic | Ack captured bits; error result includes validity/partial length |
+| terminal success | masked | stale, cannot complete next generation | record, enter draining | merge same generation, no second terminal | On cancellation, success wins if its boundary already latched. ADC scan uses the GDMA deadline decision and the [step 11b](#adc-scan-step-11b) result order | retain diagnostic | Clear stale before start; ack after status/ownership capture |
+| hardware error / overflow / underrun | masked | diagnose; prevent start until clean | latch error, enter stopping | error wins over apparent success for affected data | retain first failure, continue stop; ADC scan latches overflow until the SARs are idle and uses the [step 11b](#adc-scan-step-11b) result order | retain diagnostic | Ack captured bits; error result includes validity/partial length |
 | completion/error latched while masked | masked | reconcile before submit/configure | same processing before cancel/retune | reconcile before release | reconcile before publishing stop | no new admission | Snapshot peripheral and DMA state under mask; process errors and completed boundaries before transition |
-| caller deadline | no wait | no wait | enter stopping; completion time unknown unless timestamp proves it | finish if ownership proven, else stopping | bounded retry then fault | no automatic retry | Never clear only after waiting; timeout is a software policy, not a hardware event |
+| caller deadline | no wait | no wait | enter stopping; completion time unknown unless timestamp proves it | finish if ownership proven, else stopping | bounded retry then fault | no automatic retry | Never clear only after waiting; timeout is a software policy, not a hardware event. An ADC scan EOF first seen by GDMA with the capture budget expired stays a timeout |
 | stale IRQ from previous generation | masked | ack without result | impossible after correct teardown; fault if provenance ambiguous | same | absorb before releasing old generation | diagnostic | Disable/idle/clear both controllers before next generation |
 
 ### Entry points × phases
@@ -297,9 +294,10 @@ bypass admission. Calling a blocking operation from ISR returns `Busy`.
 
 Every handle below except LEDC, PCNT, MCPWM and ADC has `claim`, `configure`, `poll`,
 `status`, `stop`, `recover` and `deinit`. LEDC, PCNT and MCPWM operations have no
-completion, and an ADC read returns its result; steps [9](#ledc-step-9),
-[10a](#pcnt-step-10a), [10b](#mcpwm-step-10b) and [11a](#adc-one-shot-step-11a)
-define their entry points and admission instead of the table above. `claim` initializes caller-provided stationary storage in place,
+completion, and ADC reads and scans return their results directly; steps [9](#ledc-step-9),
+[10a](#pcnt-step-10a), [10b](#mcpwm-step-10b), [11a](#adc-one-shot-step-11a)
+and [11b](#adc-scan-step-11b) define their entry points and admission instead of the
+table above. `claim` initializes caller-provided stationary storage in place,
 before publishing an ISR routing pointer; it does not return a movable owner.
 `poll` consumes queued events; `status` snapshots without consuming them.
 `recover` uses the exclusive reset rule; `deinit` never implicitly cancels.
@@ -313,7 +311,7 @@ These methods and all additional hardware methods below guard core 0 first.
 | RMT `Group`, `Tx`, `Rx` | Group `init`; channel `start` on a previously claimed stationary handle | init; start; group reset requires no channel owner |
 | TIMG `Group` | `start`, `read`, `set_alarm`, with timer selector | start; read = snapshot; set_alarm = configure |
 | GDMA `Channel` | `attach`, `start`, with bus/channel/direction fixed by claim | attach = configure; start; M2M claims both directions first |
-| ADC `Controller` | `init`, `read` with SAR selector, `deinit` | see [ADC](#adc-one-shot-step-11a); step 11b defines its scan entries |
+| ADC `Controller` | `init`, `read(unit, channel)`, `scan`, `decode_scan_word`, `deinit` | [Step 11a](#adc-one-shot-step-11a) owns admission. |
 | TWAI `Controller` | `start`, `transmit`, `receive` | start = listen; transmit = submit on TX substate; receive = event drain |
 | I2S `Controller` with directional transfer handles | `start_tx`, `start_rx` | start on respective direction; controller deinit requires both released |
 | PCNT `Group` | `configure`, `start`, `stop`, `clear`, `count`, `take_event`, with unit selector | see [PCNT](#pcnt-step-10a): no terminal result, so no `poll`, `status` or `recover` |
@@ -341,7 +339,7 @@ Hardware sources/semantics are those cited in the inventory and binding tables.
 | RMT RAM/IRQ/DMA | Active TX/RX, done terminal, channel error failure; RX full without END/ERR stays active and is reported failed only at reception end. Initial IRQ mode masks threshold/loop events. DMA extension joins peripheral done with DMA ownership return; DMA EOF alone is not line idle. | All except snapshot; stop RX freezes length before publication; TX draining holds the pin low for the protocol reset policy before next start (TRM §§32.3–32.4; RMT:41–49,256,561). |
 | TIMG | Active counter/alarm; alarm is progress for periodic mode or terminal for one-shot. Snapshot-valid is a bounded poll, not a public completion. | All families; count reads are non-destructive. Alarm target/reload changes require stopped state, no implicit shared-group reset (TRM §§7.4.2–7.4.4,7.6). |
 | GDMA | Active descriptor walk; done/OUT EOF are progress, successful RX EOF/TX total completion terminal as required by the selected LL; descriptor/FIFO/empty errors stop. Draining requires link idle and ownership return. | All except snapshot. Finite chains only; never relink a hardware-owned descriptor; independent IN/OUT sources (GDMA:27–38; `esp_hal_dma/esp32s31/gdma_periph.c:9–74`). |
-| ADC | One blocking conversion; SAR done is polled inside the call. No IRQ. | See [ADC](#adc-one-shot-step-11a). Recovery is `deinit` and a new `init`. Step 11b adds finite scans with LP DMA EOF and FIFO overflow; threshold IRQs stay masked (TRM §§36.3–36.10; ADC:219–260). |
+| ADC | Polled SAR done in [11a](#adc-one-shot-step-11a), RX status and sticky FIFO overflow in [11b](#adc-scan-step-11b). IRQs stay masked. | The ADC phase table governs entry to and exit from fault. |
 | TWAI | Active includes listening and a possible TX. RX-not-empty progress; TX buffer terminal status, warning/arbitration/error/overrun/fault-state events. | All except snapshot; TX requires a free reserved terminal slot. One outstanding TX initially; listening continues after its result. See bus-off refinement below (TWAI-FD:59–81,657–808). |
 | I2S TX/RX | Active finite frame stream; descriptor EOF progress and final EOF plus peripheral idle terminal; descriptor/FIFO error stops affected direction. | All except snapshot; a direction can start only if shared clocks/format agree with its live peer. No live rate changes; stopping one direction preserves peer clocks (TRM §§27.5.5–27.8; I2S:120–267). |
 | PCNT | Counting; no IRQ and no terminal event. Limits, thresholds and zero are latched for a poll. | See [PCNT](#pcnt-step-10a); a changed configuration needs a stopped unit. |
@@ -386,7 +384,7 @@ against SYSTIMER. No numeric rate is accepted just because a divider fits.
 
 | Driver / quantity | Bound or policy | Source and use |
 | --- | --- | --- |
-| Every transaction / stop / reset | Nonzero caller deadline plus iteration backstop; self-test uses a separate outer watchdog budget. Reject unrepresentable absolute deadlines. | Design policy; SYSTIMER bounded-read contract in [shared registers](esp-shared-registers.md). No masked wait, except the bounded REGI2C transaction of [step 11a](#adc-one-shot-step-11a). LEDC, PCNT and MCPWM stop with register writes and no wait, and reset through the lease readback, so none takes a deadline. The ADC bounds each conversion itself. |
+| Caller-timed operations | Nonzero caller deadline plus iteration backstop; self-test uses a separate outer watchdog budget. Reject unrepresentable absolute deadlines. | Design policy; SYSTIMER bounded-read contract in [shared registers](esp-shared-registers.md). No masked wait, except the bounded REGI2C transaction of [step 11a](#adc-one-shot-step-11a). LEDC, PCNT and MCPWM stop with register writes and no wait, and reset through the lease readback, so none takes a deadline. |
 | I2C SCL and timeout | Derive low/high/setup/hold/filter/stretch values from selected source; reject rates not expressible in S31 fields. Timeout bounds the entire repeated-START transaction. | TRM §§26.4.3–26.4.9; I2C:189–235. Host `s31_i2c_timing_boundaries`. |
 | SPI shift / DMA | Compute bits/rate plus CS setup/hold for requested transaction; outer deadline may be longer but not used as a physical completion timestamp. CPU chunk ≤64 bytes. | SPI:41–47; `esp_hal_gpspi/esp32s31/spi_periph.c:15–69`. Host `s31_spi_dividers_and_lengths`. |
 | LEDC | Frequency = source / divider / counter period; validate 20-bit resolution and fractional divider before programming, reject duty outside selected period. | TRM §§30.4.3–30.4.4; LEDC:36–37. Host `s31_ledc_period_duty_boundaries`. |
@@ -394,7 +392,7 @@ against SYSTIMER. No numeric rate is accepted just because a divider fits.
 | RMT refill extension | Worst IRQ latency + encoding + RAM writes must be less than the remaining half-buffer wire time at the fastest admitted symbol rate. If unmeasured, reject refill mode. | TRM §§32.3.3–32.4; design admission rule. Record measured margin before enabling this extension. |
 | TIMG | Counter width 54, prescaler width 16; validate reload/target and counter wrap with checked arithmetic; bounded snapshot. | TRM §§7.4.1–7.4.4. Host `s31_timg_wrap_and_snapshot_timeout`. |
 | GDMA | Check each bus's descriptor alignment/length/address encoding and total transfer length; never truncate pointer bits. Completion requires peripheral drain as well. | GDMA:57–63; bus-specific LLs cited above. Host `s31_dma_descriptor_boundaries_and_bus_routes`. |
-| ADC | Sampling period in scan mode = 2 × timer target working clocks; conversion READ interval uses Tconv = 24 working clocks; include reference startup (2 + 600 + 2 µs), power/reset waits and all calibration samples in the outer budget. | TRM §§36.3.2.2,36.5; ADC:577–614; `esp_hal_ana_conv/adc_hal_sw_weight.c:109–150`. Host `s31_adc_weight_fold` for weight arithmetic. |
+| ADC one-shot / scan | See the driver-specific bounds. | [One-shot conversion](#adc-one-shot-step-11a) and [scan drain, capture and shutdown](#adc-scan-step-11b). |
 | TWAI | Search nominal BRP/PROP/PH1/PH2/SJW using actual leased source; reject unrepresentable sample point/rate, FD/BRS, and excessive classical payload. No bounded bus arbitration success promised. | TWAI-FD:17–31,819–849; TWAI:167–182. Host `s31_twai_timing_and_frame_validation`. |
 | I2S | Exact source → MCLK → BCLK → WS ratio for sample width/slot count; finite buffer must hold whole frames. ISR service budget < duration of buffers still owned by DMA; otherwise stop with underrun/overflow. | TRM §§27.5.1–27.5.5; I2S:535–560. Host `s31_i2s_clock_and_frame_boundaries`. |
 | PCNT | The counter returns to zero at a limit and the latch holds only the latest event, so a limit crossing can go unseen between polls. Only the finite hardware count is exposed, with no extended total. | TRM §§28.4–28.5. Host `s31_pcnt_limit_and_filter_boundaries`. |
@@ -413,7 +411,7 @@ new portable interface and no protocol parser for formats outside its subset.
 | RMT, TRM §§32.3.2–32.3.4 | Duration zero terminates; GRB bytes encoded MSB-first; capacity checked before writes. | Existing `rmt.zig` encoding test, plus `s31_rmt_terminator_and_done` |
 | TIMG, TRM §§7.4.2–7.4.4 | Snapshot coherence; one-shot versus reload alarm semantics; preserve sibling/watchdog state. | `s31_timg_alarm_and_sibling_reset` |
 | GDMA bus contract, GDMA:27–63; DMA-map:10–66 | Correct bus/trigger/direction; descriptor ownership and exact terminal result; no reuse after failed stop. | `s31_dma_latched_eof_cancel_and_failed_stop` |
-| ADC, TRM §§36.3–36.8; ADC:202–215 | Raw comparator bits are not a linear 17-bit voltage code; calibrate in `init` and fold in `read`. | `s31_adc_weight_fold` |
+| ADC, TRM §§36.3–36.8; ADC:202–215 | Fold the 17 raw bits before voltage fitting. See the [ordered scan result](#adc-scan-step-11b). | `s31_adc_weight_fold` and the scan admission, packing and word tests in `adc/s31.zig` |
 | Classical CAN frame formatting, TWAI-FD:819–917 | Standard/extended ID bounds, ≤8 data bytes, RTR handling; reject FD/BRS, malformed DLC and incompatible flags. Arbitration loss is not TX success; bus-off closes admission. | `s31_twai_classic_frame_roundtrip_and_bus_off` |
 | I2S format, TRM §§27.5.1–27.5.4 | Slot width/data width/bit order and WS relationship explicit; reject incomplete frames and unsupported PDM/TDM. | `s31_i2s_standard_slots_and_partial_frame` |
 | PCNT, TRM §§28.4–28.5 | Signed count, edge and control actions, threshold order and filter range checked. | `s31_pcnt_edge_control_and_watchpoints` |
@@ -457,7 +455,7 @@ failures. Nothing in this list authorizes implementation before design review.
 | --- | --- | --- |
 | 1 | S31 clock/reset gate entries, parent-rate leases, typed matrix constants, guard coverage and required register patches only | Readback and sibling-preservation host/board tests; existing selftest remains intact. Most later drivers depend on this. |
 | 2 | GDMA HP AHB backend, finite SRAM descriptors/M2M, channel leases/IRQs and stop/fault lifecycle | M2M, descriptor-boundary, stale-event/cancel and failed-stop tests. No peripheral client. |
-| 3 | GDMA AXI and LP AHB backends and typed attachment map | Same finite-chain suite per bus, wrong-bus rejection; no PSRAM or cyclic chains. SPI/ADC now have their required bus. |
+| 3 | GDMA AXI and LP AHB backends and typed attachment map | Same finite-chain suite per bus, wrong-bus rejection; no PSRAM or cyclic chains. Provides AXI for SPI and LP AHB for ADC. |
 | 4 | TIMG counters/one-shot alarms and watchdog-safe group reset | Snapshot/alarm/readback tests on all four timers; no RTOS tick migration. |
 | 5 | RMT RAM TX/RX, whole-buffer IRQ completion and GPIO60 LED selftest | Pulse loopback and board LED sequence; no refill/DMA. |
 | 6 | I2C HP0/1 master plus existing portable adapters | NACK/timeout/internal checks; combined transaction host suite; no slave/LP support. |
@@ -467,7 +465,7 @@ failures. Nothing in this list authorizes implementation before design review.
 | 10a | PCNT groups/count/pause/watchpoints | GPIO edge, control, filter and limit tests on both groups; no interrupt. |
 | 10b | MCPWM basic PWM/capture/fault | Capture and forced-safe-output tests; no advanced waveform modes. |
 | 11a | ADC one-shot/internal weight calibration | Internal-reference calibration, result decoding and cleanup tests; no external accuracy claim. |
-| 11b | ADC finite LP-DMA scans | DMA/frame/overflow tests; no continuous stream or PSRAM. |
+| 11b | [ADC finite LP-DMA scans](#adc-scan-step-11b) | Check both SARs, exact EOF and tags, decode parity on GPIO54, cadence, descriptor boundaries and SRAM guards. Exercise pattern aliasing, RX timeout, delayed-stop overflow and fresh, exact-length restarts after each dirty exit using distinct tags and input levels. |
 | 12a | TWAI classical mode, bounded polled init/transfer | Internal loopback/filter tests; FD remains rejected. |
 | 12b | TWAI queued IRQ/bus-off recovery | Completion/cancel/fault-confinement transition tests; no FD or external-bus qualification claim. |
 | 13 | I2S finite standard stereo AHB-DMA TX/RX | Internal data/clock loopback, frame format and under/overrun checks; no APLL/PDM/TDM/cyclic rings. |
@@ -626,14 +624,15 @@ clients named by this design: RMT and eight I2S streams on HP AHB, SPI2/3
 on AXI, and receive-only ADC on LP AHB. Other silicon clients are deliberately
 unavailable. M2M is a separate mode and cannot be selected through this map.
 
-The ownership boundary for later clients is explicit: a directional DMA
-terminal proves **DMA** idle and descriptor ownership return. The claimed
-peripheral client is its caller, retains the outer payload loan, disables
-peripheral requests before DMA stop, and joins that terminal with peripheral
-idle before publishing its own terminal or reusing buffers/descriptors. The
-backend cannot inspect or disable arbitrary peripheral hardware. This makes
-the existing join rule concrete without adding callbacks or later clients;
-Copy performs that join internally for its two memory directions.
+A directional DMA terminal proves DMA idle and descriptor ownership return. For
+ADC RX, a channel reset at PARK stands in for the return
+([step 11b](#adc-scan-step-11b)).
+The peripheral client disables requests before an explicit DMA stop. A channel
+that sees a DMA error or its deadline stops itself; ADC scan then disables its
+requests at once, and SPI DMA as [step 8](#phases-and-service) describes.
+The client retains the outer loan and
+joins the DMA terminal with peripheral idle before returning the result or reusing
+buffers and descriptors. Copy joins its two memory directions internally.
 
 Entry admission precedes deadline creation and argument validation, so an
 unclaimed handle returns `Unavailable` without reading SYSTIMER and an active
@@ -1199,8 +1198,8 @@ one that is already idle, and publishes one result: the kept cause, with no
 bytes. A failed step leaves the bus in fault with its loans, and `recover` may
 be called again. If it keeps failing, only a system reset frees the bus.
 
-`Channel.abort(poll_limit)` is the one GDMA addition. It exists for AXI only,
-is foreground-only, and needs the peripheral's requests to have ended. It sets
+`Channel.abort(poll_limit)` is foreground-only and specific to AXI. It needs
+the peripheral's requests to have ended. It sets
 `IN/OUT_CMD_DISABLE` (TRM §3.4.4, no new bus commands), waits a bounded number
 of reads for `IN/OUT_RESET_AVAIL` (TRM Registers 3.130 and 3.131, "reset is
 valid"), checks that it still owns the faulted channel, pulses the channel reset, clears `CMD_DISABLE`, restores the
@@ -1665,16 +1664,16 @@ threshold monitors, differential input, ETM and sleep are left out.
 
 | Phase | Hardware doing | Entered by | Left by | Transition owner |
 | --- | --- | --- | --- | --- |
-| off | As found; after `deinit` both SARs and the reference are unpowered | boot, `deinit`, failed `init` with a clean teardown | `init` | foreground |
-| busy | Setup, calibration or one conversion | `init`, `read` | ready, fault or off when the entry returns | foreground |
-| ready | Reference and both SARs powered, triggers off | `init`, `read` | `read`, `deinit` | foreground |
-| fault | Triggers off, or teardown refused or not proven | `read` that timed out, failed teardown in `deinit` or `init` | `deinit`, which may be repeated | foreground |
+| off | Unowned | boot, successful teardown | `init` | foreground |
+| busy | Setup, calibration, conversion, scan or teardown | `init`, `read`, `scan`, `deinit` | ready, fault or off on return | foreground |
+| ready | Reference and both SARs powered, triggers off | Successful `init` or `read`, or a scan that returns with cleanup proven | `read`, `scan`, `deinit` | foreground |
+| fault | No new conversions, ownership retained | Read timeout, scan fault, failed teardown | `deinit` only | foreground |
 
 | Field | Writer | Reader | Guard |
 | --- | --- | --- | --- |
 | owner slot and phase | every entry | every entry | core-0 critical section |
-| ADC registers, REGI2C ADC fields, gate and rate lease | `init`, `read`, `deinit` | same entries | busy phase; REGI2C strobes also use the shared analog-bus helper |
-| weights and voltage coefficients | `init` | `read` | written before ready |
+| ADC registers, REGI2C ADC fields, gate and rate lease | `init`, `read`, `scan`, `deinit` | same entries | busy phase; REGI2C strobes also use the shared analog-bus helper |
+| weights and voltage coefficients | `init` | `read`, `decode_scan_word` | immutable once ready |
 | sample word and raw done bit | hardware, `trigger` clears done | `read`, `init` | one trigger outstanding |
 
 | Event | Busy in `read` or `init` | Any other phase | Clear order |
@@ -1685,15 +1684,14 @@ threshold monitors, differential input, ETM and sleep are left out.
 
 | Entry | Admission | Effect |
 | --- | --- | --- |
-| `init()` | `Busy` if any controller owns the ADC | Takes the owner slot with phase busy, claims the lease, resets the block, sets clock, power counts and reference, powers both SARs, calibrates both, reads eFuse. A failed claim, or `Busy` because another lease holds the block, releases what was taken and touches no ADC register; a later failure tears down as `deinit` does |
-| `read(unit, channel)` | `Unavailable` for a controller that is not the owner, `Busy` while busy, `Faulted` in fault | One conversion, returns `Sample` |
-| `deinit()` | success without touching hardware for a controller that is not the owner, `Busy` while busy | In one critical section, checks that the lease is the only one, writes STOP to both SARs and resets the block, which also removes SAR and reference power. Then releases the lease and the slot. If the check or the reset fails, it returns that error, and the controller keeps both and is in fault |
+| `init()` | `Busy` if any controller owns the ADC | Claims the owner slot and exclusive lease, resets and sets up the block, calibrates both SARs and reads eFuse. Claim refusal unwinds without touching ADC registers. Later failures use [step 11b teardown](#adc-scan-step-11b). |
+| `read(unit, channel)`, `scan`, `decode_scan_word` | ready only; unowned → `Unavailable`, busy → `Busy`, fault → `Faulted` | One conversion, finite capture or word decoding, respectively. Scan and decode follow [step 11b](#adc-scan-step-11b). |
+| `deinit()` | unowned → success without hardware access; busy → `Busy`; ready or fault → run | Follow the [teardown in step 11b](#adc-scan-step-11b). |
 
 Every entry calls `primary_guard.require_primary` first and returns `Busy` in an
-ISR or with interrupts masked, before it looks at ownership. Phase changes and single REGI2C transactions are
-short critical sections; conversions, the reference startup and the calibration
-as a whole run with interrupts enabled. The channel is a `u3`, so it needs
-no check. Preemption can delay the sample or the return of a `read`.
+ISR or with interrupts masked, before checking ownership. Guard phase changes
+and single REGI2C transactions with short critical sections. Conversion,
+reference startup and calibration run with interrupts enabled.
 
 Rules:
 
@@ -1702,13 +1700,11 @@ Rules:
   datasheet Table 2-7, `soc/esp32s31/include/soc/adc_channel.h:12–43`.
 - **Range.** There is no attenuation parameter: the target's attenuation setter has
   no register effect. ADC:56–59,813–821.
-- **Setup once.** `init` masks ADC interrupts, turns off the timer, DMA and
+- **Setup.** Mask ADC interrupts, turn off the timer, DMA and
   monitors, bypasses both filters, selects the internal reference and raw
   comparator output (`REF_SEL_IN`, `EN_RAW_DATA`) for both SARs, and leaves the reference and both SARs on
-  until `deinit`. Reads therefore need no save and restore.
-  As for every S31 block, only its driver may lease it; an application that
-  claims `.adc` itself breaks that contract. So the reset stops a
-  conversion at any point and teardown does not wait for the FSM. TRM §§36.3.2.3 and 36.6–36.8, ADC:535–614.
+  until teardown or scan rearm. Reads need no save and restore.
+  TRM §§36.3.2.3 and 36.6–36.8, ADC:535–614.
 - **One trigger.** With continuous mode off, turn the peer's trigger off,
   select a pattern of one single-ended entry that advances on START, write the
   channel into that entry (channel 0 for calibration), select software mode, pulse the pattern-pointer
@@ -1725,10 +1721,8 @@ Rules:
   across two calibrations. ADC:83–84,192–256,
   `esp_hal_ana_conv/esp32s31/adc_periph.c:24–43`,
   `esp_hal_ana_conv/adc_hal_sw_weight.c:13–18,49–150`.
-- **Random numbers.** The driver writes none of the generator's controls, and the
-  port does not select the SAR ADC as a noise source. On the ESP32-S31-Zero the
-  generator stays healthy before, during and after ADC work. TRM §§20.4–20.5,
-  [TRNG contract](esp32-s31.md#trng).
+- **Random numbers.** Leave the generator controls untouched. The port does not
+  select SAR ADC as a noise source. TRM §§20.4–20.5, [TRNG contract](esp32-s31.md#trng).
 - **Analog bus.** The REGI2C read-modify-write sequence that the PSRAM driver
   uses moves to one shared helper. Each ADC access goes through it and changes
   only the ADC's bits. One transaction is a critical section with bounded polls of
@@ -1753,7 +1747,7 @@ Rules:
 | Quantity | Value | Source |
 | --- | --- | --- |
 | Working clock | XTAL / 5 (`DIV_NUM = 4`), register clock enable in `CTRL_DATE` | TRM §36.2.2 and register 36.31, ADC:61–67,119–147,535–568 |
-| Reference startup | Precharge 2 µs, power up 600 µs, settle 2 µs, once in `init` | ADC:577–614 |
+| Reference startup | Precharge 2 µs, power up 600 µs, settle 2 µs at setup after reset | ADC:577–614 |
 | Conversion | `(8 + 2 + 1) × 24` working clocks with XPD/RSTB counts 8/2 | TRM §§36.5.2.1–36.5.2.2 |
 | Bound per conversion | 1 ms of SYSTIMER, with a poll-count backstop. `Timeout` means that done is still clear on one more look after the bound, so preemption is not a timeout and a sample says nothing about when it was taken. A failed SYSTIMER read ends the wait early with the same last look | Driver policy, [shared timing](#timing-budget) |
 
@@ -1761,14 +1755,82 @@ Prior art: the result shape and optional eFuse voltage follow
 `hal/adc/esp32_c6.zig`; the ownership slot and lease follow [PCNT](#pcnt-step-10a)
 and `hal/clocks/esp32_s31.zig`. C6's ground-offset search does not apply.
 
-Without wiring, the self-test drives GPIO54 (ADC2 channel 4) as an output, then
-uses both internal pulls for a middle level, and checks that the
-three codes are ordered and well apart, the voltages when the fit is present,
-and that the middle level repeats within a tolerance after a second `init` with
-its own calibration. It also checks
-random-number reads before `init`, between conversions and after `deinit`. Host checks cover the
-weight and fit arithmetic and missing eFuse data. Absolute accuracy needs an
-external reference voltage and is not claimed.
+Drive GPIO54 (ADC2 channel 4) high and low and use both internal pulls for a middle
+level. Check code ordering and separation, fitted voltage when available and
+repeatability after reinitialization. Check random-number reads before, during
+and after ADC use. Host checks cover arithmetic and missing eFuse data.
+
+## ADC scan (step 11b)
+
+`Controller.scan(unit, channels, period_us, words, descriptors, timeout_us,
+poll_limit)` captures one single-ended frame over LP AHB RX, repeating the
+`[]const u3` pattern as needed. Use [step 11a](#adc-one-shot-step-11a) for pads,
+admission and analog setup. Stay busy through cleanup.
+
+- **Prepare.** Validate the bounds below and the DMA regions from
+  [step 3](#axi-lp-ahb-and-attachments-step-3). Copy the pattern before filling
+  descriptors. Claim `gdma.Channel(.lp_ahb, 0, .rx)` with `claim(null)` and attach
+  `.{ .trigger = .adc, .direction = .rx }` as needed.
+- **Drain.** The ADC's four-word FIFO can prefix the next frame with stale words
+  even after ADC or DMA reset. With the timer and requests off, call
+  `Channel.configure()`, set the EOF count to 65535, and pulse `DMA_EOF_NUM_CLR`
+  high then low. Start RX into a driver-owned 16-word buffer with one descriptor in
+  DMA SRAM, then enable requests. Wait 100 µs on SYSTIMER with an iteration backstop. Normal
+  expiry includes an empty drain. Disable requests and finish RX cleanup before
+  arming capture. Discard the scratch data. A failed wait is an arm error.
+  TRM §36.8.
+- **Arm.** Call `Channel.configure()`, then pulse `APB_ADC_RESET_FSM` and
+  `DMA_EOF_NUM_CLR`, each high then low in IDF v6.1.1 order. Clearing the count prevents
+  short frames after a stop before EOF. Pack four single-ended entries per register
+  from the high end. Set `PATT_LEN` to length minus one, clear the pointer and
+  select advance-on-completion. Select SCAN with `CONTINUE_MODE_EN = 0`,
+  `CLK_POS_SEL = 1` and the peer OFF. Set the timer target and EOF count
+  (`words.len`), call `Channel.start`, clear FIFO overflow by W1C, enable requests,
+  then enable the timer. Each start loans its buffer and used descriptors on success.
+  On an arm error restore both triggers to OFF; the result rule decides between
+  ready and fault.
+  TRM §§3.7.2,36.3–36.5,36.8, DMA-map:34,65, ADC:334–525,
+  `esp_adc/adc_continuous.c:334–374`.
+- **Capture.** Poll RX, then check status after an empty poll. Continue while
+  service succeeds and RX is `.active` or `.draining`. On exit disable timer and
+  requests, issue SAR STOP, select OFF and check SAR idle within its bound.
+  Latch raw overflow before any clear or reset. Run RX cleanup even if SAR
+  idle is unproven. TRM §§36.3.2.3,36.5.2.4,36.8,36.10.
+- **RX cleanup.** With requests off, stop `.active`, `.draining` or `.stopping` RX
+  under a fresh bound. A drain or capture that ends before EOF can leave OWNER
+  set, so prove PARK after LINK_STOP, pulse the RX channel reset and verify reset
+  and PARK in lieu of descriptor writeback. Recheck phase after a failed stop and use
+  exclusive `Channel.recover` in `.fault`. In `.ready`, consume any pending terminal
+  and keep the terminal for the accepted generation. A recovered terminal
+  remains valid with OWNER set. Accept drain `.cancelled` or `.timeout` after the
+  dwell and proven cleanup. Other outcomes are arm errors. TRM registers 3.63 and
+  3.66.
+- **Result.** Unproven joined idle or a missing terminal for an accepted start
+  gives `CleanupFailed` in fault with the loan retained. Otherwise return any arm
+  error. For capture, check in order for sticky `Overflow`, a service error, or a
+  failed terminal (`Timeout` for `.timeout`, otherwise `Failed`). GDMA reports an
+  EOF without exactly `4 * words.len` bytes as `.dma_fault`, unless the deadline
+  has passed when it checks. Return `InvalidFrame`
+  if the pattern or unit tags do not match. Every error invalidates the frame. Return the loan in ready after the checks.
+- **Teardown.** Under the core-0 mask check the exclusive ADC lease, disable timer
+  and requests, stop both SARs and reset ADC to power down and prove SAR idle.
+  With interrupts enabled, run RX cleanup on a claimed channel, then
+  `Channel.deinit`. If release fails in `.ready` with no unread terminal and PARK
+  unproven, recover exclusively and retry release once. Release the ADC lease
+  and owner, then return any retained loan. On failure keep unreleased resources
+  and loans in fault for retry. TRM §§3.4,36.3.2.3,36.6–36.10.
+- **Decode.** In each little-endian word, raw is [16:0], channel [20:17] and unit
+  [21] (0 for ADC1, 1 for ADC2). Ignore [31:22] and reject channels above 7.
+  `decode_scan_word` uses the tagged SAR's weights and fit from step 11a.
+  TRM §36.8.2.3, ADC:202–215, `esp_hal_ana_conv/include/hal/adc_types.h:245–262`.
+
+| Quantity | Bound | Source |
+| --- | --- | --- |
+| Pattern and frame | 1–16 entries, `1 <= N <= 65535`. Fit `4 * N` payload bytes and `12 * ceil(N / 1023)` descriptor bytes disjointly in DMA SRAM. | TRM §§36.4,36.8, step 3 |
+| Timer | Integer `period_us` from 40 to 1023, `TIMER_TARGET = 4 * period_us` | Policy floor, TRM §§36.2.2,36.3.2.2,36.5.2, ADC:455–465 |
+| Capture | `timeout_us > (N + 1) * period_us` plus headroom for descriptor fill, timer enable and DMA service. The budget starts in `Channel.start` before fill. Nonzero `poll_limit` covers both `poll` and `status`. | Step 3, `gdma/esp32_s31.zig` |
+| Shutdown | Fresh driver-owned 1 ms bounds with iteration backstops for SAR idle and RX stop. | Driver policy |
+
 
 ## Evidence
 
@@ -1798,7 +1860,7 @@ flash/PSRAM and other board-connected nets by the Waveshare schematic page 1.
 | `i2c_no_peer` | SCL/SDA routing/readback, idle pull state, missing-slave NACK and stuck-line timeout/recovery using a test-owned driven pad; no accidental success | Successful addressed transaction, repeated START against a real slave, clock stretching with a real target. The check uses no I2C slave. |
 | `spi_fifo_loopback`, `spi_dma_loopback` | MOSI output and MISO input on same unused pad, TX/RX pattern, all modes at conservative rates, lengths across FIFO/descriptor boundaries, both instances | External device CS/setup/hold behavior, high-speed pad timing, electrical multi-line operation |
 | `ledc_edges` | Route each group's PWM to a test pad, RMT RX observes edge count/high-low duration; duty endpoints, stop and group isolation | LED load response, analog output quality, unimplemented fades |
-| `adc_finite_scan` | Finite LP DMA frames, channel tags/lengths/EOF and overflow handling using the claimed ADC; compare decode against one-shot format | Analog accuracy or known voltage on floating pads; no numeric voltage assertions from an unconnected pin |
+| `adc_all` | One frame per scan on either SAR, tag order and total scan time, SRAM guards, `Overflow` after a stop deliberately delayed past EOF, a clean next frame with a different pattern, and comparison with one-shot on a driven pad | Absolute analog accuracy or a known voltage on floating pads |
 | `twai_internal_loopback` | Self-test/internal-loopback mode, classical frames/ID filters/RTR/payload limits, queued completion and RX overflow (TWAI-FD:127–150,819–917) | ACK by another node, real arbitration, physical bus-off/recovery timing, transceiver drive/common-mode behavior; needs transceivers and terminated bus |
 | `i2s_finite_loopback` | Share selected TX BCLK/WS with RX through test-owned pads and feed TX data pad to RX input; verify slot alignment, exact frames, paired stop and underrun/overflow handling (Matrix:64–87; TRM §§27.5–27.8) | Audio analog fidelity, external codec interoperability, APLL quality, PDM microphone operation |
 | `pcnt_edges` | GPIO pulses into each group, signed edge/control modes, filters, limits and watchpoints polled through `take_event`, also after a stop | External encoder noise tolerance or sustained maximum edge rate |
