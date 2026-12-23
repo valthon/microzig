@@ -8,7 +8,7 @@ const mspi = p.MEMSPI2;
 const power = p.PMU_HP_CLOCK;
 const ctrl = &p.HP_SYS_CLKRST.PSRAM_CTRL0;
 const pll = &p.HP_SYS_CLKRST.ANA_PLL_CTRL0;
-const analog = p.I2C_ANA_MST;
+const regi2c = @import("regi2c_s31.zig");
 const analog_gate = &p.MODEM_LPCON.CLK_CONF;
 const page_size = 64 * 1024;
 const page_count = 1024;
@@ -144,17 +144,13 @@ fn settle_supply() error{SystimerUnavailable}!void {
 fn configure_mpll() Error!void {
     const opened_gate = clocks.open_gate(analog_gate, "CLK_I2C_MST_EN");
     defer clocks.release_gate(analog_gate, "CLK_I2C_MST_EN", opened_gate);
-    const mask = analog.ANA_CONF1.read().READ_MASK;
-    defer {
-        analog.ANA_CONF1.write(.{ .READ_MASK = mask });
-    }
     defer pll.modify(.{ .REG_MSPI_CAL_STOP = 1 });
     const div = &p.LP_AON_CLKRST.LP_AONCLKRST_MSPI_DIV;
-    try analog_update(1, 0x03, 3);
-    try analog_update(1, 0x04, 4);
+    try regi2c.update(.mpll, 1, 0x03, 3);
+    try regi2c.update(.mpll, 1, 0x04, 4);
     div.modify(.{ .LP_AONCLKRST_MSPI_REF_DIV = 1, .LP_AONCLKRST_MSPI_FB_DIV = 9 });
-    try analog_update(3, 0x30, 0x30);
-    try analog_update(1, 0x04, 0);
+    try regi2c.update(.mpll, 3, 0x30, 0x30);
+    try regi2c.update(.mpll, 1, 0x04, 0);
 
     const start = try ticks();
     if (!try wait_calibration(start, 0)) return error.MpllStopTimeout;
@@ -170,27 +166,6 @@ fn wait_calibration(start: u52, expected: u1) error{SystimerUnavailable}!bool {
         if (pll.read().REG_MSPI_CAL_END == expected) return true;
     }
     return error.SystimerUnavailable;
-}
-
-const AnalogControl = @TypeOf(&analog.I2C0_CTRL);
-
-fn analog_wait(reg: AnalogControl) error{AnalogTimeout}!void {
-    for (0..4096) |_| {
-        if (reg.read().BUSY == 0) return;
-    }
-    return error.AnalogTimeout;
-}
-
-fn analog_update(address: u8, mask: u8, value: u8) error{AnalogTimeout}!void {
-    // S31 regi2c_impl.c:29-87,135-157; pmu_analog_h2.zig.
-    const select = analog.ANA_CONF2.read().MPLL_MST_SEL;
-    analog.ANA_CONF1.write(.{ .READ_MASK = ~(@as(u24, 1) << 14) });
-    const reg = if (select != 0) &analog.I2C0_CTRL else @as(AnalogControl, @ptrCast(&analog.I2C1_CTRL));
-    try analog_wait(reg);
-    reg.write(.{ .SLAVE_ID = 0x0B, .REGISTER = address, .DATA = 0, .WRITE = 0, .BUSY = 0 });
-    try analog_wait(reg);
-    reg.write(.{ .SLAVE_ID = 0x0B, .REGISTER = address, .DATA = (reg.read().DATA & ~mask) | value, .WRITE = 1, .BUSY = 0 });
-    try analog_wait(reg);
 }
 
 fn init_mspi() void {
