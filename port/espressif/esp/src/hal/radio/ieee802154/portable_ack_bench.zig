@@ -243,6 +243,8 @@ pub const Bench = struct {
     placed: ?Placed = null,
     /// Hold the check of the next ACKs until their END can be this old.
     check_age: ?Ticks = null,
+    /// Answer every END, however old it is.
+    force: bool = false,
     /// Send ACKs from `aligned_dma`, whose address is a multiple of 4. The
     /// driver's own PHR has an odd address.
     aligned: bool = false,
@@ -456,7 +458,7 @@ pub const Bench = struct {
         self.section.mark_own = self.section.own;
         self.section.mark_is_check = true;
         _ = self.done(executor, entry);
-        return judged;
+        return if (self.force) self.last.date else judged;
     }
 
     /// The address that the MAC sends an ACK from.
@@ -1048,6 +1050,22 @@ test "the check judges the reading that ends its hold" {
         executor.sample(&bench, &state, .service);
         try t.expect(executor.ack_clock(&bench) - bench.last.date < age);
     };
+}
+
+test "a forced check finds the END new, however old it is" {
+    if (!core.enhanced) return error.SkipZigTest;
+    const state = listening();
+    for ([_]bool{ false, true }) |forced| {
+        var executor: TestExecutor = .{ .now = 16_000 };
+        var bench: Bench = .{ .force = forced, .check_age = 1_000 * ticks_per_us };
+        executor.sample(&bench, &state, .service);
+        bench.last.sealed = true;
+        const date = bench.last.date;
+        const judged = executor.ack_clock(&bench);
+        // The hold still runs, and the readings still count from its end.
+        try t.expect(bench.section.mark - date >= 1_000 * ticks_per_us);
+        try t.expectEqual(if (forced) date else bench.section.mark, judged);
+    }
 }
 
 test "an aligned ACK is the same frame at a word address" {

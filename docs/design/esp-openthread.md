@@ -2009,8 +2009,8 @@ Rejected:
   setters of the keys, CSL and probing prepare outside the mask, the peers' words included, and publish
   under it. `portable_core.zig:masked_text` is the section of every function that the driver runs under
   its mask only from a task; `masked_call` keeps its body out of the caller.
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_bench.zig`: the holds and the readings
-  of GAP-enhack and GAP-mask. Only an enhanced image whose root sets both
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_bench.zig`: the holds, the forced
+  notify and the readings of GAP-enhack and GAP-mask. Only an enhanced image whose root sets both
   `esp_ieee802154_launch_bench` and `esp_ieee802154_ack_bench` contains them.
 - *Where a service starts*, with the opt-in. Each of these starts it once, after it has taken the mask
   and after any wait in which it gives the mask up (`wait_for_cleanup_locked`, the pause worker's
