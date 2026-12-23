@@ -201,3 +201,18 @@ test "launch preserves wrong core error before shared state" {
 test "owned pending lines permit secondary without primary guard" {
     try expect_first(@embedFile("hal/system/esp32_s31.zig"), "pub fn set_pending(self: CPU_Interrupt, pending: bool) void {", "const hp = peripherals.HP_SYS;");
 }
+
+test "S31 PSRAM init accepts a supply left on by a reset" {
+    const source = @embedFile("hal/psram_s31.zig");
+    const start = std.mem.indexOf(u8, source, "pub fn init() ") orelse return error.MissingEntry;
+    const end = std.mem.indexOfPos(u8, source, start, "try clocks.ensure_systimer_unit0();") orelse return error.MissingEffect;
+    try std.testing.expect(std.mem.indexOf(u8, source[start..end], "PSRAM_CFG.read()") == null);
+}
+
+test "S31 PSRAM holds MPLL calibration stopped before power-up" {
+    const source = @embedFile("hal/psram_s31.zig");
+    const stop = std.mem.indexOf(u8, source, "pll.modify(.{ .REG_MSPI_CAL_STOP = 1 });") orelse return error.MissingCheck;
+    const strobe = std.mem.indexOf(u8, source, "mpll_strobe(.{ \"TIE_HIGH_XPD_MPLL\", \"TIE_HIGH_XPD_MPLL_I2C\" });") orelse return error.MissingEffect;
+    const active = std.mem.indexOf(u8, source, ".HP_ACTIVE_XPD_MPLL = 1") orelse return error.MissingEffect;
+    try std.testing.expect(stop < strobe and stop < active);
+}

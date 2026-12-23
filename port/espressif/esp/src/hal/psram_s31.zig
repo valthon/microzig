@@ -46,8 +46,9 @@ pub fn init() Error![]align(4) u8 {
     if (@popCount(p.EFUSE.RD_REPEAT_DATA1.read().SPI_BOOT_CRYPT_CNT) % 2 != 0)
         return error.PsramEncryptionUnsupported;
     const active = power.HP_ACTIVE_HP_CK_POWER.read();
-    if (active.HP_ACTIVE_XPD_MPLL != 0 or active.HP_ACTIVE_XPD_MPLL_I2C != 0 or
-        p.PMU.PSRAM_CFG.read().PSRAM_XPD != 0)
+    // PSRAM_XPD says nothing about ownership: the supply this driver turned on
+    // stays on across system, CPU and main-system watchdog resets.
+    if (active.HP_ACTIVE_XPD_MPLL != 0 or active.HP_ACTIVE_XPD_MPLL_I2C != 0)
         return error.PsramResourcesBusy;
     try clocks.ensure_systimer_unit0();
     const initialized = initialize() catch |err| {
@@ -76,6 +77,10 @@ fn initialize() Error![]align(4) u8 {
     p.PMU.EXT_LDO_CTRL.modify(.{ .EXT_CUR_LIM = 0 });
     try settle_supply();
 
+    // MPLL calibrates by itself when it powers up with CAL_STOP clear, its
+    // reset value. Setting stop later leaves that CAL_END high, so the wait
+    // for it to read low in configure_mpll would time out.
+    pll.modify(.{ .REG_MSPI_CAL_STOP = 1 });
     mpll_strobe(.{"TIE_HIGH_GLOBAL_MPLL_ICG"});
     mpll_strobe(.{ "TIE_HIGH_XPD_MPLL", "TIE_HIGH_XPD_MPLL_I2C" });
     const root_gate = &p.HP_ALIVE_SYS.HP_CLK_CTRL;
@@ -143,7 +148,6 @@ fn configure_mpll() Error!void {
     defer {
         analog.ANA_CONF1.write(.{ .READ_MASK = mask });
     }
-    pll.modify(.{ .REG_MSPI_CAL_STOP = 1 });
     defer pll.modify(.{ .REG_MSPI_CAL_STOP = 1 });
     const div = &p.LP_AON_CLKRST.LP_AONCLKRST_MSPI_DIV;
     try analog_update(1, 0x03, 3);
