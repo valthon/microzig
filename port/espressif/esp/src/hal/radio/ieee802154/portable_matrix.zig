@@ -2384,11 +2384,49 @@ test "Pending ACK at software peer expiry opens RX only after automatic verified
     }
 }
 
+test "a TX after Sleep restores the idle RX policy at every completion" {
+    const End = enum { sent, acked, pending, no_ack, access_failure };
+    for (std.enums.values(End)) |end| for ([_]bool{ true, false }) |idle| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        if (!idle) try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+        try scenario.step(.sleep, &.{});
+        const frame: []const u8 = switch (end) {
+            .sent, .access_failure => &data,
+            .acked, .no_ack => &requesting,
+            .pending => &data_request,
+        };
+        try scenario.step(tx(frame, 11, end == .access_failure, 0), &.{});
+        switch (end) {
+            .sent => try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end) }),
+            .access_failure => try scenario.step(null, &.{reason(.read, .tx_abort, 25)}),
+            .no_ack => {
+                try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end) });
+                try scenario.step(null, &.{reason(.read, .tx_abort, 16)});
+            },
+            .acked, .pending => try scenario.step(null, &.{
+                at(.read, .tx_end),                                           latch(.read, .tx_end),
+                peer(.read, if (end == .pending) &pending_ack else &ack, 11), latch(.read, .peer_ack),
+            }),
+        }
+        // Without the policy, only a pending response is listened for.
+        try std.testing.expectEqual(if (idle or end == .pending) Phase.R else .I, scenario.ideal.phase());
+        try std.testing.expectEqual(!idle and end == .pending, scenario.mac.state.response != null);
+        if (!idle) continue;
+        // The restored receiver acknowledges a frame to this node.
+        const acks = scenario.mac.ack_count;
+        try scenario.step(null, &.{packet(.read, &requesting, 11)});
+        try std.testing.expectEqual(acks + 1, scenario.mac.ack_count);
+    };
+}
+
 test "interop sniffer broadcasts do not rearm the previous responder" {
     const probe = [_]u8{ 0x41, 0x88, 0x80, 0x34, 0x12, 0xff, 0xff, 1, 0, 'H', '2' };
     const nrf = [_]u8{ 0x61, 0x88, 0x20, 0x34, 0x12, 1, 0, 3, 0, 'N', 'R', 'F' };
     var scenario: Scenario = .{};
     try scenario.setup(.R);
+    // The policy goes off first, or the broadcast would restore idle RX.
+    try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
     try scenario.step(.sleep, &.{});
     try scenario.step(tx(&probe, 11, false, 0), &.{});
     try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end) });

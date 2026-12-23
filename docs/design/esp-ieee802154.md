@@ -310,6 +310,15 @@ generation, arm and timer intact after settlement. With an admitted operation th
 the next continuation. An unchanged false keeps a pending one-shot. Apply
 the new policy at the next continuation decision.
 
+A committed true policy can be suspended: no idle RX starts then. Enable starts with it
+suspended, and Sleep, Disable and a fault suspend it. An accepted Receive, an explicit true or
+an admitted TX resumes it. A TX therefore ends in idle RX on the saved channel after every
+outcome, also one that a coexistence break cut short, and that RX takes the place of a Pending
+response window. The admission decides this, not the completion: a later Sleep, false or fault
+suspends the policy or turns it off before the TX ends. A refused TX, ED and CCA leave a
+suspended policy suspended. A client that must stay off the air after its TX turns the policy
+off.
+
 ### Review rulings
 
 R3, R7, R10 and R12 apply in the ordinary phases and, where relevant, the single STOP
@@ -472,8 +481,8 @@ is outside this table.
 | [portable_core.zig:2946](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2946) Bench owed-ACK wait end | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
 | [portable_core.zig:2964](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2964) Park restore sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
 | [portable_core.zig:3394](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3394) Foreground now_us | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable_core.zig:3494](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3494) Immediate CSMA slot check | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_core.zig:3501](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3501) Immediate CSMA launch time | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_core.zig:3513](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3513) Immediate CSMA slot check | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_core.zig:3520](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3520) Immediate CSMA launch time | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
 | [portable_enhanced.zig:179](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L179) CSL command wait sample | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
 | [portable_enhanced.zig:225](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L225) CSL launch target | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
 | [portable_events.zig:100](../../port/espressif/esp/src/hal/radio/ieee802154/portable_events.zig#L100) Common MAC snapshot timestamp | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
@@ -753,7 +762,7 @@ the hook and drain. Unowned setters return
 InvalidState when typed, and leave state unchanged when void. An unowned query returns Disabled,
 no backlog, or a static/default value as appropriate. Initialize channel 11, ACK power 0 dBm,
 energy CCA threshold −75 dBm and idle receive policy true. Enable starts quiescent;
-Receive or an explicit idle-policy start arms RX. Report the effective quantized TX power
+Receive, an explicit idle-policy start or the end of a TX arms RX. Report the effective quantized TX power
 and the committed CCA threshold. Keep the v5.5.1 C6 power conversion in the backend.
 Same-channel ordinary renewal keeps DMA and the active owner. A matching request after window
 expiry follows ordinary continuation. It can renew without retuning the retiring window arm.
@@ -1759,6 +1768,10 @@ reuse each fail comparison.
   enabled idle with both initial policy values and with startup failure. Require the
   old generation and sticky fault on failure. Repeat true with RX already armed
   and require no generation change, STOP or rearm.
+- `a TX after Sleep restores the idle RX policy at every completion` ends a TX after Sleep as
+  sent, acknowledged with and without Pending, unacknowledged and refused by CCA. With the
+  policy true, require RX, no response window and an own ACK for the next request. With it
+  false, require I, or the response window after Pending.
 - `interleave/credits` tracks descriptors, leases and tokens through terminal poll.
 - `interleave/repeated_enable_fault` latches a fault before repeated Enable in every enabled
   phase. Require HardwareFault and no restart. The fault-free case settles pending evidence

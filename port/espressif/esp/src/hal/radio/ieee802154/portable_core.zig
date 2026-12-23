@@ -3489,6 +3489,8 @@ pub const State = struct {
                 var plan = request.security;
                 if (comptime enhanced) try plan.admit(&self.extension().security, bytes);
                 try self.admission(executor, out, .tx, request.retries + 2);
+                // An admitted TX ends a Sleep's suspension of the idle policy.
+                self.idle_requested = self.settings().idle;
                 self.retire_window(out, false);
                 self.tx = .{
                     .request = request,
@@ -5511,6 +5513,140 @@ test "park retains co-latched Pending ACK and promotes deferred Receive at the o
             }
         }
     }
+}
+
+/// Transmit on channel 15 to an end that the outcome names.
+const TxEnd = enum { sent, acked, pending, no_ack, access_failure, coex_break };
+
+fn transmit_to(state: *State, mac: *TestMac, outcome: TxEnd) !void {
+    var event: ?Radio.Event = null;
+    const len = try state.stage_tx(&.{ if (outcome == .sent) 0x43 else 0x63, 0x88, 7, 0x34, 0x12, 1, 0, 2, 0, 4 });
+    const tx: Call = .{ .tx = .{ .len = len, .channel = 15, .cca = outcome == .access_failure, .max_backoffs = 0, .retries = 0 } };
+    try std.testing.expectEqual(Reply.ok, state.dispatch(mac, &tx, &event));
+    switch (outcome) {
+        .access_failure => mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = 25 },
+        .coex_break => {
+            mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = 18 };
+            mac.final = mac.service;
+        },
+        else => mac.service = .{ .bits = .{ .tx_end = true }, .quiescent = outcome == .sent },
+    }
+    state.dispatch_interrupt(mac);
+    switch (outcome) {
+        .acked, .pending => {
+            state.queue.bytes(state.tx.?.peer_slot.?)[0..6].* = .{ 5, if (outcome == .pending) 0x12 else 0x02, 0, 7, 0, 0 };
+            mac.service = .{ .bits = .{ .peer_ack = true }, .peer_active = false };
+            state.dispatch_interrupt(mac);
+        },
+        .no_ack => {
+            mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = 16 };
+            state.dispatch_interrupt(mac);
+        },
+        else => {},
+    }
+    mac.service = .{};
+    mac.final = .{};
+    const expected: Radio.TxStatus = switch (outcome) {
+        .sent => .sent,
+        .acked, .pending => .acked,
+        .no_ack => .no_ack,
+        .access_failure => .channel_access_failure,
+        .coex_break => .failed,
+    };
+    while (true) {
+        _ = state.dispatch(mac, &.{ .poll = .drain }, &event);
+        const result = event orelse return error.TestUnexpectedResult;
+        if (result == .tx_started) continue;
+        try std.testing.expectEqual(expected, result.tx_done.status);
+        return;
+    }
+}
+
+test "every TX completion after Sleep restores the idle RX policy" {
+    for (std.enums.values(TxEnd)) |outcome| for ([_]bool{ false, true }) |idle| {
+        if (outcome == .coex_break and !parking_enabled) continue;
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .now = 100 };
+        var event: ?Radio.Event = null;
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .receive = 20 }, &event));
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .setting = .{ .idle = idle } }, &event));
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+        try std.testing.expectEqual(.sleep, state.logical_state());
+        try transmit_to(&state, &mac, outcome);
+        if (idle) {
+            // Idle RX covers a pending response, on the requested channel.
+            try std.testing.expectEqual(@as(?u8, null), state.response);
+            try std.testing.expectEqual(.R, state.phase);
+            try std.testing.expectEqual(20, state.data.?.channel);
+            try std.testing.expectEqual(.receive, state.logical_state());
+        } else if (outcome == .pending) {
+            try std.testing.expectEqual(@as(?u8, 15), state.response);
+        } else {
+            try std.testing.expectEqual(.sleep, state.logical_state());
+        }
+        // A Sleep after the TX suspends the policy again.
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+        try std.testing.expect(state.phase == .I and state.data == null);
+    };
+}
+
+test "a TX admitted after Enable leaves idle RX on" {
+    var state: State = .{ .installed = true };
+    var mac: TestMac = .{ .now = 100 };
+    var event: ?Radio.Event = null;
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .enable = true }, &event));
+    try std.testing.expectEqual(.sleep, state.logical_state());
+    try transmit_to(&state, &mac, .sent);
+    try std.testing.expectEqual(.receive, state.logical_state());
+}
+
+test "a TX canceled by Sleep or whose policy goes off ends asleep" {
+    for ([_]Call{ .sleep, .{ .setting = .{ .idle = false } } }) |call| {
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .now = 100 };
+        var event: ?Radio.Event = null;
+        const len = try state.stage_tx(&.{ 0x41, 0x88, 7, 0x34, 0x12, 1, 0, 2, 0, 4 });
+        const tx: Call = .{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } };
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &tx, &event));
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &call, &event));
+        if (call != .sleep) {
+            mac.service = .{ .bits = .{ .tx_end = true } };
+            state.dispatch_interrupt(&mac);
+        }
+        try std.testing.expect(state.tx == null and state.data == null);
+        try std.testing.expectEqual(.sleep, state.logical_state());
+    }
+}
+
+test "a refused TX and a measurement leave the idle RX policy suspended" {
+    var state: State = .{ .installed = true, .phase = .I };
+    var mac: TestMac = .{ .now = 100 };
+    var event: ?Radio.Event = null;
+    const len = try state.stage_tx(&.{ 0x41, 0x88, 7, 0x34, 0x12, 1, 0, 2, 0, 4 });
+    const refused: Call = .{ .tx = .{ .len = len, .channel = 27, .cca = false, .max_backoffs = 0, .retries = 0 } };
+    try std.testing.expectEqual(Reply{ .failure = error.InvalidArgument }, state.dispatch(&mac, &refused, &event));
+    try std.testing.expectEqual(.sleep, state.logical_state());
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.cca, &event));
+    mac.service = .{ .bits = .{ .ed_end = true } };
+    state.dispatch_interrupt(&mac);
+    try std.testing.expect(state.measurement == null and state.data == null);
+    try std.testing.expectEqual(.sleep, state.logical_state());
+}
+
+test "a TX that a park ends restores the idle RX policy with the radio" {
+    if (!parking_enabled) return error.SkipZigTest;
+    var state: State = .{ .installed = true, .phase = .I };
+    var mac: TestMac = .{ .now = 100 };
+    var event: ?Radio.Event = null;
+    const len = try state.stage_tx(&.{ 0x41, 0x88, 7, 0x34, 0x12, 1, 0, 2, 0, 4 });
+    const tx: Call = .{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } };
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &tx, &event));
+    mac.final = .{ .bits = .{ .tx_end = true } };
+    _ = try state.park(&mac, mac.now +% park_settlement_us);
+    try std.testing.expect(state.tx == null and state.data == null);
+    try state.resume_park(&mac);
+    try std.testing.expectEqual(.R, state.phase);
+    try std.testing.expect(state.data != null);
 }
 
 test "quiet idle park stays asleep with idle policy enabled" {
