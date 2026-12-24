@@ -967,7 +967,7 @@ GAP-cca-ed covers CCA and peak measurement.
 ### Energy scans in pieces
 
 Status: implemented with host tests, and measured on the C6 and the H2 ([GAP-scan](#bench-gap-scan)).
-Scans beside another radio remain to be measured.
+Scans beside Wi-Fi are measured on the C6. Scans beside BLE remain to be measured.
 
 **Problem.** The receiver chooses its gain when it first detects a frame, or something it takes for
 one, and keeps that gain until the hardware energy detection (ED) ends. If the first signal is
@@ -1525,12 +1525,13 @@ input the capture reads, all in the opt-in storage, under the same mask:
 | STOP part | Handoff: producer, issued and guarded at the STOP issue; target and outcome flags when the wait finishes, before the final settlement | Cleared at each dispatch's and pair reset's entry, at handoff entry and on every handoff return |
 
 Clearing the STOP part at dispatch and handoff entry means a capture copies only a STOP that
-this handoff issued. At `ack_drain` and `stop_budget`, which raise before this handoff's
-STOP, the part reads none and `check_target` carries the deadline. A fault the handoff raises
-has copied the part before the handoff returns, and the return clears it. At a site outside
-handoff, such as `terminal_watchdog`, or one after a handoff in the same dispatch, such as
-`isolation_unverified` after Close or `peer_slot_unavailable` after TX admission, the part
-reads none.
+this handoff issued. At `ack_drain`, at `stop_budget` and at the `terminal_watchdog` of a
+settlement inside a handoff, which raise before this handoff's STOP, the part reads none and
+`check_target` carries the deadline. A fault the handoff raises has copied the part before the
+handoff returns, and the return clears it. At a site outside handoff, such as the
+`terminal_watchdog` of an interrupt's settlement, or one after a handoff in the same dispatch, such
+as `isolation_unverified` after Close or `peer_slot_unavailable` after TX admission, the part reads
+none.
 
 A retirement never outlives its dispatch. A handoff issues at most
 one STOP and settles it before it returns. An unguarded STOP is settled through `wait_stop`
@@ -2414,7 +2415,7 @@ owned RX and ACK settlement, and the RX abort latch. See
 - **GAP-ramp:** Find an RX-ready hardware transition after ED and after data/ACK rearm that proves readiness before the next preamble. Reception and RSSI policy alone do not establish that instant.
 - **GAP-cca-ed:** Establish register units and CCA/ED observation and scaling with `bench_cca_ed`.
 - **GAP-watchdog:** Verify the terminal service guard, STOP/reset bounds and isolation with `bench_watchdog`.
-- **GAP-scan:** Measure scans beside another radio ([refused scan pieces](esp-ieee802154-coex.md#refused-scan-pieces)).
+- **GAP-scan:** Measure scans beside BLE ([refused scan pieces](esp-ieee802154-coex.md#refused-scan-pieces)).
 - Resolve absolute SFD-to-service error at microsecond resolution. The driver's timestamp less a bracket of the same SFD latch gives the latch-to-service part ([ESP OpenThread](esp-openthread.md) GAP-csl); the latch's own delay from the antenna stays inside the declared uncertainty. Two-way airtime causality bounds include unmeasured ESP launch and RX service latency.
 - Find an H2 bad-CRC injection mechanism. The v6.1.1 H2 MAC header lacks the C6 SVD test control field.
 - Migrate the security self-test and delete the legacy driver.

@@ -169,8 +169,13 @@ OpenThread's CSL transmitter adds that value to `kCslRequestAhead`, 2 ms, when t
 (`csl_tx_scheduler.cpp`), and has no other user of it. `radio.h` describes the latency of a bus
 between the MAC and the radio and says to return zero when both are on one chip. The adapter departs
 from that wording, not from the purpose, which is to have the frame at the radio in time. A CSL
-transmitter is part of an FTD only, so a child is not affected. Nor is an RCP: the CSL transmitter is
-in its host, which has the latency of its own bus. The nRF52840 driver leaves the slot null.
+transmitter is part of an FTD only, so a child is not affected. The nRF52840 driver leaves the slot
+null.
+
+An RCP does not use the value either: the CSL transmitter is in its host, and Spinel does not carry the
+lead to it. The host knows only the `bus-latency` of its radio URL. For an RCP whose driver declares a
+lead, that parameter must therefore be the latency of the bus plus the lead, which is 1.69 ms for the
+ESP32-C6 and H2 ([openthread-rcp.md](openthread-rcp.md#5-timing-budget)).
 
 The cost is that a parent commits to a frame that much earlier, and that the radio refuses other TX
 from the call to the launch; it keeps receiving. The slot is optional in the interface and not among

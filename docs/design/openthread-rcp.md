@@ -648,7 +648,7 @@ through the scan suppresses this receive, while an earlier scheduled window is r
 | DTR drop to radio off | one `process` pass | table 3 | "No air while unheard" |
 | Host time sync | every 60 s | `OPENTHREAD_SPINEL_CONFIG_RCP_TIME_SYNC_INTERVAL` | offset of the radio's `now_us` to host time |
 | CSL request ahead | 2000 µs | `OPENTHREAD_CONFIG_MAC_CSL_REQUEST_AHEAD_US` (`config/mac.h`) | host sends a CSL frame early by this plus bus latency |
-| Bus latency | radio URL `bus-latency` | `src/posix/platform/radio_url.cpp` | measured on hardware, then set in the test commands |
+| Bus latency | radio URL `bus-latency` | `src/posix/platform/radio_url.cpp` | measured on hardware, then set in the test commands. It must include the driver's `tx_at_lead_us`, which Spinel does not report: 0 for the nRF52840, 1.69 ms for the ESP32-C6 and H2 ([ieee802154-enhanced.md](ieee802154-enhanced.md#7-a-driver-declares-how-early-it-wants-a-timed-tx) decision 7) |
 | Spinel buffers | TX 2048 B, HDLC chunk 2048 B, HDLC RX 512 B | `ncp_config.h` | memory budget |
 
 **Time.** The host aligns its clock to the RCP's by `SPINEL_PROP_RCP_TIMESTAMP` round trips,
