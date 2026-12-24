@@ -50,13 +50,33 @@ fn dma(len: usize, timing: *?selftest.Timing) !void {
     if (!std.mem.allEqual(u8, rx[len..], 0xa5)) return error.GuardCorrupted;
 }
 
-fn fifo() !void {
-    // ESP-IDF v6.1.1 soc/esp32h2 register/soc/gpio_reg.h and
-    // include/soc/gpio_sig_map.h: invert FSPIQ on the input route. A stale
-    // transmit FIFO can never match the complement received from the pad.
+/// ESP-IDF v6.1.1 soc/esp32h2 register/soc/gpio_reg.h and
+/// include/soc/gpio_sig_map.h: invert FSPIQ on the input route. A stale
+/// transmit FIFO can never match the complement received from the pad.
+fn invert_input() void {
     selftest.pads[0].connect_input_to_peripheral(.{ .signal = .fspiq, .invert = true });
+}
+
+fn fifo() !void {
+    invert_input();
     try spi.transceive_blocking_timeout(tx[0..64], rx[0..64], duration);
-    for (tx[0..64], rx[0..64]) |sent, received| {
+    try expect_complement(64);
+}
+
+fn fifo_chunks() !void {
+    // A timeout in an earlier check leaves SPI2 reset.
+    setup();
+    invert_input();
+    for ([_]usize{ 15, 16, 64, 200 }) |len| {
+        @memset(&rx, 0xa5);
+        spi.transceive_blocking(tx[0..len], rx[0..len]);
+        try expect_complement(len);
+        if (!std.mem.allEqual(u8, rx[len..], 0xa5)) return error.GuardCorrupted;
+    }
+}
+
+fn expect_complement(len: usize) !void {
+    for (tx[0..len], rx[0..len]) |sent, received| {
         if (received != ~sent) return error.DataMismatch;
     }
 }
@@ -69,6 +89,7 @@ pub fn main() void {
         selftest.run_timed("dma_cross_descriptor", dma, .{4096}),
         selftest.run_timed("dma_three_descriptors", dma, .{10000}),
         selftest.run("fifo_after_dma_inverted", fifo()),
+        selftest.run("fifo_chunks_inverted", fifo_chunks()),
     };
     for (selftest.pads[0..2]) |pin| pin.apply(.{});
     selftest.report("spi_dma", &results);
