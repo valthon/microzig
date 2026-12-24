@@ -6,6 +6,7 @@ const fixture = @import("portable_fixture.zig");
 const core = @import("portable_core.zig");
 const lifecycle = @import("portable_lifecycle.zig");
 const rf_binding = @import("portable_rf_binding.zig");
+const Control = @import("portable_rx_control.zig").Control;
 
 test {
     _ = @import("portable_trace.zig");
@@ -5213,6 +5214,32 @@ test "step 2 reference matrix agrees on accept-unaddressed for data commands and
                 try std.testing.expectEqual(accept or pan == 0x1234, result != null);
                 if (result) |event| try std.testing.expect(!event.rx.ack_sent);
             }
+        }
+    }
+}
+
+test "both destinationless settings open the MAC filter and a refused version 2 frame is not acknowledged" {
+    const is_h2 = @import("portable-host-options").is_h2;
+    for ([_]Call{
+        .{ .setting = .{ .coordinator = true } },
+        if (core.enhanced) .{ .setting = .{ .accept_unaddressed = true } } else .{ .setting = .{ .coordinator = true } },
+    }) |setting| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(setting, &.{});
+        try scenario.step(.{ .receive = 11 }, &.{});
+        const control: Control = .init(is_h2, scenario.mac.auto_ack, scenario.mac.filter);
+        try std.testing.expectEqual(1, control.PAN_COORDINATOR);
+        try std.testing.expectEqual(@intFromBool(is_h2), control.FILTER_ENHANCE);
+        // Another PAN, another short address, another extended address.
+        for ([_][]const u8{
+            &.{ 0x61, 0xa8, 9, 0x78, 0x56, 1, 0, 2, 0, 0xda },
+            &.{ 0x61, 0xa8, 9, 0x34, 0x12, 5, 0, 2, 0, 0xda },
+            &.{ 0x61, 0xac, 9, 0x34, 0x12, 9, 9, 9, 9, 9, 9, 9, 9, 2, 0, 0xda },
+        }) |bytes| {
+            try scenario.step(null, &.{ packet(.read, bytes, 11), latch(.read, .rx_end) });
+            try std.testing.expectEqual(null, (try scenario.dispatch(.{ .poll = .drain }, &.{})).event);
+            try std.testing.expectEqual(0, scenario.mac.ack_count);
         }
     }
 }
