@@ -1777,12 +1777,14 @@ fn report_probes(link: Link, direction: []const u8, number: u8, first: u8, sampl
         progress catch |err| remember_score(err);
     }
     if (!options.qualify) return;
+    const in_startup_stage = options.use_wifi and first >= first_stage_sequence;
+    const score_progress = if (in_startup_stage) qualification.WifiStartup.stage_progress(arrival_count, &interval_totals) else arrival_count;
     const result: qualification.ScoreError!void = if (timing) |timeline|
-        qualification.score_interval(arrival_count, interval_totals.timing_unknown, timeline.gap_passes(arrivals[0..arrival_count], start, end.at_us), interval_totals.late == 0)
+        qualification.score_interval(score_progress, interval_totals.timing_unknown, timeline.gap_passes(arrivals[0..arrival_count], start, end.at_us), interval_totals.late == 0)
     else if (timeshare_rx) timeshare: {
         limits.score(arrival_count, interval_totals.timing_unknown, max_gap, latency) catch |err| break :timeshare err;
         break :timeshare qualification.WifiTimeshare.score_losses(interval_totals.lost, worst_loss_burst);
-    } else limits.score(arrival_count, interval_totals.timing_unknown, max_gap, latency);
+    } else limits.score(score_progress, interval_totals.timing_unknown, max_gap, latency);
     bench.check(options.suite, direction, if (result) |_| true else |_| false, "run={d} interval={d} direction={s} seq={d}", .{ options.run, number, direction, first });
     try result;
 }

@@ -1130,7 +1130,53 @@ pub const WifiStartup = struct {
         }
         return .{ .at_us = stage_end };
     }
+
+    /// Deliveries that count as a stage's progress. The network ends a stage,
+    /// so it can close before the latency bound of any offer, and then no
+    /// delivery is due inside it. If none is `in_interval`, the stage counts its
+    /// deliveries after the close, but only if every offer arrived on time.
+    /// Otherwise the deliveries `in_interval` count, whatever became of the
+    /// other offers: the caller fails a late one, and the loss evidence judges a
+    /// lost one.
+    pub fn stage_progress(in_interval: usize, totals: *const Totals) usize {
+        if (in_interval != 0 or totals.lost != 0 or totals.late != 0) return in_interval;
+        return totals.received;
+    }
 };
+
+test "a startup stage shorter than its offers' latency bound counts their on-time deliveries" {
+    const sent = 1_000;
+    const limit = observation_us / 2;
+    const Case = struct { arrivals: []const ?u64, end: u64, passes: bool };
+    for ([_]Case{
+        // The stage closes 30 ms after its offers, whose echoes take 115 ms.
+        .{ .arrivals = &.{sent + 115_000}, .end = sent + 30_000, .passes = true },
+        .{ .arrivals = &.{ sent + 115_000, sent + 120_000 }, .end = sent + 30_000, .passes = true },
+        .{ .arrivals = &.{sent + 10_000}, .end = sent + 30_000, .passes = true },
+        // Lost, late, or one of two lost, with no delivery inside.
+        .{ .arrivals = &.{null}, .end = sent + 30_000, .passes = false },
+        .{ .arrivals = &.{sent + limit + 1}, .end = sent + 30_000, .passes = false },
+        .{ .arrivals = &.{ sent + 115_000, null }, .end = sent + 30_000, .passes = false },
+        // One delivery inside is progress. The other offer fails the stage if it is late; the
+        // loss evidence judges it if it is lost.
+        .{ .arrivals = &.{ sent + 10_000, sent + 115_000 }, .end = sent + 30_000, .passes = true },
+        .{ .arrivals = &.{ sent + 10_000, sent + limit + 1 }, .end = sent + 30_000, .passes = false },
+        .{ .arrivals = &.{ sent + 10_000, null }, .end = sent + 30_000, .passes = true },
+        // The stage closes at the offer's bound, or after it.
+        .{ .arrivals = &.{sent + limit}, .end = sent + limit, .passes = true },
+        .{ .arrivals = &.{ null, sent + limit + 10 }, .end = sent + limit + 1, .passes = false },
+    }) |case| {
+        var totals: Totals = .{};
+        var in_interval: usize = 0;
+        const end: ServiceEnd = .{ .at_us = case.end };
+        for (case.arrivals) |arrival| {
+            totals.record(classify(sent, arrival, limit));
+            if (arrival) |at| in_interval += @intFromBool(end.contains(at, sent));
+        }
+        const progress = WifiStartup.stage_progress(in_interval, &totals);
+        try std.testing.expectEqual(case.passes, if (score_interval(progress, totals.timing_unknown, true, totals.late == 0)) |_| true else |_| false);
+    }
+}
 
 /// Bench rule: after each StaDisconnected during the association stage, call
 /// `Wifi.connect` again until the stage deadline, as the ESP-IDF station
