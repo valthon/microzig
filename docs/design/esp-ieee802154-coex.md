@@ -2815,6 +2815,12 @@ image validates the peer selectors for every expected link.
 Service progress and gaps use only completions in the half-open scored interval. Offers made
 before a stage closes can still earn delivery and latency credit through
 their observation windows. Qualification requires timed receipt evidence.
+The network ends a Wi-Fi startup stage, so one can close before the latency
+bound of every offer in it, and then no delivery is due inside it. If none
+arrives inside a startup stage, the stage makes progress when every offer is
+delivered on time after the close. As in any interval, a late delivery fails
+the stage, and a lost offer needs its recorded cause even if another delivery
+inside the stage makes the progress.
 
 Characterization emits one `COEX summary` per selected probe link before
 the final self-test verdict, including startup or scoring failure. It reports
