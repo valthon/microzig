@@ -16,7 +16,7 @@ comptime {
 
 var pattern: [flash.sector_size]u8 = undefined;
 var actual: [flash.sector_size]u8 = undefined;
-const names = [_][]const u8{ "erase", "pattern", "nor_and", "bounds", "image_guard" };
+const names = [_][]const u8{ "erase", "pattern", "nor_and", "bounds", "image_guard", "cache_port" };
 const Evidence = struct {
     stage: []const u8 = "init",
     diagnostics: flash.Diagnostics = .{},
@@ -64,7 +64,17 @@ pub fn main() void {
 }
 
 fn run(passed: *[names.len]bool, evidence: *Evidence) TestError!void {
+    const port = cache_port();
     const device = try flash.Flash.init(.{ .diagnostics = &evidence.diagnostics });
+    evidence.stage = "cache_port";
+    for (port, cache_port(), cache_port_offsets) |before, after, offset| if (before != after and !microzig.config.ram_image) {
+        evidence.offset = offset;
+        evidence.expected = before;
+        evidence.observed = after;
+        evidence.comparison = true;
+        return;
+    };
+    passed[5] = true;
     evidence.stage = "scratch_reservation";
     const reserved = try reserved_sector(device);
     const scratch = reserved.scratch;
@@ -148,6 +158,17 @@ fn run(passed: *[names.len]bool, evidence: *Evidence) TestError!void {
     try device.read(scratch, &actual);
     passed[0] = std.mem.allEqual(u8, &actual, 0xff);
     // No mmap API: the driver leaves all bootloader MMU mappings untouched.
+}
+
+/// SPI0's CTRL, CLOCK, USER, USER1 and USER2: how fast the cache fetches
+/// (soc/esp32c6/register/soc/spi_mem_reg.h, the same on the C3 and the H2).
+const cache_port_offsets = [_]u32{ 0x08, 0x14, 0x18, 0x1c, 0x20 };
+
+fn cache_port() [cache_port_offsets.len]u32 {
+    var values: [cache_port_offsets.len]u32 = undefined;
+    for (&values, cache_port_offsets) |*value, offset|
+        value.* = @as(*volatile u32, @ptrFromInt(@intFromPtr(microzig.chip.peripherals.SPI0) + offset)).*;
+    return values;
 }
 
 const Reservation = struct {

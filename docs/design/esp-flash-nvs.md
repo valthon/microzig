@@ -59,6 +59,12 @@ Flash:
 - The size comes from the JEDEC capacity code, 256 KiB to 16 MiB; there is no list of known chips.
   If the bootloader left a complete descriptor for the same chip, its smaller size wins. A missing
   manufacturer or another capacity code is `UnsupportedFlash`.
+- `init` leaves SPI0, the cache's port to the flash, as the bootloader set it. Only a RAM image, which
+  has no other guarantee that the pads are attached, calls the ROM's `esp_rom_spiflash_attach`. That
+  call puts SPI0 back to a one-bit read at 30 MHz on the C6, several times slower for each cache line,
+  and nothing sets it right afterwards. A descriptor that cannot be used, such as one from a
+  bootloader header that names a larger flash, is therefore no reason to attach: `init` reads the ID
+  and writes a correct descriptor.
 - `Flash` refuses to modify anything below the end of the last copy of the running image, unless the
   caller sets `allow_running_image`. `data_region` checks the actual image interval instead, because
   the usual NVS partition lies below the app, and always refuses offsets below `0x9000` (ESP-IDF
@@ -197,6 +203,7 @@ Wi-Fi and PHY calibration do not use NVS.
   generator and the others from its unmodified C++ code compiled for the host.
   `nvs_testdata/crosscheck_idf.py` and `init_diff_idf.py` run ESP-IDF's own reader against this
   store. They need an ESP-IDF checkout, so `zig build test` does not run them.
+- SPI0 unchanged by `init`: `selftest_flash`, `cache_port`.
 - Hardware: `selftest_flash` and `selftest_nvs`, on ESP32-C3, ESP32-C6 and ESP32-H2 (the H2 runs are
   recorded in [#127](https://github.com/valthon/microzig/pull/127)).
 

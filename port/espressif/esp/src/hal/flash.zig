@@ -54,11 +54,12 @@ pub const Flash = struct {
         // H2 also uses this MSPI/ROM setup (ESP-IDF v6.1.1
         // bootloader_flash_config_esp32h2.c, soc/esp32h2/register/soc/spi_mem_reg.h,
         // and esp32h2.rom.ld).
-        // RAM boot has no guarantee that SPI1 or its pads were attached.
-        // Direct/ESP boot already has a working cache mapping; attach only
-        // when the legacy descriptor is incomplete, leaving MMU state alone.
-        diagnostics.attached = microzig.config.ram_image or !valid_geometry(chip) or
-            (detected_size(chip.device_id, 0) catch 0) == 0;
+        // RAM boot has no guarantee that SPI1 or its pads were attached. An
+        // image that runs from flash proves that they are, whatever the ROM
+        // descriptor says. There the attach would do harm: it also sets SPI0,
+        // through which the cache fetches, back to the ROM's slow one-bit read
+        // (ROM `SPI_init`), and nothing restores the bootloader's setting.
+        diagnostics.attached = microzig.config.ram_image;
         try result(impl.probe(diagnostics.attached, &diagnostics.raw_rdid));
         const id = normalized_id(diagnostics.raw_rdid);
         const size = try initialization_size(id, chip, diagnostics.attached);
@@ -68,17 +69,14 @@ pub const Flash = struct {
         // https://github.com/espressif/esp-idf/blob/v5.4/components/bootloader_support/bootloader_flash/src/bootloader_flash_config_esp32c3.c
         // Keep H2's bootloader configuration if the independent RDID probe
         // agrees with its ROM descriptor and the geometry is already usable.
-        if (compatibility.chip != .esp32_h2 or diagnostics.attached or chip.device_id != id or chip.chip_size != size)
+        if (compatibility.chip != .esp32_h2 or diagnostics.attached or !describes(chip, id, size))
             try result(impl.configure(id, size));
         var self: Flash = .{
             .size = size,
             .protected_end = 0,
             .allow_running_image = options.allow_running_image,
         };
-        if (!valid_geometry(rom.rom_spiflash_legacy_data.*) or
-            rom.rom_spiflash_legacy_data.device_id != id or
-            rom.rom_spiflash_legacy_data.chip_size != size)
-            return error.UnsupportedFlash;
+        if (!describes(rom.rom_spiflash_legacy_data.*, id, size)) return error.UnsupportedFlash;
         self.protected_end = try self.image_end();
         return self;
     }
@@ -276,6 +274,11 @@ fn detected_size(id: u32, configured: u32) Error!u32 {
     return @min(size, configured);
 }
 
+/// The ROM can use this descriptor for a part with this ID and size.
+fn describes(chip: FlashChip, id: u32, size: u32) bool {
+    return valid_geometry(chip) and chip.device_id == id and chip.chip_size == size;
+}
+
 fn valid_geometry(chip: FlashChip) bool {
     return chip.chip_size >= sector_size and chip.chip_size <= 0x1000000 and
         chip.chip_size % sector_size == 0 and chip.block_size == 0x10000 and
@@ -343,8 +346,18 @@ test "initialization repairs absent records and ignores RAM boot defaults" {
     try std.testing.expectEqual(@as(u32, 0x400000), try initialization_size(id, chip, true));
     chip.device_id = 0;
     try std.testing.expectEqual(@as(u32, 0x400000), try initialization_size(id, chip, false));
+    // A bootloader header that names more flash than the part has.
+    chip.device_id = id;
+    chip.chip_size = 0x4000000;
+    try std.testing.expect(!valid_geometry(chip));
+    try std.testing.expectEqual(@as(u32, 0x400000), try initialization_size(id, chip, false));
+    try std.testing.expect(!describes(chip, id, 0x400000));
+    chip.chip_size = 0x400000;
+    try std.testing.expect(describes(chip, id, 0x400000));
+    // The right ID and size do not make up for another wrong field.
     chip.page_size = 0;
     try std.testing.expect(!valid_geometry(chip));
+    try std.testing.expect(!describes(chip, id, 0x400000));
     try std.testing.expectEqual(@as(u32, 0x400000), try initialization_size(id, chip, false));
     try std.testing.expectError(error.UnsupportedFlash, initialization_size(0xffffff, chip, true));
 }

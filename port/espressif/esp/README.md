@@ -175,7 +175,7 @@ their verdicts and `SELFTEST <name> DONE pass=N fail=M` over USB Serial/JTAG.
 | `wdt.Rtc` | `selftest_rwdt` | Autonomous RWDT core reset, verified with the reset cause and a retained pre-reset timing witness |
 | `rng` | `selftest_rng` | Changing hardware samples and a bounded buffer fill |
 | `temperature` | `selftest_temperature` | Live die-temperature conversion verified with an analog DAC range change |
-| `flash` | `selftest_flash` | Program, read, verify NOR behavior, verify the live image guard without issuing write or erase commands to the image, then erase the explicitly reserved sector |
+| `flash` | `selftest_flash` | Check that `init` leaves the cache's flash port alone, program, read, verify NOR behavior, verify the live image guard without issuing write or erase commands to the image, then erase the explicitly reserved sector |
 | `partition_table`, `nvs`, `nvs_flash` | `selftest_nvs` | Default ESP-IDF single-app table and NVS writes, reopen, erase, and purge |
 | `rtos` | `rtos` | Task switching, five ordered queue deliveries, a timed empty-queue read, and contended RNG handoff at 1 MHz APB (`DONE pass=7 fail=0`) |
 | `systimer` | `systimer` | Four periodic interrupts timed against TIMG0 |
@@ -353,7 +353,7 @@ Other results identify their boards and runs below; dates are included where rec
 | `wdt.Rtc` core reset, C6 USB recovery         | yes | yes | `selftest_rwdt` (from flash)                       | 1/1 in 3 of 3 boots, direct boot (2026-11-20) | 1/1 in 3 of 3 boots each on Super Mini ESP32-C6 (image boot) and XIAO ESP32-C6 (direct boot) (2026-11-20) |
 | `usb_serial_jtag` (logging, RX, confirmed TX) | yes | yes | `selftest_usj`                                     | 9/9 echoes, 3 runs (24ebc5d1) | 9/9 echoes, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (24ebc5d1) |
 | `gpio` pin interrupts                         | yes | yes | `selftest_gpio_irq`                                | 8/8       | 9/9       |
-| `flash` (erase, write, read)                  | yes | yes | `selftest_flash`                                   | 5/5       | 5/5       |
+| `flash` (erase, write, read)                  | yes | yes | `selftest_flash`                                   | 6/6 (image boot) | 6/6 (image boot) |
 | `adc` (ADC1), `temperature`                   | yes | yes | `selftest_adc`                                     | 10/10     | 10/10     |
 | `ledc` PWM and fades (C6: single-range gamma) | yes | yes | `selftest_ledc_fade` (C3), `selftest_c6_ledc` (C6) | 4/4       | 7/7       |
 | `i2c` master                                  | yes | yes | `selftest_i2c`, RP2350 peer; expected 8/8          | see below | 8/8 in 5 of 5 boots on Super Mini ESP32-C6 (image boot) |
