@@ -73,7 +73,7 @@ Exceptions depend on what the code promises:
 | --- | --- | --- |
 | general | scheduler, BLE, coexistence tables | calls to the `fail` functions of the scheduler, the BLE layers, the H2 clock and the LP access layer; the snapshot failure in `hal.systimer`; core heap panics |
 | budgeted | time-limited masked sections (clock, USB logger) | the snapshot failure only |
-| esp154 | the portable 802.15.4 interrupt, the masked AES and SHA blocks | none |
+| esp154 | the portable 802.15.4 interrupt, the masked sections of its calls beside a live receiver, the masked AES and SHA blocks | none |
 | c3_sleep | the C3 deep-sleep handoff | none |
 
 In an image that pairs 802.15.4 with another radio (recognized by its `.ram.ieee802154.coex`
@@ -103,7 +103,7 @@ The mode selects the roots. The options are positional; `main` in the checker gi
 | `--ble-only` | the BLE roots without the scheduler (fixtures) |
 | `--shared-heap` | with either BLE mode: require the shared radio heap's vtable instead of the core allocator's |
 | `--clock` | the masked sections of the extended systimer read |
-| `--esp154` | `irq_entry` of the portable 802.15.4 driver, and `State.start_tx`, which launches a submitted TX within a time budget ([esp-openthread.md](esp-openthread.md) proposal 5, "Watchdog") (used by the examples' `test` step, not by `test-ram-placement`) |
+| `--esp154` | `irq_entry` of the portable 802.15.4 driver, and `State.start_tx`, which launches a submitted TX within a time budget ([esp-openthread.md](esp-openthread.md) proposal 5, "Watchdog"). Also every function of the driver that can clear `mstatus.MIE` and is not on an allowlist of sections that run with the receiver off (proposal 17, "No flash under the mask"), and the client's callback, which the driver calls under its mask: `notify` of a struct declared as `WakeCallback`. An image without either fails. For images with `ieee802154_enhanced` and without coexistence (used by the examples' `test` step, not by `test-ram-placement`) |
 | `--crypto` | the masked block of `hal.aes` or `hal.sha`, whichever the image has; one of them must be there |
 | `--usj`, then optionally `--usj-c3` and `--zero-hold` | the USB logger's sections, the clock sections, and every function in the image that can clear `mstatus.MIE` and is not on an allowlist |
 | `--c3-sleep` | the four functions of the deep-sleep handoff, plus the layout of the retained section |
@@ -155,7 +155,9 @@ libraries. It does not see:
 
 - a number in RAM data that points into RAM where no symbol is linked;
 - an address supplied at run time, such as a callback the application registers. Radio code that
-  takes one checks it itself or documents the requirement;
+  takes one checks it itself or documents the requirement. The portable 802.15.4 driver with
+  `ieee802154_enhanced` checks its notify callback at registration
+  ([esp-openthread.md](esp-openthread.md) proposal 17, "No flash under the mask");
 - an address built by shifts or arithmetic other than a `lui` or `auipc` pair;
 - a pointer stored unaligned in packed data;
 - an access past the end of the object a relocation names, or control falling through past the end

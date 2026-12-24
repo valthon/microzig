@@ -19,9 +19,13 @@ const timing = @import("portable_timing.zig");
 const hw_events = @import("portable_events.zig");
 const Csma = @import("wire/csma.zig").Csma;
 const enhanced_mac = @import("portable_enhanced.zig");
+const ack_first = @import("portable_ack_first.zig");
+const words = @import("words.zig");
+const Witness = @import("portable_ack_witness.zig").Witness;
 const security_registers = @import("portable_security_registers.zig");
 const rx_metrics = @import("portable_rx_metrics.zig");
 const portable_entropy = @import("portable_entropy.zig");
+const ack_costs = if (@import("builtin").is_test) @import("portable_ack_costs.zig") else struct {};
 const launch_costs = if (@import("builtin").is_test) @import("portable_launch_costs.zig") else struct {};
 pub const entropy_enabled = portable_entropy.enabled;
 pub const fault_record = @import("portable_fault_record.zig");
@@ -68,6 +72,20 @@ inline fn rx_end(seen: bool, complete: bool, exclusive: bool) RxEndArg {
 
 const no_rx_end: RxEndArg = if (recording) .{} else {};
 pub const enhanced = enhanced_mac.enabled;
+
+/// The section of a function that runs under the driver's mask only in task
+/// context. With the opt-in it is RAM, so that no flash cache miss delays the
+/// service of an RX END or the interrupts after an ACK (esp-openthread.md
+/// "What `E` rests on"). Other images leave `name` where the compiler puts it.
+pub fn masked_text(comptime name: []const u8) []const u8 {
+    return if (enhanced) ".iram1.esp154" else ".text.hal.radio.ieee802154." ++ name;
+}
+
+/// How a call from flash enters a masked section. The opt-in keeps the section
+/// out of the caller, whose code is in flash.
+pub const masked_call: std.lang.CallModifier = if (enhanced) .never_inline else .always_inline;
+/// The same where other images leave the inlining to the compiler.
+pub const shared_masked_call: std.lang.CallModifier = if (enhanced) .never_inline else .auto;
 const keys = enhanced_mac.codec.keys;
 
 /// The longest energy scan. With the enhanced MAC, the longest that OpenThread's
@@ -87,7 +105,7 @@ const StandaloneClose = enum { quiet, retire, cancel, peer_timeout };
 const ParkClose = enum { quiet, retire, cancel, peer_timeout, park };
 pub const Close = if (parking_enabled) ParkClose else StandaloneClose;
 /// Turnaround and the longest ACK PPDU after a frame's service sample.
-const own_ack_air_us = 192 + 4256;
+pub const own_ack_air_us = 192 + 4256;
 const own_ack_watchdog_us = own_ack_air_us + 320;
 /// ESP-IDF's leads from a TX command to the start of the PPDU, for the
 /// terminal deadline alone. The SFD of a launch follows its command by
@@ -103,7 +121,7 @@ inline fn far_stage(timed: *const Timed, tick: u64) u64 {
 
 /// A window falls due its RX ramp and service guard before its start
 /// (esp-openthread.md table 5, "Window service guard").
-fn window_due(window: Window) u64 {
+fn window_due(window: Window) linksection(masked_text("portable_core.window_due")) u64 {
     return window.start -% enhanced_mac.window_open_lead_us;
 }
 const synchronous_stop_us = 10_000;
@@ -276,6 +294,14 @@ pub const ProducerLatches = struct {
     tx_reason: u8 = 0,
 };
 
+/// One field of `Evidence`, so that the opt-in does not change the layout of the
+/// others in an image without it.
+pub const ExtendedEvidence = if (enhanced) struct {
+    tx_security_reason: u5 = 0,
+    /// No RX END in `bits` was latched before this time.
+    date: ack_first.Ticks = 0,
+} else struct {};
+
 pub const Evidence = struct {
     retired: []const ProducerLatches = &.{},
     bits: Bits = .{},
@@ -283,7 +309,7 @@ pub const Evidence = struct {
     now: u64 = 0,
     rx_reason: u8 = 0,
     tx_reason: u8 = 0,
-    tx_security_reason: if (enhanced) u5 else void = if (enhanced) 0 else {},
+    extended: ExtendedEvidence = .{},
     rx_owned: bool = false,
     rx_receiving: bool = false,
     peer_active: ?bool = true,
@@ -310,7 +336,13 @@ pub const Settings = struct {
     threshold: i8 = -75,
     match_enabled: bool = false,
     short: [16]?u16 = @splat(null),
-    extended: [16]?[8]u8 = @splat(null),
+    /// With the opt-in, in the words that the ACK step compares.
+    extended: if (enhanced) ack_first.Extended else [16]?[8]u8 = if (enhanced) .{} else @splat(null),
+
+    /// The occupied and the empty entries of `extended`.
+    pub fn extended_addresses(self: *const Settings) [16]?[8]u8 {
+        return if (enhanced) self.extended.addresses() else self.extended;
+    }
 
     fn pending(self: *const Settings, bytes: []const u8) linksection(".iram1.esp154") bool {
         if (!wire.possible_data_request(bytes)) return false;
@@ -363,6 +395,8 @@ pub const Tx = struct {
     timed: if (enhanced) ?u64 else bool = if (enhanced) null else false,
     entropy: u32 = 1,
     security: if (enhanced) keys.TxPlan else void = if (enhanced) .{} else {},
+    /// Taken before the mask, whose section can be in A (proposal 17).
+    resend: if (enhanced) ?keys.TxPlan.Fingerprint else void = if (enhanced) null else {},
     /// The terminal turns idle RX on, on `channel` (esp-openthread.md
     /// proposal 15). Superseding calls clear it before the terminal.
     receive_after: if (enhanced) bool else void = if (enhanced) false else {},
@@ -512,6 +546,14 @@ pub const Actions = struct {
     len: usize = 0,
     clear_security: if (enhanced) bool else void = if (enhanced) false else {},
 
+    /// With the opt-in every masked dispatch starts here. The defaults of the
+    /// whole struct are a memset of all items, and an END waits for it.
+    inline fn clear(self: *Actions) void {
+        if (comptime !enhanced) return;
+        self.len = 0;
+        self.clear_security = false;
+    }
+
     fn add(self: *Actions, action: Action) linksection(".iram1.esp154") void {
         self.items[self.len] = action;
         self.len += 1;
@@ -528,6 +570,13 @@ const Request = struct { channel: u8, sequence: u32 };
 /// `window` exists only with the opt-in: a value images without it never
 /// hold would still change their code.
 const Origin = if (enhanced) enum { ordinary, response, backoff, window } else enum { ordinary, response, backoff };
+/// What the ACK step of a sample hands to the frame's settlement.
+const Answered = struct {
+    answer: *ack_first.Answer,
+    rssi_offset: i8,
+    /// The engine of a withheld ACK would not turn off.
+    engine_stuck: bool,
+};
 const Data = struct {
     slot: u8,
     channel: u8,
@@ -808,8 +857,37 @@ const ExtendedLifecycle = struct {
     security_results: if (enhanced) enhanced_mac.Results else void = if (enhanced) .{} else {},
     entropy_drawing: if (entropy_enabled) bool else void = if (entropy_enabled) false else {},
     entropy_end: if (entropy_enabled) ?portable_entropy.End else void = if (entropy_enabled) null else {},
-    // Last, so that entropy images without the opt-in keep this layout.
+    // The rest comes last, so that entropy images without the opt-in keep this layout.
     timed: if (enhanced) Timed else void = if (enhanced) .{} else {},
+    /// The peers of `security` as the ACK step compares them.
+    peers: if (enhanced) ack_first.Peers else void = if (enhanced) .{} else {},
+    /// `wire.validate_tx` of the staged frame, taken before the mask.
+    staged_valid: if (enhanced) bool else void = if (enhanced) false else {},
+
+    /// The task that calls the setters is the only writer of what they change,
+    /// so each prepares its change outside the mask and publishes it here.
+    /// `next` was made from a copy of the installed keys. The interrupt may
+    /// have taken or returned a counter since.
+    pub fn publish_keys(self: *ExtendedLifecycle, next: *keys.Keys) linksection(masked_text("portable_core.ExtendedLifecycle.publish_keys")) void {
+        const installed = &self.security.keys;
+        for (&next.slots) |*slot| for (&installed.slots) |*old| {
+            if (slot.identity != 0 and slot.identity == old.identity) slot.next = old.next;
+        };
+        words.copy(std.mem.asBytes(installed), std.mem.asBytes(next));
+    }
+
+    /// `next` holds the CSL peer and the probes, and `peers` what the ACK
+    /// step compares, made from them.
+    pub fn publish_peers(self: *ExtendedLifecycle, next: *const keys.State, peers: *const ack_first.Peers) linksection(masked_text("portable_core.ExtendedLifecycle.publish_peers")) void {
+        self.security.csl = next.csl;
+        words.copy(std.mem.asBytes(&self.security.probes), std.mem.asBytes(&next.probes));
+        words.copy(std.mem.asBytes(&self.peers), std.mem.asBytes(peers));
+    }
+
+    /// Every other change of the CSL or probing peers in `security` ends with this.
+    pub fn rebuild_peers(self: *ExtendedLifecycle) void {
+        self.peers.rebuild(&self.security);
+    }
 };
 
 const PlainLifecycle = if (enhanced or entropy_enabled) ExtendedLifecycle else Lifecycle;
@@ -1199,7 +1277,7 @@ pub const State = struct {
     }
 
     /// Whether this radio serves timed TX and receive windows.
-    pub fn offers_timing(self: *const State) bool {
+    pub fn offers_timing(self: *const State) linksection(masked_text("portable_core.State.offers_timing")) bool {
         return if (enhanced) self.extension().timed.offered else false;
     }
 
@@ -1227,11 +1305,11 @@ pub const State = struct {
         return &self.generations[self.settings_index];
     }
 
-    fn arm_settings(self: *const State) linksection(".iram1.esp154") *const Settings {
+    pub fn arm_settings(self: *const State) linksection(".iram1.esp154") *const Settings {
         return &self.generations[self.data.?.settings_pin];
     }
 
-    pub fn logical_state(self: *const State) Radio.State {
+    pub fn logical_state(self: *const State) linksection(masked_text("portable_core.State.logical_state")) Radio.State {
         if (self.phase == .D) return .disabled;
         if (self.tx != null) return .transmit;
         if (self.measurement) |m| return m.projection;
@@ -1248,7 +1326,7 @@ pub const State = struct {
     /// submission that cannot copy is Busy at once: passing the uncopied
     /// length on would make dispatch report InvalidFrame for a valid frame
     /// once DMA retirement or the end of a park frees the slot.
-    pub fn check_tx_staging(self: *const State, pair_parked: bool) error{Busy}!void {
+    pub fn check_tx_staging(self: *const State, pair_parked: bool) linksection(masked_text("portable_core.State.check_tx_staging")) error{Busy}!void {
         if (pair_parked or self.tx_dma_live or self.queue.credits[@backingInt(Operation.tx)] != null)
             return error.Busy;
     }
@@ -1259,6 +1337,7 @@ pub const State = struct {
         staging[0] = @intCast(bytes.len + Radio.fcs_len);
         @memcpy(staging[1..][0..bytes.len], bytes);
         @memset(staging[bytes.len + 1 ..][0..Radio.fcs_len], 0);
+        if (comptime enhanced) self.extension().staged_valid = if (wire.validate_tx(bytes)) true else |_| false;
         return @intCast(bytes.len);
     }
 
@@ -1543,7 +1622,7 @@ pub const State = struct {
         return self.finish_wait(out);
     }
 
-    fn finish_data(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement, failed: bool, rssi_offset: if (enhanced) i8 else void) linksection(".iram1.esp154") void {
+    fn finish_data(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement, failed: bool, answered: if (enhanced) Answered else void) linksection(".iram1.esp154") void {
         if (self.data == null) return;
         const stopped = mode == .stopped or mode == .uncertain;
         const reason = if (bits.rx_abort) evidence.rx_reason else 0;
@@ -1571,12 +1650,16 @@ pub const State = struct {
             return;
         }
         const data = &self.data.?;
-        var frame = if (wire.decode_rx_dma(&self.rx_dma)) |dma|
+        // A sample that the ACK step refused is parsed here.
+        if (comptime enhanced) if (answered.answer.parse == .unseen) answered.answer.read(&self.rx_dma);
+        var frame = if (if (comptime enhanced) answered.answer.frame else wire.decode_rx_dma(&self.rx_dma)) |dma|
             receive_frame(dma, data.channel, data.sfd orelse (self.now -| ((dma.bytes.len + Radio.fcs_len) * 32)))
         else
             null;
         const filter = self.arm_settings().filter;
-        const reception = if (frame) |f| wire.receive(filter, f.bytes, evidence.crc_good) else wire.Reception{};
+        const reception = if (comptime enhanced)
+            answered.answer.receive(&self.arm_settings().filter, evidence.crc_good)
+        else if (frame) |f| wire.receive(filter, f.bytes, evidence.crc_good) else wire.Reception{};
         if (restart_end and !reception.deliver) return self.reject_data(out, bits, evidence, stopped, end);
         // Only a classified RX_DONE on an auto-ACK arm can leave an
         // autonomous ACK to retire without a software ACK obligation.
@@ -1591,9 +1674,9 @@ pub const State = struct {
         if (disposition == .fault) return self.fault(out, .producer_revocation, fault_site(.data_deliverable_abort));
         // The MAC can return to RX on this arm and fill RX DMA before STOP.
         // Preserve the accepted frame in its reserved result slot.
-        if (comptime enhanced) frame.?.rssi = rx_metrics.rssi(is_h2, frame.?.rssi, rssi_offset);
+        if (comptime enhanced) frame.?.rssi = rx_metrics.rssi(is_h2, frame.?.rssi, answered.rssi_offset);
         const bytes = self.queue.bytes(data.slot)[0..frame.?.bytes.len];
-        @memcpy(bytes, frame.?.bytes);
+        if (comptime enhanced) words.copy(bytes, frame.?.bytes) else @memcpy(bytes, frame.?.bytes);
         frame.?.bytes = bytes;
         data.saved = frame;
         if (reception.ack == .none) {
@@ -1603,11 +1686,34 @@ pub const State = struct {
             return;
         }
         if (comptime enhanced) {
-            if (reception.ack == .enhanced and (reason == 19 or self.ack_cut())) {
-                self.finish_unlaunched_ack(out, self.checking_retirement and !stopped);
-                if (mode == .stopped or evidence.quiescent) out.clear_security = true;
-                if (observe_probes) self.queue.last_observation().cause = .own_ack_abort;
-                return;
+            const answer = answered.answer;
+            data.pending = answer.pending;
+            data.saved.?.ack_security = answer.security();
+            // Without the step's notify a completion claims an ACK that nobody
+            // sent. A reason that reports the ACK as lost earns none from it.
+            if (reception.ack == .enhanced and answer.outcome != .notified and bits.our_ack and
+                reason != 16 and reason != 18 and reason != 19)
+            {
+                self.phase = .A;
+                return self.fault(out, .producer_revocation, fault_site(.ack_stop_unlaunched));
+            }
+            switch (answer.outcome) {
+                .none => if (reception.ack == .enhanced and (reason == 19 or self.ack_cut(self.now))) {
+                    self.finish_unlaunched_ack(out, self.checking_retirement and !stopped);
+                    if (mode == .stopped or evidence.quiescent) out.clear_security = true;
+                    if (observe_probes) self.queue.last_observation().cause = .own_ack_abort;
+                    return;
+                },
+                // C3 and C4 end a frame whose clock read failed.
+                .unanswered, .withheld => if (!failed) {
+                    if (answered.engine_stuck) {
+                        self.phase = .A;
+                        return self.fault(out, .producer_revocation, fault_site(.security_engine_stuck));
+                    }
+                    if (answer.outcome == .withheld) self.wake = true;
+                    return self.finish_unlaunched_ack(out, true);
+                },
+                .notified => data.engine_ack = answer.seal == .engine,
             }
         }
         self.phase = .A;
@@ -1616,9 +1722,18 @@ pub const State = struct {
         // ACK, so a completion claims one nobody sent. The abort itself is
         // the issued STOP's, verified or not: an unverified STOP faults
         // with the deferred radio_timeout after this settles.
-        if (ack_stop and stopped and reception.ack != .legacy and bits.our_ack)
+        if (!enhanced and ack_stop and stopped and reception.ack != .legacy and bits.our_ack)
             return self.fault(out, .producer_revocation, fault_site(.ack_stop_unlaunched));
         if (stopped or failed or bits.our_ack or own_reason) return;
+        if (comptime enhanced) {
+            // The ACK step has sent this ACK, or written the pending bit of one
+            // that the MAC sends by itself.
+            if (reception.ack == .enhanced and answered.answer.outcome != .notified) {
+                if (self.own_ack_dma_live) return self.fault(out, .producer_revocation, fault_site(.enhanced_ack_dma_busy));
+                return self.finish_unlaunched_ack(out, true);
+            }
+            return self.timer_arm(out, .terminal, .own_ack, own_ack_watchdog_us);
+        }
         const pending = self.arm_settings().pending(frame.?.bytes);
         data.pending = pending;
         self.timer_arm(out, .terminal, .own_ack, own_ack_watchdog_us);
@@ -1626,7 +1741,7 @@ pub const State = struct {
             out.add(.{ .pending_bit = pending });
         } else {
             if (self.own_ack_dma_live) return self.fault(out, .producer_revocation, fault_site(.enhanced_ack_dma_busy));
-            if (!enhanced) wire.enhanced_ack(&self.outgoing_ack, frame.?.bytes, pending) catch
+            wire.enhanced_ack(&self.outgoing_ack, frame.?.bytes, pending) catch
                 return self.fault(out, .producer_revocation, fault_site(.enhanced_ack_build));
             out.add(.install_own_ack_dma);
             out.add(.fence);
@@ -1637,11 +1752,17 @@ pub const State = struct {
     /// A version-2 ACK is not built at the launch stage, nor while Q is set
     /// if the longest ACK would not end before the far stage: the frame is
     /// delivered unACKed (esp-openthread.md table 3, RX_DONE in Q).
-    fn ack_cut(self: *const State) linksection(".iram1.esp154") bool {
+    pub fn ack_cut(self: *const State, now: u64) linksection(".iram1.esp154") bool {
         const timed = &self.extension().timed;
         if (timed.launching) return true;
         const queued = timed.queued orelse return false;
-        return !before_cutoff(self.now +% own_ack_air_us, far_stage(timed, queued.tick));
+        return !before_cutoff(now +% own_ack_air_us, far_stage(timed, queued.tick));
+    }
+
+    /// The enhanced ACK in the DMA buffer, without its FCS.
+    pub fn own_ack_octets(self: *const State) []const u8 {
+        const dma = self.outgoing_ack[if (enhanced) ack_first.phr_at else 0..];
+        return dma[1..][0 .. dma[0] - Radio.fcs_len];
     }
 
     fn finish_unlaunched_ack(self: *State, out: *Actions, retire: bool) linksection(".iram1.esp154") void {
@@ -1686,13 +1807,6 @@ pub const State = struct {
             self.queue.last_observation().cause = if (evidence.rx_reason == 18) .own_ack_coex else .own_ack_abort;
         self.finish_wait(out);
         self.phase = if (from_backoff) .B else .R;
-    }
-
-    pub fn prepare_ack(self: *State, executor: anytype) linksection(".iram1.esp154") bool {
-        const data = &self.data.?;
-        const seal = enhanced_mac.prepare_ack(&self.extension().security, executor, &self.outgoing_ack, &data.saved.?, self.arm_settings().filter.extended, self.sensitivity_dbm, data.pending, self.now) orelse return false;
-        data.engine_ack = seal == .engine;
-        return true;
     }
 
     pub fn launch_prepared_tx(self: *State, executor: anytype) linksection(".iram1.esp154") bool {
@@ -1827,7 +1941,7 @@ pub const State = struct {
 
     /// Whether `call` answers for the RX after the TX itself. The association
     /// pause's own Sleep does not: its release restores that RX.
-    fn supersedes_receive_after(self: *const State, call: *const Call) bool {
+    fn supersedes_receive_after(self: *const State, call: *const Call) linksection(masked_text("portable_core.State.supersedes_receive_after")) bool {
         return switch (call.*) {
             .sleep => !self.extension().timed.hold_windows,
             .disable, .deinit => true,
@@ -1936,6 +2050,8 @@ pub const State = struct {
     /// (table 7, "Radio deadline").
     fn sync_deadline(self: *State, out: *Actions) linksection(".iram1.esp154") void {
         if (comptime !enhanced) return;
+        // The service that finds the ACK's terminal arms it (proposal 17).
+        if (self.phase == .A) return;
         const timed = &self.extension().timed;
         var target: ?u64 = null;
         if (timed.queued) |queued| if (!timed.far_blocked) {
@@ -1961,7 +2077,7 @@ pub const State = struct {
     }
 
     /// A quiet arm that is not the one `resume_rx` would start now.
-    fn arm_stale(self: *const State) linksection(".iram1.esp154") bool {
+    pub fn arm_stale(self: *const State) linksection(".iram1.esp154") bool {
         if (comptime !enhanced) return false;
         const data = if (self.data) |*data| data else return false;
         if (data.owned or self.tx != null or self.measurement != null) return false;
@@ -1987,7 +2103,8 @@ pub const State = struct {
     /// Service the radio deadline (table 3): the window boundaries, then
     /// the far stage. `before` is the phase before this settlement, so an A
     /// or M owner that finished in it still makes the TX late. `launch` is
-    /// false where a Close follows, which ends Q itself.
+    /// false where a Close follows, which ends Q itself. Our ACK defers all
+    /// of it to the service that finds the ACK's terminal.
     fn service_timed(self: *State, executor: anytype, out: *Actions, before: Phase, launch: bool) linksection(".iram1.esp154") void {
         if (comptime !enhanced) return;
         const timed = &self.extension().timed;
@@ -1995,6 +2112,12 @@ pub const State = struct {
         // A frame can hold a window arm past that window's end and record.
         if (timed.queued == null and timed.current == null and timed.next == null and timed.armed == null and
             !self.arm_stale()) return;
+        if (self.phase == .A) {
+            // The section that enters A has no time left: a deadline that is
+            // due stays latched, and its interrupt follows the unmask.
+            if (before == .A) self.defer_timed(out);
+            return;
+        }
         const now = executor.clock();
         // A clock fault is published by the flush; it ends Q and both windows.
         if (clock_fault_pending(executor)) return self.flush(executor, out);
@@ -2005,7 +2128,7 @@ pub const State = struct {
         };
         self.advance_windows(now);
         if (timed.queued) |queued| if (launch and !before_cutoff(now, far_stage(timed, queued.tick))) {
-            if (self.phase == .A or self.phase == .M) {
+            if (self.phase == .M) {
                 // The owner finishes first; the TX is then late (table 3).
                 timed.far_blocked = true;
             } else if (timed.far_blocked or before == .A or before == .M) {
@@ -2016,10 +2139,26 @@ pub const State = struct {
             }
         };
         if (self.arm_stale()) {
+            // The handoff can answer a frame, and the ACK's first latch is due
+            // soon after: what is owed here runs before it, not behind it.
+            self.flush(executor, out);
             if (self.handoff(executor, out, .quiet) == .fault) return;
         }
         self.sync_deadline(out);
         self.flush(executor, out);
+    }
+
+    /// In A: end the level of a deadline that is due, or its interrupt would
+    /// repeat until the ACK ends, and note a TX that is late by then.
+    fn defer_timed(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        const timed = &self.extension().timed;
+        if (timed.armed) |target| if (!before_cutoff(self.now, target)) {
+            timed.armed = null;
+            out.add(.{ .timed = .deadline_clear });
+        };
+        if (timed.queued) |queued| {
+            if (!before_cutoff(self.now, far_stage(timed, queued.tick))) timed.far_blocked = true;
+        }
     }
 
     /// End the queued TX whose far stage found an A or M owner. It leaves
@@ -2118,7 +2257,7 @@ pub const State = struct {
     }
 
     /// `transmit` with `tx_at_us` (table 4).
-    fn admit_timed(self: *State, executor: anytype, out: *Actions, request: Tx, at: u64) Radio.Error!void {
+    fn admit_timed(self: *State, executor: anytype, out: *Actions, request: *const Tx, at: u64) linksection(masked_text("portable_core.State.admit_timed")) Radio.Error!void {
         const timed = &self.extension().timed;
         if (self.tx != null or self.measurement != null or timed.queued != null or
             self.queue.credits[@backingInt(Operation.tx)] != null) return error.Busy;
@@ -2129,24 +2268,13 @@ pub const State = struct {
         if (request.retries != 0 or !wire.channel_valid(request.channel) or
             (request.cca and request.max_backoffs > 5)) return error.InvalidArgument;
         if (request.len > Radio.max_frame_len) return error.InvalidFrame;
+        if (!self.extension().staged_valid) return error.InvalidFrame;
         const bytes = self.tx_bytes(request.len);
-        try wire.validate_tx(bytes);
-        var plan = request.security;
-        try plan.admit(&self.extension().security, bytes);
-        const now = executor.clock();
-        if (clock_fault_pending(executor)) return error.Aborted;
-        self.now = now;
-        const ahead: i64 = @bitCast(at -% now);
-        if (ahead > enhanced_mac.timed_tx_horizon_us) return error.InvalidArgument;
-        if (!self.queue.reserve(.tx, 2, self.data != null)) return error.Busy;
-        out.add(.{ .reserve_operation = .{ .kind = .tx, .credits = 2 } });
-        var queued_request = request;
-        queued_request.security = plan;
-        // One CCA at the launch: no backoff (table 3, busy CCA).
-        queued_request.max_backoffs = 0;
         const chained = request.cca;
+        // This can run in A, so it copies the request once and by words: an
+        // assignment can become a move by octets.
         timed.queued = .{
-            .request = queued_request,
+            .request = undefined,
             .config = .{
                 .chained = chained,
                 .channel = request.channel,
@@ -2158,6 +2286,22 @@ pub const State = struct {
             .tick = at -% enhanced_mac.timed_launch_offset_us(is_h2, chained),
             .keep_window = self.serves_window(),
         };
+        errdefer timed.queued = null;
+        const queued = &timed.queued.?;
+        @memcpy(std.mem.asBytes(&queued.request), std.mem.asBytes(request));
+        // One CCA at the launch: no backoff (table 3, busy CCA).
+        queued.request.max_backoffs = 0;
+        try queued.request.security.admit_hashed(&self.extension().security, bytes, if (request.resend) |*hashed| hashed else null);
+        // In A the tail has no room for another read: the call's own sample
+        // has just taken one.
+        if (self.phase != .A) {
+            self.now = executor.clock();
+            if (clock_fault_pending(executor)) return error.Aborted;
+        }
+        const ahead: i64 = @bitCast(at -% self.now);
+        if (ahead > enhanced_mac.timed_tx_horizon_us) return error.InvalidArgument;
+        if (!self.queue.reserve(.tx, 2, self.data != null)) return error.Busy;
+        out.add(.{ .reserve_operation = .{ .kind = .tx, .credits = 2 } });
         self.extension().security_results.begin();
         // Within the stage lead already: the launch stage runs now.
         self.service_timed(executor, out, self.phase, true);
@@ -2167,7 +2311,7 @@ pub const State = struct {
     }
 
     /// `receive_at` (esp-openthread.md proposal 7; table 4).
-    fn receive_window(self: *State, executor: anytype, out: *Actions, request: ReceiveAt) Radio.Error!void {
+    fn receive_window(self: *State, executor: anytype, out: *Actions, request: ReceiveAt) linksection(masked_text("portable_core.State.receive_window")) Radio.Error!void {
         const timed = &self.extension().timed;
         if (request.duration == 0) {
             self.cancel_windows();
@@ -2199,7 +2343,7 @@ pub const State = struct {
     }
 
     /// An entropy arm admitted in Q ends before the far stage (table 4).
-    fn entropy_fits(self: *const State, executor: anytype) bool {
+    fn entropy_fits(self: *const State, executor: anytype) linksection(masked_text("portable_core.State.entropy_fits")) bool {
         if (comptime !enhanced) return true;
         const queued = self.extension().timed.queued orelse return true;
         const terminal = enhanced_mac.rx_ramp_us + portable_entropy.duration_us + 320;
@@ -2770,7 +2914,7 @@ pub const State = struct {
                 .routed = evidence.bits,
                 .rx_reason = evidence.rx_reason,
                 .tx_reason = evidence.tx_reason,
-                .tx_security_reason = if (enhanced) evidence.tx_security_reason else 0,
+                .tx_security_reason = if (enhanced) evidence.extended.tx_security_reason else 0,
             };
         }
     }
@@ -2781,9 +2925,18 @@ pub const State = struct {
 
     /// The executor has already fenced completed DMA. Clear sampled bits
     /// before running any actions that could start or configure another producer.
-    fn settle(self: *State, executor: anytype, evidence: *const Evidence, out: *Actions, mode: Settlement, close: ?Close) linksection(".iram1.esp154") Progress {
+    pub fn settle(self: *State, executor: anytype, evidence: *const Evidence, out: *Actions, mode: Settlement, close: ?Close) linksection(".iram1.esp154") Progress {
+        if (comptime enhanced and @hasField(@TypeOf(executor.*), "witness")) executor.witness.watch(out);
+        // The ACK of the frame that this sample ends precedes everything else.
+        var answer: if (enhanced) ack_first.Answer else void = undefined;
+        if (comptime enhanced) answer.reset();
+        if (comptime enhanced) if (mode == .live or mode == .drain) ack_first.answer(self, executor, evidence, &answer);
         self.now = evidence.now;
         if (self.phase == .D) return .none;
+        if (comptime enhanced) if (answer.outcome == .notified) {
+            std.debug.assert(self.phase == .R or self.phase == .B);
+            self.own_ack_dma_live = true;
+        };
         // A clock read that fails after the latches were sampled leaves them
         // valid. Settle what they prove, start nothing, and end the rest with
         // the published fault, which drops this dispatch's timestamps.
@@ -2827,7 +2980,8 @@ pub const State = struct {
         const data_break = coex and bits.rx_abort and evidence.rx_reason == 7;
         defer if (!final and !tx_break and live_evidence and evidence.quiescent and !self.dispatch_fault) {
             if (!coex or self.tx == null) self.tx_dma_live = false;
-            self.own_ack_dma_live = false;
+            // This sample is older than its own notify.
+            if (!enhanced or answer.outcome != .notified) self.own_ack_dma_live = false;
         };
         self.checking_retirement = final or tx_break or (live_evidence and !evidence.quiescent);
         defer self.checking_retirement = false;
@@ -2917,7 +3071,11 @@ pub const State = struct {
                     }
                 }
                 const current_arm = self.data != null;
-                self.finish_data(out, bits, evidence, mode, failed, if (enhanced) executor.rssi_offset else {});
+                self.finish_data(out, bits, evidence, mode, failed, if (comptime enhanced) .{
+                    .answer = &answer,
+                    .rssi_offset = executor.rssi_offset,
+                    .engine_stuck = answer.outcome == .withheld and !engine_off(executor),
+                } else {});
                 // Only a live break of the current arm outside Close's final
                 // snapshot owes a hold. Stale or retired-arm evidence does not.
                 if (data_lost and current_arm and !final and self.data == null and self.phase != .D)
@@ -3003,6 +3161,11 @@ pub const State = struct {
         for (evidence.retired) |retired| clear_mask |= @bitCast(retired.bits);
         var clear: Bits = @bitCast(clear_mask);
         if (preserve_continuation) clear.deadline = false;
+        // The ACK step has cleared the MAC's own latches. One that the ACK
+        // raised since is left for the next sample.
+        if (comptime enhanced) if (answer.cleared) {
+            clear = .{ .deadline = clear.deadline, .watchdog = clear.watchdog, .wake = clear.wake };
+        };
         out.items[clear_at] = .{ .clear = clear };
         if (self.phase == .D) return .none;
         if (clock_failed or evidence.failure == .clock_stalled) {
@@ -3128,11 +3291,16 @@ pub const State = struct {
 
     /// Publish a clock fault that a pair reset latched, then classify the
     /// reset. A clock fault published before the reset is not its failure.
-    pub fn finish_pair_reset(self: *State, executor: anytype) PairReset {
+    pub fn finish_pair_reset(self: *State, executor: anytype) linksection(masked_text("portable_core.State.finish_pair_reset")) PairReset {
         const failed_clock = clock_fault_pending(executor);
         self.finish_clock_observation(executor);
         if (failed_clock) return .clock_stalled;
         return if (self.quarantined) .unverified else .verified;
+    }
+
+    inline fn engine_off(executor: anytype) bool {
+        executor.clear_security();
+        return executor.security_disabled();
     }
 
     noinline fn service_observed_clock_fault(self: *State, executor: anytype) linksection(".iram1.esp154") void {
@@ -3144,8 +3312,7 @@ pub const State = struct {
     /// Every SEC_EN clear is read back. An engine that stays selected can
     /// seal or decrypt the next frame, so it faults like a revoked producer.
     fn disable_security_engine(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") bool {
-        executor.clear_security();
-        if (executor.security_disabled()) return true;
+        if (engine_off(executor)) return true;
         if (self.phase != .D) {
             self.fault(out, .producer_revocation, fault_site(.security_engine_stuck));
         } else if (!self.dispatch_fault) {
@@ -3157,7 +3324,17 @@ pub const State = struct {
         return false;
     }
 
-    fn flush(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
+    /// An END in the tail of an empty `poll` waits for most of these calls,
+    /// so with the opt-in one that has nothing to do returns at once
+    /// (esp-openthread.md proposal 17, "What it costs").
+    const flush = if (enhanced) flush_any else flush_all;
+
+    fn flush_any(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
+        if (out.len == 0 and !out.clear_security and !clock_fault_pending(executor)) return;
+        @call(.never_inline, flush_all, .{ self, executor, out });
+    }
+
+    fn flush_all(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
         if (comptime enhanced) {
             if (out.clear_security) {
                 out.clear_security = false;
@@ -3188,14 +3365,12 @@ pub const State = struct {
         // STOP was issued, settles it and publishes the fault.
         if (stop_issued and clock_fault_pending(executor)) return;
         const refused = enhanced and self.extension().security_results.tx_refused;
-        const withheld = enhanced and self.extension().security_results.ack_withheld;
         // A timed launch that sent nothing ends `missed`. A refusal before
         // the TIMER0 start write returns its counter; after it the counter
         // is spent (esp-openthread.md proposal 6, "Ending a timed launch").
         // Without the opt-in `missed` is comptime false, so the engine check
         // below folds away as it did before timed TX.
         const missed = if (comptime enhanced) missed: {
-            self.extension().security_results.ack_withheld = false;
             self.extension().security_results.tx_refused = false;
             if (refused) {
                 self.return_tx_counter();
@@ -3226,15 +3401,11 @@ pub const State = struct {
         } else false;
         // A refusal may leave the engine selected. Nothing rearms RX with
         // automatic ACKs until it reads back off.
-        const engine_stuck = (withheld or refused or missed) and !self.disable_security_engine(executor, out);
+        const engine_stuck = (refused or missed) and !self.disable_security_engine(executor, out);
         if (self.publish_clock_fault(executor, out)) return self.flush(executor, out);
         if (comptime enhanced) {
             if (engine_stuck) return self.flush(executor, out);
-            if (withheld) {
-                self.wake = true;
-                self.finish_unlaunched_ack(out, true);
-                self.flush(executor, out);
-            } else if (refused) {
+            if (refused) {
                 self.wake = true;
                 self.finish_tx(out, .failed, null);
                 self.resume_listening(executor, out);
@@ -3407,7 +3578,9 @@ pub const State = struct {
         var producer = self.retiring orelse self.active_producer() orelse return .retired;
         if (@hasDecl(@TypeOf(executor.*), "note_close")) executor.note_close(self.arm, producer, quiet);
         var guard_busy = false;
-        var stop_target = executor.clock() +% synchronous_stop_us;
+        // An ACK's STOP is timed from its terminal, below. Until the wait polls,
+        // that terminal ages by all that runs here.
+        var stop_target = if (enhanced and self.phase == .A) 0 else executor.clock() +% synchronous_stop_us;
         const departure = self.phase;
         if (parking_enabled) if (cutoff) |end| {
             stop_target = earlier(stop_target, end);
@@ -3608,7 +3781,7 @@ pub const State = struct {
         return if (before_cutoff(a, b)) a else b;
     }
 
-    pub fn begin_peer_park(self: *State) void {
+    pub fn begin_peer_park(self: *State) linksection(masked_text("portable_core.State.begin_peer_park")) void {
         self.lifecycle_state().defer_notify = true;
     }
 
@@ -3626,17 +3799,17 @@ pub const State = struct {
 
     /// A disabled MAC may still hold its RF lease after an ISR reset.
     /// Only foreground cleanup can make it available for a cold peer reset.
-    pub fn needs_peer_park(self: *const State, rf_enabled: bool) error{Busy}!bool {
+    pub fn needs_peer_park(self: *const State, rf_enabled: bool) linksection(masked_text("portable_core.State.needs_peer_park")) error{Busy}!bool {
         self.require_peer_retirement();
         if (self.phase == .D and rf_enabled) return error.Busy;
         return self.phase != .D;
     }
 
-    pub fn require_peer_retirement(self: *const State) void {
+    pub fn require_peer_retirement(self: *const State) linksection(masked_text("portable_core.State.require_peer_retirement")) void {
         if (self.recovering or self.quarantined) @panic("shared radio 802.15.4 park retirement failed");
     }
 
-    pub fn restore_peer_park(self: *State, executor: anytype) void {
+    pub fn restore_peer_park(self: *State, executor: anytype) linksection(masked_text("portable_core.State.restore_peer_park")) void {
         const restored = self.resume_park(executor);
         if (@hasField(@TypeOf(executor.*), "clock_fault") and executor.clock_fault) @panic("shared radio 802.15.4 rearm clock failed");
         restored catch {
@@ -3837,7 +4010,7 @@ pub const State = struct {
     }
 
     noinline fn complete_dispatch(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
-        _ = self.publish_clock_fault(executor, out);
+        if (!enhanced or clock_fault_pending(executor)) _ = self.publish_clock_fault(executor, out);
         if (parked(executor)) self.wake_serviced = true;
         self.end_dispatch(out);
         self.flush(executor, out);
@@ -3875,7 +4048,7 @@ pub const State = struct {
         }
     }
 
-    fn read_rssi(self: *const State) Reply {
+    fn read_rssi(self: *const State) linksection(masked_text("portable_core.State.read_rssi")) Reply {
         return switch (self.phase) {
             .R, .B => if (self.data != null and self.data.?.settled)
                 .{ .sample = self.rssi_sample }
@@ -3886,12 +4059,12 @@ pub const State = struct {
         };
     }
 
-    fn new_request(self: *State, channel: u8) Request {
+    fn new_request(self: *State, channel: u8) linksection(masked_text("portable_core.State.new_request")) Request {
         self.next_sequence +%= 1;
         return .{ .channel = channel, .sequence = self.next_sequence };
     }
 
-    fn receive(self: *State, executor: anytype, out: *Actions, channel: u8) Radio.Error!void {
+    fn receive(self: *State, executor: anytype, out: *Actions, channel: u8) linksection(masked_text("portable_core.State.receive")) Radio.Error!void {
         if (self.tx != null or self.measurement != null or self.in_q()) return error.Busy;
         if (!wire.channel_valid(channel)) return error.InvalidArgument;
         if (self.response) |response| {
@@ -3921,7 +4094,7 @@ pub const State = struct {
         if (self.dispatch_fault) return error.Aborted;
     }
 
-    fn admission(self: *State, executor: anytype, out: *Actions, operation: Operation, credits: u8) Radio.Error!void {
+    fn admission(self: *State, executor: anytype, out: *Actions, operation: Operation, credits: u8) linksection(masked_text("portable_core.State.admission")) Radio.Error!void {
         if (!self.can_admit() or self.queue.credits[@backingInt(operation)] != null) return error.Busy;
         if (self.queue.available(false) < credits) return error.Busy;
         switch (self.handoff(executor, out, .quiet)) {
@@ -3942,7 +4115,7 @@ pub const State = struct {
         }
     }
 
-    fn update_settings(self: *State, executor: anytype, out: *Actions, setting: Setting) Radio.Error!void {
+    fn update_settings(self: *State, executor: anytype, out: *Actions, setting: Setting) linksection(masked_text("portable_core.State.update_settings")) Radio.Error!void {
         if (setting == .idle and setting.idle == self.settings().idle) {
             if (!setting.idle or self.idle_requested) return;
         }
@@ -3950,7 +4123,12 @@ pub const State = struct {
         var candidate: u2 = 0;
         while (candidate == pin or candidate == self.settings_index) candidate += 1;
         const next = &self.generations[candidate];
-        next.* = self.settings().*;
+        // The ROM copies octet by octet, which the tail after an ACK has no
+        // time for.
+        if (comptime enhanced)
+            words.copy(std.mem.asBytes(next), std.mem.asBytes(self.settings()))
+        else
+            next.* = self.settings().*;
         switch (setting) {
             .pan => |pan| next.filter.pan = pan,
             .short => |short| next.filter.short = short,
@@ -3971,11 +4149,14 @@ pub const State = struct {
             .match_enabled => |enabled| next.match_enabled = enabled,
             .match_clear => |kind| switch (kind) {
                 .short => next.short = @splat(null),
-                .extended => next.extended = @splat(null),
+                .extended => next.extended = if (enhanced) .{} else @splat(null),
             },
             .match_add, .match_remove => |address| switch (address) {
                 .short => |short| try update_match(u16, &next.short, short, setting == .match_add),
-                .extended => |extended| try update_match([8]u8, &next.extended, extended, setting == .match_add),
+                .extended => |extended| if (comptime enhanced)
+                    try next.extended.update(&extended, setting == .match_add)
+                else
+                    try update_match([8]u8, &next.extended, extended, setting == .match_add),
             },
         }
         if (self.data != null and !self.rx_owner() and self.phase != .A) {
@@ -4002,21 +4183,21 @@ pub const State = struct {
     /// Refuse a call as Busy after its handoff STOP retired RX. Listening
     /// resumes first, and a restart that fails its start check makes the
     /// refusal Aborted.
-    fn refuse_busy(self: *State, executor: anytype, out: *Actions) Radio.Error {
+    fn refuse_busy(self: *State, executor: anytype, out: *Actions) linksection(masked_text("portable_core.State.refuse_busy")) Radio.Error {
         const arm = self.arm;
         self.resume_listening(executor, out);
         if (self.arm != arm) self.verify_start(executor, out);
         return if (self.dispatch_fault) error.Aborted else error.Busy;
     }
 
-    fn verify_start(self: *State, executor: anytype, out: *Actions) void {
+    fn verify_start(self: *State, executor: anytype, out: *Actions) linksection(masked_text("portable_core.State.verify_start")) void {
         if (self.phase == .D) return;
         const evidence = executor.read(self, .startup);
         if (!clock_fault_pending(executor)) if (evidence.failure) |reason| self.fault(out, reason, fault_site(.startup_check));
         self.flush(executor, out);
     }
 
-    fn update_match(comptime T: type, entries: *[16]?T, address: T, add: bool) Radio.Error!void {
+    fn update_match(comptime T: type, entries: *[16]?T, address: T, add: bool) linksection(masked_text("portable_core.State.update_match")) Radio.Error!void {
         var vacant: ?*?T = null;
         for (entries) |*entry| {
             if (entry.*) |existing| {
@@ -4047,7 +4228,7 @@ pub const State = struct {
     }
 
     /// Keep the FIFO head and token until launch evidence settles.
-    pub fn prepare_poll(self: *State, executor: anytype, out: *Actions) void {
+    pub fn prepare_poll(self: *State, executor: anytype, out: *Actions) linksection(masked_text("portable_core.State.prepare_poll")) void {
         self.queue.release_borrow();
         if (self.data != null or (self.phase != .R and self.phase != .B)) return;
         const can_pop = !self.queue.fault.pending and self.queue.overrun_position != 0 and self.queue.len != 0;
@@ -4055,7 +4236,7 @@ pub const State = struct {
         if (can_pop) self.resume_rx(executor, out);
     }
 
-    pub fn entry_refusal(self: *const State, input: *const Call) ?Radio.Error {
+    pub fn entry_refusal(self: *const State, input: *const Call) linksection(masked_text("portable_core.State.entry_refusal")) ?Radio.Error {
         if (enhanced and !self.offers_timing()) switch (input.*) {
             .receive_at => return error.Unsupported,
             .tx => |request| if (request.timed != null) return error.Unsupported,
@@ -4069,7 +4250,7 @@ pub const State = struct {
         };
     }
 
-    fn observes(input: Call) bool {
+    fn observes(input: Call) linksection(masked_text("portable_core.State.observes")) bool {
         // Enhanced images serve `receive_at` (table 4); others refuse it unobserved.
         if (enhanced and input == .receive_at) return false;
         return switch (input) {
@@ -4093,12 +4274,13 @@ pub const State = struct {
     /// IRQ entry has no foreground call or FIFO borrow to materialize.
     pub fn dispatch_interrupt(self: *State, executor: anytype) linksection(".iram1.esp154") void {
         self.begin_dispatch(dispatch_origin(.interrupt));
-        var out: Actions = .{};
+        var out: Actions = if (enhanced) undefined else .{};
+        out.clear();
         self.settle_live(executor, &out, .service, true);
         self.complete_dispatch(executor, &out);
     }
 
-    pub fn dispatch_association_locked(self: *State, executor: anytype, call: Call, held: ?*@import("../association_episode.zig").State, had_episode: bool) Reply {
+    pub fn dispatch_association_locked(self: *State, executor: anytype, call: Call, held: ?*@import("../association_episode.zig").State, had_episode: bool) linksection(masked_text("portable_core.State.dispatch_association_locked")) Reply {
         if (held) |pause| {
             if (self.entry_refusal(&call)) |err| return .{ .failure = err };
             switch (call) {
@@ -4120,13 +4302,34 @@ pub const State = struct {
         return reply;
     }
 
+    /// Answer a call that only reads. A dispatch would take longer than the
+    /// longest mask that takes no sample (esp-openthread.md "What `E` rests
+    /// on"), and has nothing to add: whatever set the wake has delivered it.
+    pub fn observe(self: *State, executor: anytype, call: std.meta.Tag(Call)) linksection(masked_text("portable_core.State.observe")) Reply {
+        switch (call) {
+            .state => return .{ .state = self.logical_state() },
+            .now_us => {
+                if (!self.installed) return .{ .time = 0 };
+                const now = executor.clock();
+                self.finish_clock_observation(executor);
+                return .{ .time = now };
+            },
+            .fault_pending => return .{ .fault = if (self.installed) self.queue.fault else .{} },
+            .get_promiscuous => return .{ .value = self.installed and self.settings().filter.promiscuous },
+            .get_tx_power => return .{ .sample = if (self.installed) self.settings().power else 0 },
+            .get_cca_threshold => return .{ .sample = if (self.installed) self.settings().threshold else -75 },
+            else => unreachable,
+        }
+    }
+
     /// One complete masked dispatch. The executor supplies observations and
     /// executes ordered actions. No foreground call can suspend a handoff.
-    pub fn dispatch(self: *State, executor: anytype, input: ?*const Call, event: *?Radio.Event) Reply {
+    pub fn dispatch(self: *State, executor: anytype, input: ?*const Call, event: *?Radio.Event) linksection(masked_text("portable_core.State.dispatch")) Reply {
         event.* = null;
         self.begin_dispatch(if (recording) if (input) |call| fault_record.Origin.call(call.*) else .service else {});
         if (input) |call| if (self.entry_refusal(call)) |err| return .{ .failure = err };
-        var out: Actions = .{};
+        var out: Actions = if (enhanced) undefined else .{};
+        out.clear();
         if (input) |call| {
             if (call.* == .notify and self.installed) {
                 self.set_notification(call.notify);
@@ -4186,7 +4389,7 @@ pub const State = struct {
         return reply;
     }
 
-    fn verify_isolation(self: *State, executor: anytype, out: *Actions) Radio.Error!void {
+    fn verify_isolation(self: *State, executor: anytype, out: *Actions) linksection(masked_text("portable_core.State.verify_isolation")) Radio.Error!void {
         if (executor.isolation_verified()) return;
         self.fault(out, .interrupt_isolation, fault_site(.isolation_unverified));
         self.flush(executor, out);
@@ -4194,8 +4397,9 @@ pub const State = struct {
     }
 
     /// The RAM copy is wiped even when the register wipe does not read back.
-    fn wipe_security(self: *State, executor: anytype, out: *Actions) Radio.Error!void {
+    fn wipe_security(self: *State, executor: anytype, out: *Actions) linksection(masked_text("portable_core.State.wipe_security")) Radio.Error!void {
         self.extension().security.wipe();
+        self.extension().rebuild_peers();
         if (!executor.wipe_security()) {
             self.fault(out, .producer_revocation, fault_site(.security_wipe));
             self.flush(executor, out);
@@ -4203,13 +4407,13 @@ pub const State = struct {
         }
     }
 
-    pub fn take_entropy_end(self: *State) ?portable_entropy.End {
+    pub fn take_entropy_end(self: *State) linksection(masked_text("portable_core.State.take_entropy_end")) ?portable_entropy.End {
         const terminal = self.extension().entropy_end;
         self.extension().entropy_end = null;
         return terminal;
     }
 
-    pub fn entropy_outcome(self: *State, reply: Reply) Radio.Error!?portable_entropy.End {
+    pub fn entropy_outcome(self: *State, reply: Reply) linksection(masked_text("portable_core.State.entropy_outcome")) Radio.Error!?portable_entropy.End {
         if (self.take_entropy_end()) |terminal| return terminal;
         return switch (reply) {
             .ok => null,
@@ -4218,7 +4422,7 @@ pub const State = struct {
         };
     }
 
-    fn start_entropy_arm(self: *State, executor: anytype, out: *Actions) Radio.Error!void {
+    fn start_entropy_arm(self: *State, executor: anytype, out: *Actions) linksection(masked_text("portable_core.State.start_entropy_arm")) Radio.Error!void {
         if (self.phase == .D) return error.InvalidState;
         if (!self.can_admit() or self.response != null) return error.Busy;
         if (comptime enhanced) {
@@ -4248,10 +4452,25 @@ pub const State = struct {
         self.verify_start(executor, out);
     }
 
-    fn call_inner(self: *State, executor: anytype, input: *const Call, out: *Actions, event: *?Radio.Event) Radio.Error!Reply {
-        const before = self.guard();
-        const backlog = self.queue.backlog();
-        defer self.reopen(before, backlog);
+    /// The FCS of the frame that a poll returns. Its octets are the caller's
+    /// until the next poll, so no mask is needed.
+    pub inline fn fill_fcs(event: *?Radio.Event) void {
+        if (event.*) |*result| switch (result.*) {
+            .rx => |*frame| frame.fcs = wire.fcs(frame.bytes),
+            .tx_done => |*done| if (done.ack) |*frame| {
+                frame.fcs = wire.fcs(frame.bytes);
+            },
+            else => {},
+        };
+    }
+
+    fn call_inner(self: *State, executor: anytype, input: *const Call, out: *Actions, event: *?Radio.Event) linksection(masked_text("portable_core.State.call_inner")) Radio.Error!Reply {
+        const waiting = if (enhanced) self.queue.backlog() else {};
+        // Such a poll changes nothing that the guard reads.
+        const empty = enhanced and !waiting and input.* == .poll;
+        const before: Guard = if (empty) undefined else self.guard();
+        const backlog = if (enhanced) waiting else self.queue.backlog();
+        defer if (!empty) self.reopen(before, backlog);
         if (self.dispatch_fault) switch (input.*) {
             .enable, .deinit, .disable => return error.HardwareFault,
             .sleep, .receive, .tx, .scan, .cca, .rssi => return error.Aborted,
@@ -4284,19 +4503,19 @@ pub const State = struct {
             .setting => |setting| if (setting.is_void()) .ok else error.InvalidState,
             else => error.InvalidState,
         };
+        // Ahead of the switch, whose capture copies the request.
+        if (comptime enhanced) if (input.* == .tx and self.phase != .D) if (input.tx.timed) |at| {
+            try self.admit_timed(executor, out, &input.tx, at);
+            return .ok;
+        };
         switch (input.*) {
             .notify => {},
             .poll => |mode| {
                 self.poll_credit = false;
                 self.queue.poll(mode != .drain, self.phase != .D, event);
                 if (event.*) |result| if (result == .fault) self.close_fault_batch();
-                if (event.*) |*result| switch (result.*) {
-                    .rx => |*frame| frame.fcs = wire.fcs(frame.bytes),
-                    .tx_done => |*done| if (done.ack) |*frame| {
-                        frame.fcs = wire.fcs(frame.bytes);
-                    },
-                    else => {},
-                };
+                // With the opt-in the poll fills it in after the unmask.
+                if (comptime !enhanced) fill_fcs(event);
                 self.wake = self.wake or self.queue.backlog();
             },
             .enable => |available| {
@@ -4368,22 +4587,18 @@ pub const State = struct {
             .rssi => return self.read_rssi(),
             .tx => |request| {
                 if (self.phase == .D) return error.InvalidState;
-                if (comptime enhanced) {
-                    if (request.timed) |at| {
-                        try self.admit_timed(executor, out, request, at);
-                        return .ok;
-                    }
-                    if (self.in_q()) return error.Busy;
-                }
+                if (self.in_q()) return error.Busy;
                 if (!self.can_admit() or self.queue.credits[@backingInt(Operation.tx)] != null) return error.Busy;
                 if (comptime !enhanced) if (request.timed) return error.Unsupported;
                 if (!wire.channel_valid(request.channel) or request.retries > 7 or
                     (request.cca and request.max_backoffs > 5)) return error.InvalidArgument;
                 if (request.len > Radio.max_frame_len) return error.InvalidFrame;
                 const bytes = self.tx_bytes(request.len);
-                try wire.validate_tx(bytes);
+                if (comptime enhanced) {
+                    if (!self.extension().staged_valid) return error.InvalidFrame;
+                } else try wire.validate_tx(bytes);
                 var plan = request.security;
-                if (comptime enhanced) try plan.admit(&self.extension().security, bytes);
+                if (comptime enhanced) try plan.admit_hashed(&self.extension().security, bytes, if (request.resend) |*hashed| hashed else null);
                 try self.admission(executor, out, .tx, request.retries + 2);
                 // An admitted TX ends a Sleep's suspension of the idle policy.
                 self.idle_requested = self.settings().idle;
@@ -4518,6 +4733,17 @@ pub const TestMac = struct {
     first_seal_delay: u64 = 0,
     seals: usize = 0,
     seal_failure: bool = false,
+    /// The AES block holds the key of an ACK.
+    aes_loaded: bool = false,
+    aes_loads: usize = 0,
+    /// Taken by the ACK step from its start to its clock read.
+    ack_delay_ticks: u64 = 0,
+    /// The stages of the ACK step take their time.
+    ack_costs: ?ack_costs.Clock = null,
+    /// Latches that land once the ACK step has cleared the sample's.
+    latched_after_ack: ?Evidence = null,
+    pending_writes: usize = 0,
+    pending_bit: bool = false,
     mic_timeout: bool = false,
     corrupt_header: bool = false,
     corrupt_csl: ?usize = null,
@@ -4534,7 +4760,7 @@ pub const TestMac = struct {
     hold_retirements: u32 = 0,
     clock_fault: bool = false,
     clock_unpublished: bool = false,
-    clock_injection: enum { none, snapshot, after_final, clear_stale, isolate, timer_arm, timer_stop, reserve_operation, stop_sample, tx_start } = .none,
+    clock_injection: enum { none, snapshot, after_final, clear_stale, isolate, timer_arm, timer_stop, reserve_operation, stop_sample, tx_start, ack_check } = .none,
     /// The coexistence proof that fails in a TX launch's batch.
     failed_proof: enum { none, timer_arm, tx_start } = .none,
     /// Public clock reads that succeed before one fails.
@@ -4600,6 +4826,153 @@ pub const TestMac = struct {
     ed_losses: u32 = 0,
     /// Since when RX has listened: set by RX_START, cleared by a break or STOP.
     rx_live_since: ?u64 = null,
+    samples: ack_first.Samples = .{},
+    /// Without a call to `begin_service`, every `.service` read starts one.
+    marks_services: bool = false,
+    witness: if (enhanced) Witness else void = if (enhanced) .{} else {},
+    /// Samples dated by the service's entry and by an earlier sample.
+    dates: struct { first: usize = 0, later: usize = 0 } = .{},
+    /// Scripted polls of a park's wait, in time order; the wait ends with them.
+    polls: []const Poll = &.{},
+    looking: bool = false,
+    /// Last looks that read the latches.
+    looks: u32 = 0,
+    /// A driver without the last look.
+    skips_look: bool = false,
+    tail: Tail = .{},
+    timeline: ?*Timeline = null,
+    /// Clock reads of the reducer after its last sample, those between that one
+    /// and the sample before it, and those before the last ACK wait.
+    clocks: u32 = 0,
+    clocks_before_sample: u32 = 0,
+    clocks_before_wait: u32 = 0,
+    /// Writes of the deadline comparator, counted likewise.
+    compares: u32 = 0,
+    compares_before_sample: u32 = 0,
+
+    /// What the driver does after a sample, in steps between which a latch can
+    /// land: its clock reads, its actions and the last look.
+    pub const Tail = struct {
+        /// `evidence` is latched at step `step` after sample `read`.
+        latch: ?struct { read: u32, step: u32, evidence: Evidence } = null,
+        /// The time of one step.
+        ticks: ack_first.Ticks = 0,
+        steps: u32 = 0,
+        /// The step that armed the receiver, and the one that looked.
+        armed: ?u32 = null,
+        looked: ?u32 = null,
+        latched_at: ?ack_first.Ticks = null,
+        sampled_at: ack_first.Ticks = 0,
+    };
+
+    /// Latches at their own times. Every read and poll finds those that came
+    /// at least `skew` before its clock read, since it reads the latches first.
+    pub const Timeline = struct {
+        pub const Latch = struct { at: ack_first.Ticks, evidence: Evidence };
+
+        latches: []const Latch,
+        /// The times of the samples and of the first poll of each ACK wait.
+        samples: []const ack_first.Ticks,
+        skew: ack_first.Ticks = ack_first.sample_allowance_us * ack_first.ticks_per_us,
+        /// The first STOP. It comes in the last tick that its check accepts, or
+        /// in the one after it.
+        stop: ?ack_first.Ticks = null,
+        stop_late: bool = false,
+        /// The last sample.
+        sampled_at: ack_first.Ticks = 0,
+
+        fn stop_time(self: *const Timeline) ack_first.Ticks {
+            const last_us = self.sampled_at / ack_first.ticks_per_us + ack_stop_budget_us - ack_stop_irq_entry_budget_us;
+            return last_us * ack_first.ticks_per_us - @intFromBool(!self.stop_late);
+        }
+
+        fn arrive(self: *Timeline, service: *Evidence, until: ack_first.Ticks) void {
+            while (self.latches.len != 0 and self.latches[0].at <= until) {
+                merge(service, self.latches[0].evidence);
+                self.latches = self.latches[1..];
+            }
+        }
+    };
+
+    fn merge(service: *Evidence, latched: Evidence) void {
+        service.bits = @bitCast(@as(u16, @bitCast(service.bits)) | @as(u16, @bitCast(latched.bits)));
+        if (latched.bits.rx_abort) service.rx_reason = latched.rx_reason;
+    }
+
+    fn step(self: *TestMac) void {
+        const tail = &self.tail;
+        tail.steps += 1;
+        if (tail.ticks != 0) self.set_ticks(self.raw_ticks() +% tail.ticks);
+        const latch = tail.latch orelse return;
+        if (latch.read != self.raw_reads or latch.step != tail.steps) return;
+        merge(&self.service, latch.evidence);
+        tail.latched_at = self.raw_ticks();
+        tail.latch = null;
+    }
+
+    /// The next time of the timeline, and the latches that this sample shows.
+    fn sample_timeline(self: *TestMac, timeline: *Timeline, scheduled: bool) void {
+        if (scheduled and timeline.samples.len != 0) {
+            // A STOP in between can pass the next one.
+            self.set_ticks(@max(self.raw_ticks(), timeline.samples[0]));
+            timeline.samples = timeline.samples[1..];
+        }
+        timeline.arrive(&self.service, self.raw_ticks() - timeline.skew);
+        timeline.sampled_at = self.raw_ticks();
+    }
+
+    pub fn end_service(self: *TestMac, state: *const State, comptime _: anytype) void {
+        self.step();
+        if (!self.skips_look) {
+            self.looking = true;
+            defer self.looking = false;
+            const before = self.looks;
+            self.samples.look(self, state);
+            if (self.looks != before) self.tail.looked = self.tail.steps;
+        }
+        self.step();
+    }
+
+    pub const Poll = struct {
+        /// Raw ticks of the clock read before the poll.
+        at: ack_first.Ticks,
+        bits: Bits = .{},
+    };
+
+    pub fn begin_service(self: *TestMac) void {
+        self.marks_services = true;
+        self.samples.begin_service();
+    }
+
+    pub fn raw_ticks(self: *const TestMac) ack_first.Ticks {
+        return @truncate(self.now *% ack_first.ticks_per_us +% self.clock_ticks);
+    }
+
+    pub fn set_ticks(self: *TestMac, ticks: ack_first.Ticks) void {
+        self.now = ticks / ack_first.ticks_per_us;
+        self.clock_ticks = @intCast(ticks % ack_first.ticks_per_us);
+    }
+
+    pub fn reached(self: *TestMac, deadline: u64) bool {
+        if (self.polls.len == 0) return true;
+        self.set_ticks(self.polls[0].at);
+        return !State.before_cutoff(self.now, deadline);
+    }
+
+    pub fn record_poll(self: *TestMac) void {
+        self.samples.record(self.raw_ticks());
+    }
+
+    pub fn poll_latches(self: *TestMac) hw_events.Events {
+        if (self.looking) {
+            self.looks += 1;
+            return .encode(self.service.bits);
+        }
+        const poll = self.polls[0];
+        self.polls = self.polls[1..];
+        self.service.bits = poll.bits;
+        return .encode(poll.bits);
+    }
 
     pub const AckLatch = struct { at: u64, evidence: Evidence };
 
@@ -4690,7 +5063,9 @@ pub const TestMac = struct {
     }
 
     pub fn wait_park_progress(self: *TestMac, deadline: u64) void {
+        if (enhanced) self.witness.disturb();
         if (self.air) |air| return self.wait_air(air, deadline);
+        if (self.polls.len != 0) return ack_first.wait_park_progress(self, deadline);
         self.now += 2;
         if (self.progress) |evidence| {
             self.service = evidence;
@@ -4728,6 +5103,13 @@ pub const TestMac = struct {
     }
 
     pub fn clock(self: *TestMac) u64 {
+        self.clocks += 1;
+        if (enhanced) self.witness.disturb();
+        self.step();
+        return self.advance_clock();
+    }
+
+    fn advance_clock(self: *TestMac) u64 {
         if (self.stalled_snapshot) return extend_public_clock(self, 48);
         if (self.clock_injection == .after_final and self.final_reads != 0) self.latch_clock_fault();
         if (self.clock_reads_left) |*left| {
@@ -4806,6 +5188,12 @@ pub const TestMac = struct {
         defer if (kind == .final) {
             self.now +%= self.after_final_us;
         };
+        if (self.timeline) |timeline| switch (kind) {
+            .service, .decision, .guard => self.sample_timeline(timeline, true),
+            .ack => self.sample_timeline(timeline, false),
+            .final => self.final = self.service,
+            .startup => {},
+        };
         var evidence = switch (kind) {
             .service, .ack => self.service,
             .decision => blk: {
@@ -4818,7 +5206,7 @@ pub const TestMac = struct {
                 break :blk self.final;
             },
             .guard => blk: {
-                const sample = self.guard orelse Evidence{};
+                const sample = self.guard orelse if (self.timeline != null) self.service else Evidence{};
                 self.guard = null;
                 break :blk sample;
             },
@@ -4831,18 +5219,35 @@ pub const TestMac = struct {
         evidence.now = self.now;
         evidence.arm = self.read_arm orelse state.arm;
         self.read_arm = null;
+        // The MAC goes back to RX after an ACK, until STOP.
+        if (self.timeline != null) evidence.quiescent = kind == .final;
+        if (enhanced and kind != .startup) {
+            if (kind == .service and !self.marks_services) self.samples.begin_service();
+            if (self.samples.state == .first) self.dates.first += 1 else self.dates.later += 1;
+            evidence.extended.date = self.samples.take(self.raw_ticks());
+        }
         // Raw words, as the hardware executor notes them: the read's sequence
         // number, then the routed bits and abort reasons, so a test can name
         // the read it settled, unless the test scripted the words.
         if (kind != .startup) {
             self.raw_reads += 1;
+            self.clocks_before_sample = self.clocks;
+            self.clocks = 0;
+            self.compares_before_sample = self.compares;
+            self.compares = 0;
+            self.tail.steps = 0;
+            self.tail.armed = null;
+            self.tail.looked = null;
+            self.tail.sampled_at = self.raw_ticks();
             state.note_raw_read(kind, self.raw_words orelse
                 .{ self.raw_reads, @as(u16, @bitCast(evidence.bits)), evidence.rx_reason, evidence.tx_reason });
         }
+        if (enhanced) self.witness.sample(state);
         return evidence;
     }
 
     pub fn clear_security(self: *TestMac) void {
+        if (enhanced) self.witness.disturb();
         self.seal = .unsecured;
         self.security_bank.control.enabled = false;
         if (self.tx_commands != 0) self.stop_count_at_security_clear = self.stop_count;
@@ -4857,10 +5262,7 @@ pub const TestMac = struct {
     }
 
     pub fn seal_frame(self: *TestMac, key: *const [16]u8, extended: [8]u8, level: u3, counter: u32, bytes: []u8, payload: usize, mic: usize) bool {
-        self.now +%= self.seal_delay;
-        if (self.seals == 0) self.now +%= self.first_seal_delay;
-        self.seals += 1;
-        self.seal = if (level < 4) .mic else .engine;
+        self.begin_seal(if (level < 4) .mic else .engine);
         if (self.seal_failure) return false;
         const security = @import("security.zig");
         if (level < 4) {
@@ -4877,6 +5279,93 @@ pub const TestMac = struct {
         }
         if (level >= 5) return security_registers.program(&self.security_bank, key, extended, @intCast(payload));
         return true;
+    }
+
+    pub fn program_security(self: *TestMac, key: *const [16]u8, extended: [8]u8, payload: u7) bool {
+        self.witness.check();
+        self.begin_seal(.engine);
+        return !self.seal_failure and security_registers.program(&self.security_bank, key, extended, payload);
+    }
+
+    pub fn load_ack_cipher(self: *TestMac, key: *const [16]u8) AckCipher {
+        self.witness.check();
+        self.begin_seal(.mic);
+        self.aes_loaded = true;
+        self.aes_loads += 1;
+        return .{ .mac = self, .key = key.* };
+    }
+
+    const AckCipher = struct {
+        mac: *TestMac,
+        key: [16]u8,
+
+        pub fn encrypt(self: AckCipher, block: *[4]u32) error{CryptoTimeout}!void {
+            if (self.mac.mic_timeout or self.mac.seal_failure) return error.CryptoTimeout;
+            const bytes: *[16]u8 = @ptrCast(block);
+            std.crypto.core.aes.Aes128.initEnc(self.key).encrypt(bytes, bytes);
+        }
+
+        pub fn deinit_resident(self: AckCipher) void {
+            self.mac.aes_loaded = false;
+        }
+    };
+
+    fn begin_seal(self: *TestMac, seal: enhanced_mac.Seal) void {
+        self.now +%= self.seal_delay;
+        if (self.seals == 0) self.now +%= self.first_seal_delay;
+        self.seals += 1;
+        self.seal = seal;
+    }
+
+    pub fn hand_over_ack(self: *TestMac, _: *const u8, sampled: Bits) void {
+        self.witness.check();
+        self.clear_latches(.{
+            .deadline = false,
+            .watchdog = false,
+            .wake = false,
+            .tx_end = sampled.tx_end,
+            .rx_end = sampled.rx_end,
+            .our_ack = sampled.our_ack,
+            .peer_ack = sampled.peer_ack,
+            .rx_abort = sampled.rx_abort,
+            .tx_abort = sampled.tx_abort,
+            .ed_end = sampled.ed_end,
+            .tx_sfd = sampled.tx_sfd,
+            .rx_sfd = sampled.rx_sfd,
+        });
+        if (self.latched_after_ack) |evidence| self.service = evidence;
+        self.latched_after_ack = null;
+    }
+
+    fn clear_latches(self: *TestMac, bits: Bits) void {
+        self.service.bits = @bitCast(@as(u16, @bitCast(self.service.bits)) & ~@as(u16, @bitCast(bits)));
+    }
+
+    pub fn ack_clock(self: *TestMac) ?ack_first.Ticks {
+        self.witness.check();
+        var ticks = self.ack_delay_ticks;
+        if (self.ack_costs) |*costs| ticks += costs.spend(costs.stages.check);
+        self.set_ticks(self.raw_ticks() +% @as(ack_first.Ticks, @intCast(ticks)));
+        if (self.ack_costs) |*costs| costs.checked = self.raw_ticks();
+        if (self.clock_injection == .ack_check) self.latch_clock_fault();
+        _ = self.advance_clock();
+        return if (self.clock_fault) null else self.raw_ticks();
+    }
+
+    pub fn mark_ack(self: *TestMac, _: *const State, comptime point: ack_first.Mark) void {
+        const costs = if (self.ack_costs) |*costs| costs else return;
+        self.set_ticks(self.raw_ticks() +% costs.spend(@field(costs.stages, @tagName(point))));
+    }
+
+    pub fn notify_ack(self: *TestMac, _: u32) void {
+        self.witness.check();
+        self.ack_notifies += 1;
+    }
+
+    pub fn write_ack_pending(self: *TestMac, pending: bool, _: u32) void {
+        self.witness.check();
+        self.pending_writes += 1;
+        self.pending_bit = pending;
     }
 
     pub fn frame_readback_fence(self: *TestMac, frame: []u8) void {
@@ -4927,13 +5416,10 @@ pub const TestMac = struct {
     }
 
     pub fn apply(self: *TestMac, state: *State, actions: []const Action) void {
+        if (enhanced) self.witness.disturb();
         var batch: ActionBatch = .{ .remaining = actions };
-        while (batch.next(self.clock_fault, self.clock_unpublished)) |action| switch (action.*) {
-            .notify_enhanced_ack => {
-                if (enhanced and (!state.prepare_ack(self) or !enhanced_mac.ack_on_time(is_h2, state.now, self.now))) {
-                    state.extension().security_results.ack_withheld = true;
-                } else self.ack_notifies += 1;
-            },
+        while (batch.next(self.clock_fault, self.clock_unpublished)) |action| : (self.step()) switch (action.*) {
+            .notify_enhanced_ack => self.ack_notifies += 1,
             .tx_start => {
                 self.pti = .middle;
                 if (self.failed_proof == .tx_start) self.startup_failure = .producer_revocation;
@@ -4962,16 +5448,19 @@ pub const TestMac = struct {
                     self.launch_disarms += 1;
                 },
                 .deadline_arm => |at| {
+                    self.compares += 1;
                     self.deadline = at;
                     self.deadline_interrupt = deadline_arm_enables_interrupt(self);
                     self.deadline_arms += 1;
                 },
                 .deadline_clear => {
+                    self.compares += 1;
                     self.deadline = null;
                     self.deadline_interrupt = false;
                     self.deadline_clears += 1;
                 },
                 .deadline_disarm => {
+                    self.compares += 1;
                     self.deadline = null;
                     self.deadline_interrupt = false;
                 },
@@ -4993,6 +5482,11 @@ pub const TestMac = struct {
                 self.now +%= self.before_stop_us;
                 if (stop.issued_at) |issued_at| issued_at.* = self.now;
                 self.stop_count += 1;
+                if (self.timeline) |timeline| if (timeline.stop == null) {
+                    self.set_ticks(timeline.stop_time());
+                    timeline.stop = self.raw_ticks();
+                    timeline.arrive(&self.service, self.raw_ticks());
+                };
                 // The issue-time sample's clock read; the command is still written.
                 if (self.clock_injection == .stop_sample and stop.issued_at != null) self.latch_clock_fault();
                 self.rx_live_since = null;
@@ -5001,6 +5495,7 @@ pub const TestMac = struct {
             .rx_start => {
                 self.pti = .low;
                 self.rx_starts += 1;
+                self.tail.armed = self.tail.steps;
                 self.rx_live_since = self.now;
                 self.rx_start_mask = state.producer_mask;
                 self.now +%= self.response_start_delay;
@@ -5029,8 +5524,8 @@ pub const TestMac = struct {
             },
             .timer_stop => if (self.clock_injection == .timer_stop) self.latch_clock_fault(),
             .reserve_operation => if (self.clock_injection == .reserve_operation) self.latch_clock_fault(),
-            .clear => {
-                self.service.bits = .{};
+            .clear => |bits| {
+                if (enhanced) self.clear_latches(bits) else self.service.bits = .{};
                 self.now +%= self.settlement_us;
                 self.settlement_us = 0;
             },
@@ -5055,8 +5550,17 @@ pub const TestMac = struct {
     /// watchdog latch, or at `deadline`.
     pub fn wait_ack(self: *TestMac, state: *State, deadline: u64) Evidence {
         self.ack_waits += 1;
+        self.clocks_before_wait = self.clocks;
         self.now +%= self.ack_wait_us;
-        if (self.park_ack) |ack| {
+        if (self.timeline) |timeline| {
+            self.sample_timeline(timeline, true);
+            while (!ends_ack_wait(self.service.bits) and timeline.latches.len != 0) {
+                const shown = timeline.latches[0].at + timeline.skew;
+                if (!State.before_cutoff(shown / ack_first.ticks_per_us, deadline)) break;
+                self.set_ticks(@max(self.raw_ticks(), shown));
+                timeline.arrive(&self.service, self.raw_ticks() - timeline.skew);
+            }
+        } else if (self.park_ack) |ack| {
             self.service = ack;
             self.park_ack = null;
         } else if (self.ack_air.len != 0 and !State.before_cutoff(deadline, self.ack_air[0].at)) {
@@ -5064,9 +5568,12 @@ pub const TestMac = struct {
             self.service = self.ack_air[0].evidence;
             self.ack_air = self.ack_air[1..];
         }
-        const latched = self.service.bits;
-        if (!latched.our_ack and !latched.rx_abort and !latched.watchdog) self.now = @max(self.now, deadline);
+        if (!ends_ack_wait(self.service.bits)) self.now = @max(self.now, deadline);
         return self.read(state, .ack);
+    }
+
+    fn ends_ack_wait(latched: Bits) bool {
+        return latched.our_ack or latched.rx_abort or latched.watchdog;
     }
 };
 
@@ -7079,7 +7586,7 @@ const is_h2 = if (@import("builtin").is_test)
     @import("portable-host-options").is_h2
 else
     @import("microzig").hal.compatibility.chip == .esp32_h2;
-const parking_enabled = if (@import("builtin").is_test)
+pub const parking_enabled = if (@import("builtin").is_test)
     @import("portable-host-options").coex
 else
     @import("microzig").hal.ieee802154_coex_layout;
@@ -7343,8 +7850,8 @@ test "step 2 enhanced ACK spends and reports counters on notify, withholding and
                 else => limit,
             },
             .seal_failure = case == 2 or case == 5 or case == 7,
-            .corrupt_header = case == 4,
         };
+        if (case == 4) mac.security_bank.mismatch = .SEC_EXTEND_ADDRESS1;
         var event: ?Radio.Event = null;
         try equal(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
         state.rx_dma[0] = frame.len + Radio.fcs_len;
@@ -7405,7 +7912,7 @@ test "step 2 TX takes at command, returns on refusal and busy CCA, spends on sec
         if (launched) {
             try equal(@as(u32, 10), state.extension().security.keys.lookup(1).?.next);
             if (case == 2) state.extension().security.keys.raise(20);
-            mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = if (chained) 25 else 19, .tx_security_reason = 4 };
+            mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = if (chained) 25 else 19, .extended = .{ .tx_security_reason = 4 } };
             state.dispatch_interrupt(&mac);
         }
         const polled = state.dispatch(&mac, &.{ .poll = .drain }, &event);
@@ -7495,6 +8002,7 @@ test "step 2 successful deinit wipes MAC state from disabled idle and quiet rece
         security.sample_us = 1000;
         try security.set_probe(peer, .{ .lqi = true, .link_margin = false, .rssi = false });
         security.record_tx_seal(security.keys.lookup(1).?, 8, &.{ 0, 0, 0, 0 }, 0, &@splat(1));
+        state.extension().rebuild_peers();
         if (phase == .R)
             try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
         try std.testing.expect(security_registers.program(&mac.security_bank, &step2_keys.current, peer.extended, 17));
@@ -7503,6 +8011,7 @@ test "step 2 successful deinit wipes MAC state from disabled idle and quiet rece
         try std.testing.expectEqual(Reply{ .failure = error.HardwareFault }, state.dispatch(&mac, &.deinit, &event));
         try std.testing.expect(state.installed);
         try std.testing.expectEqualDeep(keys.State{}, state.extension().security);
+        try std.testing.expectEqualDeep(ack_first.Peers{}, state.extension().peers);
         try std.testing.expectEqual(4, mac.security_bank.key_reads);
         const fault = state.dispatch(&mac, &.fault_pending, &event).fault;
         try std.testing.expect(fault.pending);
@@ -7648,6 +8157,7 @@ test "step 2 probing uses the receive RSSI and the advertised chip sensitivity" 
         .link_margin = true,
         .rssi = true,
     });
+    state.extension().rebuild_peers();
     for ([_]i8{ 0, 5 }) |offset| {
         var mac: TestMac = .{ .now = 100, .rssi_offset = offset };
         var event: ?Radio.Event = null;
@@ -7658,7 +8168,7 @@ test "step 2 probing uses the receive RSSI and the advertised chip sensitivity" 
         state.rx_dma[1 + frame.len] = @bitCast(@as(i8, -80));
         mac.service = .{ .bits = .{ .rx_end = true } };
         state.dispatch_interrupt(&mac);
-        const bytes = wire.decode_rx_dma(&state.outgoing_ack).?.bytes;
+        const bytes = state.own_ack_octets();
         const parsed = try enhanced_mac.codec.frame.parse(bytes);
         const expected: [2]u8 = if (!is_h2) .{ 47, 98 } else if (offset == 0) .{ 43, 98 } else .{ 53, 108 };
         try std.testing.expectEqualSlices(u8, &expected, parsed.header_ies[6..8]);
@@ -7708,10 +8218,12 @@ test "step 2 security register readback mismatch refuses Notify and TX" {
     try std.testing.expectEqual(9, event.?.rx.ack_security.?.frame_counter);
     try std.testing.expectEqual(10, state.extension().security.keys.lookup(1).?.next);
 
+    // Without security the engine is only read, and has to be off.
+    const unsecured = [_]u8{ 0x61, 0xa8, 9, 0x34, 0x12, 1, 0, 2, 0 };
     mac.security_bank.mismatch = null;
     mac.security_bank.enable_stuck = true;
-    state.rx_dma[0] = frame.len + Radio.fcs_len;
-    @memcpy(state.rx_dma[1..][0..frame.len], &frame);
+    state.rx_dma[0] = unsecured.len + Radio.fcs_len;
+    @memcpy(state.rx_dma[1..][0..unsecured.len], &unsecured);
     mac.service = .{ .bits = .{ .rx_end = true } };
     state.dispatch_interrupt(&mac);
     // An engine that will not clear also faults the radio.
@@ -7737,10 +8249,11 @@ test "step 2 a security engine clear that reads back enabled faults before RX re
         const starts = mac.rx_starts;
         switch (case) {
             .ack_withheld => {
-                // The clear before sealing the enhanced ACK does not hold.
+                // The engine is on before an ACK that software seals.
                 mac.security_bank.enable_stuck = true;
                 state.rx_dma[0] = secured.len + Radio.fcs_len;
                 @memcpy(state.rx_dma[1..][0..secured.len], &secured);
+                state.rx_dma[10] = 9;
                 mac.service = .{ .bits = .{ .rx_end = true } };
             },
             .rx_retired, .tx_refused, .tx_retired => {
@@ -7792,6 +8305,7 @@ test "step 2 CSL is sampled per retry and a matched resend preserves the sealed 
     var event: ?Radio.Event = null;
     try state.extension().security.keys.install(&step2_keys);
     state.extension().security.csl = .{ .period = 8, .peer = .{ .short = 1, .extended = @splat(0x11) } };
+    state.extension().rebuild_peers();
     state.extension().security.sample_us = enhanced_mac.tx_csl_reference(is_h2, mac.now + enhanced_mac.tx_preparation_lead_us, false) + 736;
     for ([_]Radio.TxSecurity{ .assign_counter, .keep_counter }) |mode| {
         var request = frame;
@@ -7841,6 +8355,7 @@ test "step 2 CSL is sampled per retry and a matched resend preserves the sealed 
         try std.testing.expectEqual(11, state.extension().security.keys.lookup(1).?.next);
         if (mode == .keep_counter) {
             state.extension().security.csl = null;
+            state.extension().rebuild_peers();
             const replay_len = try state.stage_tx(&request);
             const replay = try keys.TxPlan.prepare(&request, .keep_counter);
             try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{
@@ -7882,7 +8397,7 @@ test "step 2 security terminals in C, T and W" {
             state.dispatch_interrupt(&mac);
         }
         try std.testing.expectEqual(phase, state.phase);
-        mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = 19, .tx_security_reason = 4 };
+        mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = 19, .extended = .{ .tx_security_reason = 4 } };
         state.dispatch_interrupt(&mac);
         try std.testing.expectEqual(1, mac.tx_commands);
         try std.testing.expectEqual(10, state.extension().security.keys.lookup(1).?.next);
@@ -8059,6 +8574,7 @@ test "round 5 disabling CSL between launches cannot resend the old schedule" {
         var event: ?Radio.Event = null;
         try state.extension().security.keys.install(&step2_keys);
         state.extension().security.csl = .{ .period = 8, .peer = .{ .short = 1, .extended = @splat(0x11) } };
+        state.extension().rebuild_peers();
         try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{
             .len = try state.stage_tx(&bytes),
             .channel = 11,
@@ -8071,6 +8587,7 @@ test "round 5 disabling CSL between launches cannot resend the old schedule" {
         mac.service = .{ .bits = .{ .tx_end = true } };
         state.dispatch_interrupt(&mac);
         state.extension().security.csl = null;
+        state.extension().rebuild_peers();
         mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = 16 };
         state.dispatch_interrupt(&mac);
         try std.testing.expectEqual(1, mac.tx_commands);
@@ -8248,6 +8765,7 @@ fn check_csl_command(secured: bool, corrupt_field: ?usize, corrupt_mic: bool) !v
         var event: ?Radio.Event = null;
         try state.extension().security.keys.install(&step2_keys);
         state.extension().security.csl = .{ .period = 8, .peer = .{ .short = 1, .extended = @splat(0x11) } };
+        state.extension().rebuild_peers();
         state.extension().security.sample_us = enhanced_mac.tx_csl_reference(is_h2, mac.now, chained) + 880;
         const len = try state.stage_tx(bytes);
         try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{
@@ -8282,6 +8800,7 @@ test "timed CSL launch reports a radio fault when the clock stalls or moves back
             var event: ?Radio.Event = null;
             try state.extension().security.keys.install(&step2_keys);
             state.extension().security.csl = .{ .period = 8, .peer = .{ .short = 1, .extended = @splat(0x11) } };
+            state.extension().rebuild_peers();
             try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
             const rx_starts = mac.rx_starts;
             const len = try state.stage_tx(&bytes);
@@ -8325,6 +8844,7 @@ test "round 6 a CSL overrun reseals once with the same reserved counter" {
             var event: ?Radio.Event = null;
             try state.extension().security.keys.install(&step2_keys);
             state.extension().security.csl = .{ .period = 8, .peer = .{ .short = 1, .extended = @splat(0x11) } };
+            state.extension().rebuild_peers();
             state.extension().security.sample_us = enhanced_mac.tx_csl_reference(is_h2, 100 + lead, chained) + 880;
             const len = try state.stage_tx(&bytes);
             try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{
@@ -8348,51 +8868,6 @@ test "round 6 a CSL overrun reseals once with the same reserved counter" {
                 try std.testing.expectEqual(9, state.tx_dma[11]);
                 try std.testing.expectEqual(5, std.mem.readInt(u16, state.tx_dma[18..20], .little));
             }
-        }
-    }
-}
-
-test "enhanced ACK withholds Notify after CSL or MIC corruption" {
-    if (!enhanced) return error.SkipZigTest;
-    const header = [_]u8{ 0x61, 0xa8, 9, 0x34, 0x12, 1, 0, 2, 0 };
-    const secured_header = [_]u8{0x69} ++ header[1..] ++ [_]u8{ 0x09, 0, 0, 0, 0, 1 };
-    const secured = secured_header ++ [_]u8{ 7, 0, 0, 0, 0 };
-    const unsecured = header ++ [_]u8{7};
-    for ([_][]const u8{ &unsecured, secured }) |frame| {
-        const secured_ack = frame.len == secured.len;
-        // The ACK echoes the DSN and carries the request's source as its
-        // destination. The CSL phase follows the FCF, DSN, PAN, short address,
-        // optional auxiliary header and the IE descriptor.
-        const csl_offset: usize = if (secured_ack) 15 else 9;
-        for (0..if (secured_ack) @as(usize, 4) else 3) |case| {
-            var state: State = .{ .installed = true, .phase = .I };
-            state.generations[0].filter = .{ .pan = 0x1234, .short = 1 };
-            state.extension().security.csl = .{ .period = 8, .peer = .{ .short = 2, .extended = @splat(0x11) } };
-            try state.extension().security.keys.install(&step2_keys);
-            var mac: TestMac = .{
-                .now = 100,
-                .corrupt_csl = switch (case) {
-                    1 => csl_offset,
-                    2 => csl_offset + 2,
-                    else => null,
-                },
-                .corrupt_mic = case == 3,
-            };
-            var event: ?Radio.Event = null;
-            try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
-            state.rx_dma[0] = @intCast(frame.len + Radio.fcs_len);
-            @memcpy(state.rx_dma[1..][0..frame.len], frame);
-            mac.service.bits.rx_end = true;
-            state.dispatch_interrupt(&mac);
-            try std.testing.expectEqual(@as(usize, @intFromBool(case == 0)), mac.ack_notifies);
-            if (case == 0) {
-                try std.testing.expectEqualSlices(u8, &.{ 0x04, 0x0d }, state.outgoing_ack[1 + csl_offset - 2 ..][0..2]);
-                mac.service.bits.our_ack = true;
-                state.dispatch_interrupt(&mac);
-            }
-            _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
-            try std.testing.expectEqual(case == 0, event.?.rx.ack_sent);
-            try std.testing.expectEqual(if (secured_ack) @as(u32, 10) else 9, state.extension().security.keys.lookup(1).?.next);
         }
     }
 }
@@ -9477,6 +9952,7 @@ fn csl_tx(state: *State, mac: *TestMac, level: u3, len: u8, cca: bool, at: ?u64)
     const bytes = frame[0..len];
     if (state.extension().security.keys.lookup(1) == null) try state.extension().security.keys.install(&step2_keys);
     state.extension().security.csl = .{ .period = 3125, .peer = .{ .short = 1, .extended = @splat(0x11) } };
+    state.extension().rebuild_peers();
     const plan = try keys.TxPlan.prepare(bytes, if (level == 0) .none else .assign_counter);
     try std.testing.expect(plan.csl_offset != null);
     var event: ?Radio.Event = null;
@@ -9504,6 +9980,7 @@ test "step 3 the launch tick and the CSL reference count from their own times" {
         var mac: TestMac = .{ .now = 10_000 };
         var event: ?Radio.Event = null;
         state.extension().security.csl = .{ .period = 3125, .peer = .{ .short = 1, .extended = @splat(0x11) } };
+        state.extension().rebuild_peers();
         // A phase unit starts just after the PHR's end, so a reference that
         // counts from another time gives the next phase.
         const command = if (at) |sfd_at| sfd_at - expected.offset else mac.now + enhanced_mac.tx_preparation_lead_us;
@@ -10370,7 +10847,7 @@ test "receive after a TX that fails without a fault" {
             .receive_after = true,
         } }, &event));
         if (failure != .seal_refused) {
-            const aborted: Evidence = .{ .bits = .{ .tx_abort = true }, .tx_reason = if (failure == .coex_break) 18 else 19, .tx_security_reason = 4 };
+            const aborted: Evidence = .{ .bits = .{ .tx_abort = true }, .tx_reason = if (failure == .coex_break) 18 else 19, .extended = .{ .tx_security_reason = 4 } };
             mac.service = aborted;
             if (failure == .coex_break) mac.final = aborted;
             state.dispatch_interrupt(&mac);
@@ -10565,8 +11042,8 @@ test "a security abort after an on-air attempt without a serviced SFD reports th
     if (!enhanced) return error.SkipZigTest;
     const equal = std.testing.expectEqual;
     for ([_]Evidence{
-        .{ .bits = .{ .tx_abort = true, .tx_end = true }, .tx_reason = 19, .tx_security_reason = 4 },
-        .{ .bits = .{ .tx_abort = true }, .tx_reason = 19, .tx_security_reason = 4, .tx_on_air = true },
+        .{ .bits = .{ .tx_abort = true, .tx_end = true }, .tx_reason = 19, .extended = .{ .tx_security_reason = 4 } },
+        .{ .bits = .{ .tx_abort = true }, .tx_reason = 19, .extended = .{ .tx_security_reason = 4 }, .tx_on_air = true },
     }) |abort_evidence| {
         var state = qualified_state();
         try state.extension().security.keys.install(&step2_keys);

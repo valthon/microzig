@@ -147,7 +147,7 @@ const Scenario = struct {
         try std.testing.expectEqual(model.settings.match_enabled, settings.match_enabled);
         for (model.settings.entries[0..16], settings.short) |expected_entry, observed_entry|
             try std.testing.expectEqual(if (expected_entry) |addr| @as(?u16, addr.short) else null, observed_entry);
-        for (model.settings.entries[16..], settings.extended) |expected_entry, observed_entry|
+        for (model.settings.entries[16..], settings.extended_addresses()) |expected_entry, observed_entry|
             try std.testing.expectEqual(if (expected_entry) |addr| @as(?[8]u8, addr.extended) else null, observed_entry);
         try std.testing.expectEqual(model.request == null, state.explicit == null);
         if (model.request) |request| {
@@ -209,7 +209,7 @@ const Scenario = struct {
         }
         if (comptime core.enhanced) {
             try std.testing.expectEqualStrings(@tagName(model.column()), @tagName(core_column(state)));
-            try std.testing.expectEqual(model.radio_deadline(), state.extension().timed.armed);
+            try std.testing.expectEqual(model.armed_deadline, state.extension().timed.armed);
             const timed = &state.extension().timed;
             for (model.windows(), [2]?core.Window{ timed.current, timed.next }) |wanted, observed| {
                 try std.testing.expectEqual(wanted == null, observed == null);
@@ -5115,6 +5115,7 @@ test "step 2 ESP enhanced ACK IEs survive peer matching with and without securit
                 expected_ies[len..][0..7].* = .{ 5, 0, 0x9b, 0xb8, 0xea, 0, 100 };
                 len += 7;
             }
+            receiver.mac.state.extension().rebuild_peers();
             receiver.ideal.settings.ack_ies = expected_ies[0..len];
             if (secured) {
                 try security.keys.install(&step2_keys);
@@ -5556,9 +5557,10 @@ test "step 3 table 3 window start and end in every column, and the continuation 
         try scenario.step(.{ .receive_at = .{ .channel = 16, .start = t0 + window_lead + 50, .duration = 60_000 } }, &.{});
         try std.testing.expectEqual(column, scenario.ideal.column());
         try scenario.step(null, &.{at(.mask, .{ .time = t0 + 50 })});
-        // I opens it; every other column records it as due (table 3).
+        // I opens it; every other column records it as due (table 3), A only
+        // when its terminal is serviced.
         try std.testing.expectEqual(if (column == .I) Column.Rw else column, scenario.ideal.column());
-        try std.testing.expect(scenario.ideal.current != null);
+        try std.testing.expect((if (column == .A) scenario.ideal.next else scenario.ideal.current) != null);
         if (!idle) try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
         finish_column(&scenario, column) catch |err| {
             std.debug.print("window continuation after {s}\n", .{@tagName(column)});
@@ -5593,8 +5595,13 @@ test "step 3 table 3 window end drops the record in every column" {
         try scenario.step(.{ .receive_at = .{ .channel = 16, .start = t0 + 50, .duration = 40 } }, &.{});
         try scenario.step(null, &.{at(.mask, .{ .time = t0 + 50 })});
         try scenario.step(null, &.{at(.mask, .{ .time = t0 + 90 })});
-        try std.testing.expect(scenario.ideal.current == null);
         try std.testing.expectEqual(if (column == .Rw) Column.I else column, scenario.ideal.column());
+        // Our ACK leaves the end to the service that finds its terminal.
+        if (column == .A) {
+            try std.testing.expect(scenario.ideal.current != null);
+            try finish_column(&scenario, .A);
+        }
+        try std.testing.expect(scenario.ideal.current == null);
     }
 }
 
@@ -6842,5 +6849,149 @@ test "a Close finds the arm of a response window that ended in its own service o
         } else try scenario.step(call, &.{at(.mask, .{ .time = until })});
         try std.testing.expect(scenario.ideal.retired_other_arm);
         try std.testing.expect(scenario.mac.state.data == null);
+    };
+}
+
+/// The samples of one dispatch that can find a frame's END.
+const EndSample = enum {
+    service,
+    decision,
+    guard,
+
+    fn point(sample: EndSample) Point {
+        return switch (sample) {
+            .service => .read,
+            .decision => .decision,
+            .guard => .guard,
+        };
+    }
+};
+
+/// A reception on channel 11, or in the window, for `column`.
+fn open_receiver(scenario: *Scenario, column: Column) !void {
+    switch (column) {
+        .R => try scenario.step(.{ .receive = 11 }, &.{}),
+        .Rw => try scenario.step(.{ .receive_at = open_window }, &.{}),
+        .B => try scenario.step(tx(&data, 11, true, 2), &.{}),
+        .Q => {
+            try scenario.step(.{ .receive = 11 }, &.{});
+            try scenario.step(timed_tx(&data, 12, false, queued_at), &.{});
+        },
+        else => unreachable,
+    }
+}
+
+/// One END in `column`, `late` microseconds past the limit of its answer or
+/// just within it, and `after`, which the MAC latches once the step is over.
+fn ack_step_case(column: Column, sample: EndSample, bytes: []const u8, keyed: bool, late: u64, after: ?Input) !void {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    if (keyed) {
+        try scenario.mac.state.extension().security.keys.install(&step2_keys);
+        scenario.ideal.settings.ack_security = .{ .key_index = 1, .counter = 9 };
+    }
+    try open_receiver(&scenario, column);
+    const point = sample.point();
+    const legacy = bytes[1] >> 4 & 3 < 2;
+    const secured = bytes[0] & 8 != 0;
+    const answered = legacy or !secured or keyed;
+    const now = scenario.ideal.now + 60;
+    // The END is dated from the service's entry, or from the sample before.
+    const limit = now + if (sample == .service) @as(u64, 128 - 64) else 128 - 8;
+    var script: [8]Input = undefined;
+    var len: usize = 0;
+    const inputs = [_]?Input{
+        at(.mask, .{ .time = now }),
+        packet(point, bytes, if (column == .Rw) 15 else 11),
+        latch(point, .rx_end),
+        if (!answered) null else if (legacy) at(.after_read, .{ .time = limit + late }) else at(.ack_dma, .{ .time = limit + late }),
+        after,
+        if (sample == .service or (!legacy and (!answered or late != 0))) null else at(.status, .own_ack),
+        if (sample == .service or (!legacy and (!answered or late != 0))) null else latch(.status, .our_ack),
+    };
+    for (inputs) |input| if (input) |one| {
+        script[len] = one;
+        len += 1;
+    };
+    const counter = scenario.mac.state.extension().security.keys.lookup(1);
+    const next = if (counter) |key| key.next else 0;
+    const clean = scenario.mac.witness.clean;
+    try scenario.step(if (sample == .service) null else .sleep, script[0..len]);
+    const notified = !legacy and answered and late == 0;
+    try std.testing.expectEqual(@intFromBool(notified or legacy), scenario.mac.ack_count);
+    if (notified) try std.testing.expect(scenario.mac.witness.clean > clean);
+    if (sample == .service and (notified or legacy)) {
+        try std.testing.expectEqual(core.Phase.A, scenario.mac.state.phase);
+        // Whatever came after the step is still there for this service.
+        if (after == null)
+            try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) })
+        else
+            try scenario.step(null, &.{});
+    }
+    const received = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event.?.rx;
+    try std.testing.expectEqual((notified or legacy) and after == null, received.ack_sent);
+    if (!legacy and secured and keyed) {
+        try std.testing.expectEqual(9, received.ack_security.?.frame_counter);
+        try std.testing.expectEqual(next + 1, scenario.mac.state.extension().security.keys.lookup(1).?.next);
+    } else try std.testing.expectEqual(null, received.ack_security);
+}
+
+test "proposal 17 the oracle and the reducer end every ACK alike, in each receiver and at each sample" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Column{ .R, .Rw, .B, .Q }) |column| for (std.enums.values(EndSample)) |sample| for (0..4) |kind| for ([_]u64{ 0, 1 }) |late| {
+        const bytes: []const u8 = switch (kind) {
+            0 => &data_request,
+            1 => &step2_request,
+            else => &step2_secured_request,
+        };
+        const unanswered = kind == 3;
+        if (unanswered and late != 0) continue;
+        // The fixture has no boundary between the sample and a legacy
+        // frame's check in a decision or a guard.
+        if (kind == 0 and sample != .service) continue;
+        errdefer std.debug.print("{t} {t} kind {d} late {d}\n", .{ column, sample, kind, late });
+        try ack_step_case(column, sample, bytes, !unanswered, late, null);
+        // A coexistence loss of the ACK between the step and the clear.
+        if (sample == .service and kind != 0 and late == 0 and !unanswered)
+            try ack_step_case(column, sample, bytes, true, 0, reason(.clear, .rx_abort, 18));
+    };
+}
+
+test "proposal 17 the oracle and the reducer end a frame whose END already shows its ACK alike" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Column{ .R, .Rw, .B, .Q }) |column| for (std.enums.values(EndSample)) |sample| for (0..4) |kind| {
+        errdefer std.debug.print("{t} {t} kind {d}\n", .{ column, sample, kind });
+        const legacy = kind == 0;
+        const bytes: []const u8 = switch (kind) {
+            0 => &data_request,
+            1 => &step2_request,
+            else => &step2_secured_request,
+        };
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        if (kind != 3) {
+            try scenario.mac.state.extension().security.keys.install(&step2_keys);
+            scenario.ideal.settings.ack_security = .{ .key_index = 1, .counter = 9 };
+        }
+        try open_receiver(&scenario, column);
+        const point = sample.point();
+        const script = [_]Input{
+            packet(point, bytes, if (column == .Rw) 15 else 11),
+            at(point, .own_ack),
+            latch(point, .rx_end),
+            latch(point, .our_ack),
+        };
+        try scenario.step(if (sample == .service) null else .sleep, if (legacy) &script else &.{ script[0], script[2], script[3] });
+        // The MAC sends a legacy ACK by itself. Nobody has sent the other.
+        var frame: ?Radio.RxFrame = null;
+        var faulted = false;
+        while ((try scenario.dispatch(.{ .poll = .drain }, &.{})).event) |event| switch (event) {
+            .rx => |received| frame = received,
+            .fault => faulted = true,
+            else => {},
+        };
+        try std.testing.expectEqual(legacy, frame.?.ack_sent);
+        try std.testing.expectEqual(null, frame.?.ack_security);
+        try std.testing.expectEqual(!legacy, faulted);
     };
 }

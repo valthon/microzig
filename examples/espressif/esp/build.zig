@@ -1007,6 +1007,7 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
         }),
     });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ram_placement_checker.root_module })).step);
     const step2_probe_source =
         \\const std = @import("std");
         \\const microzig = @import("microzig");
@@ -1035,15 +1036,33 @@ pub fn build(b: *std.Build) void {
         \\    _ = microzig.export_startup();
         \\}
         \\// The Debug interrupt stack leaves less for a heap.
-        \\const heap_kib = if (@import("builtin").mode == .debug) 16 else 32;
+        \\const heap_kib = if (@import("builtin").mode == .debug) 8 else 32;
         \\var storage: [heap_kib * 1024]u8 = undefined;
         \\var device: portable.Radio = .{};
+        \\var woken: std.atomic.Value(bool) = .init(false);
+        \\// Declared as the OpenThread adapter and the Zigbee owner declare theirs.
+        \\const WakeCallback = if (probe.callback == .ram) struct {
+        \\    fn notify(context: ?*anyopaque) linksection(".ram_text") void {
+        \\        signal(context);
+        \\    }
+        \\} else struct {
+        \\    fn notify(context: ?*anyopaque) void {
+        \\        signal(context);
+        \\    }
+        \\};
+        \\inline fn signal(context: ?*anyopaque) void {
+        \\    const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(context.?));
+        \\    flag.store(true, .release);
+        \\}
         \\pub fn main() void {
         \\    var heap = std.heap.FixedBufferAllocator.init(&storage);
         \\    device.init(heap.allocator()) catch @panic("radio init");
         \\    var seed: [32]u8 = undefined;
         \\    device.entropy_fill(&seed) catch @panic("no entropy");
         \\    const radio = device.ieee802154_radio();
+        \\    // The image holds the masked section of every call.
+        \\    if (probe.enhanced) std.mem.doNotOptimizeAway(radio.vtable);
+        \\    if (probe.enhanced and probe.callback != .none) radio.set_notify(.{ .context = &woken, .call = WakeCallback.notify });
         \\    if (radio.capabilities().enhanced_ack != probe.enhanced) @panic("enhanced option");
         \\    if (probe.enhanced) radio.set_accept_unaddressed(true) catch @panic("address filter");
         \\    const caps = radio.capabilities();
@@ -1061,10 +1080,14 @@ pub fn build(b: *std.Build) void {
     const enhanced_probe = b.addWriteFiles().add("portable_step2_probe.zig", step2_probe_source);
     const step2_firmware = b.step("test-portable-step2", "Build portable enhanced and entropy-only firmware");
     test_step.dependOn(step2_firmware);
-    for ([_]struct { name: []const u8, h2: bool, enhanced: bool }{
+    const ProbeCallback = enum { ram, flash, none };
+    for ([_]struct { name: []const u8, h2: bool, enhanced: bool, callback: ProbeCallback = .ram }{
         .{ .name = "portable-c6-enhanced-probe", .h2 = false, .enhanced = true },
         .{ .name = "portable-h2-enhanced-probe", .h2 = true, .enhanced = true },
         .{ .name = "portable-h2-entropy-probe", .h2 = true, .enhanced = false },
+        // The placement check has to fail for these two.
+        .{ .name = "portable-c6-flash-callback-probe", .h2 = false, .enhanced = true, .callback = .flash },
+        .{ .name = "portable-c6-no-callback-probe", .h2 = false, .enhanced = true, .callback = .none },
     }) |case| {
         const fixture = mb.add_firmware(.{
             .name = case.name,
@@ -1075,6 +1098,7 @@ pub fn build(b: *std.Build) void {
         const options = b.addOptions();
         options.addOption(bool, "enhanced", case.enhanced);
         options.addOption(bool, "timed", case.enhanced);
+        options.addOption(ProbeCallback, "callback", case.callback);
         fixture.exe.root_module.addOptions("probe", options);
         if (case.enhanced) {
             fixture.exe.link_emit_relocs = true;
@@ -1082,22 +1106,35 @@ pub fn build(b: *std.Build) void {
             const check = b.addRunArtifact(ram_placement_checker);
             check.addFileArg(fixture.exe.getEmittedBin());
             check.addArg("--esp154");
+            switch (case.callback) {
+                .ram => {},
+                .flash => {
+                    check.expectStdErrMatch("WakeCallback__struct_");
+                    check.expectStdErrMatch("is called under the driver's mask and is in flash");
+                    check.expectExitCode(1);
+                },
+                .none => {
+                    check.expectStdErrMatch("no client callback");
+                    check.expectExitCode(1);
+                },
+            }
             step2_firmware.dependOn(&check.step);
         } else fixture.exe.getEmittedBin().addStepDependencies(step2_firmware);
         add_stack_check(b, stack_depth_checker, fixture, step2_firmware, "_interrupt29_handler_c", stacks.interrupt(case.enhanced, .small));
-        add_identity_elf_probe(mb, fixture, identity_elf_probes, standalone_identity_check, maybe_example);
+        if (case.callback == .ram) add_identity_elf_probe(mb, fixture, identity_elf_probes, standalone_identity_check, maybe_example);
     }
     // The enhanced probes again with the fault record, and with its cost
     // counters: the record's capture, snapshot and cost paths run in the
     // slot-29 handler. The probe with the counters is also a launch bench, the
     // only image with the record that is offered timed operations, so its
-    // handler holds the timed paths too. They stay out of the identity gate,
-    // whose images do not opt in.
+    // handler holds the timed paths too, and the hooks of the ACK
+    // bench. They stay out of the identity gate, whose images do not opt in.
     const record_probe = b.addWriteFiles().add("portable_step2_record_probe.zig", step2_probe_source ++
         \\
         \\pub const esp_ieee802154_fault_record = {};
         \\pub const esp_ieee802154_fault_record_cost = probe.cost;
         \\pub const esp_ieee802154_launch_bench = probe.timed;
+        \\pub const esp_ieee802154_ack_bench = probe.timed;
         \\
     );
     for ([_]struct { chip: []const u8, h2: bool }{
@@ -1114,6 +1151,7 @@ pub fn build(b: *std.Build) void {
         options.addOption(bool, "enhanced", true);
         options.addOption(bool, "cost", cost);
         options.addOption(bool, "timed", cost);
+        options.addOption(ProbeCallback, "callback", .ram);
         fixture.exe.root_module.addOptions("probe", options);
         fixture.exe.link_emit_relocs = true;
         fixture.exe.root_module.strip = false;
@@ -1125,18 +1163,22 @@ pub fn build(b: *std.Build) void {
     };
     // The slot-29 handler's stack in the other optimize modes, on the C6: the
     // H2 has the same driver, and its enhanced image does not link in Debug.
+    // On the C6 that image fits only without the fault record and the unwind
+    // tables, since the driver's masked code is in RAM.
     for ([_]bool{ false, true }) |enhanced| for ([_]std.builtin.OptimizeMode{ .safe, .fast, .debug }) |mode| {
         const fixture = mb.add_firmware(.{
-            .name = b.fmt("portable-c6-{s}-stack-probe-{t}", .{ if (enhanced) "enhanced-record-cost" else "entropy", mode }),
+            .name = b.fmt("portable-c6-{s}-stack-probe-{t}", .{ if (!enhanced) "entropy" else if (mode == .debug) "enhanced" else "enhanced-record-cost", mode }),
             .target = esp.with_portable_ieee802154(esp.chips.esp32_c6),
-            .root_source_file = if (enhanced) record_probe else enhanced_probe,
+            .root_source_file = if (enhanced and mode != .debug) record_probe else enhanced_probe,
             .optimize = mode,
         });
         const options = b.addOptions();
         options.addOption(bool, "enhanced", enhanced);
         options.addOption(bool, "cost", enhanced);
         options.addOption(bool, "timed", false);
+        options.addOption(ProbeCallback, "callback", .ram);
         fixture.exe.root_module.addOptions("probe", options);
+        if (enhanced and mode == .debug) fixture.exe.root_module.unwind_tables = .none;
         add_stack_check(b, stack_depth_checker, fixture, step2_firmware, "_interrupt29_handler_c", stacks.interrupt(enhanced, mode));
     };
 

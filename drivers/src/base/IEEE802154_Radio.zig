@@ -286,6 +286,8 @@ pub const Error = error{
 pub const Notify = struct {
     context: ?*anyopaque,
     /// May be called from interrupt context; must not call back into the radio.
+    /// A driver can call it with interrupts masked: keep it short. One that
+    /// also needs it in RAM says so.
     call: *const fn (?*anyopaque) void,
 };
 

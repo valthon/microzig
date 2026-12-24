@@ -33,6 +33,11 @@ pub const SfdBracket = mac.SfdBracket;
 pub const Bench_K = mac.Bench_K;
 pub const LaunchBench = mac.LaunchBench;
 pub const LaunchProbe = mac.LaunchProbe;
+pub const AckBench = mac.AckBench;
+/// The oldest END that an enhanced ACK may answer (esp-openthread.md table 5).
+pub const ack_budget_us = enhanced_mac.ack_timing(variant.is_h2).budget();
+/// The longest ACK, from the service sample to its end.
+pub const own_ack_air_us = core.own_ack_air_us;
 pub const LaunchMark = enhanced_mac.LaunchMark;
 pub const timed_stage_lead_us = enhanced_mac.timed_stage_lead_us;
 pub const irq_entry_allowance_us = enhanced_mac.irq_entry_allowance_us;
@@ -43,6 +48,8 @@ pub const timed_launch_skew_us = enhanced_mac.timed_launch_skew_us;
 pub const window_service_guard_us = enhanced_mac.window_service_guard_us;
 pub const tx_command_late_tolerance_us = enhanced_mac.tx_command_late_tolerance_us;
 pub const tx_launch_steps_us = enhanced_mac.tx_launch_steps_us;
+pub const section_us = enhanced_mac.section_us;
+pub const tx_section_us = enhanced_mac.tx_section_us;
 pub const window_open_lead_us = enhanced_mac.window_open_lead_us;
 pub const window_close_latency_us = enhanced_mac.window_close_latency_us;
 pub const rx_ramp_us = enhanced_mac.rx_ramp_us;
@@ -196,6 +203,7 @@ fn irq_entry(_: *microzig.cpu.TrapFrame) linksection(".ram_text") callconv(.c) v
     // Slot 29 has highest priority and the ESP RISC-V trampoline keeps MIE masked.
     const self = owner orelse return;
     if (!self.executor.routed) return;
+    defer if (mac.ack_bench) self.ack_bench().leave(&self.executor, &self.state, self.executor.bench_cycle_count(), 0, 0);
     if (@hasDecl(@import("root"), "esp_ieee802154_usj_overlap"))
         self.executor.bench.usj_overlap = @import("root").esp_ieee802154_usj_overlap();
     self.executor.set_dispatch_origin(.slot29);
@@ -205,7 +213,9 @@ fn irq_entry(_: *microzig.cpu.TrapFrame) linksection(".ram_text") callconv(.c) v
         self.executor.set_dispatch_origin(.foreground);
         if (@hasDecl(@import("root"), "esp_ieee802154_usj_overlap")) self.executor.bench.usj_overlap = false;
     }
+    self.executor.begin_service();
     self.state.dispatch_interrupt(&self.executor);
+    self.executor.end_service(&self.state, .interrupt);
 }
 
 pub const Radio = struct {
@@ -264,6 +274,8 @@ pub const Radio = struct {
             self.executor = .{};
             self.rf = .{};
             if (variant.pair) self.enrolled = false;
+            self.executor.begin_service();
+            defer self.executor.end_service(&self.state, .call);
             try as_void(self.dispatch_locked(.{ .init = true }));
             if (comptime core.enhanced) self.state.extension().timed.offered = image.offered(cpu_frequency());
             owner = self;
@@ -291,6 +303,8 @@ pub const Radio = struct {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
             if (owner != self) return;
+            self.executor.begin_service();
+            defer self.executor.end_service(&self.state, .call);
             try as_void(self.dispatch_locked(.deinit));
             owner = null;
             releasing = true;
@@ -324,6 +338,8 @@ pub const Radio = struct {
             if (comptime pause.selected) pause.wait_for_cleanup_locked();
             if (owner != self.radio) return false;
             if (pair_admission.transition_pending()) return error.Busy;
+            self.radio.executor.begin_service();
+            defer self.radio.executor.end_service(&self.radio.state, .call);
             if (comptime pause.selected) {
                 try self.radio.retire_client_locked(.deinit);
             } else {
@@ -373,7 +389,10 @@ pub const Radio = struct {
                 reset_transaction.finish_cold(self, publisher);
                 return null;
             };
+            // After the client's callback, which `end_peer_park` runs.
+            defer handle.executor.end_service(&handle.state, .call);
             defer handle.state.end_peer_park();
+            handle.executor.begin_service();
             _ = self.finish_sample("PeerPark.finish.entry");
             handle.executor.coexistence.restore_backstop = self.backstop;
             defer handle.executor.coexistence.restore_backstop = null;
@@ -511,8 +530,11 @@ pub const Radio = struct {
             return .{ .cutoff = cutoff, .backstop = reset_transaction.park_backstop(started) };
         }
         const handle = candidate.?;
+        // After the client's callback, which `end_peer_park` runs.
+        defer handle.executor.end_service(&handle.state, .call);
         handle.state.begin_peer_park();
         errdefer handle.state.end_peer_park();
+        handle.executor.begin_service();
         if (bench_shared_reset and handle.executor.coexistence.park_bench.owed) {
             handle.executor.coexistence.park_bench.owed = false;
             const stimulus_deadline = handle.executor.extend_clock(@backingInt(started)) +% 6_000;
@@ -965,6 +987,86 @@ pub const Radio = struct {
         return @call(.never_inline, Executor.measure_costs, .{&self.executor});
     }
 
+    /// Hold one sample until it has a frame's END. Null takes the hold back.
+    pub fn bench_place_end(self: *Radio, hold: ?AckBench.Hold) void {
+        const hooks = self.ack_bench();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        hooks.hold = hold;
+        hooks.placed = null;
+    }
+
+    /// Whether that hold has ended, and with what.
+    pub fn bench_take_placed(self: *Radio) ?AckBench.Placed {
+        const hooks = self.ack_bench();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer hooks.placed = null;
+        return hooks.placed;
+    }
+
+    /// Hold the check of the next ACKs until their END can be `age_us` old.
+    /// `ack_budget_us` is the oldest that is still answered.
+    pub fn bench_hold_ack(self: *Radio, age_us: ?u16) void {
+        const hooks = self.ack_bench();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        hooks.check_age = if (age_us) |us| @as(u52, us) * 16 else null;
+    }
+
+    /// Send ACKs from a word-aligned address instead of the driver's odd one.
+    pub fn bench_align_ack(self: *Radio, aligned: bool) void {
+        const hooks = self.ack_bench();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        hooks.aligned = aligned;
+    }
+
+    /// The last ACK step's record, once.
+    pub fn bench_take_ack(self: *Radio) ?AckBench.Record {
+        const hooks = self.ack_bench();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer hooks.record = null;
+        return hooks.record;
+    }
+
+    /// The slowest times since the last call.
+    pub fn bench_take_ack_readings(self: *Radio) AckBench.Readings {
+        const hooks = self.ack_bench();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer hooks.readings = .{};
+        return hooks.readings;
+    }
+
+    /// When the driver last gave the mask up, and how often it has. An interrupt
+    /// has the trampoline's exit still ahead of it.
+    pub inline fn bench_left(self: *Radio) *const volatile AckBench.Left {
+        return &self.ack_bench().left;
+    }
+
+    /// Whether a word that the RNG gives now would count, in an entropy arm.
+    pub fn bench_arm_word_ready() bool {
+        if (!mac.ack_bench or !core.entropy_enabled) @compileError("select the ACK bench and the entropy arm");
+        return arm_word_ready();
+    }
+
+    /// Park as for a reset of the shared radio, and take RX up again without
+    /// one. No other protocol may start or stop meanwhile.
+    pub fn bench_park(_: *Radio) error{Busy}!void {
+        if (!variant.pair or !mac.ack_bench) @compileError("select the ACK bench of a pair image");
+        try pair_admission.start_live_peer();
+        defer pair_admission.settle_peer(.idle);
+        const park = try park_for_peer(.ordinary);
+        _ = park.finish(false);
+    }
+
+    inline fn ack_bench(self: *Radio) *AckBench.Bench {
+        if (!mac.ack_bench) @compileError("select the ACK bench");
+        return &self.executor.launch_bench_state.ack;
+    }
+
     /// Bracket the next SFD latch in raw SYSTIMER unit 0 ticks, masking
     /// interrupts until it appears or `timeout_us` has passed.
     pub fn bench_bracket_sfd_ticks(self: *Radio, receive: bool, timeout_us: u32) ?TickSpan {
@@ -1042,6 +1144,8 @@ pub const Radio = struct {
             if (comptime pause.selected) pause.wait_for_cleanup_locked();
             if (!self.state.installed) return error.InvalidState;
             if (pair_admission.transition_pending()) return error.Busy;
+            self.executor.begin_service();
+            defer self.executor.end_service(&self.state, .call);
             if (self.state.phase != .D) return as_void(self.dispatch_locked(.{ .enable = true }));
             if (self.state.quarantined) return error.HardwareFault;
             try Lifecycle.check_route(self);
@@ -1055,22 +1159,26 @@ pub const Radio = struct {
         if (comptime pause.selected) pause.begin_client();
         defer if (comptime pause.selected) pause.end_client();
         errdefer self.release_idle_rf();
-        {
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            if (comptime pause.selected) pause.wait_for_cleanup_locked();
-            if (pair_admission.transition_pending()) return error.Busy;
-            if (comptime pause.selected) {
-                try self.retire_client_locked(.disable);
-            } else {
-                try as_void(self.dispatch_locked(.disable));
-            }
-        }
+        try @call(core.masked_call, disable_pair_masked, .{self});
         self.release_idle_rf();
         if (self.state.quarantined) return error.HardwareFault;
     }
 
-    fn retire_client_locked(self: *Radio, call: core.Call) Interface.Error!void {
+    fn disable_pair_masked(self: *Radio) linksection(core.masked_text("portable.Radio.disable_pair_masked")) Interface.Error!void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (comptime pause.selected) pause.wait_for_cleanup_locked();
+        if (pair_admission.transition_pending()) return error.Busy;
+        self.executor.begin_service();
+        defer self.executor.end_service(&self.state, .call);
+        if (comptime pause.selected) {
+            try self.retire_client_locked(.disable);
+        } else {
+            try as_void(self.dispatch_locked(.disable));
+        }
+    }
+
+    fn retire_client_locked(self: *Radio, call: core.Call) linksection(core.masked_text("portable.Radio.retire_client_locked")) Interface.Error!void {
         const reply = self.dispatch_locked(call);
         if (self.state.phase == .D) pause.retire_client_locked(self);
         try as_void(reply);
@@ -1108,11 +1216,19 @@ pub const Radio = struct {
         return owner;
     }
 
-    pub fn pause_eligible_locked(self: *const Radio) bool {
+    pub inline fn pause_begin_service_locked(self: *Radio) void {
+        self.executor.begin_service();
+    }
+
+    pub inline fn pause_end_service_locked(self: *Radio) void {
+        self.executor.end_service(&self.state, .call);
+    }
+
+    pub fn pause_eligible_locked(self: *const Radio) linksection(core.masked_text("portable.Radio.pause_eligible_locked")) bool {
         return self.state.installed and self.state.phase != .D and !self.state.quarantined and self.rf.enabled;
     }
 
-    pub fn pause_idle_locked(self: *const Radio) bool {
+    pub fn pause_idle_locked(self: *const Radio) linksection(core.masked_text("portable.Radio.pause_idle_locked")) bool {
         return self.state.settings().idle and self.state.idle_requested;
     }
 
@@ -1124,7 +1240,7 @@ pub const Radio = struct {
         }
     }
 
-    pub fn pause_sleep_locked(self: *Radio) void {
+    pub fn pause_sleep_locked(self: *Radio) linksection(core.masked_text("portable.Radio.pause_sleep_locked")) void {
         // Windows open no RX while the pause holds (esp-openthread.md proposal 12).
         if (comptime core.enhanced) {
             const timed = &self.state.extension().timed;
@@ -1143,7 +1259,7 @@ pub const Radio = struct {
         return self.state.extension().timed.idle_owed;
     }
 
-    pub fn pause_resume_locked(self: *Radio, idle: bool) void {
+    pub fn pause_resume_locked(self: *Radio, idle: bool) linksection(core.masked_text("portable.Radio.pause_resume_locked")) void {
         const result = if (self.state.phase == .D and self.executor.clock_fault)
             error.HardwareFault
         else
@@ -1172,36 +1288,64 @@ pub const Radio = struct {
         pause.fault_locked(@alignCast(@fieldParentPtr("state", state)));
     }
 
-    fn dispatch_locked(self: *Radio, call: core.Call) core.Reply {
+    fn dispatch_locked(self: *Radio, call: core.Call) linksection(core.masked_text("portable.Radio.dispatch_locked")) core.Reply {
         if (comptime pause.selected) return self.dispatch_pause_locked(call);
         var unused: ?Interface.Event = null;
         return self.state.dispatch(&self.executor, &call, &unused);
     }
 
-    fn dispatch_pause_locked(self: *Radio, call: core.Call) core.Reply {
+    fn dispatch_pause_locked(self: *Radio, call: core.Call) linksection(core.masked_text("portable.Radio.dispatch_pause_locked")) core.Reply {
         return self.state.dispatch_association_locked(&self.executor, call, pause.held_state_locked(self), pause.status_locked(self).episode != null);
     }
 
     /// The admission task's dispatch. Not inlined, like the one that resumes
     /// a window: a caller that holds the frame of one dispatch while it makes
     /// the next needs a stack for both.
-    noinline fn settle_locked(self: *Radio, call: core.Call) core.Reply {
+    noinline fn settle_locked(self: *Radio, call: core.Call) linksection(core.masked_text("portable.Radio.settle_locked")) core.Reply {
         var unused: ?Interface.Event = null;
         return self.state.dispatch(&self.executor, &call, &unused);
     }
 
     pub fn observe(self: *Radio, call: core.Call) core.Reply {
+        if (comptime core.enhanced) return @call(core.masked_call, observe_masked, .{ self, @as(std.meta.Tag(core.Call), call) });
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+        self.executor.begin_service();
+        defer self.executor.end_service(&self.state, .call);
         return self.dispatch_locked(call);
+    }
+
+    fn observe_masked(self: *Radio, call: std.meta.Tag(core.Call)) linksection(core.masked_text("portable.Radio.observe_masked")) core.Reply {
+        const cs = mask_driver();
+        defer cs.leave();
+        return self.state.observe(&self.executor, call);
     }
 
     pub fn dispatch(self: *Radio, call: core.Call) core.Reply {
         if (comptime pause.selected) return self.dispatch_pause(call);
         defer self.release_idle_rf();
-        const cs = microzig.interrupt.enter_critical_section();
+        if (comptime core.enhanced) return @call(.never_inline, dispatch_masked, .{ self, in_ram(&call) });
+        return self.dispatch_section(call);
+    }
+
+    fn dispatch_masked(self: *Radio, call: core.Call) linksection(core.masked_text("portable.Radio.dispatch_masked")) core.Reply {
+        return self.dispatch_section(call);
+    }
+
+    inline fn dispatch_section(self: *Radio, call: core.Call) core.Reply {
+        const cs = mask_driver();
         defer cs.leave();
+        self.executor.begin_service();
+        defer self.executor.end_service(&self.state, .call);
         return self.dispatch_locked(call);
+    }
+
+    /// The caller's constant is in flash: read it ahead of the mask.
+    inline fn in_ram(call: *const core.Call) core.Call {
+        var copy = call.*;
+        // Without this the optimizer reads the constant itself.
+        std.mem.doNotOptimizeAway(&copy);
+        return copy;
     }
 
     fn dispatch_pause(self: *Radio, call: core.Call) core.Reply {
@@ -1210,9 +1354,11 @@ pub const Radio = struct {
         if (client) pause.begin_client();
         defer if (client) pause.end_client();
         defer self.release_idle_rf();
-        const cs = microzig.interrupt.enter_critical_section();
+        const cs = mask_driver();
         defer cs.leave();
         if (client) pause.wait_for_cleanup_locked();
+        self.executor.begin_service();
+        defer self.executor.end_service(&self.state, .call);
         return self.dispatch_locked(call);
     }
 
@@ -1221,17 +1367,19 @@ pub const Radio = struct {
     pub fn entropy_fill(self: *Radio, output: []u8) error{EntropyUnavailable}!void {
         if (!core.entropy_enabled) @compileError("entropy_fill requires rng_sar_entropy");
         if (output.len == 0) return;
-        const disabled = self.begin_entropy_draw() orelse return error.EntropyUnavailable;
-        defer {
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            self.state.extension().entropy_drawing = false;
-            _ = self.state.take_entropy_end();
-        }
+        const disabled = @call(core.shared_masked_call, begin_entropy_draw, .{self}) orelse return error.EntropyUnavailable;
+        defer @call(core.masked_call, end_entropy_draw, .{self});
         if (!entropy.fill(self, output, disabled)) return error.EntropyUnavailable;
     }
 
-    fn begin_entropy_draw(self: *Radio) ?bool {
+    fn end_entropy_draw(self: *Radio) linksection(core.masked_text("portable.Radio.end_entropy_draw")) void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        self.state.extension().entropy_drawing = false;
+        _ = self.state.take_entropy_end();
+    }
+
+    fn begin_entropy_draw(self: *Radio) linksection(core.masked_text("portable.Radio.begin_entropy_draw")) ?bool {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         if (owner != self or self.state.extension().entropy_drawing) return null;
@@ -1265,22 +1413,22 @@ pub const Radio = struct {
     }
 
     pub fn fill_from_sar(self: *Radio, output: []u8) []u8 {
-        const start = self.entropy_time() orelse return output;
-        const already_running = sar_running();
+        const start = @call(core.shared_masked_call, entropy_time, .{self}) orelse return output;
+        const already_running = @call(core.shared_masked_call, sar_running, .{});
         if (!already_running and !rng.sar_entropy(true)) return output;
         defer if (!already_running) {
             _ = rng.sar_entropy(false);
         };
         var remaining = output;
-        while (remaining.len != 0 and sar_running()) {
+        while (remaining.len != 0 and @call(core.shared_masked_call, sar_running, .{})) {
             if (rng.random_u32_checked(rng.sar_entropy_ready)) |word|
                 remaining = entropy.put_word(remaining, word);
-            if ((self.entropy_time() orelse break) -% start >= entropy.retry_us) break;
+            if ((@call(core.shared_masked_call, entropy_time, .{self}) orelse break) -% start >= entropy.retry_us) break;
         }
         return remaining;
     }
 
-    fn sar_running() bool {
+    fn sar_running() linksection(core.masked_text("portable.Radio.sar_running")) bool {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         return rng.sar_entropy_running();
@@ -1293,7 +1441,7 @@ pub const Radio = struct {
         return ready;
     }
 
-    pub fn entropy_time(self: *Radio) ?u64 {
+    pub fn entropy_time(self: *Radio) linksection(core.masked_text("portable.Radio.entropy_time")) ?u64 {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         if (owner != self) return null;
@@ -1302,12 +1450,21 @@ pub const Radio = struct {
         return if (self.executor.clock_fault) null else now;
     }
 
-    pub fn arm_status(self: *Radio, start: bool) Interface.Error!?entropy.End {
+    pub const arm_status = if (core.enhanced) arm_status_from_flash else arm_status_masked;
+
+    fn arm_status_from_flash(self: *Radio, start: bool) Interface.Error!?entropy.End {
         defer self.release_idle_rf();
-        const cs = microzig.interrupt.enter_critical_section();
+        return @call(.never_inline, arm_status_masked, .{ self, start });
+    }
+
+    fn arm_status_masked(self: *Radio, start: bool) linksection(core.masked_text("portable.Radio.arm_status_masked")) Interface.Error!?entropy.End {
+        defer if (comptime !core.enhanced) self.release_idle_rf();
+        const cs = mask_driver();
         defer cs.leave();
         if (owner != self) return error.InvalidState;
         if (self.state.take_entropy_end()) |terminal| return terminal;
+        self.executor.begin_service();
+        defer self.executor.end_service(&self.state, .call);
         const reply = if (start)
             self.dispatch_locked(.{ .scan = .{ .channel = 0, .duration = entropy.duration_us, .entropy = true } })
         else blk: {
@@ -1329,40 +1486,70 @@ pub const Radio = struct {
     }
 
     inline fn submit_tx(self: *Radio, request: *const Interface.TxRequest, comptime observe_echo: bool, offer: if (observe_echo) mac.EchoOffer else void) Interface.Error!void {
-        {
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            // Without the opt-in the reducer refuses a timed TX, echo or not.
-            if (observe_echo and core.enhanced) if (core.echo_refusal(request.tx_at_us != null)) |err| return err;
-            if (core.enhanced and request.tx_at_us != null and !self.state.offers_timing()) return error.Unsupported;
-            if (self.state.phase == .D) return error.InvalidState;
-            if (comptime pause.selected) {
-                if (pause.held_locked(self)) {
-                    if (!core.enhanced and request.tx_at_us != null) return error.Unsupported;
-                    return error.Busy;
-                }
-            }
-            try self.state.check_tx_staging(variant.pair and self.executor.is_parked());
-        }
+        // Without the opt-in the reducer refuses a timed TX, echo or not.
+        if (observe_echo and core.enhanced) if (core.echo_refusal(request.tx_at_us != null)) |err| return err;
+        if (comptime core.enhanced) try @call(.never_inline, check_tx, .{ self, request.tx_at_us != null }) else try self.check_tx_section(request);
         var call: core.Call = undefined;
         try Table.stage_tx(self, request, &call);
         if (observe_echo) {
             defer self.release_idle_rf();
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            try as_void(self.dispatch_locked(call));
-            // The admitted TX cannot service its terminal under this mask.
-            self.executor.echo_windows.admit(offer);
-            return;
+            if (comptime core.enhanced) return @call(.never_inline, dispatch_echo, .{ self, &call, offer });
+            return self.dispatch_echo_section(&call, offer);
         }
         return as_void(self.dispatch(call));
+    }
+
+    fn check_tx(self: *Radio, timed: bool) linksection(core.masked_text("portable.Radio.check_tx")) Interface.Error!void {
+        return self.check_tx_section(timed);
+    }
+
+    /// Whether the staging slot is free for a TX. With the opt-in the caller
+    /// has read whether the TX is timed, as its request may be in flash.
+    inline fn check_tx_section(self: *Radio, request: if (core.enhanced) bool else *const Interface.TxRequest) Interface.Error!void {
+        const cs = mask_driver();
+        defer cs.leave();
+        if (core.enhanced and request and !self.state.offers_timing()) return error.Unsupported;
+        if (self.state.phase == .D) return error.InvalidState;
+        if (comptime pause.selected) {
+            if (pause.held_locked(self)) {
+                if (!core.enhanced and request.tx_at_us != null) return error.Unsupported;
+                return error.Busy;
+            }
+        }
+        try self.state.check_tx_staging(variant.pair and self.executor.is_parked());
+    }
+
+    fn dispatch_echo(self: *Radio, call: *const core.Call, offer: mac.EchoOffer) linksection(core.masked_text("portable.Radio.dispatch_echo")) Interface.Error!void {
+        return self.dispatch_echo_section(call, offer);
+    }
+
+    inline fn dispatch_echo_section(self: *Radio, call: *const core.Call, offer: mac.EchoOffer) Interface.Error!void {
+        const cs = mask_driver();
+        defer cs.leave();
+        self.executor.begin_service();
+        defer self.executor.end_service(&self.state, .call);
+        try as_void(self.dispatch_locked(call.*));
+        // The admitted TX cannot service its terminal under this mask.
+        self.executor.echo_windows.admit(offer);
     }
 
     pub fn poll(self: *Radio, mode: Interface.PollMode) ?Interface.Event {
         if (variant.pair) self.service_coex_lifecycle();
         defer self.release_idle_rf();
-        const cs = microzig.interrupt.enter_critical_section();
+        var event = if (comptime core.enhanced) @call(.never_inline, poll_masked, .{ self, mode }) else self.poll_section(mode);
+        if (comptime core.enhanced) core.State.fill_fcs(&event);
+        return event;
+    }
+
+    fn poll_masked(self: *Radio, mode: Interface.PollMode) linksection(core.masked_text("portable.Radio.poll_masked")) ?Interface.Event {
+        return self.poll_section(mode);
+    }
+
+    inline fn poll_section(self: *Radio, mode: Interface.PollMode) ?Interface.Event {
+        const cs = mask_driver();
         defer cs.leave();
+        self.executor.begin_service();
+        defer self.executor.end_service(&self.state, .poll);
         var event: ?Interface.Event = null;
         const call: core.Call = .{ .poll = mode };
         _ = self.state.dispatch(&self.executor, &call, &event);
@@ -1382,8 +1569,14 @@ pub const Radio = struct {
 
     pub fn rssi(self: *Radio) Interface.Error!i8 {
         defer self.release_idle_rf();
-        const cs = microzig.interrupt.enter_critical_section();
+        return @call(core.masked_call, rssi_masked, .{self});
+    }
+
+    fn rssi_masked(self: *Radio) linksection(core.masked_text("portable.Radio.rssi_masked")) Interface.Error!i8 {
+        const cs = mask_driver();
         defer cs.leave();
+        self.executor.begin_service();
+        defer self.executor.end_service(&self.state, .call);
         self.executor.read_rssi = true;
         defer self.executor.read_rssi = false;
         return calls.as_sample(self.dispatch_locked(.rssi));
@@ -1392,19 +1585,64 @@ pub const Radio = struct {
 
 const as_void = lifecycle.as_void;
 
+/// For a masked section beside a live receiver. The ACK bench reads its length
+/// if it takes no sample, and the way from its last look to the unmask.
+const mask_driver = if (mac.ack_bench) TimedSection.enter else microzig.interrupt.enter_critical_section;
+
+const TimedSection = struct {
+    inner: microzig.interrupt.CriticalSection,
+    start: ?u32,
+
+    inline fn enter() TimedSection {
+        const inner = microzig.interrupt.enter_critical_section();
+        const radio = owner orelse return .{ .inner = inner, .start = null };
+        radio.ack_bench().enter();
+        return .{ .inner = inner, .start = radio.executor.bench_cycle_count() };
+    }
+
+    pub inline fn leave(self: TimedSection) void {
+        defer self.inner.leave();
+        const radio = owner orelse return;
+        const start = self.start orelse return;
+        const now = radio.executor.bench_cycle_count();
+        const here = asm volatile ("1: lla %[pc], 1b"
+            : [pc] "=r" (-> usize),
+        );
+        radio.ack_bench().leave(&radio.executor, &radio.state, now, now -% start, here);
+    }
+};
+
+/// CSMA-CA backoffs draw from one word of the hardware source, read while the
+/// receiver is off: the HAL reads it with interrupts masked for longer than a
+/// live receiver allows.
+const Backoffs = struct {
+    fn enable(ptr: *anyopaque) Interface.Error!void {
+        const self: *Radio = @ptrCast(@alignCast(ptr));
+        if (self.state.phase == .D) self.executor.extended.backoffs.stir(variant.entropy());
+        return LifecycleEntry.enable(ptr);
+    }
+
+    fn seed(self: *Radio) u32 {
+        return self.executor.extended.backoffs.next(@truncate(self.executor.public_clock.now_us));
+    }
+};
+
 const LifecycleEntry = if (variant.pair) struct {
     const enable = Radio.enable_pair;
     const disable = Radio.disable_pair;
 } else Lifecycle;
 
 const Table = calls.Table(Radio, struct {
-    pub const enable = LifecycleEntry.enable;
+    pub const enable = if (core.enhanced) Backoffs.enable else LifecycleEntry.enable;
     pub const disable = LifecycleEntry.disable;
-    pub const mask = microzig.interrupt.enter_critical_section;
+    pub const mask = mask_driver;
     pub const sensitivity_dbm = variant.sensitivity_dbm;
     pub const clock_accuracy = option.clock_accuracy;
     pub const effective_power = variant.effective_power;
-    pub const entropy = variant.entropy;
+
+    pub inline fn entropy(self: *Radio) u32 {
+        return if (comptime core.enhanced) Backoffs.seed(self) else variant.entropy();
+    }
 
     pub inline fn owns(self: *const Radio) bool {
         return owner == self;

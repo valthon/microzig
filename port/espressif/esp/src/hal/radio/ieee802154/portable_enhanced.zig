@@ -1,4 +1,5 @@
-//! Secured ACK and TX preparation under the portable MAC mask.
+//! Secured TX preparation under the portable MAC mask, and the timing of the
+//! enhanced ACK that portable_ack_first.zig sends.
 const std = @import("std");
 const words = @import("words.zig");
 const is_test = @import("builtin").is_test;
@@ -8,10 +9,10 @@ pub const enabled = if (is_test)
 else
     @hasDecl(@import("root"), "ieee802154_enhanced") and @import("root").ieee802154_enhanced;
 
-const is_h2 = if (is_test) @import("portable-host-options").is_h2 else @import("microzig").hal.compatibility.chip == .esp32_h2;
+pub const is_h2 = if (is_test) @import("portable-host-options").is_h2 else @import("microzig").hal.compatibility.chip == .esp32_h2;
 
 pub const codec = if (is_test) @import("drivers").ieee802154 else @import("microzig").drivers.ieee802154;
-const Radio = if (is_test) @import("drivers").base.IEEE802154_Radio else @import("microzig").drivers.base.IEEE802154_Radio;
+pub const Radio = if (is_test) @import("drivers").base.IEEE802154_Radio else @import("microzig").drivers.base.IEEE802154_Radio;
 const keys = codec.keys;
 
 const AckTiming = struct {
@@ -28,12 +29,27 @@ const c6_ack_timing: AckTiming = .{ .setup_lead_us = 48, .guard_us = 16 };
 const h2_ack_timing: AckTiming = .{ .setup_lead_us = 48, .guard_us = 16 };
 pub const irq_entry_allowance_us = 64;
 
-pub fn ack_timing(comptime h2: bool) AckTiming {
-    return if (h2) h2_ack_timing else c6_ack_timing;
+/// The driver calls the client's callback under its mask, where a miss of the
+/// flash cache delays the service of an RX END (esp-openthread.md "No flash
+/// under the mask"). The placement check cannot see an address that a client
+/// registers, so registration checks it.
+pub fn check_notify(notify: ?Radio.Notify) void {
+    if (notify) |client| if (in_flash(@intFromPtr(client.call)))
+        @panic("with ieee802154_enhanced the 802.15.4 notify callback must be in RAM");
 }
 
-pub fn ack_on_time(comptime h2: bool, sample: u64, now: u64) bool {
-    return (now -% sample) +| irq_entry_allowance_us <= ack_timing(h2).budget();
+/// The window through which the C6 and the H2 map the flash.
+fn in_flash(address: usize) bool {
+    return address >= 0x4200_0000 and address < 0x4300_0000;
+}
+
+test "a notify callback in flash is told from one in RAM" {
+    for ([_]usize{ 0x4200_0000, 0x4202_74ae, 0x42ff_fffe }) |address| try std.testing.expect(in_flash(address));
+    for ([_]usize{ 0x4000_0000, 0x41ff_fffe, 0x4300_0000, 0x4080_0000, 0x4084_fffe }) |address| try std.testing.expect(!in_flash(address));
+}
+
+pub fn ack_timing(comptime h2: bool) AckTiming {
+    return if (h2) h2_ack_timing else c6_ack_timing;
 }
 
 pub const Tx = struct {
@@ -42,8 +58,22 @@ pub const Tx = struct {
     sealed: bool = false,
 };
 
+/// A seed for each TX's CSMA-CA backoffs, from the words that Enable draws.
+pub const Backoffs = struct {
+    state: u32 = 0,
+
+    pub fn stir(self: *Backoffs, word: u32) void {
+        self.state ^= word;
+    }
+
+    /// `clock` parts two boards that drew the same word.
+    pub fn next(self: *Backoffs, clock: u32) u32 {
+        self.state +%= 0x9e37_79b9;
+        return std.hash.int(self.state ^ clock);
+    }
+};
+
 pub const Results = struct {
-    ack_withheld: bool = false,
     ack_never_launched: bool = false,
     tx_refused: bool = false,
     index: u1 = 0,
@@ -68,53 +98,6 @@ pub const Results = struct {
 };
 
 pub const Seal = enum { unsecured, mic, engine };
-
-pub fn prepare_ack(
-    state: *keys.State,
-    executor: anytype,
-    dma: *align(4) [128]u8,
-    rx: *Radio.RxFrame,
-    extended: [8]u8,
-    sensitivity_dbm: i8,
-    pending: bool,
-    sample: u64,
-) linksection(".iram1.esp154") ?Seal {
-    const request = codec.frame.parse(rx.bytes) catch return null;
-    const key = if (request.security) |aux|
-        state.keys.lookup(aux.key_index orelse return null) orelse return null
-    else
-        null;
-    const counter = if (key) |slot| slot.available() orelse return null else null;
-    var probing: codec.ack.Probing = undefined;
-    const csl = if (state.csl) |*config| codec.ack.Csl{
-        .config = config,
-        .sample_us = state.sample_us,
-        // END service sample plus turnaround, SHR and PHR.
-        .reference_us = sample +% (192 + 160 + 32),
-    } else null;
-    var staged: [codec.frame.max_ack_frame_len + 1 + Radio.fcs_len]u8 align(4) = undefined;
-    const ack = codec.ack.build_with_correlation(.esp, staged[1 .. staged.len - Radio.fcs_len], &request, &.{
-        .frame_pending = pending,
-        .counter = counter,
-        .csl = if (csl != null) &csl.? else null,
-        .probing = state.probe_for(&request.source, rx, sensitivity_dbm, &probing),
-    }) catch return null;
-    staged[0] = @intCast(ack.len + Radio.fcs_len);
-    @memset(staged[ack.len + 1 ..][0..Radio.fcs_len], 0);
-    executor.clear_security();
-    if (!executor.security_disabled()) return null;
-    const seal: Seal = if (key) |slot| seal: {
-        // Build succeeded and nothing can change the key under the mask.
-        const taken = slot.take().?;
-        const aux = request.security.?;
-        rx.ack_security = .{ .frame_counter = taken.counter, .key_index = aux.key_index.? };
-        const bytes = staged[1..][0..ack.len];
-        if (!executor.seal_frame(&slot.bytes, extended, aux.level, taken.counter, bytes, ack.header_len, ack.header_len))
-            return null;
-        break :seal if (aux.level >= 5) .engine else .mic;
-    } else .unsecured;
-    return if (stage_and_verify(executor, dma, staged[0 .. @as(usize, staged[0]) + 1])) seal else null;
-}
 
 /// Keep the intended bytes outside DMA, including the length and FCS
 /// placeholders. The fence precedes reads of the actual transmit buffer.
@@ -144,6 +127,20 @@ pub const tx_launch_steps_us = 148;
 /// Launch reserve of that watchdog (esp-openthread.md table 7): those steps and
 /// two preparation passes, up to the latest command.
 pub const tx_launch_reserve_us: u32 = if (enabled) tx_launch_steps_us + 2 * (tx_preparation_lead_us + tx_command_late_tolerance_us) else 0;
+/// A masked section that launches no untimed TX, from its first sample to the
+/// unmask (esp-openthread.md table 5): the call's own work, and what falls due
+/// in the section, which is one more window that ends and one that opens.
+pub const call_section_us = 252;
+pub const due_work_us = 196;
+pub const section_us = call_section_us + due_work_us;
+/// Any masked section that launches an untimed TX, or a `transmit` that arms
+/// its backoff: from its first sample to the clock sample above, with the work
+/// that falls due, and from the command to the unmask. A launch at a backoff
+/// slot or a retry does part of the first after the command.
+pub const tx_section_start_us = 432;
+pub const tx_section_end_us = 28;
+/// The whole section, without a CSL frame's wait for its command.
+pub const tx_section_us = tx_section_start_us + tx_launch_steps_us + tx_preparation_lead_us + tx_section_end_us;
 /// Consecutive reads of one microsecond before a timed launch treats the
 /// clock as stopped. Neither chip's CPU runs above 160 MHz and a clock
 /// read takes several cycles, so a running clock changes well within 160
@@ -528,15 +525,5 @@ test "staging copies a frame of any length and finds one changed octet" {
             memory.fault = at;
             try std.testing.expect(!stage_and_verify(&memory, &dma, staged));
         }
-    }
-}
-
-test "enhanced ACK deadline includes entry latency and permits equality" {
-    inline for (.{ false, true }) |h2| {
-        const sample: u64 = std.math.maxInt(u64) - 15;
-        const latest = sample +% @as(u64, ack_timing(h2).budget() - irq_entry_allowance_us);
-        try std.testing.expect(ack_on_time(h2, sample, latest -% 1));
-        try std.testing.expect(ack_on_time(h2, sample, latest));
-        try std.testing.expect(!ack_on_time(h2, sample, latest +% 1));
     }
 }

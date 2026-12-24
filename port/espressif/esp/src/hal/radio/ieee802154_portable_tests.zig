@@ -1,5 +1,10 @@
 test {
     _ = @import("association_wiring.zig");
+    _ = @import("ieee802154/portable_ack_bench.zig");
+    _ = @import("ieee802154/portable_ack_costs.zig");
+    _ = @import("ieee802154/portable_ack_first_tests.zig");
+    _ = @import("ieee802154/portable_ack_step_tests.zig");
+    _ = @import("ieee802154/portable_ack_tail_tests.zig");
     _ = @import("ieee802154/portable_calls_tests.zig");
     _ = @import("ieee802154/portable_coex_counters.zig");
     _ = @import("ieee802154/portable_echo_breaks.zig");

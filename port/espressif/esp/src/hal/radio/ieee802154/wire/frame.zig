@@ -42,9 +42,9 @@ pub fn fcs(bytes: []const u8) [2]u8 {
     return result;
 }
 
-const Parsed = struct { fields: header.Header, payload_start: usize, payload_end: usize };
+pub const Parsed = struct { fields: header.Header, payload_start: usize, payload_end: usize };
 
-fn parse(bytes: []const u8) linksection(".iram1.esp154") !Parsed {
+pub fn parse(bytes: []const u8) linksection(".iram1.esp154") !Parsed {
     var implicit_end = false;
     const h = if (comptime enhanced)
         try header.parse_implicit_ies(bytes, &implicit_end)

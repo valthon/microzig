@@ -120,7 +120,7 @@ pub fn Node(comptime config: Config) type {
             self.store = .{};
             self.store.init(options.flash) catch self.owner_state.radio.fail(.store);
             owner.active.store(&self.owner_state, .release);
-            options.radio.set_notify(.{ .context = &self.owner_state, .call = owner.Owner.notify });
+            options.radio.set_notify(.{ .context = &self.owner_state, .call = owner.Owner.WakeCallback.notify });
             errdefer {
                 self.owner_state.radio.disable();
                 options.radio.set_notify(null);

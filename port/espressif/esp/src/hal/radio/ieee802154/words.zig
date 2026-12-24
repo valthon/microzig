@@ -79,17 +79,25 @@ pub fn copy(to: []volatile u8, from: []const u8) void {
     const body: []volatile u32 = words_of([]volatile u32, to[head..]);
     var reader: Reader = .init(from[head..to.len]);
     var done: usize = 0;
-    // The two buffers of a staged frame have the same alignment.
-    if (reader.held == 0) while (body.len - done >= 4) : (done += 4) {
-        const next = reader.whole_words(4);
-        inline for (body[done..][0..4], next) |*out, value| out.* = std.mem.nativeToLittle(u32, value);
-    };
+    // The two buffers of a staged frame and of a settings generation have the same
+    // alignment. A received frame can have another one.
+    if (reader.held == 0) {
+        while (body.len - done >= 4) : (done += 4) copy_four(body[done..][0..4], &reader);
+    } else {
+        // The octets that the reader carries are not in `left`.
+        while (body.len - done >= 4 and reader.left >= 16) : (done += 4) copy_four(body[done..][0..4], &reader);
+    }
     for (body[done..]) |*out| out.* = std.mem.nativeToLittle(u32, reader.word());
     var last = reader.word();
     for (to[head + body.len * 4 ..]) |*out| {
         out.* = @truncate(last);
         last >>= 8;
     }
+}
+
+inline fn copy_four(to: *volatile [4]u32, from: *Reader) void {
+    const words = from.whole_words(4);
+    inline for (to, words) |*out, value| out.* = std.mem.nativeToLittle(u32, value);
 }
 
 /// Read every octet of `actual` from memory and compare it with `expected`.

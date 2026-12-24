@@ -89,3 +89,95 @@ test "every TxRequest field reaches the reducer's call" {
         }
     }
 }
+
+const ack_first = @import("portable_ack_first.zig");
+
+/// What the ACK step compares agrees with what the setters keep.
+fn expect_peers(radio: *HostRadio) !void {
+    const extension = radio.mac.state.extension();
+    var peers: ack_first.Peers = .{};
+    peers.rebuild(&extension.security);
+    try std.testing.expectEqualDeep(peers, extension.peers);
+}
+
+test "a setter keeps what it does not set, and a refused one changes nothing" {
+    if (!core.enhanced) return error.SkipZigTest;
+    var radio: HostRadio = undefined;
+    try radio.init(host.qualified_cpu_hz);
+    const interface = radio.interface();
+    const security = &radio.mac.state.extension().security;
+    const parent: Interface.Peer = .{ .short = 0x2345, .extended = @splat(3) };
+    const child: Interface.Peer = .{ .short = 0x4567, .extended = @splat(5) };
+    const metrics: Interface.LinkMetrics = .{ .lqi = true, .link_margin = false, .rssi = true };
+
+    try interface.set_mac_keys(&.{ .index = 7, .previous = @splat(1), .current = @splat(2), .next = @splat(3), .frame_counter = 40 });
+    try interface.raise_frame_counter(60);
+    try interface.set_csl_sample_time(1_234_567);
+    try interface.set_ack_probing(child, metrics);
+    try expect_peers(&radio);
+    try interface.set_csl(.{ .period = 3_125, .peer = parent });
+    try expect_peers(&radio);
+    try expect_equal(metrics, security.probes[0].?.metrics);
+    try interface.set_ack_probing(parent, metrics);
+    try expect_peers(&radio);
+    try expect_equal(3_125, security.csl.?.period);
+    try std.testing.expectEqualDeep(child, security.probes[0].?.peer);
+    try std.testing.expectEqualDeep(parent, security.probes[1].?.peer);
+
+    const installed = security.*;
+    try std.testing.expectError(error.InvalidArgument, interface.set_ack_probing(child, .{ .lqi = true, .link_margin = true, .rssi = true }));
+    try std.testing.expectError(error.InvalidArgument, interface.set_mac_keys(&.{ .index = 129, .previous = @splat(4), .current = @splat(4), .next = @splat(4), .frame_counter = 0 }));
+    try std.testing.expectEqualDeep(installed, security.*);
+    try expect_equal(60, security.keys.lookup(7).?.next);
+    try expect_equal(1_234_567, security.sample_us);
+
+    // A period of zero turns CSL off, and no metric ends the probing.
+    try interface.set_csl(.{ .period = 0, .peer = parent });
+    try interface.set_ack_probing(child, .{ .lqi = false, .link_margin = false, .rssi = false });
+    try expect(security.csl == null and security.probes[0] == null);
+    try expect_peers(&radio);
+}
+
+test "a counter that the interrupt takes while keys are prepared stays taken" {
+    if (!core.enhanced) return error.SkipZigTest;
+    var extension: @TypeOf(@as(core.State, .{}).extension().*) = .{};
+    const live = &extension.security.keys;
+    try live.install(&.{ .index = 7, .previous = @splat(1), .current = @splat(2), .next = @splat(3), .frame_counter = 40 });
+    // The key switch keeps two of the keys and brings one.
+    var next = live.*;
+    try next.install(&.{ .index = 8, .previous = @splat(2), .current = @splat(3), .next = @splat(4), .frame_counter = 5 });
+    // An enhanced ACK takes one counter, and a second one is returned.
+    try expect_equal(40, live.lookup(7).?.take().?.counter);
+    const unsent = live.lookup(7).?.take().?;
+    try expect(live.return_counter(7, unsent));
+    extension.publish_keys(&next);
+    try expect_equal(41, live.lookup(7).?.next);
+    try expect_equal(40, live.lookup(8).?.next);
+    try expect_equal(5, live.slots[2].next);
+
+    // A removal wipes the installed keys.
+    next = live.*;
+    try next.install(&.{ .index = 0, .previous = @splat(0), .current = @splat(0), .next = @splat(0), .frame_counter = 0 });
+    extension.publish_keys(&next);
+    try expect(live.lookup(8) == null);
+    for (&live.slots) |*slot| try expect(std.mem.allEqual(u8, &slot.bytes, 0));
+}
+
+test "each backoff seed follows from the words of Enable and the clock" {
+    if (!core.enhanced) return error.SkipZigTest;
+    const Backoffs = @import("portable_enhanced.zig").Backoffs;
+    var one: Backoffs = .{};
+    var other: Backoffs = .{};
+    one.stir(0x1234_5678);
+    other.stir(0x1234_5679);
+    var seen: [256]u32 = undefined;
+    for (&seen, 0..) |*word, i| {
+        word.* = one.next(1_000);
+        // Neither another draw at Enable nor another clock gives the same seeds.
+        try expect(word.* != other.next(1_000));
+        var later = one;
+        var same = one;
+        try expect(later.next(1_000) != same.next(1_001));
+        for (seen[0..i]) |earlier| try expect(word.* != earlier);
+    }
+}

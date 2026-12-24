@@ -212,6 +212,17 @@ pub fn register_obligation(expected: Obligation) ?Obligation {
     };
 }
 
+/// What the ACK step made of a sample (esp-openthread.md proposal 17).
+const AckStep = struct {
+    outcome: enum { none, unanswered, withheld, notified } = .none,
+    /// Software has written the pending bit of a legacy ACK.
+    pending_written: bool = false,
+    /// The step has handed the ACK over and cleared the MAC's latches.
+    handed_over: bool = false,
+    /// The obligations up to the hand-over.
+    dma_prefix: usize = 0,
+};
+
 pub const AirAck = struct {
     const Disposition = enum { outstanding, verified, lost, ambiguous };
 
@@ -434,9 +445,16 @@ pub const Model = struct {
     next: ?Win = null,
     launch_route: bool = false,
     far_blocked: bool = false,
+    /// The radio deadline as the driver has armed it.
+    armed_deadline: ?u64 = null,
     skew_end: bool = false,
     launching: bool = false,
     launch_skew_ticks: u64 = 0,
+    /// The time of the last sample, unless none since the mask.
+    sampled_at: ?u64 = null,
+    /// No END of the last sample is older.
+    end_date: u64 = 0,
+    ack_step: AckStep = .{},
     launch_latch: bool = false,
     // esp-openthread.md proposal 15 (enhanced images only).
     /// Test only the arms of receive windows for a stale intent.
@@ -460,9 +478,14 @@ pub const Model = struct {
         };
     }
 
+    /// The driver arms the radio deadline in every phase but A.
+    fn arm_radio_deadline(self: *Model) void {
+        if (self.armed != .A) self.armed_deadline = self.radio_deadline();
+    }
+
     /// The radio deadline (table 7): the earliest of the far stage and the
     /// window boundaries; null when nothing is live.
-    pub fn radio_deadline(self: *const Model) ?u64 {
+    fn radio_deadline(self: *const Model) ?u64 {
         if (!enhanced or !self.enabled) return null;
         var target: ?u64 = null;
         if (self.queued) |queued| if (!self.far_blocked) {
@@ -502,6 +525,7 @@ pub const Model = struct {
         self.retired_other_arm = false;
         self.script = script;
         self.cursor = 0;
+        self.sampled_at = null;
         self.reach(.mask);
         if (call) |c| if (self.submission_refusal(c)) |err| {
             self.reach(.commit);
@@ -564,6 +588,7 @@ pub const Model = struct {
                 self.pending = true;
             }
         } else if (self.hook == null) self.pending = false;
+        self.arm_radio_deadline();
         self.reach(.commit);
         self.reach(.unmask);
         self.dma_at_entry = self.dma_at(self.obligation_count);
@@ -705,7 +730,10 @@ pub const Model = struct {
                 self.air.rx_binding = null;
             },
             .dma_tx => self.tx_dma_live = true,
-            .dma_own_ack => self.own_ack_dma_live = true,
+            .dma_own_ack => if (!enhanced) {
+                self.own_ack_dma_live = true;
+            },
+            .enhanced_ack => self.own_ack_dma_live = true,
             .stale_clear => {
                 self.tx_dma_live = false;
                 self.own_ack_dma_live = false;
@@ -957,9 +985,21 @@ pub const Model = struct {
     /// far stage. `before_service` is the phase before this settlement.
     fn service_timed(self: *Model, before_service: Phase, launch: bool) void {
         if (!enhanced or !self.enabled) return;
+        defer self.arm_radio_deadline();
+        if (self.armed == .A) {
+            // Our ACK defers all of it to the service that finds its terminal.
+            if (before_service != .A) return;
+            if (self.armed_deadline) |target| if (!before(self.now, target)) {
+                self.armed_deadline = null;
+            };
+            if (self.queued) |queued| if (!before(self.now, far_stage(queued.tick))) {
+                self.far_blocked = true;
+            };
+            return;
+        }
         self.advance_windows();
         if (self.queued) |queued| if (launch and !before(self.now, far_stage(queued.tick))) {
-            if (self.armed == .A or self.armed == .M) {
+            if (self.armed == .M) {
                 // The owner finishes first; the TX is then late.
                 self.far_blocked = true;
             } else if (self.far_blocked or before_service == .A or before_service == .M) {
@@ -1288,16 +1328,42 @@ pub const Model = struct {
                     self.publish_rx(.lost);
                     return null;
                 }
-                const cut = enhanced and if (reception.ack) |ack| !ack.autonomous and (self.launching or
-                    if (self.queued) |queued| !before(self.now +% (192 + 4256), far_stage(queued.tick)) else false) else false;
-                if (cut) {
-                    // Delivered unACKed (table 3, RX_DONE v2 in Q).
+                // The step refused a frame whose ACK shows as done, and nothing
+                // else sends a version-2 ACK. A lost ACK claims none.
+                if (enhanced and self.ack_step.outcome == .none and bits.contains(.our_ack) and
+                    reason != 16 and reason != 18 and
+                    (reception.withhold or (reception.ack != null and !reception.ack.?.autonomous)))
+                    return .producer_revocation;
+                if (enhanced and self.ack_step.outcome == .none and self.cuts_ack()) if (reception.ack) |ack| if (!ack.autonomous) {
                     if (self.terminal_busy and !closing) {
                         self.retirement = .own_ack;
                         self.ack_service_at = null;
                     }
                     self.publish_rx(.lost);
                     return null;
+                };
+                switch (self.ack_step.outcome) {
+                    .none => {},
+                    .unanswered, .withheld => {
+                        // Delivered unACKed. Only a STOP ends the MAC's wait
+                        // for the ACK.
+                        if (self.ack_step.outcome == .withheld) {
+                            self.wake = true;
+                            self.spend_counter(rx, reception.ack.?);
+                        }
+                        self.retirement = .own_ack;
+                        self.ack_service_at = null;
+                        self.publish_rx(.lost);
+                        return null;
+                    },
+                    .notified => {
+                        self.leases[rx.lease] = .ack;
+                        self.armed = .A;
+                        self.bound(self.now +% (192 + 4256 + 320));
+                        self.spend_counter(rx, reception.ack.?);
+                        rx.air_ack = self.launch_ack(rx.lease, rx.settings.power, reception.ack.?);
+                        return null;
+                    },
                 }
                 if (reception.ack) |ack| {
                     self.leases[rx.lease] = .ack;
@@ -1305,19 +1371,25 @@ pub const Model = struct {
                     self.deadline = null;
                     // The close's STOP explains reason 17, verified or not.
                     // Only a completion of an ACK software never launched revokes.
-                    if (reason == 17 and closing and !ack.autonomous and bits.contains(.our_ack))
+                    if (!enhanced and reason == 17 and closing and !ack.autonomous and bits.contains(.our_ack))
                         return .producer_revocation;
                     if (!closing and !faulting and !bits.contains(.our_ack) and reason != 16 and reason != 17 and reason != 18) {
+                        if (enhanced and !ack.autonomous) {
+                            // The step did not answer it, and nothing else does.
+                            if (self.own_ack_dma_live) return .producer_revocation;
+                            self.retirement = .own_ack;
+                            self.ack_service_at = null;
+                            self.publish_rx(.lost);
+                            return null;
+                        }
                         self.bound(self.now +% (192 + 4256 + 320));
                         if (ack.autonomous) {
-                            if (rx.air_ack) |index| self.acks[index].frame = ack;
-                            self.emit(.{ .pending = ack.pending });
-                        } else {
-                            if (ack.bytes[0] & 8 != 0) {
-                                const seal = rx.settings.ack_security.?;
-                                rx.saved.?.ack_security = .{ .key_index = seal.key_index, .frame_counter = seal.counter };
-                                self.settings.ack_security.?.counter += 1;
+                            // The step has emitted the write, if it was in time.
+                            if (!enhanced or self.ack_step.pending_written) {
+                                if (rx.air_ack) |index| self.acks[index].frame = ack;
                             }
+                            if (!enhanced) self.emit(.{ .pending = ack.pending });
+                        } else {
                             rx.air_ack = self.launch_ack(rx.lease, rx.settings.power, ack);
                             self.emit(.dma_own_ack);
                             self.reach(.ack_dma);
@@ -1326,10 +1398,6 @@ pub const Model = struct {
                         }
                     }
                 } else if (reception.withhold and !closing and !faulting and reason == null and !bits.contains(.our_ack)) {
-                    self.bound(self.now +% (192 + 4256 + 320));
-                    self.emit(.dma_own_ack);
-                    self.reach(.ack_dma);
-                    self.emit(.fence);
                     self.retirement = .own_ack;
                     self.ack_service_at = null;
                     self.publish_rx(.lost);
@@ -1359,6 +1427,13 @@ pub const Model = struct {
             }
         }
         return null;
+    }
+
+    fn spend_counter(self: *Model, rx: anytype, ack: mac.Ack) void {
+        if (ack.bytes[0] & 8 == 0) return;
+        const seal = rx.settings.ack_security.?;
+        rx.saved.?.ack_security = .{ .key_index = seal.key_index, .frame_counter = seal.counter };
+        self.settings.ack_security.?.counter += 1;
     }
 
     fn start_tx(self: *Model) void {
@@ -1690,6 +1765,18 @@ pub const Model = struct {
         return null;
     }
 
+    fn acknowledge(self: *Model, consumed: Bits) void {
+        // W1C for the shared RX SFD register applies to both semantic roles.
+        var acknowledged = consumed;
+        if (consumed.contains(.rx_sfd) or consumed.contains(.peer_sfd)) {
+            acknowledged.insert(.rx_sfd);
+            acknowledged.insert(.peer_sfd);
+        }
+        self.evidence.bits = self.evidence.bits.differenceWith(acknowledged);
+        self.evidence.stale = self.evidence.stale.differenceWith(acknowledged);
+        if (acknowledged.contains(.rx_end)) self.air.rx = null;
+    }
+
     const Process = struct {
         quiescent: bool,
         peer_active: bool,
@@ -1703,7 +1790,55 @@ pub const Model = struct {
             .receiving = self.air.receiving,
         };
         self.reach(.before_events);
+        self.end_date = if (self.sampled_at) |last| last -% 8 else self.now -% 64;
+        self.sampled_at = self.now;
         return process;
+    }
+
+    /// The time once the script has reached `last`, which can still be ahead.
+    fn time_at(self: *const Model, last: Point) u64 {
+        var now = self.now;
+        for (self.script[self.cursor..]) |input| {
+            if (input.at != .after_read and input.at != last) break;
+            if (input.stimulus == .time) now = input.stimulus.time;
+        }
+        return now;
+    }
+
+    /// Proposal 17, "Admission" and "Outcomes". The step answers before the
+    /// settlement clears or decides anything.
+    fn answer(self: *Model, sampled: Evidence, process: Process, faulting: bool) AckStep {
+        if (!enhanced or faulting or self.failure != null or (self.armed != .R and self.armed != .B)) return .{};
+        const rx = if (self.reception) |*rx| rx else return .{};
+        const bits = sampled.bits;
+        const frame = self.air.rx orelse return .{};
+        if (!bits.contains(.rx_end) or bits.contains(.our_ack) or (rx.stamp != null and bits.contains(.rx_sfd))) return .{};
+        if (bits.contains(.rx_abort) and (sampled.rx_reason != 9 or process.receiving)) return .{};
+        if (rx.settings.promiscuous) return .{};
+        const reception = mac.receive(&rx.settings, frame.rx_dma_bytes orelse frame.bytes, frame.crc and frame.channel == rx.channel);
+        if (reception.ack == null and !reception.withhold) return .{};
+        if (reception.ack) |ack| if (ack.autonomous) {
+            if (self.time_at(.after_read) -% self.end_date > 128) return .{};
+            self.emit(.{ .pending = ack.pending });
+            return .{ .pending_written = true };
+        };
+        if (self.own_ack_dma_live) return .{};
+        if (reception.withhold or self.cuts_ack()) return .{ .outcome = .unanswered };
+        self.emit(.dma_own_ack);
+        const dma_prefix = self.obligation_count;
+        var cleared = sampled.bits.unionWith(sampled.stale);
+        for ([_]Latch{ .deadline, .watchdog, .wake }) |timer| cleared.remove(timer);
+        self.emit(.{ .clear = cleared });
+        self.emit(.fence);
+        const late = self.time_at(.ack_dma) -% self.end_date > 128;
+        if (!late) self.emit(.{ .enhanced_ack = reception.ack.? });
+        return .{ .outcome = if (late) .withheld else .notified, .handed_over = true, .dma_prefix = dma_prefix };
+    }
+
+    /// Table 3, RX_DONE v2 in Q: the longest ACK would reach the far stage.
+    fn cuts_ack(self: *const Model) bool {
+        return self.launching or
+            if (self.queued) |queued| !before(self.now +% (192 + 4256), far_stage(queued.tick)) else false;
     }
 
     fn service(self: *Model, process: Process, closing: bool, faulting: bool, sealing: bool, purpose: ?Close) void {
@@ -1719,7 +1854,10 @@ pub const Model = struct {
             self.own_ack_dma_live = false;
             for (self.obligations[obligation_before..self.obligation_count]) |action| switch (action) {
                 .dma_tx => self.tx_dma_live = true,
-                .dma_own_ack => self.own_ack_dma_live = true,
+                .dma_own_ack => if (!enhanced) {
+                    self.own_ack_dma_live = true;
+                },
+                .enhanced_ack => self.own_ack_dma_live = true,
                 else => {},
             };
         };
@@ -1741,6 +1879,8 @@ pub const Model = struct {
         const receiving = if (guard) process.receiving and !keep_arm else self.air.receiving;
         const had_rx = receiving or self.armed == .A or
             (!keep_arm and (sampled.bits.contains(.rx_sfd) or sampled.bits.contains(.rx_end)));
+        const sample_prefix = self.obligation_count;
+        self.ack_step = if (closing) .{} else self.answer(sampled, process, faulting);
         const clearing = self.obligation_count;
         self.emit(.{ .clear = .{} });
         const successor = sampled.bits.contains(.rx_sfd) or sampled.bits.contains(.rx_end);
@@ -1796,19 +1936,18 @@ pub const Model = struct {
             };
         }
         self.terminal_busy = false;
-        const consumed = sampled.bits.unionWith(sampled.stale);
+        var consumed = sampled.bits.unionWith(sampled.stale);
         const sampled_at = self.now;
-        self.reach_prefix(if (closing) .after_snapshot else .after_read, clearing);
-        self.reach_prefix(.clear, clearing);
-        // W1C for the shared RX SFD register applies to both semantic roles.
-        var acknowledged = consumed;
-        if (consumed.contains(.rx_sfd) or consumed.contains(.peer_sfd)) {
-            acknowledged.insert(.rx_sfd);
-            acknowledged.insert(.peer_sfd);
+        self.reach_prefix(if (closing) .after_snapshot else .after_read, sample_prefix);
+        if (self.ack_step.handed_over) {
+            // A latch that lands after this is not one of the sample's.
+            self.reach_prefix(.ack_dma, self.ack_step.dma_prefix);
+            const handed = self.obligations[self.ack_step.dma_prefix].clear;
+            self.acknowledge(handed);
+            consumed = consumed.differenceWith(handed);
         }
-        self.evidence.bits = self.evidence.bits.differenceWith(acknowledged);
-        self.evidence.stale = self.evidence.stale.differenceWith(acknowledged);
-        if (acknowledged.contains(.rx_end)) self.air.rx = null;
+        self.reach_prefix(.clear, clearing);
+        self.acknowledge(consumed);
         self.obligations[clearing] = .{ .clear = consumed };
         self.reach_prefix(.after_clear, clearing + 1);
         if (reason orelse (if (faulting) @as(?Radio.FaultReason, .radio_timeout) else self.failure)) |failure| {

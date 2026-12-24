@@ -20,8 +20,11 @@
 //! RAM and their call and data references stay there, except for the fatal exit.
 //! In --esp154 mode, check the linked slot-29 handler and its TX launch closure,
 //! and the launch of a submitted TX, which the time budget keeps in RAM,
-//! with no exceptions for flash references. Runtime Notify targets are outside
-//! the relocation graph.
+//! with no exceptions for flash references. A notify callback is registered at
+//! run time, outside the relocation graph: `notify` of a struct `WakeCallback`,
+//! the name that the clients in this tree give it, is a root. An image without
+//! one fails, so a renamed callback is not missed, and the driver refuses any
+//! callback in flash when it is registered.
 //! In --crypto mode, check the masked AES or SHA block, also without exceptions.
 //! With --radio-fatal-only, check only the radio fail-stop and exhaustion
 //! record roots, so a Debug image can show they hold without inlining.
@@ -292,6 +295,7 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
                 if (symbol.function and std.mem.eql(u8, function_name(symbol.name), "hal.radio.ieee802154.portable_core.State.start_tx")) break symbol;
             } else return error.MissingEsp154Launch;
             try add_root(arena, image, &roots, launch, &failures);
+            failures += try check_radio_masks(arena, image, &roots, verbose);
         },
         .crypto => {
             for ([_][]const u8{ "hal.aes.transform", "hal.sha.compress" }) |name| {
@@ -1001,6 +1005,71 @@ fn check_budgeted_masks(arena: std.mem.Allocator, image: Image, roots: *std.Arra
     return failures;
 }
 
+/// Every section that the portable 802.15.4 driver masks beside a live
+/// receiver is a root: a flash cache miss in one delays the service of an RX
+/// END and the interrupts after an ACK (docs/design/esp-openthread.md
+/// "What `E` rests on").
+fn check_radio_masks(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), verbose: bool) !usize {
+    var failures: usize = 0;
+    var masks = false;
+    var callbacks = false;
+    var used: [radio_maskers.len]bool = @splat(false);
+    next: for (image.symbols) |symbol| {
+        if (!symbol.function or !symbol.executable or symbol.size == 0) continue;
+        const name = function_name(symbol.name);
+        const callback = client_callback(symbol.name);
+        if (callback) {
+            callbacks = true;
+        } else {
+            if (!std.mem.startsWith(u8, name, "hal.radio.ieee802154")) continue;
+            const code = image.read(symbol.addr, symbol.size) orelse return error.UnreadableFunction;
+            if (!clears_mie(code)) continue;
+        }
+        for (radio_maskers, &used) |suffix, *matched| if (std.mem.endsWith(u8, name, suffix)) {
+            matched.* = true;
+            continue :next;
+        };
+        if (!callback) masks = true;
+        if (!is_ram_code(image, symbol)) {
+            std.log.err("{s} {s} flash", .{ symbol.name, if (callback) "is called under the driver's mask and is in" else "masks interrupts from" });
+            failures += 1;
+            continue;
+        }
+        try roots.append(arena, symbol);
+    }
+    if (verbose) for (radio_maskers, used) |name, matched| if (!matched) report_unused(name);
+    if (!masks) {
+        std.log.err("no section of the 802.15.4 driver that masks interrupts", .{});
+        return error.MissingRadioMask;
+    }
+    if (!callbacks) {
+        std.log.err("no client callback named WakeCallback.notify", .{});
+        return error.MissingClientCallback;
+    }
+    return failures;
+}
+
+/// `notify` of a struct declared as `WakeCallback`. The clients choose that
+/// struct with an `if`, so it is anonymous to Zig, which appends a
+/// compilation-dependent index to its name.
+fn client_callback(name: []const u8) bool {
+    const owner = std.mem.cutSuffix(u8, function_name(name), ".notify") orelse return false;
+    const dot = std.mem.findScalarLast(u8, owner, '.') orelse return false;
+    const index = std.mem.cutPrefix(u8, owner[dot + 1 ..], "WakeCallback") orelse return false;
+    if (index.len == 0) return true;
+    return decimal(std.mem.cutPrefix(u8, index, "__struct_") orelse return false);
+}
+
+/// Sections that run with the receiver off.
+const radio_maskers = [_][]const u8{
+    // The start of the RF and the MAC, and their stop once the MAC is isolated.
+    ".enable_checked",
+    ".release_idle_rf",
+    ".H2_Hardware.set_clocks",
+    // The backoffs' seed, drawn ahead of the start.
+    ".Backoffs.enable",
+};
+
 fn add_mask_root(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), symbol: Symbol, failures: *usize) !void {
     if (!in_ram_text(image, symbol)) {
         std.log.err("{s} can clear mstatus.MIE outside RAM text", .{symbol.name});
@@ -1599,4 +1668,19 @@ test "installed hook address must resolve to executable RAM" {
     sections[0].flash = true;
     callbacks[0].addr = sections[0].addr;
     try std.testing.expect(!is_ram_code(image, starting_at(image, sections[0].addr, AnyFunction{}).?));
+}
+
+test "a client callback is found in a named and in an anonymous struct" {
+    for ([_][]const u8{
+        "probe.WakeCallback.notify",
+        "radio.Adapter.WakeCallback__struct_2041.notify",
+        "owner.Owner.WakeCallback__struct_7.notify__func_12",
+    }) |name| try std.testing.expect(client_callback(name));
+    for ([_][]const u8{
+        "radio.Adapter.WakeCallback__struct_2041.signal",
+        "radio.Adapter.WakeCallback__struct_x.notify",
+        "radio.Adapter.WakeCallbacks.notify",
+        "radio.Adapter.notify",
+        "notify",
+    }) |name| try std.testing.expect(!client_callback(name));
 }
