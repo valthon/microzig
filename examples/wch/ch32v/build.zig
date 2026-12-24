@@ -172,6 +172,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = mb.ports.ch32v.boards.ch32v305.nano_ch32v305, .name = "nano_ch32v305_blinky", .file = "src/board_blinky.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v307.ch32v307v_r1_1v0, .name = "ch32v307v_r1_1v0_blinky", .file = "src/blinky.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v307.ch32v307v_r1_1v0, .name = "ch32v307v_r1_1v0_usb_cdc", .file = "src/usb_cdc.zig" },
+        .{ .target = mb.ports.ch32v.boards.ch32v307.yd_ch32v307vct6_usbfs, .name = "yd_ch32v307vct6_usbfs_cdc", .file = "src/usb_cdc.zig" },
     };
 
     for (available_examples) |example| {

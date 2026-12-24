@@ -157,6 +157,8 @@ boards: struct {
     ch32v307: struct {
         ch32v307v_r1_1v0: *const microzig.Target,
         yd_ch32v307vct6: *const microzig.Target,
+        /// The YD-CH32V307VCT6 with `hal.usb` on USBFS instead of USBHS.
+        yd_ch32v307vct6_usbfs: *const microzig.Target,
     },
 },
 
@@ -259,6 +261,14 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     });
 
+    const board_yd_ch32v307vct6_usbfs = chip_ch32v307xc.derive(.{
+        .board = .{
+            .name = "YD-CH32V307VCT6 (USBFS)",
+            .url = "https://riscv.org/blog/yd-ch32v307vct6-risc-v-mcu-board-comes-with-ethernet-and-plenty-of-i-os-jean-luc-aufranc-cnx-software/",
+            .root_source_file = b.path("src/boards/YD_CH32V307VCT6_USBFS.zig"),
+        },
+    });
+
     const board_lana_tny = chip_ch32v203x6.derive(.{
         .board = .{
             .name = "LANA TNY",
@@ -317,6 +327,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .ch32v307 = .{
                 .ch32v307v_r1_1v0 = board_ch32v307v_r1_1v0,
                 .yd_ch32v307vct6 = board_yd_ch32v307vct6,
+                .yd_ch32v307vct6_usbfs = board_yd_ch32v307vct6_usbfs,
             },
         },
     };
