@@ -4,10 +4,13 @@ pub const cpu = mock.cpu;
 pub const mmio = @import("core").mmio;
 pub const drivers = mock.drivers;
 pub const interrupt = mock.interrupt;
+pub const can1_model = mock.can1_model;
 const fixture = @import("fixture");
 pub const config = .{ .has_board = fixture.has_board or fixture.yd_board };
 pub const HAL_Options = hal.HAL_Options;
 pub const has_root_init = fixture.root;
+/// The test runner is the root, so the CAN fixture declares `ch32v_can` here.
+pub const test_ch32v_can = if (fixture.can1) .can1 else .none;
 pub const options = .{
     .hal = HAL_Options{
         .use_tim2_timebase = fixture.use_tim2_timebase,

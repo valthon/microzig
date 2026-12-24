@@ -1,3 +1,4 @@
+const std = @import("std");
 const microzig = @import("microzig");
 const variant = @import("variant").chip;
 pub const d8c = variant == .v30x_d8c or variant == .v307;
@@ -17,8 +18,9 @@ pub const rtc = @import("rtc.zig");
 pub const backup = @import("backup.zig");
 pub const power = @import("power.zig");
 pub const can = @import("can.zig");
-const irq_share = @import("irq_share.zig");
-const can_use = @import("can_resources.zig").use;
+pub const irq_share = @import("irq_share.zig");
+const can_resources = @import("can_resources.zig");
+const can_use = can_resources.use;
 pub const Claim = @import("claim.zig").Claim;
 pub const adc = @import("adc.zig");
 pub const timer = @import("timer.zig");
@@ -38,14 +40,44 @@ pub const HAL_Options = struct {
     timebase: ?time.Timebase = null,
     use_tim2_timebase: ?bool = null,
     clock_preset: ?clocks.Preset = clocks.board_preset(),
+    /// Called by `irq_share.dispatch` on vectors 35 and 36 after the USBD and CAN1 services:
+    /// the place for an application that schedules foreground polling from the USB interrupt.
+    usbd_interrupt_hook: ?*const fn () void = null,
+    /// The application's USB_LP_CAN1_RX0 handler calls `irq_share.dispatch()`. Without it,
+    /// such a handler is a compile error in an image that declares `ch32v_usbd` true
+    /// ("Merged-stage gate installation" in docs/design/usb-device.md).
+    usbd_vector_from_application: bool = false,
 };
+
+const shared_owners: irq_share.Owners = .{ .usbd = can_resources.usbd, .can1 = can_use.enables_can1() };
+const shared_default: ?microzig.cpu.InterruptHandler =
+    if (irq_share.supplies_default(shared_owners)) irq_share.handler else null;
+
+/// The vector table's rule for an application handler on a vector USBD shares with CAN1, or
+/// null for every other vector (`cpus/main.zig: generate_vector_table`).
+pub fn application_handler_rule(comptime name: []const u8) ?irq_share.Verdict {
+    const line: irq_share.Line = if (std.mem.eql(u8, name, "USB_HP_CAN1_TX"))
+        .usb_hp_can1_tx
+    else if (std.mem.eql(u8, name, "USB_LP_CAN1_RX0"))
+        .usb_lp_can1_rx0
+    else
+        return null;
+    return irq_share.handler_verdict(
+        shared_owners,
+        line,
+        microzig.options.overwrite_hal_interrupts,
+        microzig.options.hal.usbd_vector_from_application,
+    );
+}
+
+pub const usbd_vector_message = irq_share.usbd_vector_message;
 
 /// Default interrupt handlers provided by the HAL
 pub const default_interrupts: microzig.cpu.InterruptOptions = .{
     .NMI = clocks.css_nmi,
     .TIM2 = if (time.uses_tim2()) time.tim2_handler else null,
-    .USB_HP_CAN1_TX = if (can_use.enables_can1()) irq_share.dispatch else null,
-    .USB_LP_CAN1_RX0 = if (can_use.enables_can1()) irq_share.dispatch else null,
+    .USB_HP_CAN1_TX = shared_default,
+    .USB_LP_CAN1_RX0 = shared_default,
     .CAN1_RX1 = if (can_use.enables_can1()) can.can1_interrupt else null,
     .CAN1_SCE = if (can_use.enables_can1()) can.can1_interrupt else null,
     .CAN2_TX = if (can.has_can2 and can_use.enables_can2()) can.can2_interrupt else null,
