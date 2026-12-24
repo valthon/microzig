@@ -26,13 +26,15 @@ comptime {
 const suite = protocol.peer_suite;
 
 var hardware: hal.ieee802154.Radio = undefined;
+/// Too large for the stack.
+var peer: protocol.Peer(Interface) = undefined;
 
 pub fn main() void {
     start() catch |err| {
         harness.check(suite, "init", false, "error={s}", .{@errorName(err)});
         harness.finish(suite);
     };
-    var peer: protocol.Peer(Interface) = .{ .radio = hardware.ieee802154_radio() };
+    peer = .{ .radio = hardware.ieee802154_radio() };
     harness.serve_stream(&peer);
 }
 

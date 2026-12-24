@@ -201,6 +201,8 @@ pub const Session = struct {
     page: ?protocol.Entries = null,
     /// Log pages delivered, repeats included.
     pages: u32 = 0,
+    /// The last part of a captured frame, for an image that asks for one.
+    part: if (gaps) ?protocol.Capture else void = if (gaps) null else {},
 
     log: [protocol.log_capacity]protocol.Entry = undefined,
     logged: usize = 0,
@@ -249,7 +251,9 @@ pub const Session = struct {
                     if (self.heard == self.references.len) return error.TooManyFrames;
                     self.references[self.heard] = .{ .sequence = sequence, .ack_sent = rx.ack_sent, .at_us = rx.timestamp_us };
                     self.heard += 1;
-                } else if (gaps) root.receive_frame(rx);
+                } else if (gaps) {
+                    if (protocol.decode_capture(rx.bytes)) |part| self.part = part else root.receive_frame(rx);
+                }
             },
             .rx_error => |err| if (err == .aborted) {
                 self.aborted += 1;
@@ -319,7 +323,7 @@ pub const Session = struct {
     }
 
     /// Null without an ACK.
-    fn command(self: *Session, value: *const protocol.Command, commands: *verdict.Unanswered) !?Tx {
+    pub fn command(self: *Session, value: *const protocol.Command, commands: *verdict.Unanswered) !?Tx {
         var buffer: [protocol.max_frame_len]u8 = undefined;
         self.sequence +%= 1;
         const bytes = protocol.encode_command(&buffer, self.sequence, value);

@@ -238,6 +238,11 @@ const Node = struct {
         self.listen_on(channel);
     }
 
+    /// The peer only overhears after a template, which no exchange sends.
+    pub fn set_promiscuous(_: *Node, _: bool) void {
+        unreachable;
+    }
+
     pub fn sleep(self: *Node) Radio.Error!void {
         if (self.tx) |tx| self.push(.{ .tx_done = .{ .status = .aborted, .timestamp_us = tx.sfd_us } });
         self.tx = null;
