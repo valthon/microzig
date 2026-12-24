@@ -55,6 +55,12 @@ disable Thread, IPv6, and the link before calling `node.deinit()`.
 A router holds up to 10 children; `max_children` changes that, and the settings store grows with
 it. Set `commissioner = true` on a device that admits joiners.
 
+A joiner discovers only networks that have its own PAN ID, unless that PAN ID is `0xffff`. A node
+that was part of a network keeps its PAN ID when Thread stops, so joining a network with another
+PAN ID by passphrase ends in `OT_ERROR_NOT_FOUND`. Before such a join, disable Thread and call
+`otLinkSetPanId(instance, 0xffff)` (`panid 0xffff` on the command line), or do a factory reset.
+Both erase the stored datasets. `otJoinerStart` also needs IPv6 enabled and Thread disabled.
+
 `cli = true` adds OpenThread's command line. Call `openthread.cli.init(node.instance, write)` after
 `node.init`, and pass each line to `openthread.cli.input_line`. It also compiles in OpenThread's log,
 which the `log level` command controls, and the MAC filter. For a complete node, see
