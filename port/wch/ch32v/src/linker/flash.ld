@@ -18,8 +18,9 @@ SECTIONS
     *(.rodata*)
   } > flash0
 
-  .eh_frame_hdr : { *(.eh_frame_hdr) } > flash0
-  .eh_frame : { KEEP(*(.eh_frame)) } > flash0
+  /* Nothing unwinds from DWARF CFI on this target, so the tables only cost
+   * flash, as in the CH32H scripts. */
+  /DISCARD/ : { *(.eh_frame*) }
 
   /* Keep flash VMA sections before the RAM VMA section, including when
    * .data has no contents. Zig objcopy emits binaries in this order. */
