@@ -23,6 +23,11 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
         var longest_process_us: u64 = 0;
         var longest_command_us: u64 = 0;
 
+        comptime {
+            // A line cut at the end of the buffer must be too long for OpenThread.
+            std.debug.assert(Lines.capacity > openthread.cli.max_line_len);
+        }
+
         /// Text waiting for the host, so that one that does not read never holds up the radio. Text
         /// that does not fit is dropped.
         pub const out = struct {
@@ -84,9 +89,15 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
                     },
                     '\r' => out.write("\r\n"),
                     '\n' => if (lines.len != 0) out.write("\r\n"),
-                    else => out.write(&byte),
+                    else => {
+                        // Not echoed either, so that the host shows what the buffer holds.
+                        if (lines.len == Lines.capacity) continue;
+                        out.write(&byte);
+                    },
                 }
-                const command = std.mem.trim(u8, lines.push(byte[0]) orelse continue, " \t");
+                const pushed = lines.push(byte[0]) orelse continue;
+                // One that fills the buffer may have lost its end. Keep its blanks, so that it is refused.
+                const command = if (pushed.len == Lines.capacity) pushed else std.mem.trim(u8, pushed, " \t");
                 if (Board.run_command(command)) return null;
                 return command;
             }
@@ -246,6 +257,36 @@ test "commands are echoed, edited and passed on, and output waits for the host" 
         Fake.drain(cli),
     );
     try std.testing.expect(Fake.flushes != 0);
+}
+
+test "a line that fills the buffer is refused, or runs once it is shortened" {
+    defer Fake.deinit();
+    const cli = CommandLine(Fake.module, struct {
+        pub const connection = Fake.connection;
+        pub const read = Fake.read;
+        pub const write = Fake.write;
+        pub const flush = Fake.flush;
+        pub const run_command = Fake.run_command;
+        pub const now_us = Fake.now_us;
+    });
+    var node: Fake.Node = .{};
+    const kept = "state" ++ @as([Lines.capacity - 5]u8, @splat('x'));
+    const refused = "\r\nError: the line is too long\r\n> ";
+
+    Fake.input = kept ++ "yz\r";
+    while (Fake.input.len != 0) cli.step(&node);
+    try std.testing.expectEqualStrings("", Fake.command.items);
+    try std.testing.expectEqualStrings(kept ++ refused, Fake.drain(cli));
+
+    // The host shows what the buffer holds, so erasing the shown x leaves the command.
+    Fake.input = kept ++ "yz" ++ @as([Lines.capacity - 5]u8, @splat(0x7f)) ++ "\r";
+    while (Fake.input.len != 0) cli.step(&node);
+    try std.testing.expectEqualStrings("state", Fake.command.items);
+
+    // Its blanks would trim to a command that lost its end.
+    Fake.input = "ping" ++ @as([Lines.capacity - 4]u8, @splat(' ')) ++ "yz\r";
+    while (Fake.input.len != 0) cli.step(&node);
+    try std.testing.expectEqualStrings("state", Fake.command.items);
 }
 
 test "a partial command does not outlive its connection" {
