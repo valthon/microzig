@@ -110,9 +110,12 @@ pub fn main() void {
 fn run() !void {
     if (@hasDecl(root, "prepare_radio")) try root.prepare_radio();
     heap = try bench.microzig.Allocator.init_with_heap(main_stack_len);
+    // The driver takes its memory from here. Without enough the start fails.
+    print("RESULT {s} start heap_free={d}", .{ label(), heap.free_heap() });
     defer retire(&session);
     errdefer bench.report_failure(suite, &device, false);
     session.radio = try bench.open(&device, heap.allocator(), protocol.dut);
+    print("RESULT {s} opened heap_free={d}", .{ label(), heap.free_heap() });
     const s = &session;
     s.radio.set_extended_address(extended);
     try s.radio.set_mac_keys(&.{
@@ -171,9 +174,12 @@ noinline fn idle_usable(s: *Session) !bool {
     return idle.usable();
 }
 
+/// Also after a start that failed, when `s.radio` has no value: the driver
+/// itself takes these calls in any state.
 fn retire(s: *Session) void {
-    s.radio.disable() catch |err| s.abandoned("disable", err);
-    while (bench.poll_with_fault_log(s.radio)) |_| {}
+    const radio = device.ieee802154_radio();
+    radio.disable() catch |err| s.abandoned("disable", err);
+    while (bench.poll_with_fault_log(radio)) |_| {}
     device.deinit() catch |err| s.abandoned("deinit", err);
 }
 
