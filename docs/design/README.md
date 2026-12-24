@@ -69,6 +69,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP32-H2 sleep and low-power support](esp32h2-sleep.md) | PMU sleep, wake sources, LP timer, RTC watchdog, and USB recovery |
 | [ESP32-C6 LP core across deep sleep](esp32c6-lp-core.md) | Independent LP execution, boot attach, deep wake and retained results and faults |
 | [ESP RTOS](esp-rtos.md) | task lifecycle, blocking waits, tick service and scheduler placement |
+| [ESP USB Serial/JTAG across sleep](esp-usb-sleep.md) | when sleep detaches and reattaches the port on the C3, C6, H2 and S31, and which budget each wait uses (design) |
 | [ESP radio stack and coexistence](esp-radio.md) | common radio lifetime, coexistence adapter, blob OS interface |
 | [RTT logging](rtt.md) | SEGGER RTT control block and locks on Arm and RISC-V |
 | [USB device stack](usb-device.md) | portable USB device core, controller ports, and class drivers |

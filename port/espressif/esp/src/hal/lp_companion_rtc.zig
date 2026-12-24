@@ -13,9 +13,7 @@ fn cycles() error{Timeout}!u32 {
         @truncate(try microzig.hal.systimer.unit(0).try_read());
 }
 
-fn fence() void {
-    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
-}
+const fence = @import("lp_companion_shared.zig").fence;
 
 fn snapshot() ?u48 {
     const high = timer.MAIN_BUF0_HIGH.read().MAIN_TIMER_BUF0_HIGH;

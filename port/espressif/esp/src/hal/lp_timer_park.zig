@@ -8,5 +8,5 @@ const p = microzig.chip.peripherals;
 /// compare to the end of the counter's range instead.
 pub inline fn park() void {
     p.LP_TIMER.TAR1_HIGH.write(.{ .MAIN_TIMER_TAR_HIGH1 = 0xffff, .MAIN_TIMER_TAR_EN1 = 1 });
-    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    @import("lp_companion_shared.zig").fence();
 }

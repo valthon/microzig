@@ -48,18 +48,22 @@ pub const bus_reset = struct {
 };
 
 inline fn int_raw() u32 {
+    if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.raw_read)] += 1;
     return if (host_test) test_host.int_raw else USB_SERIAL_JTAG.INT_RAW.raw;
 }
 
 fn int_ena() linksection(call_text) u32 {
+    if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.enable_read)] += 1;
     return if (host_test) test_host.int_ena else USB_SERIAL_JTAG.INT_ENA.raw;
 }
 
 fn set_int_ena(bits: u32) linksection(call_text) void {
+    if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.enable_write)] += 1;
     if (host_test) test_host.int_ena = bits else USB_SERIAL_JTAG.INT_ENA.write_raw(bits);
 }
 
 fn clear_interrupts(bits: u32) linksection(call_text) void {
+    if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.clear_write)] += 1;
     if (host_test) test_host.clear_interrupts(bits) else USB_SERIAL_JTAG.INT_CLR.write_raw(bits);
 }
 
@@ -439,7 +443,7 @@ pub const Reenumeration = struct {
     }
 };
 
-/// Options for one Disconnect (begin to finish) or one reconnect().
+/// Options for one Disconnect (begin, drop_pads, finish) or one reconnect().
 pub const ReattachOptions = struct {
     /// Bound on the post-attach wait for a host bus reset. The wait runs at
     /// the caller's interrupt level when begin() counted a host as attached.
@@ -463,8 +467,9 @@ pub const ReattachOptions = struct {
 ///
 /// Limitation: the history starts empty. On the first detach after power-up,
 /// or after the host attaches, a host still in its attach debounce shows no
-/// SOF and no pending reset, so begin() counts no host and finish() neither
-/// waits nor records anything; detaching again right away can keep the host
+/// SOF and no pending reset, so begin() counts no host. finish() still holds the
+/// detach, then skips the bus reset wait and leaves the history unchanged.
+/// Detaching again right away can keep the host
 /// from ever resetting the bus. Before the first back-to-back detach, call
 /// wait_for_host() with the same handle.
 pub const Attachment = struct {
@@ -538,12 +543,149 @@ test "without an Attachment only a SOF or a pending bus reset counts" {
     try std.testing.expect(!host_present(null, false, false));
 }
 
+const record_sleep_usb = host_test and @hasDecl(microzig, "usb_sleep_trace");
+
+fn recording_sleep() bool {
+    return if (record_sleep_usb) microzig.usb_sleep_trace.active else false;
+}
+
+const Test_USB_Access = enum { raw_read, enable_read, enable_write, clear_write, frame_read, ep1_conf_read, ep1_conf_write };
+var test_usb_accesses: [@typeInfo(Test_USB_Access).@"enum".field_names.len]usize = @splat(0);
+
+pub fn test_expect_no_usb_aux_accesses() !void {
+    if (!record_sleep_usb) @compileError("sleep USB recording backend required");
+    for (test_usb_accesses) |accesses| try std.testing.expectEqual(0, accesses);
+}
+
+pub fn test_sleep_usb_time() u64 {
+    if (!record_sleep_usb) @compileError("sleep USB recording backend required");
+    return test_host.clock_us();
+}
+
+var test_zero_disconnect = false;
+
+fn use_zero_disconnect() bool {
+    return zero_hold or (recording_sleep() and test_zero_disconnect);
+}
+
+pub fn test_sleep_zero_hold(enabled: bool) void {
+    if (!record_sleep_usb) @compileError("sleep USB recording backend required");
+    test_zero_disconnect = enabled;
+}
+
+pub fn test_sleep_raw_grant() void {
+    if (!record_sleep_usb) @compileError("sleep USB recording backend required");
+    HeldTestLogger.service_active = true;
+    HeldTestLogger.irq_state.raw_granted = true;
+}
+
+pub fn test_sleep_busy_logger(busy: bool) void {
+    if (!record_sleep_usb) @compileError("sleep recording backend required");
+    if (use_zero_disconnect()) {
+        logger.state.busy = busy;
+    } else {
+        HeldTestLogger.service_active = busy;
+        HeldTestLogger.irq_state.raw_granted = busy;
+    }
+}
+
+pub fn test_record_sleep(host_reset: bool) void {
+    if (!record_sleep_usb) @compileError("sleep USB recording backend required");
+    reset_held_test_logger();
+    test_usb_accesses = @splat(0);
+    test_zero_disconnect = false;
+    microzig.usb_sleep_trace.active = true;
+    if (host_reset) test_host.bus_reset();
+}
+
+/// Start with enabled pads but no pending bus reset or SOF activity.
+pub fn test_record_sleep_without_host() void {
+    test_record_sleep(false);
+    test_host.frames = false;
+}
+
+pub const TestSleepLoggerMode = enum { call_driven, service, zero_hold };
+
+pub fn test_sleep_logger(mode: TestSleepLoggerMode, pending_reset: bool) void {
+    if (!record_sleep_usb) @compileError("sleep recording backend required");
+    test_sleep_zero_hold(mode == .zero_hold);
+    if (mode == .service) HeldTestLogger.service_active = true;
+    test_host.int_raw = token | if (pending_reset) reset else @as(u32, 0);
+    test_host.int_ena = token | reset;
+}
+
+fn TestLoggerSnapshot(comptime active: type) type {
+    return struct {
+        hold: @TypeOf(active.hold),
+        state: @TypeOf(active.state),
+        requests: @TypeOf(active.requests),
+        irq_state: @TypeOf(active.irq_state),
+        call_driven_users: usize,
+        body_hold_mark: u32,
+        body_release_mark: u32,
+        raw_claim: bool,
+        body_had_grant: bool,
+        service_active: bool,
+    };
+}
+
+fn test_snapshot_logger(comptime active: type) TestLoggerSnapshot(active) {
+    return .{
+        .hold = active.hold,
+        .state = active.state,
+        .requests = active.requests,
+        .irq_state = active.irq_state,
+        .call_driven_users = active.call_driven_users,
+        .body_hold_mark = active.body_hold_mark,
+        .body_release_mark = active.body_release_mark,
+        .raw_claim = active.raw_claim,
+        .body_had_grant = active.body_had_grant,
+        .service_active = active.service_active,
+    };
+}
+
+const TestSleepSnapshot = struct {
+    held: TestLoggerSnapshot(HeldTestLogger),
+    zero: TestLoggerSnapshot(logger),
+    reset_count: u32,
+    attach_mark: u32,
+    raw: u32,
+    ena: u32,
+    pended: bool,
+    pads_enabled: bool,
+    packets: usize,
+    bytes_written: usize,
+};
+
+pub fn test_sleep_snapshot() TestSleepSnapshot {
+    if (!record_sleep_usb) @compileError("sleep recording backend required");
+    return .{
+        .held = test_snapshot_logger(HeldTestLogger),
+        .zero = test_snapshot_logger(logger),
+        .reset_count = bus_reset.count,
+        .attach_mark = bus_reset.attach_mark,
+        .raw = test_host.int_raw,
+        .ena = test_host.int_ena,
+        .pended = test_host.pended,
+        .pads_enabled = test_host.pads_enabled,
+        .packets = test_host.packet_count,
+        .bytes_written = test_host.byte_writes,
+    };
+}
+
+pub fn test_sleep_usb_prepared() bool {
+    if (!record_sleep_usb) @compileError("sleep USB recording backend required");
+    return test_host.radio_checked_masked != null;
+}
+
 /// C3/C6 soft detach state. C6 TRM v1.2 §32.7 CONF0 (register 32.3),
 /// FRAM_NUM (32.17), INT_RAW/INT_ENA/INT_CLR (32.12/32.14/32.15) have the same pad,
 /// pull-override, SOF and bus-reset fields used below. This also preserves
 /// C6's USB_JTAG_BRIDGE_EN bit. Call-driven and zero-hold modes save and restore
-/// the caller's interrupt enables. In service mode the logger owns INT_ENA,
-/// disables it during detach and publishes the hold phase's mask on reattach.
+/// the caller's interrupt enables, clearing INT_ENA in preparation. Service
+/// mode leaves INT_ENA programmed and publishes a reattach hold in finish().
+/// drop_pads uses one prepared CONF0 store. The 10 ms hold runs in finish()
+/// after a drop with a good clock.
 /// C3 TRM v1.4 §30.6 describes CONF0 (30.2) and INT_ENA (30.18).
 /// Serialize the entire begin/finish interval against all
 /// USB users; pending CDC/JTAG transfers may be lost. Masking interrupts alone
@@ -551,16 +693,78 @@ test "without an Attachment only a SOF or a pending bus reset counts" {
 /// users before begin(), and keep them quiescent through finish().
 /// Requires running PLL/APB clocks (C3 TRM v1.4 §30.4) and SYSTIMER unit 0.
 pub const Disconnect = struct {
-    conf0: if (host_test) struct { USB_PAD_ENABLE: u1 } else @TypeOf(USB_SERIAL_JTAG.CONF0.read()),
+    /// Under the sleep mask, reject an enabled port when policy or logger
+    /// ownership prevents a detach. Inspect logger state without touching USB.
+    pub const SleepAdmission = enum { unchecked, pads_off };
+
+    pub fn admit_sleep(policy: @import("sleep_usb_policy.zig").Policy) error{UsbSerialJtagActive}!SleepAdmission {
+        if (comptime primary_owned) require_primary();
+        if (!host_test) std.debug.assert(!microzig.interrupt.globally_enabled());
+        const busy = if (host_test and !use_zero_disconnect()) logger_busy(host_active_logger) else logger_busy(logger);
+        if (policy != .refuse and !busy) return .unchecked;
+        if (USB_SERIAL_JTAG.CONF0.read().USB_PAD_ENABLE != 0) return error.UsbSerialJtagActive;
+        return .pads_off;
+    }
+
+    /// The same uninterrupted sleep mask protects the admission result.
+    pub fn begin_admitted(admission: SleepAdmission, options: ReattachOptions, account_for_host: bool) RadioError!Disconnect {
+        if (comptime primary_owned) require_primary();
+        if (admission == .pads_off) return pads_disabled;
+        return begin(options, account_for_host);
+    }
+
+    fn logger_busy(active: type) bool {
+        if (active.panic_mode) return true;
+        if (active.service_active) return active.irq_state.raw_granted or active.requests.hold.detached;
+        return active.state.busy or active.raw_claim;
+    }
+
+    test "sleep detects every logger ownership state that excludes detachment" {
+        const active = HeldTestLogger;
+        for ([_]enum { panic, raw_grant, detach_request, writer, raw_claim }{ .panic, .raw_grant, .detach_request, .writer, .raw_claim }) |owner| {
+            reset_held_test_logger();
+            try std.testing.expect(!logger_busy(active));
+            switch (owner) {
+                .panic => active.panic_mode = true,
+                .raw_grant => {
+                    active.service_active = true;
+                    active.irq_state.raw_granted = true;
+                },
+                .detach_request => {
+                    active.service_active = true;
+                    active.requests.hold.detached = true;
+                },
+                .writer => active.state.busy = true,
+                .raw_claim => active.raw_claim = true,
+            }
+            try std.testing.expect(logger_busy(active));
+        }
+        reset_held_test_logger();
+    }
+
+    const Conf0 = if (host_test and !record_sleep_usb) struct { USB_PAD_ENABLE: u1 } else @TypeOf(USB_SERIAL_JTAG.CONF0.read());
+
+    conf0: Conf0,
+    pads_off: Conf0 = undefined,
+    dropped: bool = false,
     int_ena: u32,
     options: ReattachOptions,
     call_driven_reserved: bool = false,
     /// begin() counted a host as attached, so finish() waits for a bus reset.
     host_attached: bool,
 
+    /// Empty transaction after sleep admission has already found the pads off.
+    pub const pads_disabled: Disconnect = .{
+        .conf0 = std.mem.zeroes(Conf0),
+        .int_ena = 0,
+        .options = .{},
+        .host_attached = false,
+    };
+
     /// Pads disabled by the application (CONF0.USB_PAD_ENABLE = 0) are left
-    /// untouched: no register is written and finish() returns null.
-    /// Otherwise detaches and holds the detach for 10 ms. A host counts as
+    /// untouched: only CONF0 is read, and finish() returns null.
+    /// Otherwise prepares the detach while leaving the pads enabled. With host
+    /// accounting enabled, a host counts as
     /// attached if a bus reset has been counted since the last attach mark,
     /// if options.attachment records a reset seen by the last wait (see
     /// Attachment), or else if the SOF frame index advances while
@@ -573,28 +777,31 @@ pub const Disconnect = struct {
     /// returns error.RadioActive before touching USB while a radio lifecycle
     /// is live (see RadioError); the check runs under the caller's mask, so
     /// none can start before finish() returns.
-    pub fn begin(options: ReattachOptions) RadioError!Disconnect {
+    pub fn begin(options: ReattachOptions, account_for_host: bool) RadioError!Disconnect {
         if (comptime primary_owned) require_primary();
         if (!host_test) std.debug.assert(!microzig.interrupt.globally_enabled());
         try check_radio_idle();
-        if (zero_hold) return begin_zero(options);
+        if (if (comptime record_sleep_usb) use_zero_disconnect() else zero_hold) return begin_zero(options, account_for_host);
         var saved: Disconnect = .{
-            .conf0 = if (host_test) .{ .USB_PAD_ENABLE = @intFromBool(test_host.pads_enabled) } else USB_SERIAL_JTAG.CONF0.read(),
-            .int_ena = int_ena(),
+            .conf0 = if (record_sleep_usb and recording_sleep()) microzig.usb_sleep_trace.read_conf0() else if (host_test) .{ .USB_PAD_ENABLE = @intFromBool(test_host.pads_enabled) } else USB_SERIAL_JTAG.CONF0.read(),
+            .int_ena = 0,
             .options = options,
             .host_attached = false,
         };
         if (saved.conf0.USB_PAD_ENABLE == 0) return saved;
+        // finish() cannot publish the hold over a raw TX grant. Refuse before
+        // the pads change. Sleep admission returns an error for this state.
         const active = if (host_test) host_active_logger else logger;
+        if (active.hold_enabled and active.service_active and active.irq_state.raw_granted)
+            @panic("USB Serial/JTAG detach with raw TX locked");
+        saved.int_ena = int_ena();
         const service_mode = active.hold_enabled and !active.begin_call_driven();
         saved.call_driven_reserved = active.hold_enabled and !service_mode;
-        if (!service_mode) fold_bus_reset();
-        const reset_pending = bus_reset.count != bus_reset.attach_mark or (service_mode and int_raw() & reset != 0);
-        saved.host_attached = host_present(options.attachment, false, reset_pending);
-        // The caller has already masked through finish, so the evidence and
-        // request are sampled atomically with respect to the logger handler.
-        if (service_mode) _ = active.change_hold(.detach_request, true);
-        if (!saved.host_attached) {
+        // Preserve reset and token latches until the transaction has dropped
+        // the pads. A sampled reset counts without folding it into the logger.
+        const reset_pending = account_for_host and sampled_reset();
+        saved.host_attached = account_for_host and host_present(options.attachment, false, reset_pending);
+        if (account_for_host and !saved.host_attached) {
             const frame = frame_index();
             const sof_deadline = Deadline.init_relative(logger_now(service_mode), .from_ms(3));
             while (!sof_deadline.is_reached_by(logger_now(service_mode))) {
@@ -605,45 +812,40 @@ pub const Disconnect = struct {
             }
         }
         if (!service_mode) set_int_ena(0);
-        detach_pads();
-        if (host_test) return saved;
-        if (service_mode) {
-            const hold_until = time.deadline_from(service_now(), .from_ms(10));
-            while (!hold_until.is_reached_by(service_now())) {}
-        } else {
-            time.sleep_ms(10);
-        }
+        saved.prepare_pads();
         return saved;
     }
 
-    inline fn detach_pads() void {
-        if (host_test) {
-            test_host.pads_enabled = false;
-            return;
-        }
-        // C3 TRM v1.4 Table 5.12-1 USB note; §30.6 register 30.2:
-        // PHY_SEL=0, override=8, DP PU/PD=9/10, DM PU/PD=11/12,
-        // pad enable=14. Pad disable alone leaves D+ pulled up.
-        // esp-hal PR #6808 uses the same pull override for sleep:
-        // https://github.com/esp-rs/esp-hal/pull/6808
-        shared.modify(&USB_SERIAL_JTAG.CONF0, .{
-            .PAD_PULL_OVERRIDE = 1,
-            .DP_PULLUP = 0,
-            .DM_PULLUP = 0,
-            .DP_PULLDOWN = 1,
-            .USB_PAD_ENABLE = 0,
-        });
+    inline fn sampled_reset() bool {
+        return bus_reset.count != bus_reset.attach_mark or int_raw() & reset != 0;
     }
 
-    fn begin_zero(options: ReattachOptions) Disconnect {
+    inline fn prepare_pads(self: *Disconnect) void {
+        self.pads_off = if (host_test and !record_sleep_usb) .{ .USB_PAD_ENABLE = 0 } else @import("usb_sleep_pads.zig").prepare(self.conf0);
+    }
+
+    pub noinline fn drop_pads(self: *Disconnect) linksection(".ram_text") void {
+        if (comptime primary_owned) require_primary();
+        if (self.conf0.USB_PAD_ENABLE == 0 or self.dropped) return;
+        // Both begin paths prepare pads_off before returning enabled pads.
+        self.dropped = true;
+        if (record_sleep_usb and recording_sleep()) USB_SERIAL_JTAG.CONF0.write(self.pads_off);
+        if (host_test) {
+            test_host.pads_enabled = false;
+        } else {
+            USB_SERIAL_JTAG.CONF0.write(self.pads_off);
+        }
+    }
+
+    fn begin_zero(options: ReattachOptions, account_for_host: bool) Disconnect {
         var saved: Disconnect = .{
             .conf0 = std.mem.zeroes(@FieldType(Disconnect, "conf0")),
             .int_ena = 0,
             .options = options,
             .host_attached = false,
         };
-        if (!saved.sample_disconnect()) return saved;
-        if (!saved.host_attached) {
+        if (!saved.sample_disconnect(account_for_host)) return saved;
+        if (account_for_host and !saved.host_attached) {
             const frame = frame_index();
             const deadline = Deadline.init_relative(service_now(), .from_ms(3));
             while (!deadline.is_reached_by(service_now())) {
@@ -653,60 +855,67 @@ pub const Disconnect = struct {
                 }
             }
         }
-        if (saved.detach_zero()) {
-            const hold_until = time.deadline_from(service_now(), .from_ms(10));
-            while (!hold_until.is_reached_by(service_now())) {}
-        }
+        saved.prepare_zero();
         return saved;
     }
 
-    noinline fn sample_disconnect(self: *Disconnect) linksection(".ram_text") bool {
+    noinline fn sample_disconnect(self: *Disconnect, account_for_host: bool) linksection(".ram_text") bool {
         const cs = call_section(.zero_disconnect_sample);
         defer leave_section(cs);
         if (USB_SERIAL_JTAG.CONF0.read().USB_PAD_ENABLE == 0) return false;
-        fold_call_reset(logger);
-        self.host_attached = host_present(self.options.attachment, false, bus_reset.count != bus_reset.attach_mark);
+        if (!account_for_host) return true;
+        self.host_attached = host_present(self.options.attachment, false, sampled_reset());
         return true;
     }
 
-    noinline fn detach_zero(self: *Disconnect) linksection(".ram_text") bool {
+    noinline fn prepare_zero(self: *Disconnect) linksection(".ram_text") void {
         const cs = call_section(.zero_detach_pads);
         defer leave_section(cs);
         const conf0 = USB_SERIAL_JTAG.CONF0.read();
-        if (conf0.USB_PAD_ENABLE == 0) return false;
+        if (conf0.USB_PAD_ENABLE == 0) return;
         self.conf0 = conf0;
         self.int_ena = int_ena();
         set_int_ena(0);
-        detach_pads();
-        return true;
+        self.prepare_pads();
     }
 
     /// Reattach after clocks are restored and return whether a fresh host bus
     /// reset arrived within the begin() options' bus_reset_timeout (§30.6
-    /// registers 30.16/30.19). Returns null without waiting when begin() saw
-    /// the pads disabled (nothing was changed) or counted no host (see begin).
+    /// registers 30.16/30.19). A drop with a good clock always incurs the
+    /// 10 ms hold before reattach. With no host counted, returns null after
+    /// reattach and skips the reset wait. Without a drop, skips both waits.
     /// A wait's result is recorded in options.attachment when one was given:
     /// a seen reset makes later begin() calls count the host as attached, a
     /// timeout ends that. This does not prove CDC traffic works. Restores
-    /// CONF0 even on timeout. Call-driven and zero-hold modes restore the
+    /// CONF0 even on a bus reset timeout. With the pads still on or the PHY
+    /// clock bad, only releases the logger and interrupt enables.
+    /// Call-driven and zero-hold modes restore the
     /// saved interrupt enables. Service mode publishes the new hold phase's
     /// mask. If the pads were restored, the hold starts after any wait. Call once.
-    pub fn finish(self: Disconnect) ?bool {
+    pub fn finish(self: Disconnect, clock_good: bool) ?bool {
         if (comptime primary_owned) require_primary();
         if (!host_test) std.debug.assert(!microzig.interrupt.globally_enabled());
         if (self.conf0.USB_PAD_ENABLE == 0) return null;
-        if (zero_hold) return self.finish_zero();
+        if (if (comptime record_sleep_usb) use_zero_disconnect() else zero_hold) return self.finish_zero(clock_good);
         const reattach_logger = if (host_test) host_active_logger else logger;
         const service_mode = reattach_logger.hold_enabled and reattach_logger.service_active;
         defer {
             if (service_mode) {
-                _ = reattach_logger.change_hold(.detach_request, false);
+                if (self.dropped and clock_good) {
+                    // Sleep admission excluded a raw grant. With the caller
+                    // masked through recovery the service body cannot grant one.
+                    _ = reattach_logger.change_hold(.detach_request, false);
+                }
             } else {
-                reattach_logger.start_hold();
+                // The call-driven reservation prevents service activation.
+                if (self.dropped and clock_good) reattach_logger.start_hold();
                 set_int_ena(self.int_ena);
+                // Only a successful reservation sets this flag. Finish consumes it once.
                 if (self.call_driven_reserved) reattach_logger.end_call_driven();
             }
         }
+        if (!self.dropped or !clock_good) return null;
+        wait_detach_hold(service_mode);
         if (service_mode) clear_interrupts(reset) else fold_bus_reset();
         const mark = bus_reset.count;
         bus_reset.attach_mark = mark;
@@ -717,10 +926,10 @@ pub const Disconnect = struct {
     }
 
     inline fn restore_pads(self: Disconnect) void {
-        if (!host_test) {
+        if (!host_test or (record_sleep_usb and recording_sleep())) {
             // ESP-IoT-Solution, "Using USB-Serial-JTAG pins as normal GPIO":
             // https://docs.espressif.com/projects/esp-iot-solution/en/latest/usb/usb_overview/usb_serial_jtag.html
-            // begin() supplied override, D+ pulldown and the >=10 ms hold.
+            // drop_pads supplied override and D+ pulldown; finish waited the hold.
             // That page's pad enable, D+ pull-down off and D+ pull-up on, folded
             // into one write: separate writes would leave the pad enabled with D+
             // pulled down (SE0) in between. §30.6 register 30.2 documents these as
@@ -741,6 +950,10 @@ pub const Disconnect = struct {
 
     fn wait_for_reset(self: Disconnect, mark: u32, service_mode: bool) ?bool {
         if (!self.host_attached) return null;
+        if (record_sleep_usb and recording_sleep()) {
+            microzig.usb_sleep_trace.reset_wait();
+            test_host.bus_reset_at_us = test_host.clock_us() + 500;
+        }
         const deadline = time.deadline_from(logger_now(service_mode), self.options.bus_reset_timeout);
         while (true) {
             if (!service_mode) fold_bus_reset();
@@ -749,10 +962,21 @@ pub const Disconnect = struct {
         }
     }
 
-    fn finish_zero(self: Disconnect) ?bool {
+    fn wait_detach_hold(service_mode: bool) void {
+        if (record_sleep_usb and recording_sleep()) microzig.usb_sleep_trace.detach_hold();
+        const deadline = Deadline.init_relative(logger_now(service_mode), .from_ms(10));
+        while (!deadline.is_reached_by(logger_now(service_mode))) {}
+    }
+
+    fn finish_zero(self: Disconnect, clock_good: bool) ?bool {
+        if (!self.dropped or !clock_good) {
+            self.restore_zero_interrupts(null, false);
+            return null;
+        }
+        wait_detach_hold(false);
         const mark = self.attach_zero();
         const seen = self.wait_for_reset(mark, false);
-        self.restore_zero_interrupts(seen);
+        self.restore_zero_interrupts(seen, true);
         return seen;
     }
 
@@ -766,11 +990,12 @@ pub const Disconnect = struct {
         return mark;
     }
 
-    noinline fn restore_zero_interrupts(self: Disconnect, seen: ?bool) linksection(".ram_text") void {
+    noinline fn restore_zero_interrupts(self: Disconnect, seen: ?bool, reattached: bool) linksection(".ram_text") void {
         const cs = call_section(.zero_restore_interrupts);
         defer leave_section(cs);
         record(self.options.attachment, seen);
-        logger.start_hold();
+        // The zero-hold logger has no deferred service owner.
+        if (reattached) logger.start_hold_zero();
         set_int_ena(self.int_ena);
     }
 };
@@ -784,7 +1009,7 @@ pub const Disconnect = struct {
 /// timeout expires (recording nothing), and at once when the application
 /// disabled the pads (CONF0.USB_PAD_ENABLE = 0). Call it after
 /// boot or attach, before back-to-back detaches or sleeps with
-/// .disconnect_and_reenumerate: a host still in its attach debounce sends
+/// .detach_and_wait_for_host: a host still in its attach debounce sends
 /// neither (see Attachment). A reset already cleared by the caller's USB
 /// interrupt handler through fold_bus_reset is visible in bus_reset.count. Interrupts stay
 /// enabled; requires active USB clocks and SYSTIMER unit 0. C6 register
@@ -825,6 +1050,7 @@ noinline fn service_note_host(attachment: ?*Attachment, evidence: bool) linksect
 }
 
 fn frame_index() u11 {
+    if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.frame_read)] += 1;
     if (host_test) return if (test_host.frames) @truncate(test_host.clock_us() / 1000) else 0;
     return USB_SERIAL_JTAG.FRAM_NUM.read().SOF_FRAME_INDEX;
 }
@@ -847,11 +1073,12 @@ fn frame_index() u11 {
 /// any shared attachment record serialized.
 pub fn reconnect(options: ReattachOptions) RadioError!?bool {
     if (comptime primary_owned) require_primary();
-    if (zero_hold) {
+    if (if (comptime record_sleep_usb) use_zero_disconnect() else zero_hold) {
         try check_radio_idle();
-        const disconnected = Disconnect.begin_zero(options);
+        var disconnected = Disconnect.begin_zero(options, true);
         if (disconnected.conf0.USB_PAD_ENABLE == 0) return null;
-        return disconnected.finish_zero();
+        disconnected.drop_pads();
+        return disconnected.finish_zero(true);
     }
     return reconnect_held(options);
 }
@@ -860,8 +1087,9 @@ noinline fn reconnect_held(options: ReattachOptions) RadioError!?bool {
     const cs = log_interrupt.enter_critical_section();
     defer cs.leave();
     // begin() checks for a radio under this mask, which lasts through finish().
-    const disconnected = try Disconnect.begin(options);
-    return disconnected.finish();
+    var disconnected = try Disconnect.begin(options, true);
+    disconnected.drop_pads();
+    return disconnected.finish(true);
 }
 
 /// error.RadioActive: a USB detach was refused because a radio lifecycle is
@@ -899,6 +1127,7 @@ noinline fn check_radio_idle() linksection(call_text) RadioError!void {
 /// Returns `false` if data can be sent.
 pub fn tx_fifo_full() linksection(call_text) bool {
     if (comptime primary_owned) require_primary();
+    if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.ep1_conf_read)] += 1;
     if (host_test) return test_host.full();
     return USB_SERIAL_JTAG.EP1_CONF.read().SERIAL_IN_EP_DATA_FREE == 0;
 }
@@ -912,6 +1141,7 @@ pub fn tx_fifo_flush() void {
 }
 
 fn fifo_flush() linksection(call_text) void {
+    if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.ep1_conf_write)] += 1;
     if (host_test) return test_host.flush();
     if (compatibility.chip == .esp32_p4) {
         USB_SERIAL_JTAG.EP1_CONF.write_raw(1); // P4 usb_serial_jtag_reg.h, WR_DONE strobe.
@@ -944,6 +1174,7 @@ inline fn fifo_write_unless_reset(byte: u8) bool {
 /// C3 TRM v1.4 §30.3.2; C6 TRM v1.2 §32.3.2: identical EP1 FIFO protocol.
 pub fn rx_fifo_available() bool {
     if (comptime primary_owned) require_primary();
+    if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.ep1_conf_read)] += 1;
     return USB_SERIAL_JTAG.EP1_CONF.read().SERIAL_OUT_EP_DATA_AVAIL != 0;
 }
 
@@ -3317,6 +3548,7 @@ test "logger strings crossing the line buffer keep their fields" {
 }
 
 fn reset_test_logger() void {
+    if (record_sleep_usb) microzig.usb_sleep_trace.active = false;
     test_host.reset();
     bus_reset.count = 0;
     bus_reset.attach_mark = 0;
@@ -3339,6 +3571,7 @@ const HeldTestLogger = Logger(256, null);
 const test_reattach_interval_us = 100_000;
 
 fn reset_held_test_logger() void {
+    if (record_sleep_usb) microzig.usb_sleep_trace.active = false;
     test_host.reset();
     bus_reset.count = 0;
     bus_reset.attach_mark = 0;
@@ -3505,6 +3738,7 @@ test "Disconnect finish starts the hold after a slow bus reset" {
 
     var attachment: Attachment = .{};
     const disconnected: Disconnect = .{
+        .dropped = true,
         .conf0 = .{ .USB_PAD_ENABLE = 1 },
         .int_ena = sof,
         .host_attached = true,
@@ -3513,7 +3747,7 @@ test "Disconnect finish starts the hold after a slow bus reset" {
     test_host.set_reading(false);
     const reset_at = test_host.clock_us() + 150_000;
     test_host.bus_reset_at_us = reset_at;
-    try std.testing.expectEqual(@as(?bool, true), disconnected.finish());
+    try std.testing.expectEqual(@as(?bool, true), disconnected.finish(true));
     try std.testing.expect(attachment.reset_seen);
     try std.testing.expect(test_host.clock_us() >= reset_at);
     try std.testing.expectEqual(sof, int_ena());
@@ -5159,13 +5393,39 @@ test "init_interrupt adopts the boot hold's queue and phase" {
     }
 }
 
+test "finish waits the full hold after a drop" {
+    reset_held_test_logger();
+    var connection = try Disconnect.begin(.{}, false);
+    try std.testing.expect(test_host.pads_enabled);
+    connection.drop_pads();
+    try std.testing.expect(!test_host.pads_enabled);
+    const start = test_host.clock_us();
+    try std.testing.expectEqual(null, connection.finish(true));
+    try std.testing.expect(test_host.clock_us() - start >= 10_000);
+    try std.testing.expect(test_host.pads_enabled);
+}
+
+test "finish leaves pads off and skips all waits on a bad clock" {
+    reset_held_test_logger();
+    const application_bits = sof | (1 << 2);
+    set_int_ena(application_bits);
+    var connection = try Disconnect.begin(.{}, false);
+    connection.drop_pads();
+    const start = test_host.clock_us();
+    try std.testing.expectEqual(null, connection.finish(false));
+    try std.testing.expectEqual(start, test_host.clock_us());
+    try std.testing.expect(!test_host.pads_enabled);
+    try std.testing.expectEqual(application_bits, int_ena());
+}
+
 test "Disconnect with the pads disabled leaves INT_ENA untouched" {
     reset_held_test_logger();
     test_host.pads_enabled = false;
     const application_bit: u32 = 1 << 2;
     set_int_ena(application_bit);
-    const disconnected = try Disconnect.begin(.{});
-    try std.testing.expectEqual(null, disconnected.finish());
+    var disconnected = try Disconnect.begin(.{}, true);
+    disconnected.drop_pads();
+    try std.testing.expectEqual(null, disconnected.finish(true));
     try std.testing.expectEqual(application_bit, int_ena());
 }
 
@@ -5174,10 +5434,11 @@ test "Disconnect counts a reset the logger folded as pending" {
     test_host.bus_reset();
     fold_bus_reset();
     try std.testing.expectEqual(0, int_raw() & reset);
-    const disconnected = try Disconnect.begin(.{});
+    var disconnected = try Disconnect.begin(.{}, true);
+    disconnected.drop_pads();
     try std.testing.expect(disconnected.host_attached);
-    test_host.bus_reset_at_us = test_host.clock_us() + 10_000;
-    try std.testing.expectEqual(true, disconnected.finish().?);
+    test_host.bus_reset_at_us = test_host.clock_us() + 20_000;
+    try std.testing.expectEqual(true, disconnected.finish(true).?);
     try std.testing.expectEqual(2, bus_reset.count);
 }
 
@@ -5195,7 +5456,7 @@ test "reconnect refuses a live radio under its own mask and touches nothing" {
     test_host.radio_active = false;
     test_host.radio_checked_masked = null;
     test_host.bus_reset();
-    test_host.bus_reset_at_us = test_host.clock_us() + 10_000;
+    test_host.bus_reset_at_us = test_host.clock_us() + 11_000;
     try std.testing.expectEqual(true, (try reconnect(.{})).?);
     try std.testing.expectEqual(true, test_host.radio_checked_masked.?);
     try std.testing.expectEqual(application_bit, int_ena());
@@ -5208,7 +5469,7 @@ test "Disconnect.begin refuses a live radio under the caller's mask" {
     test_host.masked = true;
     defer test_host.masked = false;
     test_host.radio_active = true;
-    try std.testing.expectError(error.RadioActive, Disconnect.begin(.{}));
+    try std.testing.expectError(error.RadioActive, Disconnect.begin(.{}, true));
     try std.testing.expectEqual(true, test_host.radio_checked_masked.?);
     try std.testing.expect(test_host.pads_enabled);
     try std.testing.expectEqual(application_bit, int_ena());
@@ -5228,7 +5489,7 @@ test "a radio start due during a held reconnect runs only after its waits" {
     test_host.bus_reset();
     const due = test_host.clock_us() + 1;
     test_host.preemption = .{ .at_us = due, .run = &Start.run };
-    test_host.bus_reset_at_us = test_host.clock_us() + 10_000;
+    test_host.bus_reset_at_us = test_host.clock_us() + 11_000;
     try std.testing.expectEqual(true, (try reconnect(.{})).?);
     // The start fell due inside the masked waits and did not run there.
     try std.testing.expect(test_host.clock_us() > due);
@@ -5395,11 +5656,12 @@ test "interrupt activation rejects a live call-driven transfer" {
     } else if (std.mem.eql(u8, root.scenario, "disconnect")) {
         test_host.masked = true;
         set_int_ena(sof);
-        const disconnected = try Disconnect.begin(.{});
+        var disconnected = try Disconnect.begin(.{}, true);
+        disconnected.drop_pads();
         try std.testing.expect(!test_host.pads_enabled);
         try std.testing.expectEqual(0, int_ena());
         init_interrupt();
-        _ = disconnected.finish();
+        _ = disconnected.finish(true);
         return error.ActivationDidNotRejectDetach;
     } else if (std.mem.eql(u8, root.scenario, "probe-wait") or std.mem.eql(u8, root.scenario, "settle-wait")) {
         const Preempt = struct {
@@ -5501,18 +5763,21 @@ test "wait_for_host and Attachment use the folded reset count" {
     try std.testing.expect(attachment.reset_seen);
 
     const options: ReattachOptions = .{ .attachment = &attachment, .bus_reset_timeout = .from_ms(1) };
-    const disconnected = try Disconnect.begin(options);
-    test_host.bus_reset_at_us = test_host.clock_us() + 500;
-    try std.testing.expectEqual(true, disconnected.finish().?);
+    var disconnected = try Disconnect.begin(options, true);
+    disconnected.drop_pads();
+    test_host.bus_reset_at_us = test_host.clock_us() + 10_500;
+    try std.testing.expectEqual(true, disconnected.finish(true).?);
     try std.testing.expectEqual(2, bus_reset.count);
     try std.testing.expect(wait_for_host(.from_ms(1), null));
 
     // The next detach marks the earlier reset. Without a new one its wait
     // times out, and the attachment history no longer counts the host.
-    try std.testing.expectEqual(false, (try Disconnect.begin(options)).finish().?);
+    try std.testing.expectEqual(false, (try reconnect(options)).?);
     try std.testing.expect(!attachment.reset_seen);
     try std.testing.expect(!wait_for_host(.from_ms(1), &attachment));
-    try std.testing.expect(!(try Disconnect.begin(options)).host_attached);
+    const absent = try Disconnect.begin(options, true);
+    try std.testing.expect(!absent.host_attached);
+    _ = absent.finish(true);
 }
 
 test "pending phases disable SOF after the closed-port blind retries" {
@@ -6489,12 +6754,13 @@ test "the begin and finish round trip leaves INT_ENA as the last run wrote it" {
     reset_held_test_logger();
     try ready_service();
     test_host.masked = true;
-    const disconnected = try Disconnect.begin(.{});
+    var disconnected = try Disconnect.begin(.{}, true);
+    disconnected.drop_pads();
     HeldTestLogger.log(.info, .default, "BETWEEN BEGIN AND FINISH", .{});
     fold_bus_reset();
     try std.testing.expectEqual(reset, int_ena());
-    test_host.bus_reset_at_us = test_host.clock_us() + 1000;
-    try std.testing.expectEqual(true, disconnected.finish().?);
+    test_host.bus_reset_at_us = test_host.clock_us() + 11_000;
+    try std.testing.expectEqual(true, disconnected.finish(true).?);
     try std.testing.expectEqual(reset, int_ena());
     test_host.masked = false;
     test_host.advance(0);
@@ -6508,10 +6774,11 @@ test "the begin and finish round trip restores nonzero application bits" {
     reset_held_test_logger();
     const application_bits = sof | (1 << 2);
     set_int_ena(application_bits);
-    const disconnected = try Disconnect.begin(.{});
+    var disconnected = try Disconnect.begin(.{}, true);
+    disconnected.drop_pads();
     try std.testing.expectEqual(0, int_ena());
-    test_host.bus_reset_at_us = test_host.clock_us() + 1000;
-    try std.testing.expectEqual(true, disconnected.finish().?);
+    test_host.bus_reset_at_us = test_host.clock_us() + 11_000;
+    try std.testing.expectEqual(true, disconnected.finish(true).?);
     try std.testing.expectEqual(application_bits, int_ena());
     init_interrupt();
     try std.testing.expect(HeldTestLogger.service_active);
@@ -8064,8 +8331,11 @@ test "primary ownership guard precedes every owned USB boundary" {
         "\nfn dispatch_service_interrupt(comptime Active: type) void {",
         "\n    pub fn detach_and_reset() Reenumeration {",
         "\n    pub noinline fn attach(self: Reenumeration) void {",
-        "\n    pub fn begin(options: ReattachOptions) RadioError!Disconnect {",
-        "\n    pub fn finish(self: Disconnect) ?bool {",
+        "\n    pub fn admit_sleep(policy: @import(\"sleep_usb_policy.zig\").Policy) error{UsbSerialJtagActive}!SleepAdmission {",
+        "\n    pub fn begin_admitted(admission: SleepAdmission, options: ReattachOptions, account_for_host: bool) RadioError!Disconnect {",
+        "\n    pub fn begin(options: ReattachOptions, account_for_host: bool) RadioError!Disconnect {",
+        "\n    pub noinline fn drop_pads(self: *Disconnect) linksection(\".ram_text\") void {",
+        "\n    pub fn finish(self: Disconnect, clock_good: bool) ?bool {",
         "\npub fn wait_for_host(timeout: microzig.drivers.time.Duration, attachment: ?*Attachment) bool {",
         "\npub fn reconnect(options: ReattachOptions) RadioError!?bool {",
         "\npub fn tx_fifo_full() linksection(call_text) bool {",

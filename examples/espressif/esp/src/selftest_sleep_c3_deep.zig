@@ -287,7 +287,7 @@ fn borrowed_watchdog_failure(deadline: u32, diagnostics: *sleep.Diagnostics) ?[]
     const protection = bits(rtc.WDTWPROTECT.read());
     if (protection != 0) return "bench watchdog WDTWPROTECT did not relock";
 
-    const reason = rejection_failure(.{ .timer_ticks = 1, .allow_usb_loss = true }, error.TimerExpired, diagnostics, false);
+    const reason = rejection_failure(.{ .timer_ticks = 1, .usb_policy = .detach }, error.TimerExpired, diagnostics, false);
     const config_changed = bits(rtc.WDTCONFIG0.read()) != bits(config);
     const hold_changed = bits(rtc.WDTCONFIG1.read()) != hold;
     const protection_changed = bits(rtc.WDTWPROTECT.read()) != protection;
@@ -353,7 +353,7 @@ fn held_pad_refusal(diagnostics: *sleep.Diagnostics) ?[]const u8 {
     rtc.PAD_HOLD.write_raw(original_hold | gpio4);
     if (bits(rtc.PAD_HOLD.read()) & gpio4 == 0) return "GPIO4 hold readback";
     const held_gpio: sleep.Config = .{
-        .allow_usb_loss = true,
+        .usb_policy = .detach,
         .deep_gpio = .{ .high_mask = gpio4 },
         .timer_ticks = 136_000,
     };
@@ -373,7 +373,7 @@ fn later_watchdog_refusal(diagnostics: *sleep.Diagnostics) ?[]const u8 {
     }
     const status = rtc.WDTCONFIG0.read();
     if (status.WDT_EN != 1 or status.WDT_STG0 != 4 or status.WDT_STG1 != 2 or status.WDT_PAUSE_IN_SLP != 0) return "incompatible watchdog test setup readback";
-    const incompatible_watchdog: sleep.Config = .{ .allow_usb_loss = true, .timer_ticks = 136_000 };
+    const incompatible_watchdog: sleep.Config = .{ .usb_policy = .detach, .timer_ticks = 136_000 };
     return refusal_failure(incompatible_watchdog, error.Rejected, diagnostics);
 }
 
@@ -538,7 +538,7 @@ fn attempt(command: verdict_rules.Command, boot: sleep.BootCause, diagnostics: *
     if (verdict_rules.start_check(selected, boot_kind, boot.wake.raw, &app_counter)) |reason| return reason;
     const hz = sample_hz();
     if (hz == 0) return "RTC clock calibration returned zero";
-    var config: sleep.Config = .{ .allow_usb_loss = true };
+    var config: sleep.Config = .{ .usb_policy = .detach };
     const timer: ?u48 = switch (selected) {
         .timer, .retain, .expired, .usb => hz * 2,
         .multi => hz * 8,
@@ -594,12 +594,12 @@ fn attempt(command: verdict_rules.Command, boot: sleep.BootCause, diagnostics: *
         rtc.OPTION1.modify(.{ .FORCE_DOWNLOAD_BOOT = 1 });
     if (selected == .expired) {
         if (borrowed_watchdog_failure(deadline, diagnostics)) |reason| return reason;
-        if (rejection_failure(.{ .timer_ticks = 1, .allow_usb_loss = true }, error.TimerExpired, diagnostics, false)) |reason| return reason;
+        if (rejection_failure(.{ .timer_ticks = 1, .usb_policy = .detach }, error.TimerExpired, diagnostics, false)) |reason| return reason;
         if (!seed_alarm()) return "stale MAIN_TIMER did not latch";
     }
     if (selected == .usb) {
         var no_consent = config;
-        no_consent.allow_usb_loss = false;
+        no_consent.usb_policy = .refuse;
         if (rejection_failure(no_consent, error.UsbSerialJtagActive, diagnostics, false)) |reason| return reason;
     }
     const counter: *volatile [3]u32 = &app_counter;

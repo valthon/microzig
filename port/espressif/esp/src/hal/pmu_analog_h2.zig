@@ -1,7 +1,8 @@
 //! ESP-IDF v6.1.1 esp_hal_regi2c/esp32h2/regi2c_impl.c and
 //! soc/esp32h2/include/soc/regi2c_{pmu,bias,bbpll}.h.
-const p = @import("microzig").chip.peripherals;
-const rom = @import("rom.zig").functions;
+const microzig = @import("microzig");
+const p = microzig.chip.peripherals;
+const rom = if (@hasDecl(microzig, "testing_rom")) microzig.testing_rom else @import("rom.zig").functions;
 const mst = p.I2C_ANA_MST;
 const modem = p.MODEM_LPCON;
 const Error = error{ AnalogTimeout, PllTimeout };
@@ -78,7 +79,7 @@ pub fn handoff_regulators() error{AnalogTimeout}!void {
 pub inline fn power_down_failed_pll() void {
     p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_LOW_GLOBAL_BBPLL_ICG = 1 });
     p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_LOW_XPD_BBPLL = 1, .TIE_LOW_XPD_BBPLL_I2C = 1 });
-    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    if (!@hasDecl(microzig, "usb_sleep_trace")) asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
 }
 
 /// Cache off, CPU already on 32 MHz XTAL with ROM frequency updated.

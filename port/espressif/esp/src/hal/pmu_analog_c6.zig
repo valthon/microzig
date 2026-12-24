@@ -150,11 +150,23 @@ pub fn calibrate_pll() Error!void {
     return error.Timeout;
 }
 
+pub fn software_ocode_due() bool {
+    const version: u32 = @bitCast(p.EFUSE.RD_MAC_SPI_SYS_3.read());
+    return force_ocode_timeout or ((version >> 30) & 3) * 100 + ((version >> 27) & 7) == 0;
+}
+
+/// The sleep and companion cold paths prepare the transaction in their
+/// own timing budgets. Only software calibration powers down BBPLL.
+pub fn ocode_with_usb_off(slow_period: u32, detached: ?*@import("usb_serial_jtag.zig").Disconnect) Error!void {
+    if (software_ocode_due())
+        if (detached) |connection| connection.drop_pads();
+    return ocode_init(slow_period);
+}
+
 /// pmu_init.c:228–231, ocode_init.c:20–97. Power-on only; eFuse encoding
 /// version >=1 has a burned o-code. Unburned parts use bounded calibration.
-pub fn ocode_init(slow_period: u32) Error!void {
-    const version: u32 = @bitCast(p.EFUSE.RD_MAC_SPI_SYS_3.read());
-    if (!force_ocode_timeout and ((version >> 30) & 3) * 100 + ((version >> 27) & 7) >= 1) {
+fn ocode_init(slow_period: u32) Error!void {
+    if (!software_ocode_due()) {
         const bus = Bus.begin();
         defer bus.end();
         // efuse_ll.h:129–132, efuse_struct.h:670–673; lp_bias.h:53–59.

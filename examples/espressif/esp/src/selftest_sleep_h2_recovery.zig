@@ -150,12 +150,7 @@ fn stale_reset(case: Case) !void {
 fn timer_return(periods: Periods, attachment: *usj.Attachment) !void {
     var d: sleep.Diagnostics = .{};
     const ticks = Periods.cycles(periods.slow, 100_000);
-    // Disconnect requires interrupts masked from begin() through finish().
-    const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
-    const result = sleep.enter_light_sleep(.{ .timer_ticks = ticks, .diagnostics = &d });
-    _ = usb.finish();
-    usb_cs.leave();
+    const result = sleep.enter_light_sleep(.{ .usb_policy = .detach_and_wait_for_host, .usb_reattach = .{ .attachment = attachment }, .timer_ticks = ticks, .diagnostics = &d });
     try console.check_usb();
     const wake = try result;
     if (wake.raw != 16 or d.terminal_tick -% d.entry_tick < ticks) return error.StaleSleepWake;
@@ -165,16 +160,13 @@ fn pll_reset(periods: Periods, attachment: *usj.Attachment) !void {
     std.log.info("SELFTEST sleep_h2_recovery injecting PLL timeout", .{});
     mark(.pll_timeout);
     flush_logs();
-    // Disconnect requires interrupts masked from begin() through finish().
-    const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result = sleep.enter_light_sleep(.{
+        .usb_policy = .detach_and_wait_for_host,
+        .usb_reattach = .{ .attachment = attachment },
         .timer_ticks = Periods.cycles(periods.slow, 100_000),
         .bench = .{ .watchdog_runs = true, .force_pll_timeout = true },
     });
     _ = take();
-    _ = usb.finish();
-    usb_cs.leave();
     try console.check_usb();
     _ = try result;
     return error.PllTimeoutReturned;
@@ -200,17 +192,15 @@ fn retire_guard(case: Case, periods: Periods, attachment: *usj.Attachment) !void
         config.gpio = .{ .pin = pin, .level = 1 };
     }
     if (case == .deep_reject) flush_logs();
-    // Disconnect requires interrupts masked from begin() through finish().
-    const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
+    var prepared = config;
+    prepared.usb_policy = .detach_and_wait_for_host;
+    prepared.usb_reattach = .{ .attachment = attachment };
     const result: sleep.Error!sleep.WakeCause = if (case == .deep_reject) blk: {
         mark(.deep_reject);
-        const err = sleep.enter_deep_sleep(config) catch |err| err;
+        const err = sleep.enter_deep_sleep(prepared) catch |err| err;
         _ = take();
         break :blk err;
-    } else sleep.enter_light_sleep(config);
-    _ = usb.finish();
-    usb_cs.leave();
+    } else sleep.enter_light_sleep(prepared);
     try console.check_usb();
     switch (case) {
         .prepare_unwind => if (result != error.Cancelled) return error.ExpectedPrepareError,
@@ -250,16 +240,13 @@ fn app_reset(case: Case, periods: Periods) !void {
 fn unexpected_reset(periods: Periods, attachment: *usj.Attachment) !void {
     mark(.unexpected_reset);
     flush_logs();
-    // Disconnect requires interrupts masked from begin() through finish().
-    const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result = sleep.enter_deep_sleep(.{
+        .usb_policy = .detach_and_wait_for_host,
+        .usb_reattach = .{ .attachment = attachment },
         .timer_ticks = Periods.cycles(periods.slow, 10_000_000),
         .bench = .{ .reset_ticks = Periods.cycles(periods.slow, 500_000) },
     });
     _ = take();
-    _ = usb.finish();
-    usb_cs.leave();
     try console.check_usb();
     return result catch |err| err;
 }

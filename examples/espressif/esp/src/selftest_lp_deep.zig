@@ -95,6 +95,8 @@ fn request_hp_reset() void {
 }
 var ocode_clocks: [3]u32 = undefined;
 var ocode_wake_before: ?u16 = null;
+var ocode_pads_off = false;
+var ocode_reattached = false;
 var ocode_timed_out_on_xtal = false;
 var transition_masked = false;
 var drain_mask_checks: u8 = 0;
@@ -121,6 +123,7 @@ pub const lp_companion_bench = if (profile.variant == .recovery_canary) struct {
     pub const skip_lp_startup = @import("root").skip_lp_startup;
 
     pub fn before_ocode_clock_switch() void {
+        ocode_pads_off = p.USB_DEVICE.CONF0.read().USB_PAD_ENABLE == 0;
         ocode_clocks = hp_clocks();
         ocode_wake_before = pmu.LP_CPU_PWR1.read().LP_CPU_WAKEUP_EN;
     }
@@ -374,6 +377,13 @@ fn offer_console(bytes: []const u8, window_ms: u32, retained_timeout: ?*volatile
 pub fn main() void {
     watchdog.refresh();
     hal.system.enable_clocks_and_release_reset(.{ .usb_device = true });
+    if (comptime profile.variant == .ocode_snapshot_timeout) {
+        // On a failed PLL restore the pads stay off: let the bench watchdog
+        // reset. With the PHY clock back, startup has reattached the port
+        // and the application can report the forced timeout.
+        if (p.PCR.SYSCLK_CONF.read().SOC_CLK_SEL != 1) while (true) asm volatile ("wfi");
+        ocode_reattached = p.USB_DEVICE.CONF0.read().USB_PAD_ENABLE == 1;
+    }
     p.USB_DEVICE.CONF0.modify(.{ .PHY_SEL = 0, .PAD_PULL_OVERRIDE = 0, .USB_PAD_ENABLE = 1 });
     if (boot_decision != .fresh) {
         _ = usb.reconnect(.{}) catch @panic("reconnect refused: a radio is live");
@@ -723,6 +733,8 @@ fn hp_clocks() [3]u32 {
 }
 
 fn ocode_refusal() !u8 {
+    if (!ocode_pads_off) return error.UsbPadsEnabledDuringOcode;
+    if (!ocode_reattached) return error.UsbPadsOffAfterOcode;
     if (lp.boot().reset != 1) return error.ExpectedPowerOn;
     if (lp.startup_result()) |_| return error.AcceptedFailedCalibration else |err| {
         if (err != error.Timeout or lp.startup_phase() != .cold_setup_failed)
@@ -1717,7 +1729,6 @@ fn sleep(comptime config: hal.sleep.CompanionConfig) (hal.sleep.Error || error{B
         if (config.bench_reset_ticks != null) @compileError("bench sleep owns the RTC-watchdog deadline");
         var guarded = config;
         guarded.bench_reset_ticks = if (profile.variant == .recovery_canary) 450_000 else watchdog.recovery_ticks;
-        guarded.allow_usb_loss = true;
         guarded.diagnostics = &diagnostics;
         guarded.trace = trace;
         break :blk checked_sleep_config(guarded) catch |err| @compileError(@errorName(err));

@@ -22,7 +22,7 @@ class SleepContract(unittest.TestCase):
     def test_light_diagnostics_pointer(self):
         source = (HAL / "sleep_c3_api.zig").read_text()
         wrapper = source.split("pub fn enter_light_sleep(", 1)[1]
-        self.assertIn(".diagnostics = config.diagnostics", wrapper)
+        self.assertIn("}, config.diagnostics);", wrapper)
         self.assertNotIn("defer", wrapper)
 
     def test_bench_records_pad_settle_mode(self):
@@ -35,7 +35,7 @@ class SleepContract(unittest.TestCase):
         disarm = source.split("inline fn disarm_attempt(", 1)[1].split("const PadPreparation", 1)[0]
         self.assertLess(disarm.index("clear_request();"), disarm.index("disable_gpio_selection();"))
         handoff = source.split("fn Handoff(", 1)[1].split("noinline fn request(", 1)[0]
-        self.assertLess(handoff.index("disarm_attempt();"), handoff.index("self.undo.restore(mask);"))
+        self.assertLess(handoff.index("disarm_attempt(self.requested, mask != 0);"), handoff.index("self.undo.restore(mask);"))
         plan = (HAL / "sleep_c3_plan.zig").read_text().split("pub inline fn commit_attempt", 1)[1]
         self.assertLess(plan.index("io.capture_reject();"), plan.index("io.rollback(mask, true);"))
 

@@ -480,7 +480,7 @@ ESP32-C6 from boot, after each HAL reattach, and after a TX timeout.
 At boot the first unmasked call probes immediately and can deliver a one-shot
 log to an already reading host in the same call. A HAL reattach starts a
 100 ms probe delay. `Disconnect.finish`, including `reconnect()` and sleep's
-`.disconnect_and_reenumerate`, starts that delay after any bus-reset wait.
+`.detach_and_wait_for_host`, starts that delay after any bus-reset wait.
 Lines logged only in that first 100 ms wait for a later unmasked call.
 The probe commits the IN buffer, whether empty or holding an earlier
 packet. Masked calls queue throughout a hold. While the probe is pending,
@@ -1838,42 +1838,33 @@ Do not use the SAR analog helpers concurrently with the radio PHY.
 
 `hal.clocks.sleep.enter_light_sleep` keeps the CPU, SRAM, XTAL and PLL powered and wakes on an RTC
 timer deadline or a GPIO level. USB-Serial-JTAG cannot run during this sleep: its APB and 48 MHz
-PHY clocks are gated (C3 TRM v1.4 §30.4), and with D+ still pulled up the host never sees a detach,
-so the endpoints stay dead after wake. `Config` selects how USB is handled:
+PHY clocks are gated (C3 TRM v1.4 §30.4). C3, C6 and H2 share one policy
+for light and deep sleep. With the pads enabled, `.refuse` (default) returns
+`UsbSerialJtagActive`. `.detach` detaches without host accounting, and
+`.detach_and_wait_for_host` accounts for the host and reports the bus reset
+wait in `Diagnostics.usb_bus_reset` on a return, including a returned deep-sleep
+rejection. The result is `true` for a fresh reset, `false` for a timeout, and
+`null` when the reset wait did not run. Sleep only reads CONF0 when the
+application has disabled the pads.
 
-- default: entry with the USB pads enabled fails with `error.UsbSerialJtagActive`;
-- `allow_usb_loss = true`: sleep anyway, with no recovery attempt;
-- `usb_policy = .disconnect_and_reenumerate`: release the D+ pull-up for the sleep (pull override
-  with D+ pulled down, pads disabled, held 10 ms; C3 TRM v1.4 Table 5.12-1 USB note and §30.6
-  register 30.2), re-attach after wake with the steps of Espressif's
-  [Using USB-Serial-JTAG pins as normal GPIO](https://docs.espressif.com/projects/esp-iot-solution/en/latest/usb/usb_overview/usb_serial_jtag.html)
-  (pad enable, D+ pull-down off, D+ pull-up on) folded into one CONF0 write, then restore the saved
-  CONF0, and report in `Diagnostics.usb_bus_reset` whether the host reset the bus within
-  `Config.usb_reattach.bus_reset_timeout` (one second by default). That wait runs only if a host
-  counts as attached: a bus reset is pending, or the caller-owned history in
-  `Config.usb_reattach.attachment` (a `*usb_serial_jtag.Attachment`) records that the last wait saw
-  a reset, or else the SOF frame index advances while it is sampled for up to 3 ms before the
-  detach; the sampling is skipped when either of the first two holds. Pass the same `Attachment` to
-  every sleep: back-to-back sleeps, with the host still re-enumerating, then keep their wait, and an
-  unplugged host costs one timeout. Without it (`null`, the default) only the SOF sample and a
-  pending reset count: back-to-back sleeps keep their wait only while the bus reset stays latched in
-  `INT_RAW`, and once an application USB interrupt handler clears `USB_BUS_RESET`, or one sleep
-  skips its wait, every later one skips. With no host counted, or with the pads disabled by the
-  application (left untouched), the wait is skipped and the field stays null. The host must reopen
-  its port. `usb_serial_jtag.reconnect()` does the same without sleeping.
-  On the C6, `reconnect()` and `Disconnect.begin()` return `error.RadioActive`
-  without touching USB while a radio is live, as sleep entry does: `Disconnect.begin()`
-  and a `reconnect()` with holding enabled run their waits (up to 3 ms of SOF
-  sampling, the 10 ms detach hold and the bus-reset wait) with interrupts masked,
-  which would stall every radio interrupt far beyond the radio masked-interval
-  allowance ([USB Serial/JTAG logger](../../../docs/design/usb_serial_jtag_logger.md#masked-interval-budget)).
-  With holding enabled the check runs under the same interrupt mask as the waits. At hold size
-  zero `reconnect()` checks once on entry and then waits at the caller's interrupt level. Other
-  chips never return this error.
+`Disconnect.begin` prepares the detach under the caller's interrupt mask and
+samples SOF for up to 3 ms when asked to account for a host. `drop_pads` clears
+pad enable and the D+ pull-up with one CONF0 store. `finish` runs after wake
+cleanup, clock restoration and sleep watchdog release. After a drop and with a
+good PHY clock, it always holds for 10 ms before reattaching. With a counted
+host, it also waits for a fresh bus reset for up to
+`usb_reattach.bus_reset_timeout` (one second by default). The host must reopen
+its port. A caller-owned `usb_reattach.attachment` retains host evidence
+across calls. A return before the pad drop incurs neither recovery wait.
 
-Limitation of `.disconnect_and_reenumerate`: the first sleep after power-up, or after the host
+`usb_serial_jtag.reconnect()` uses the same sequence without sleeping. C6
+checks for live radio ownership at entry because sleep and held reconnect
+keep interrupts masked through the waits. A zero-hold reconnect waits at the
+caller's interrupt level.
+
+Limitation of `.detach_and_wait_for_host`: the first sleep after power-up, or after the host
 attaches, counts no host that is still in its attach debounce (no SOF, no pending reset, empty
-history), so it neither waits nor records a result, and sleeping again right away can keep the host
+history), so it skips the reset wait and records no reset result. Sleeping again right away can keep the host
 from ever resetting the bus. Before sleeping back-to-back, call
 `usb_serial_jtag.wait_for_host(timeout, &attachment)` with the same `Attachment`: it returns true
 once the SOF frame index advances or a bus reset is pending (C3 TRM v1.4 §30.6 registers 30.8 and
@@ -1902,8 +1893,8 @@ final PASS/FAIL. The counts include a latched `display` check. Build with
 `-Dsleep_report=beacon` for the original analyser protocol on those same pins; the two reporters
 are mutually exclusive. HAL trace codes are replayed after sleep and timing samples, because the
 callback may not wait on sleep-affected peripherals, so the OLED cannot show where a sleep
-halted; the beacon can. In s3 and s4 `cdc_in` is a note, not a check: `allow_usb_loss` leaves
-the endpoints dead after wake by design, and the screen shows `DONE USBLOST` instead of `DONE`.
+halted; the beacon can. In s3 and s4 `.detach` skips the host reset wait. The OLED reports
+`DONE USBLOST` when the host has not consumed the IN probe.
 s2 runs as a direct-boot image from flash with USB attached and does not force download boot:
 after the RTC watchdog core reset the same image boots again and passes `rwdt_recovery` only
 for reset cause 0x9 with its journal pending. Keep USB pads attached: C3 retains its USB
@@ -1937,8 +1928,8 @@ ESP32-C3 TRM v1.4 §§7.2, 9.4.3 and 9.6 describe the flash and wake path.
 Call `hal.sleep.enter_deep_sleep` from foreground after quiescing application work and
 flushing the console. Set `timer_ticks` for a relative RTC slow-clock interval and
 `deep_gpio` for active-high or active-low GPIO0–5. GPIO0/1 also require an
-explicit board declaration in `deep_gpio01_available`. Enable `allow_usb_loss`
-when using USB Serial/JTAG. A successful request restarts the application. Call
+explicit board declaration in `deep_gpio01_available`. Select `.detach` or `.detach_and_wait_for_host`
+when the USB Serial/JTAG pads are enabled. A successful request restarts the application. Call
 `hal.sleep.wake_cause()` after startup for the raw reset reason and timer/GPIO
 attribution. GPIO wake reports the latched pins. Use `linksection(hal.sleep.retained_section())`
 for uninitialized retained data, then validate an application cookie before reuse.
@@ -2082,9 +2073,8 @@ stack and release PHY references first. There is no automatic modem sleep or con
 retention. The guard uses the ownership recorded by `hal/analog/esp32_c6.zig` and the OSI PHY
 lifecycle; direct radio-register users must quiesce their hardware themselves.
 
-The C3 USB policy shape applies on C6 too: default refuses enabled pads; `allow_usb_loss` accepts
-endpoint loss; `.disconnect_and_reenumerate` uses the shared `usb_serial_jtag.Attachment`,
-`wait_for_host`, and bounded host-reset wait. The host must reopen after each detach. A bus reset
+C6 uses the same `usb_policy` and `usb_reattach` options as C3 and H2. The C6
+companion bench entry requires `.refuse` and can keep the pads enabled. The host must reopen after each detach. A bus reset
 alone does not prove CDC traffic. `Diagnostics` captures full C6 wake/reject/raw interrupt bits
 and the optional USB bus-reset result; `Step` emits diagnostic milestones with interrupts masked.
 Trace callbacks must be bounded and must not wait on sleep-gated peripherals.

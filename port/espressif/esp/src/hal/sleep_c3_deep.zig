@@ -18,6 +18,7 @@
 const microzig = @import("microzig");
 const shared = @import("shared-registers");
 const sleep = @import("sleep_c3_api.zig");
+const usb = @import("sleep.zig").usb_serial_jtag;
 const plan = @import("sleep_c3_plan.zig");
 const host_test = @import("builtin").is_test;
 const rom = if (host_test) microzig.testing_rom else @import("rom.zig");
@@ -435,6 +436,7 @@ const Undo = struct {
     held: u6 = 0,
     watchdog: ?WatchdogUndo,
     timer_owned: bool = false,
+    rtc_wake_owned: bool = false,
 
     fn save(comptime borrow_watchdog: bool) Undo {
         return .{
@@ -494,14 +496,16 @@ const Undo = struct {
         self.restore_pads(mask);
         rtc.GPIO_WAKEUP.write_raw(self.gpio_wake);
         rtc.EXT_WAKEUP_CONF.write(self.filter);
-        rtc.SLP_REJECT_CONF.write(self.reject);
-        var wake = self.wake;
-        if (self.timer_owned) wake.RTC_WAKEUP_ENA &= ~plan.timer_wake;
-        rtc.WAKEUP_STATE.write(wake);
-        var interrupts = self.interrupts;
-        if (self.timer_owned) interrupts.RTC_MAIN_TIMER_INT_ENA = 0;
-        rtc.INT_ENA_RTC.write(interrupts);
-        rtc.STORE6.write_raw(self.stub);
+        if (self.rtc_wake_owned) {
+            rtc.SLP_REJECT_CONF.write(self.reject);
+            var wake = self.wake;
+            if (self.timer_owned) wake.RTC_WAKEUP_ENA &= ~plan.timer_wake;
+            rtc.WAKEUP_STATE.write(wake);
+            var interrupts = self.interrupts;
+            if (self.timer_owned) interrupts.RTC_MAIN_TIMER_INT_ENA = 0;
+            rtc.INT_ENA_RTC.write(interrupts);
+            rtc.STORE6.write_raw(self.stub);
+        }
 
         rtc.SDIO_CONF.write(self.sdio);
         rtc.RTC_CNTL.write(self.regulator);
@@ -528,7 +532,7 @@ const Undo = struct {
     }
 };
 
-fn admit(gpio: Deep_GPIO_Wake, allow_usb_loss: bool) sleep.Error!void {
+fn admit(gpio: Deep_GPIO_Wake, usb_policy: ?sleep.USB_Policy) sleep.Error!usb.Disconnect.SleepAdmission {
     // TRM v1.4 §§5.10.1, 6.2 and 9.3.2. Both C3 HAL PLL profiles
     // in clocks/esp32_c3.zig support 80 and 160 MHz with divider bypassed.
     const clock = rtc.CLK_CONF.read();
@@ -551,8 +555,7 @@ fn admit(gpio: Deep_GPIO_Wake, allow_usb_loss: bool) sleep.Error!void {
         };
         if (!owner.pads_available()) return error.InvalidPin;
     }
-    if (!allow_usb_loss and peripherals.USB_DEVICE.CONF0.read().USB_PAD_ENABLE != 0)
-        return error.UsbSerialJtagActive;
+    const usb_state = if (usb_policy) |policy| try usb.Disconnect.admit_sleep(policy) else .unchecked;
 
     // TRM v1.4 §§4.6, 5.10.2 and registers 9.30, 9.51–9.52.
     const flash_pads = @as(u32, 0x3f) << 12;
@@ -569,12 +572,14 @@ fn admit(gpio: Deep_GPIO_Wake, allow_usb_loss: bool) sleep.Error!void {
         .watchdog_stages = .{ watchdog.WDT_STG0, watchdog.WDT_STG1, watchdog.WDT_STG2, watchdog.WDT_STG3 },
     };
     if (!resources.available(gpio.mask())) return error.Rejected;
+    return usb_state;
 }
 
 fn configure_wake_pads(undo: *Undo, gpio: Deep_GPIO_Wake) u32 {
     const mask = gpio.mask();
     disable_gpio_selection();
     if (mask == 0) {
+        // Even timer-only preparation acknowledges stale RTC GPIO wake status.
         clear_gpio_status();
         return 0;
     }
@@ -683,10 +688,10 @@ fn prepare_power() void {
     });
 }
 
-inline fn disarm_attempt() void {
-    clear_request();
+inline fn disarm_attempt(requested: bool, gpio_armed: bool) void {
+    if (requested) clear_request();
     disable_gpio_selection();
-    clear_gpio_status();
+    if (gpio_armed) clear_gpio_status();
     clear_sleep_status();
 }
 
@@ -734,7 +739,9 @@ const PadPreparation = struct {
     }
 
     pub fn rollback(self: PadPreparation, mask: u6, _: bool) void {
-        disarm_attempt();
+        disable_gpio_selection();
+        // arm_gpio owns the latch only after programming the detector.
+        if (self.undo.held != 0) clear_gpio_status();
         self.undo.restore(mask);
     }
 };
@@ -787,7 +794,7 @@ pub fn probe_wake_pad(pin: PadProbe.Pin) sleep.Error!PadProbe {
     const index = @backingInt(pin);
     const bit = @as(u6, 1) << index;
     const gpio: Deep_GPIO_Wake = .{ .high_mask = bit };
-    try admit(gpio, true);
+    _ = try admit(gpio, null);
     var undo = Undo.save(false);
     const preparation: PadPreparation = .{ .undo = &undo };
     var trace: PadProbe = undefined;
@@ -838,10 +845,16 @@ fn enter_impl(config: sleep.Config, bench: anytype) sleep.Error!noreturn {
     };
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    admit(gpio, config.allow_usb_loss) catch |err| {
+    const usb_state = admit(gpio, config.usb_policy) catch |err| {
         capture_snapshot(config.diagnostics, .admission);
         return err;
     };
+    // This chip has no radio refusal in Disconnect.begin.
+    var disconnected = usb.Disconnect.begin_admitted(usb_state, config.usb_reattach, config.usb_policy == .detach_and_wait_for_host) catch unreachable;
+    defer {
+        const reset_seen = disconnected.finish(true);
+        if (config.diagnostics) |diag| diag.usb_bus_reset = reset_seen;
+    }
     var undo = Undo.save(true);
     undo.option1 = plan.clear_boot_override(io);
     publish(gpio.mask());
@@ -856,6 +869,7 @@ fn enter_impl(config: sleep.Config, bench: anytype) sleep.Error!noreturn {
 
     const gpio_source = if (gpio.mask() != 0) plan.gpio_wake else 0;
     const requested = gpio_source | @as(u17, if (config.timer_ticks != null) plan.timer_wake else 0);
+    undo.rtc_wake_owned = true;
     rtc.WAKEUP_STATE.write(.{ .RTC_WAKEUP_ENA = gpio_source });
     rtc.SLP_REJECT_CONF.write(.{ .DEEP_SLP_REJECT_EN = 1, .LIGHT_SLP_REJECT_EN = 0, .RTC_SLEEP_REJECT_ENA = requested });
     rtc.INT_ENA_RTC.modify(.{ .RTC_MAIN_TIMER_INT_ENA = 0, .SLP_WAKEUP_INT_ENA = 0, .SLP_REJECT_INT_ENA = 0 });
@@ -873,9 +887,9 @@ fn enter_impl(config: sleep.Config, bench: anytype) sleep.Error!noreturn {
         break :blk compare;
     } else null;
     const outcome = if (@TypeOf(bench) == Bench)
-        request_bench(gpio, target, config.diagnostics, bench, &undo)
+        request_bench(gpio, target, config.diagnostics, bench, &undo, &disconnected)
     else
-        request(gpio, target, config.diagnostics, &undo);
+        request(gpio, target, config.diagnostics, &undo, &disconnected);
     return switch (outcome) {
         .gpio_refused, .hardware_reject => error.Rejected,
         .timer_expired => error.TimerExpired,
@@ -897,10 +911,12 @@ fn validate_entry(config: sleep.Config, bench: anytype) sleep.Error!Deep_GPIO_Wa
 fn Handoff(comptime bench_enabled: bool) type {
     return struct {
         const Self = @This();
+        requested: bool = false,
         diag: ?*sleep.Diagnostics,
         bench: if (bench_enabled) Bench else void,
         drive: if (bench_enabled) ?BenchDrive else void = if (bench_enabled) null else {},
         undo: *const Undo,
+        disconnected: *usb.Disconnect,
 
         pub inline fn levels(_: *Self) u32 {
             return io.levels();
@@ -927,6 +943,7 @@ fn Handoff(comptime bench_enabled: bool) type {
         }
 
         pub inline fn request_sleep(self: *Self, gpio: Deep_GPIO_Wake, now: u48) u48 {
+            self.requested = true;
             var start = now;
             write_record(.tag, @backingInt(plan.Phase.requested));
             if (bench_enabled) {
@@ -946,6 +963,7 @@ fn Handoff(comptime bench_enabled: bool) type {
             var state = rtc.STATE0.read();
             state.SLEEP_EN = 1;
             state.RTC_SLP_REJECT_CAUSE_CLR = 0;
+            self.disconnected.drop_pads();
             rtc.STATE0.write(state);
             io.fence();
             return start;
@@ -969,7 +987,7 @@ fn Handoff(comptime bench_enabled: bool) type {
         }
 
         pub inline fn rollback(self: *Self, mask: u6, _: bool) void {
-            disarm_attempt();
+            disarm_attempt(self.requested, mask != 0);
             if (bench_enabled) {
                 if (self.drive) |drive| drive.restore_output(self.undo.pads[@ctz(drive.bit)].pin_config);
             }
@@ -978,15 +996,15 @@ fn Handoff(comptime bench_enabled: bool) type {
     };
 }
 
-noinline fn request(gpio: Deep_GPIO_Wake, target: ?u48, diag: ?*sleep.Diagnostics, undo: *const Undo) linksection(".c3_sleep_iram") plan.AttemptResult {
+noinline fn request(gpio: Deep_GPIO_Wake, target: ?u48, diag: ?*sleep.Diagnostics, undo: *const Undo, disconnected: *usb.Disconnect) linksection(".c3_sleep_iram") plan.AttemptResult {
     @setRuntimeSafety(false);
-    var handoff: Handoff(false) = .{ .diag = diag, .bench = {}, .undo = undo };
+    var handoff: Handoff(false) = .{ .diag = diag, .bench = {}, .undo = undo, .disconnected = disconnected };
     return request_impl(gpio, target, &handoff);
 }
 
-noinline fn request_bench(gpio: Deep_GPIO_Wake, target: ?u48, diag: ?*sleep.Diagnostics, bench: Bench, undo: *const Undo) linksection(".c3_sleep_iram") plan.AttemptResult {
+noinline fn request_bench(gpio: Deep_GPIO_Wake, target: ?u48, diag: ?*sleep.Diagnostics, bench: Bench, undo: *const Undo, disconnected: *usb.Disconnect) linksection(".c3_sleep_iram") plan.AttemptResult {
     @setRuntimeSafety(false);
-    var handoff: Handoff(true) = .{ .diag = diag, .bench = bench, .undo = undo };
+    var handoff: Handoff(true) = .{ .diag = diag, .bench = bench, .undo = undo, .disconnected = disconnected };
     return request_impl(gpio, target, &handoff);
 }
 
@@ -1080,14 +1098,18 @@ fn expect_sequence(start: usize, accesses: anytype) !usize {
     return start + accesses.len;
 }
 
-fn expect_rollback(start: usize, gpio4: bool, timer_owned: bool, watchdog_owned: bool, restored_ticks_per_us: u32) !void {
+fn expect_rollback(start: usize, requested: bool, gpio4: bool, timer_owned: bool, watchdog_owned: bool, restored_ticks_per_us: u32) !void {
     const expect = @import("std").testing;
-    var cursor = try expect_sequence(start, .{
-        .{ &rtc.STATE0, false },      .{ &rtc.STATE0, true },
+    var cursor = start;
+    if (requested) cursor = try expect_sequence(cursor, .{ .{ &rtc.STATE0, false }, .{ &rtc.STATE0, true } });
+    cursor = try expect_sequence(cursor, .{
         .{ &rtc.GPIO_WAKEUP, false }, .{ &rtc.GPIO_WAKEUP, true },
-        .{ &rtc.GPIO_WAKEUP, false }, .{ &rtc.GPIO_WAKEUP, true },
-        .{ &rtc.GPIO_WAKEUP, true },  .{ &rtc.INT_CLR_RTC, true },
-        .{ &rtc.STATE0, false },      .{ &rtc.STATE0, true },
+    });
+    if (gpio4) cursor = try expect_sequence(cursor, .{
+        .{ &rtc.GPIO_WAKEUP, false }, .{ &rtc.GPIO_WAKEUP, true }, .{ &rtc.GPIO_WAKEUP, true },
+    });
+    cursor = try expect_sequence(cursor, .{
+        .{ &rtc.INT_CLR_RTC, true }, .{ &rtc.STATE0, false }, .{ &rtc.STATE0, true },
     });
     try expect.expectEqual(@as(u32, 3), microzig.log[cursor - 3].value);
     if (gpio4) cursor = try expect_sequence(cursor, .{
@@ -1150,7 +1172,7 @@ test "a refused sleep restores the borrowed RTC watchdog configuration" {
         if (scenario == .hardware_reject) microzig.sleep_status = 2;
         var diagnostics: sleep.Diagnostics = .{};
         try expect.expectError(if (scenario == .timer_expired) error.TimerExpired else error.Rejected, enter(.{
-            .allow_usb_loss = true,
+            .usb_policy = .detach,
             .deep_gpio = .{ .high_mask = 16 },
             .timer_ticks = if (scenario == .timer_expired) 1 else null,
             .diagnostics = &diagnostics,
@@ -1174,7 +1196,7 @@ test "both refusal phases restore the previous RTC GPIO enable selection" {
         microzig.seed(&rtc.GPIO_WAKEUP, previous);
         microzig.digital = if (late) &.{ 0, 0, 0, 16, 0 } else &.{16};
         try @import("std").testing.expectError(error.Rejected, enter(.{
-            .allow_usb_loss = true,
+            .usb_policy = .detach,
             .deep_gpio = .{ .high_mask = 16 },
         }, null));
         try @import("std").testing.expectEqual(@as(u32, previous), microzig.peek(&rtc.GPIO_WAKEUP));
@@ -1310,19 +1332,33 @@ test "c3_deep_gpio_masks_and_admission" {
             6 => &.{ 0, 16 },
             else => &.{},
         };
-        if (scenario == 7) microzig.sleep_status = 3;
+        if (scenario == 7) {
+            microzig.sleep_status = 3;
+        } else {
+            microzig.seed(usb_conf0, @bitCast(enabled_usb));
+            usb.test_record_sleep(false);
+        }
+        usb.test_record_sleep(false);
         microzig.seed_compare(12);
         microzig.seed(&rtc.WAKEUP_STATE, 8 << 15);
         microzig.seed(&rtc.INT_ENA_RTC, 1 << 10);
-        microzig.seed(&rtc.GPIO_WAKEUP, 0x8400_3580);
+        microzig.seed(&rtc.GPIO_WAKEUP, 0x8400_3580 | @as(u32, if (scenario == 0) 1 else 0));
+        if (scenario < 4) {
+            microzig.seed(&rtc.INT_RAW_RTC, 3);
+            microzig.seed(&rtc.SLP_WAKEUP_CAUSE, raw(@as(@TypeOf(rtc.SLP_WAKEUP_CAUSE.read()), .{ .WAKEUP_CAUSE = 4 })));
+            microzig.seed(&rtc.SLP_REJECT_CAUSE, raw(@as(@TypeOf(rtc.SLP_REJECT_CAUSE.read()), .{ .REJECT_CAUSE = 4 })));
+        }
         var diagnostics: sleep.Diagnostics = .{};
         try expect.expectError(error.Rejected, enter(.{
-            .allow_usb_loss = true,
+            .usb_policy = .detach,
             .timer_ticks = 32,
             .deep_gpio = .{ .high_mask = 16 },
             .diagnostics = &diagnostics,
         }, null));
         if (scenario < 4) {
+            try expect.expectEqual(3, microzig.peek(&rtc.INT_RAW_RTC));
+            try expect.expectEqual(4, rtc.SLP_WAKEUP_CAUSE.read().WAKEUP_CAUSE);
+            try expect.expectEqual(4, rtc.SLP_REJECT_CAUSE.read().REJECT_CAUSE);
             try expect.expectEqual(@as(usize, 0), microzig.writes(&rtc.SLP_TIMER0));
             try expect.expectEqual(@as(usize, 0), microzig.writes(&rtc.SLP_TIMER1));
             for (microzig.log[0..microzig.len]) |access| {
@@ -1333,9 +1369,19 @@ test "c3_deep_gpio_masks_and_admission" {
             try expect.expect(microzig.wake_delivered and microzig.interrupt_delivered);
         }
         const after_arm = if (scenario >= 4) try expect_entry_compare(32) else 0;
-        var rollback = try microzig.next(after_arm, &rtc.STATE0, false);
-        if (scenario == 7) rollback = try microzig.next(rollback + 1, &rtc.STATE0, false);
-        try expect_rollback(rollback, true, scenario >= 4, true, microzig.initial_rom_cpu_ticks_per_us);
+        if (scenario == 7) {
+            const request_state = try microzig.next(after_arm, &rtc.STATE0, false);
+            const rollback = try microzig.next(request_state + 1, &rtc.STATE0, false);
+            try expect_rollback(rollback, true, true, true, true, microzig.initial_rom_cpu_ticks_per_us);
+        } else if (scenario >= 4) {
+            const gpio_ack = try microzig.next(after_arm, &rtc.GPIO_WAKEUP, true);
+            try expect_rollback(gpio_ack - 1, false, true, true, true, microzig.initial_rom_cpu_ticks_per_us);
+        } else {
+            try expect.expectEqual(0, microzig.writes(&rtc.STATE0));
+            try expect.expectEqual(0, microzig.writes(&rtc.WAKEUP_STATE));
+            try expect.expectEqual(0, microzig.writes(&rtc.SLP_REJECT_CONF));
+            try expect.expectEqual(0, microzig.writes(&rtc.INT_CLR_RTC));
+        }
         const first = try microzig.next(0, &gpio_regs.IN, false);
         try expect_event(first - 1, microzig.delay_address, 1010, false);
         try expect_access(first - 2, &mux.GPIO[4], true);
@@ -1370,7 +1416,7 @@ test "c3_deep_gpio_masks_and_admission" {
         }
         try expect.expectEqual(@as(usize, @intFromBool(scenario == 7)), requests);
         try expect.expectEqual(@as(u32, 0), record.tag);
-        try expect.expectEqual(@as(u32, 0x8400_3580), microzig.peek(&rtc.GPIO_WAKEUP));
+        try expect.expectEqual(0x8400_3580 | @as(u32, if (scenario == 0) 1 else 0), microzig.peek(&rtc.GPIO_WAKEUP));
         const refusal = diagnostics.refusal orelse return error.MissingRefusal;
         const check: plan.Refusal.Check = switch (scenario) {
             0 => .pre_arm_level,
@@ -1385,8 +1431,25 @@ test "c3_deep_gpio_masks_and_admission" {
             1, 3, 4, 6 => 0,
             else => null,
         }), refusal.last_levels);
-        try expect.expectEqual(@as(u6, if (scenario == 3 or scenario == 6) 16 else 0), refusal.gpio_status);
+        try expect.expectEqual(@as(u6, if (scenario == 0) 1 else if (scenario == 3 or scenario == 6) 16 else 0), refusal.gpio_status);
         try expect.expectEqual(@as(u32, if (scenario == 7) 3 else 0), diagnostics.interrupt_raw);
+        if (scenario != 7) try expect_usb_untouched();
+    }
+}
+
+test "C3 timer-only preparation clears old GPIO status and rollback preserves a late latch" {
+    const expect = @import("std").testing;
+    for ([_]bool{ false, true }) |bench| {
+        microzig.reset();
+        record = undefined;
+        microzig.seed(&rtc.GPIO_WAKEUP, 1);
+        microzig.gpio_latch_on_alarm_load = 2;
+        var breadcrumb: Bench.Breadcrumb = .{ .tag = 0, .token = 0 };
+        try expect.expectError(error.TimerExpired, sleep.enter_deep_sleep_bench(
+            .{ .timer_ticks = 1 },
+            if (bench) .{ .request_pending = &breadcrumb, .tag = 1, .token = 2 } else null,
+        ));
+        try expect.expectEqual(2, rtc.GPIO_WAKEUP.read().RTC_GPIO_WAKEUP_STATUS);
     }
 }
 
@@ -1401,11 +1464,13 @@ test "c3_deep_late_refusals" {
             microzig.seed(&rtc.WDTCONFIG1, 321);
             microzig.seed(&rtc.GPIO_WAKEUP, 0x8400_3580);
             try expect.expectEqual(@as(u32, if (ticks == 1) 1 << 10 else 0), microzig.peek(&rtc.INT_RAW_RTC));
+            microzig.seed(usb_conf0, @bitCast(enabled_usb));
+            usb.test_record_sleep(false);
             microzig.expire_after_strobe = ticks == 32;
             var diagnostics: sleep.Diagnostics = .{};
             microzig.digital = &.{16};
             try expect.expectError(error.TimerExpired, enter(.{
-                .allow_usb_loss = true,
+                .usb_policy = .detach,
                 .timer_ticks = ticks,
                 .diagnostics = &diagnostics,
             }, null));
@@ -1421,12 +1486,12 @@ test "c3_deep_late_refusals" {
             try expect.expectEqual(@as(u32, 0x8400_3580), microzig.peek(&rtc.GPIO_WAKEUP));
             const entry_end = try expect_entry_compare(ticks);
             try expect.expectEqual(@as(u32, if (ticks == 1) 1 << 10 else 0), microzig.log[entry_end - 2].pending_before_ack);
-            const rollback = try microzig.next(entry_end, &rtc.STATE0, false);
+            const rollback = (try microzig.next(entry_end, &rtc.GPIO_WAKEUP, true)) - 1;
             try expect_event(rollback - 3 - @as(usize, @intFromBool(ticks == 32)), @intFromPtr(&rtc.TIME_LOW0), 2, false);
             if (ticks == 32) try expect_event(rollback - 3, @intFromPtr(&rtc.INT_RAW_RTC), 1 << 10, false);
             try expect_event(rollback - 2, @intFromPtr(&gpio_regs.IN), 16, false);
             try expect_access(rollback - 1, &rtc.GPIO_WAKEUP, false);
-            try expect_rollback(rollback, false, true, !caller_owned, microzig.initial_rom_cpu_ticks_per_us);
+            try expect_rollback(rollback, false, false, true, !caller_owned, microzig.initial_rom_cpu_ticks_per_us);
             const park_low = try microzig.next(entry_end, &rtc.SLP_TIMER0, true);
             try expect.expectEqual(@as(u32, 1 << 10), microzig.log[park_low + 4].pending_before_ack & (1 << 10));
             if (caller_owned) {
@@ -1443,6 +1508,7 @@ test "c3_deep_late_refusals" {
                 try expect.expect(active.WDT_EN == 1 and active.WDT_FLASHBOOT_MOD_EN == 0);
                 try expect.expect(stopped.WDT_EN == 0 and stopped.WDT_FLASHBOOT_MOD_EN == 0);
             }
+            try expect_usb_untouched();
         }
     }
 }
@@ -1469,10 +1535,10 @@ test "C3 enters and rolls back with the 1 MHz XTAL clock config" {
     const saved_ticks_per_us: u32 = 2;
     microzig.rom_cpu_ticks_per_us = saved_ticks_per_us;
     microzig.len = 0;
-    try expect.expectError(error.TimerExpired, enter(.{ .allow_usb_loss = true, .timer_ticks = 1 }, null));
+    try expect.expectError(error.TimerExpired, enter(.{ .usb_policy = .detach, .timer_ticks = 1 }, null));
     try expect.expectEqual(saved_ticks_per_us, microzig.rom_cpu_ticks_per_us);
     const entry_end = try expect_entry_compare(1);
-    try expect_rollback(try microzig.next(entry_end, &rtc.STATE0, false), false, true, true, saved_ticks_per_us);
+    try expect_rollback((try microzig.next(entry_end, &rtc.GPIO_WAKEUP, true)) - 1, false, false, true, true, saved_ticks_per_us);
     try expect.expectEqual(original, system.SYSCLK_CONF.read());
 }
 
@@ -1485,7 +1551,7 @@ test "C3 programs and samples the entire 48-bit timer" {
         microzig.sleep_status = 2;
         var diagnostics: sleep.Diagnostics = .{};
         try expect.expectError(error.Rejected, enter(.{
-            .allow_usb_loss = true,
+            .usb_policy = .detach,
             .timer_ticks = 32,
             .diagnostics = &diagnostics,
         }, null));
@@ -1494,7 +1560,7 @@ test "C3 programs and samples the entire 48-bit timer" {
         const entry_end = try expect_entry_compare(32);
         const request_write = try microzig.next(entry_end, &rtc.STATE0, true);
         try expect.expectEqual(@as(u32, 1), microzig.log[request_write].value >> 31);
-        try expect_rollback(try microzig.next(request_write + 1, &rtc.STATE0, false), false, true, true, microzig.initial_rom_cpu_ticks_per_us);
+        try expect_rollback(try microzig.next(request_write + 1, &rtc.STATE0, false), true, false, true, true, microzig.initial_rom_cpu_ticks_per_us);
     }
 }
 
@@ -1507,14 +1573,14 @@ test "c3_deep_rearm_during_old_expiry" {
     microzig.seed(&rtc.INT_ENA_RTC, 1 << 10);
     microzig.old_compare_expires_on_strobe = true;
     microzig.sleep_status = 2;
-    try expect.expectError(error.Rejected, enter(.{ .allow_usb_loss = true, .timer_ticks = 32 }, null));
+    try expect.expectError(error.Rejected, enter(.{ .usb_policy = .detach, .timer_ticks = 32 }, null));
     const entry_end = try expect_entry_compare(32);
     const pending = try microzig.next(entry_end, &rtc.INT_RAW_RTC, false);
     try expect.expectEqual(@as(u32, 0), microzig.log[pending].value & (1 << 10));
     const request_write = try microzig.next(pending + 1, &rtc.STATE0, true);
     try expect.expectEqual(@as(u32, 1), microzig.log[request_write].value >> 31);
     try expect.expect(!microzig.wake_delivered and !microzig.interrupt_delivered);
-    try expect_rollback(try microzig.next(request_write + 1, &rtc.STATE0, false), false, true, true, microzig.initial_rom_cpu_ticks_per_us);
+    try expect_rollback(try microzig.next(request_write + 1, &rtc.STATE0, false), true, false, true, true, microzig.initial_rom_cpu_ticks_per_us);
 }
 
 test "C3 deep sleep preserves an edge just before masking" {
@@ -1557,7 +1623,7 @@ test "C3 pad preparation preserves caller GPIO interrupt state on refusal" {
     microzig.seed(&gpio_regs.STATUS, pending);
     var diagnostics: sleep.Diagnostics = .{};
     try expect.expectError(error.Rejected, enter(.{
-        .allow_usb_loss = true,
+        .usb_policy = .detach,
         .deep_gpio = .{ .high_mask = falling | pending },
         .diagnostics = &diagnostics,
     }, null));
@@ -1598,7 +1664,7 @@ test "C3 bench drives the wake pad after refusal checks and undoes it after hard
     var breadcrumb: Bench.Breadcrumb = .{ .tag = 0, .token = 0 };
     var diagnostics: sleep.Diagnostics = .{};
     try expect.expectError(error.Rejected, enter(.{
-        .allow_usb_loss = true,
+        .usb_policy = .detach,
         .deep_gpio = .{ .high_mask = bit },
         .diagnostics = &diagnostics,
     }, .{ .request_pending = &breadcrumb, .tag = 1, .token = 2, .drive_wake_pad = 4 }));
@@ -1658,7 +1724,7 @@ test "C3 bench preserves a pending caller interrupt on the driven pad" {
     microzig.seed(&gpio_regs.STATUS, 1 << 4);
     var breadcrumb: Bench.Breadcrumb = .{ .tag = 0, .token = 0 };
     try expect.expectError(error.Rejected, enter(.{
-        .allow_usb_loss = true,
+        .usb_policy = .detach,
         .deep_gpio = .{ .high_mask = 1 << 4 },
     }, .{ .request_pending = &breadcrumb, .tag = 1, .token = 2, .drive_wake_pad = 4 }));
     try expect.expectEqual(@as(usize, 0), microzig.writes(&gpio_regs.STATUS_W1TC));
@@ -1675,16 +1741,18 @@ test "c3_deep_request_outcome" {
         var diagnostics: sleep.Diagnostics = .{};
         microzig.rom_cpu_ticks_per_us = 80;
         var undo = Undo.save(false);
+        undo.rtc_wake_owned = true;
         undo.option1 = 0;
         var breadcrumb: Bench.Breadcrumb = .{ .tag = 0, .token = 0 };
         const bench: ?Bench = if (scenario == .stalled)
             .{ .request_pending = &breadcrumb, .tag = 0x1234, .token = 0x5678 }
         else
             null;
+        var disconnected = try usb.Disconnect.begin(.{}, false);
         const result = if (bench) |options|
-            request_bench(.{}, null, &diagnostics, options, &undo)
+            request_bench(.{}, null, &diagnostics, options, &undo, &disconnected)
         else
-            request(.{}, null, &diagnostics, &undo);
+            request(.{}, null, &diagnostics, &undo, &disconnected);
         const park = scenario == .stalled or scenario == .wake_only;
         try expect.expectEqual(if (park) plan.AttemptResult.parked else .hardware_reject, result);
         try expect.expectEqual(park, microzig.request_live);
@@ -1730,7 +1798,7 @@ test "c3_deep_request_outcome" {
             const rollback = try expect_sequence(outcome + 4, .{
                 .{ &gpio_regs.IN, false }, .{ &rtc.GPIO_WAKEUP, false },
             });
-            try expect_rollback(rollback, false, false, false, 80);
+            try expect_rollback(rollback, true, false, false, false, 80);
             const ack = try microzig.next(rollback, &rtc.INT_CLR_RTC, true);
             try expect.expectEqual(@as(u32, 3), microzig.log[ack].value);
             try expect.expectEqual(@as(u32, 0), microzig.peek(&rtc.INT_RAW_RTC));
@@ -1744,7 +1812,8 @@ test "c3_deep_request_outcome" {
         record = .{ .tag = @backingInt(plan.Phase.prepare), .mask = 0, .complement = 63 };
         microzig.sleep_status = 1;
         var undo = Undo.save(false);
-        try expect.expectEqual(plan.AttemptResult.parked, request(.{}, null, null, &undo));
+        var disconnected = try usb.Disconnect.begin(.{}, false);
+        try expect.expectEqual(plan.AttemptResult.parked, request(.{}, null, null, &undo, &disconnected));
         try expect.expect(microzig.request_live);
         try expect.expectEqual(@as(u32, 1), microzig.peek(&rtc.INT_RAW_RTC));
         try expect.expectEqual(@backingInt(plan.Phase.requested), record.tag);
@@ -1812,7 +1881,7 @@ test "incompatible enabled watchdog is rejected before any register writes" {
         microzig.seed(&rtc.GPIO_WAKEUP, 16);
         var diagnostics: sleep.Diagnostics = .{};
         try expect.expectError(error.Rejected, enter(.{
-            .allow_usb_loss = true,
+            .usb_policy = .detach,
             .timer_ticks = 32,
             .diagnostics = &diagnostics,
         }, null));
@@ -1831,7 +1900,7 @@ test "c3_deep_boot_override" {
     record = undefined;
     const original = raw(@as(@TypeOf(rtc.OPTION1.read()), .{ .FORCE_DOWNLOAD_BOOT = 1 }));
     microzig.seed(&rtc.OPTION1, original);
-    try expect.expectError(error.TimerExpired, enter(.{ .allow_usb_loss = true, .timer_ticks = 1 }, null));
+    try expect.expectError(error.TimerExpired, enter(.{ .usb_policy = .detach, .timer_ticks = 1 }, null));
     const clear = try microzig.next(0, &rtc.OPTION1, true);
     const restore = try microzig.next(clear + 1, &rtc.OPTION1, true);
     try expect.expectEqual(@as(u32, 0), microzig.log[clear].value);
@@ -1865,7 +1934,7 @@ test "C3 production timer entry reaches SLEEP_EN again after timer wake" {
         microzig.len = 0;
         microzig.seed(&rtc.OPTION1, raw(@as(@TypeOf(rtc.OPTION1.read()), .{ .FORCE_DOWNLOAD_BOOT = 1 })));
         microzig.sleep_status = 2; // Force a return only after the request write.
-        try expect.expectError(error.Rejected, enter(.{ .allow_usb_loss = true, .timer_ticks = 32 }, null));
+        try expect.expectError(error.Rejected, enter(.{ .usb_policy = .detach, .timer_ticks = 32 }, null));
         const override_write = try microzig.next(0, &rtc.OPTION1, true);
         try expect.expectEqual(@as(u32, 0), microzig.log[override_write].value);
         const compare = try expect_entry_compare(32);
@@ -1875,6 +1944,39 @@ test "C3 production timer entry reaches SLEEP_EN again after timer wake" {
             try expect.expectEqual(0, microzig.writes(&rtc.WDTCONFIG0));
             try expect.expectEqual(0, microzig.writes(&rtc.WDTCONFIG1));
             try expect.expectEqual(0, microzig.writes(&rtc.WDTFEED));
+        }
+    }
+}
+
+test "C3 wake-pad probe ignores a service raw TX grant" {
+    const expect = @import("std").testing;
+    microzig.reset();
+    microzig.seed(usb_conf0, @bitCast(enabled_usb));
+    usb.test_record_sleep_without_host();
+    usb.test_sleep_raw_grant();
+    const before = usb.test_sleep_snapshot();
+    _ = try probe_wake_pad(.gpio4);
+    try expect.expectEqualDeep(before, usb.test_sleep_snapshot());
+    try expect_usb_untouched();
+}
+
+test "C3 cancelled sleep leaves the logger and USB latches unchanged" {
+    const expect = @import("std").testing;
+    for ([_]usb.TestSleepLoggerMode{ .call_driven, .service, .zero_hold }) |mode| {
+        for ([_]bool{ false, true }) |pending_reset| {
+            microzig.reset();
+            microzig.seed(usb_conf0, @bitCast(enabled_usb));
+            usb.test_record_sleep_without_host();
+            usb.test_sleep_logger(mode, pending_reset);
+            const before = usb.test_sleep_snapshot();
+            var attachment: usb.Attachment = .{};
+            try expect.expectError(error.TimerExpired, sleep.enter_light_sleep(.{
+                .timer_ticks = 1,
+                .usb_policy = .detach_and_wait_for_host,
+                .usb_reattach = .{ .attachment = &attachment },
+            }));
+            try expect.expectEqualDeep(before, usb.test_sleep_snapshot());
+            try expect.expectEqualDeep(usb.Attachment{}, attachment);
         }
     }
 }
@@ -1904,4 +2006,358 @@ test "C3 probe switches pull-up directly to pull-down before restoring the pad" 
         count += 1;
     }
     try expect.expectEqualSlices(u32, &.{ 0x80, 0x100, 0x80, 0, 0 }, pulls[0..count]);
+}
+
+const usb_conf0 = &peripherals.USB_DEVICE.CONF0;
+const enabled_usb = @as(@TypeOf(usb_conf0.read()), .{ .USB_PAD_ENABLE = 1 });
+
+fn rejected_usb_sleep(deep: bool, ticks: u48, host_reset: bool) !void {
+    microzig.reset();
+    record = undefined;
+    microzig.sleep_status = 2;
+    microzig.seed(usb_conf0, @bitCast(enabled_usb));
+    usb.test_record_sleep(host_reset);
+    var diagnostics: sleep.Diagnostics = .{};
+    const config: sleep.Config = .{
+        .diagnostics = &diagnostics,
+        .timer_ticks = ticks,
+        .usb_policy = if (host_reset) .detach_and_wait_for_host else .detach,
+    };
+    if (deep) {
+        try @import("std").testing.expectError(error.Rejected, sleep.enter_deep_sleep(config));
+    } else {
+        try @import("std").testing.expectError(error.Rejected, sleep.enter_light_sleep(config));
+    }
+    try @import("std").testing.expectEqual(if (host_reset) @as(?bool, true) else null, diagnostics.usb_bus_reset);
+}
+
+test "sleep never requests with the pads enabled" {
+    const expect = @import("std").testing;
+    for ([_]bool{ false, true }) |deep| {
+        try rejected_usb_sleep(deep, 32, false);
+        var pads_enabled = true;
+        var requested = false;
+        for (microzig.log[0..microzig.len]) |access| {
+            if (!access.write) continue;
+            if (access.address == @intFromPtr(usb_conf0)) {
+                const pads: @TypeOf(enabled_usb) = @bitCast(access.value);
+                pads_enabled = pads.USB_PAD_ENABLE != 0;
+            }
+            if (access.address == @intFromPtr(&rtc.STATE0) and access.value >> 31 == 1) {
+                try expect.expect(!pads_enabled);
+                requested = true;
+            }
+        }
+        try expect.expect(requested and pads_enabled);
+    }
+}
+
+test "the pad write is the last access before the request" {
+    const expect = @import("std").testing;
+    for ([_]bool{ false, true }) |deep| {
+        try rejected_usb_sleep(deep, 32, false);
+        const drop = try microzig.next(0, usb_conf0, true);
+        const request_index = try microzig.next(drop + 1, &rtc.STATE0, true);
+        try expect.expectEqual(drop + 1, request_index);
+        const detached: @TypeOf(enabled_usb) = @bitCast(microzig.log[drop].value);
+        try expect.expectEqual(@as(@TypeOf(enabled_usb), .{
+            .USB_PAD_ENABLE = 0,
+            .PAD_PULL_OVERRIDE = 1,
+            .DP_PULLUP = 0,
+            .DP_PULLDOWN = 1,
+            .DM_PULLUP = 0,
+            .DM_PULLDOWN = 0,
+        }), detached);
+    }
+}
+
+fn expect_usb_untouched() !void {
+    const expect = @import("std").testing;
+    try expect.expectEqual(@as(u32, @bitCast(enabled_usb)), microzig.peek(usb_conf0));
+    try expect.expectEqual(0, microzig.writes(usb_conf0));
+    for (microzig.log[0..microzig.len]) |access|
+        try expect.expect(access.address != microzig.delay_address or access.value != 10_000);
+}
+
+test "C3 public light and deep sleep classify every error by its USB effects" {
+    for ([_]bool{ false, true }) |pending_reset| {
+        for ([_]usb.TestSleepLoggerMode{ .call_driven, .service, .zero_hold }) |mode| {
+            const zero = mode == .zero_hold;
+            const expect = @import("std").testing;
+            inline for (@typeInfo(sleep.Error).error_set.error_names.?) |entry| {
+                const err: sleep.Error = @field(sleep.Error, entry);
+                for ([_]enum { light, deep, bench }{ .light, .deep, .bench }) |path| {
+                    const deep = path != .light;
+                    var breadcrumb: Bench.Breadcrumb = .{ .tag = 0, .token = 0 };
+                    microzig.reset();
+                    record = undefined;
+                    microzig.seed(usb_conf0, @bitCast(enabled_usb));
+                    usb.test_record_sleep_without_host();
+                    var diag: sleep.Diagnostics = .{
+                        .refusal = .{ .check = .final_timer, .levels = 63, .gpio_status = 63 },
+                        .wake = 127,
+                        .reject = 127,
+                        .interrupt_raw = 127,
+                        .usb_bus_reset = true,
+                        .timer_entry_ticks = 1 << 40,
+                        .timer_compare_readback = 1 << 40,
+                    };
+                    var config: sleep.Config = .{ .timer_ticks = 32, .usb_policy = .detach_and_wait_for_host, .diagnostics = &diag };
+                    const stage: enum { admission, preparation, request } = switch (err) {
+                        error.NoWakeSource => stage: {
+                            config.timer_ticks = null;
+                            break :stage .admission;
+                        },
+                        error.InvalidTimer => stage: {
+                            config.timer_ticks = 0;
+                            break :stage .admission;
+                        },
+                        error.InvalidPin => stage: {
+                            config.gpio = .{ .pin = 31, .level = 1 };
+                            break :stage .admission;
+                        },
+                        error.UsbSerialJtagActive => stage: {
+                            if (zero) {
+                                config.usb_policy = .refuse;
+                            } else {
+                                if (deep) config.usb_policy = .detach;
+                                usb.test_sleep_raw_grant();
+                            }
+                            break :stage .admission;
+                        },
+                        error.UnsupportedClock => stage: {
+                            microzig.seed(&system.SYSCLK_CONF, raw(@as(@TypeOf(system.SYSCLK_CONF.read()), .{ .SOC_CLK_SEL = 2 })));
+                            break :stage .admission;
+                        },
+                        error.TimerExpired => stage: {
+                            config.timer_ticks = 1;
+                            break :stage .preparation;
+                        },
+                        error.Rejected => stage: {
+                            microzig.sleep_status = 2;
+                            break :stage .request;
+                        },
+                        error.Timeout => stage: {
+                            if (deep) continue; // A stalled deep-sleep FSM parks until reset.
+                            break :stage .request;
+                        },
+                    };
+                    const terminal_unowned = stage == .admission or (!deep and stage == .preparation);
+                    if (terminal_unowned) {
+                        microzig.seed(&rtc.INT_RAW_RTC, 3);
+                        microzig.seed(&rtc.SLP_WAKEUP_CAUSE, raw(@as(@TypeOf(rtc.SLP_WAKEUP_CAUSE.read()), .{ .WAKEUP_CAUSE = 4 })));
+                        microzig.seed(&rtc.SLP_REJECT_CAUSE, raw(@as(@TypeOf(rtc.SLP_REJECT_CAUSE.read()), .{ .REJECT_CAUSE = 4 })));
+                    }
+                    usb.test_sleep_logger(mode, stage != .request and pending_reset);
+                    const usb_before = usb.test_sleep_snapshot();
+                    const before = usb.test_sleep_usb_time();
+                    if (path == .bench) {
+                        try expect.expectError(err, sleep.enter_deep_sleep_bench(config, .{
+                            .request_pending = &breadcrumb,
+                            .tag = 1,
+                            .token = 2,
+                        }));
+                        if (stage != .request) try expect.expectEqualDeep(Bench.Breadcrumb{ .tag = 0, .token = 0 }, breadcrumb);
+                    } else if (deep) {
+                        try expect.expectError(err, sleep.enter_deep_sleep(config));
+                    } else {
+                        try expect.expectError(err, sleep.enter_light_sleep(config));
+                    }
+                    if (stage != .request) try expect.expectEqualDeep(usb_before, usb.test_sleep_snapshot());
+                    if (terminal_unowned) {
+                        try expect.expectEqual(3, microzig.peek(&rtc.INT_RAW_RTC) & 3);
+                        try expect.expectEqual(4, rtc.SLP_WAKEUP_CAUSE.read().WAKEUP_CAUSE);
+                        try expect.expectEqual(4, rtc.SLP_REJECT_CAUSE.read().REJECT_CAUSE);
+                    }
+                    try expect.expect(diag.wake != 127 and diag.reject != 127 and diag.interrupt_raw != 127);
+                    try expect.expect(!@import("std").meta.eql(diag.refusal, @as(?plan.Refusal, .{ .check = .final_timer, .levels = 63, .gpio_status = 63 })));
+                    try expect.expect(diag.timer_entry_ticks != 1 << 40 and diag.timer_compare_readback != 1 << 40);
+                    try expect.expectEqual(null, diag.usb_bus_reset);
+                    try expect.expectEqual(stage != .admission, usb.test_sleep_usb_prepared());
+                    if (stage == .admission) {
+                        try usb.test_expect_no_usb_aux_accesses();
+                        try expect.expectEqual(before, usb.test_sleep_usb_time());
+                        var reads: usize = 0;
+                        for (microzig.log[0..microzig.len]) |access| {
+                            if (access.address == @intFromPtr(usb_conf0) and !access.write) reads += 1;
+                        }
+                        try expect.expectEqual(@as(usize, @intFromBool(err == error.UsbSerialJtagActive)), reads);
+                    }
+                    if (stage == .request) {
+                        const drop = try microzig.next(0, usb_conf0, true);
+                        const restore = try microzig.next(drop + 1, usb_conf0, true);
+                        const hold = for (microzig.log[drop + 1 .. restore], drop + 1..) |access, index| {
+                            if (access.address == microzig.delay_address and access.value == 10_000) break index;
+                        } else return error.MissingDetachHold;
+                        try expect.expect(hold < restore);
+                        if (path == .deep) {
+                            const stopped = try microzig.next(drop + 1, &rtc.WDTCONFIG0, true);
+                            const watchdog: @TypeOf(rtc.WDTCONFIG0.read()) = @bitCast(microzig.log[stopped].value);
+                            try expect.expectEqual(0, watchdog.WDT_EN);
+                            try expect.expect(stopped < hold);
+                        }
+                    } else {
+                        try expect_usb_untouched();
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "C3 deep final pad checks keep USB attached on a late active wake level" {
+    const expect = @import("std").testing;
+    for ([_]usb.TestSleepLoggerMode{ .call_driven, .service, .zero_hold }) |mode| {
+        for ([_]bool{ false, true }) |bench| {
+            microzig.reset();
+            record = undefined;
+            microzig.seed(usb_conf0, @bitCast(enabled_usb));
+            microzig.digital = &.{ 0, 0, 0, 16, 0 };
+            usb.test_record_sleep_without_host();
+            usb.test_sleep_logger(mode, true);
+            const before = usb.test_sleep_snapshot();
+            var diagnostics: sleep.Diagnostics = .{};
+            const config: sleep.Config = .{
+                .usb_policy = .detach_and_wait_for_host,
+                .deep_gpio = .{ .high_mask = 16 },
+                .diagnostics = &diagnostics,
+            };
+            var breadcrumb: Bench.Breadcrumb = .{ .tag = 0, .token = 0 };
+            if (bench) {
+                try expect.expectError(error.Rejected, sleep.enter_deep_sleep_bench(config, .{
+                    .request_pending = &breadcrumb,
+                    .tag = 1,
+                    .token = 2,
+                }));
+                try expect.expectEqualDeep(Bench.Breadcrumb{ .tag = 0, .token = 0 }, breadcrumb);
+            } else {
+                try expect.expectError(error.Rejected, sleep.enter_deep_sleep(config));
+            }
+            try expect.expect(usb.test_sleep_usb_prepared());
+            try expect.expectEqual(null, diagnostics.usb_bus_reset);
+            try expect_usb_untouched();
+            try expect.expectEqualDeep(before, usb.test_sleep_snapshot());
+        }
+    }
+}
+
+test "C3 deep resource refusals do not detach USB" {
+    const expect = @import("std").testing;
+    const config: sleep.Config = .{ .timer_ticks = 32, .usb_policy = .detach_and_wait_for_host, .deep_gpio = .{ .high_mask = 16 } };
+    for ([_]enum { held_wake_pad, held_flash, incompatible_watchdog, crystal }{ .held_wake_pad, .held_flash, .incompatible_watchdog, .crystal }) |resource| {
+        microzig.reset();
+        record = undefined;
+        microzig.seed(usb_conf0, @bitCast(enabled_usb));
+        usb.test_record_sleep_without_host();
+        var attempt = config;
+        const expected: sleep.Error = switch (resource) {
+            .held_wake_pad => blk: {
+                microzig.seed(&rtc.PAD_HOLD, 16);
+                break :blk error.Rejected;
+            },
+            .held_flash => blk: {
+                microzig.seed(&rtc.DIG_PAD_HOLD, 1 << 12);
+                break :blk error.Rejected;
+            },
+            .incompatible_watchdog => blk: {
+                microzig.seed(&rtc.WDTCONFIG0, raw(@as(@TypeOf(rtc.WDTCONFIG0.read()), .{ .WDT_EN = 1 })));
+                break :blk error.Rejected;
+            },
+            .crystal => blk: {
+                attempt.deep_gpio = .{ .high_mask = 1 };
+                attempt.deep_gpio01_available = 1;
+                break :blk error.InvalidPin;
+            },
+        };
+        const before = usb.test_sleep_usb_time();
+        try expect.expectError(expected, sleep.enter_deep_sleep(attempt));
+        try expect.expect(!usb.test_sleep_usb_prepared());
+        try expect.expectEqual(before, usb.test_sleep_usb_time());
+        try expect_usb_untouched();
+    }
+}
+
+test "a short timed sleep is not expired by the detach" {
+    try rejected_usb_sleep(true, 8, false);
+    try rejected_usb_sleep(false, 8, false);
+}
+
+test "usb waits follow the sleep watchdog release" {
+    const expect = @import("std").testing;
+    try rejected_usb_sleep(true, 32, true);
+    const drop = try microzig.next(0, usb_conf0, true);
+    const stopped = try microzig.next(drop + 1, &rtc.WDTCONFIG0, true);
+    const watchdog: @TypeOf(rtc.WDTCONFIG0.read()) = @bitCast(microzig.log[stopped].value);
+    try expect.expectEqual(0, watchdog.WDT_EN);
+    const hold = try microzig.next(stopped + 1, @as(*const u8, @ptrFromInt(microzig.delay_address)), false);
+    try expect.expectEqual(10_000, microzig.log[hold].value);
+    const reset = try microzig.next(hold + 1, @as(*const u8, @ptrFromInt(microzig.usb_sleep_trace.reset_address)), false);
+    try expect.expect(reset > hold and hold > stopped);
+}
+
+test "C3 deep sleep refuses enabled pads by default" {
+    microzig.reset();
+    record = undefined;
+    microzig.seed(usb_conf0, @bitCast(enabled_usb));
+    usb.test_record_sleep(true);
+    try @import("std").testing.expectError(error.UsbSerialJtagActive, enter(.{
+        .timer_ticks = 32,
+    }, null));
+    try expect_usb_untouched();
+}
+
+test "C3 pads-off sleep and reconnect read only CONF0" {
+    for ([_]bool{ false, true }) |zero| {
+        const expect = @import("std").testing;
+        for ([_]bool{ false, true }) |busy| {
+            inline for (@typeInfo(sleep.USB_Policy).@"enum".field_values) |value| {
+                for ([_]enum { light, deep, bench }{ .light, .deep, .bench }) |path| {
+                    microzig.reset();
+                    record = undefined;
+                    microzig.sleep_status = 2;
+                    usb.test_record_sleep_without_host();
+                    usb.test_sleep_zero_hold(zero);
+                    usb.test_sleep_busy_logger(busy);
+                    defer usb.test_sleep_busy_logger(false);
+                    const before = usb.test_sleep_usb_time();
+                    var diag: sleep.Diagnostics = .{};
+                    const config: sleep.Config = .{ .timer_ticks = 32, .usb_policy = @fromBackingInt(@intCast(value)), .diagnostics = &diag };
+                    if (path == .bench) {
+                        var breadcrumb: Bench.Breadcrumb = .{ .tag = 0, .token = 0 };
+                        try expect.expectError(error.Rejected, sleep.enter_deep_sleep_bench(config, .{
+                            .request_pending = &breadcrumb,
+                            .tag = 1,
+                            .token = 2,
+                        }));
+                    } else if (path == .deep) {
+                        try expect.expectError(error.Rejected, sleep.enter_deep_sleep(config));
+                    } else {
+                        try expect.expectError(error.Rejected, sleep.enter_light_sleep(config));
+                    }
+                    try expect.expectEqual(null, diag.usb_bus_reset);
+                    try expect_c3_pads_off(before);
+                }
+            }
+        }
+        microzig.reset();
+        usb.test_record_sleep_without_host();
+        usb.test_sleep_zero_hold(zero);
+        const before = usb.test_sleep_usb_time();
+        try expect.expectEqual(null, try usb.reconnect(.{}));
+        try expect_c3_pads_off(before);
+    }
+}
+
+fn expect_c3_pads_off(before: u64) !void {
+    const expect = @import("std").testing;
+    var reads: usize = 0;
+    for (microzig.log[0..microzig.len]) |access| {
+        if (access.address == @intFromPtr(usb_conf0)) {
+            try expect.expect(!access.write);
+            reads += 1;
+        }
+    }
+    try expect.expectEqual(1, reads);
+    try expect.expectEqual(before, usb.test_sleep_usb_time());
+    try usb.test_expect_no_usb_aux_accesses();
 }

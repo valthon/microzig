@@ -4,8 +4,8 @@
 //! remain powered too, trading power savings for avoiding oscillator startup and
 //! flash power sequencing. The RTC FSM gates clocks and stalls the CPU.
 //! USB Serial/JTAG cannot be kept working by this sleep mode (TRM v1.4 §30.4).
-//! Entry with enabled USB pads is rejected unless USB loss or re-enumeration is selected.
-//! Reopening the port may not recover it; physical disconnect/reset may be needed.
+//! The USB policy controls admission with enabled pads and optional host accounting.
+//! Returning sleep reattaches with the PHY clock restored.
 //! Use an RTC watchdog to bound a failed wakeup.
 //! SYSTIMER-based time may pause; this API does not adjust counters or alarms.
 //!
@@ -39,9 +39,7 @@ const RTC = microzig.chip.peripherals.RTC_CNTL;
 const SYSTEM = microzig.chip.peripherals.SYSTEM;
 const GPIO = microzig.chip.peripherals.GPIO;
 const sleep_gpio = @import("sleep_c3_gpio.zig");
-const usb_serial_jtag = if (host_test) struct {
-    pub const ReattachOptions = struct {};
-} else @import("usb_serial_jtag.zig");
+pub const usb_serial_jtag = @import("usb_serial_jtag.zig");
 const USB = microzig.chip.peripherals.USB_DEVICE;
 
 comptime {
@@ -76,37 +74,13 @@ pub const Step = enum(u8) {
     restore_usb = 0x92,
 };
 
-pub const USB_Policy = enum {
-    /// Keep the existing allow_usb_loss behavior (reject active USB by default).
-    unchanged,
-    /// Discard pending transfers, detach for >=10 ms, reattach after clocks return.
-    /// Host must reopen its port. Diagnostics.usb_bus_reset reports the bounded
-    /// reset wait (Config.usb_reattach), also on sleep errors; it stays null and
-    /// nothing waits when the pads were disabled or no host was counted before
-    /// detach (usb_serial_jtag.Disconnect.begin): no SOFs, no pending bus reset
-    /// and, with a Config.usb_reattach.attachment handle, no reset seen by an
-    /// earlier wait since the last timeout. With the handle, a host still
-    /// re-enumerating from the previous sleep still gets its wait, and an
-    /// unplugged host costs one timeout. Without it, back-to-back sleeps keep
-    /// their wait only while the bus reset stays latched in INT_RAW: once an
-    /// application USB interrupt handler clears USB_BUS_RESET, or one sleep
-    /// skips its wait, every later one skips. The first sleep after power-up or
-    /// attach counts no host that is still debouncing the attach; call
-    /// usb_serial_jtag.wait_for_host with the same handle before sleeping
-    /// back-to-back (usb_serial_jtag.Attachment).
-    /// No CDC success is implied.
-    disconnect_and_reenumerate,
-};
+pub const USB_Policy = @import("sleep_usb_policy.zig").Policy;
 
 pub const Config = struct {
-    usb_policy: USB_Policy = .unchanged,
+    usb_policy: USB_Policy = .refuse,
     /// Bus reset wait and caller-owned attachment history for
-    /// .disconnect_and_reenumerate; pass the same .attachment to every sleep.
+    /// .detach_and_wait_for_host; pass the same .attachment to every sleep.
     usb_reattach: usb_serial_jtag.ReattachOptions = .{},
-    /// Accept loss of USB CDC/JTAG, including after wakeup (§30.4).
-    /// No pad toggle/reset is attempted: neither guarantees host recovery.
-    /// Use an independent reporting/recovery path when opting in.
-    allow_usb_loss: bool = false,
     /// Optional diagnostic trace with interrupts masked. Keep it bounded; no
     /// logging or waits on sleep-affected peripherals. GPIO beacons may use
     /// SYSTIMER unit 0, which must keep counting while the CPU runs.
@@ -140,11 +114,22 @@ pub const Diagnostics = struct {
     wake: u17 = 0,
     reject: u18 = 0,
     interrupt_raw: u32 = 0,
-    /// null when no bus reset wait ran (see USB_Policy.disconnect_and_reenumerate).
+    /// On return, true for a fresh bus reset, false on reset-wait timeout,
+    /// and null when no reset wait ran. Also populated on a returning error.
     usb_bus_reset: ?bool = null,
 };
 
-pub const Error = error{ InvalidTimer, TimerExpired, InvalidPin, NoWakeSource, UnsupportedClock, UsbSerialJtagActive, Rejected, Timeout };
+pub const Error = error{
+    InvalidTimer,
+    TimerExpired,
+    InvalidPin,
+    NoWakeSource,
+    UnsupportedClock,
+    /// USB pads are enabled and policy or logger ownership prevents detaching.
+    UsbSerialJtagActive,
+    Rejected,
+    Timeout,
+};
 
 /// Latch the free-running 48-bit RTC timer (§9.3.3, registers 9.4–9.6).
 /// Interrupt exclusion prevents another caller from replacing the snapshot.
@@ -159,15 +144,31 @@ pub fn rtc_ticks() u48 {
         RTC.TIME_LOW0.read().RTC_TIMER_VALUE0_LOW;
 }
 
+noinline fn request_sleep(disconnected: *usb_serial_jtag.Disconnect) linksection(".ram_text") void {
+    var state = RTC.STATE0.read();
+    state.RTC_SLP_REJECT_CAUSE_CLR = 1;
+    state.SLEEP_EN = 1;
+    disconnected.drop_pads();
+    RTC.STATE0.write(state);
+}
+
 /// Enter light sleep and resume here. GPIO-only sleep deliberately has no sleep
 /// deadline; supply a timer as well when a fallback wakeup is needed. Timeout
 /// bounds active polling if the FSM fails to stall the CPU, not time asleep.
 /// Consumes the RTC sleep timer and sleep/wakeup flags; do not share them with
 /// another sleep manager. TimerExpired means the deadline was too close to enter.
-/// UsbSerialJtagActive rejects enabled pads before any sleep configuration write;
-/// enabled pads are a conservative proxy, not proof of a listening host.
+/// Serialize sleep against USB users and shutdown. Quiesce direct and
+/// call-driven TX through return. An enabled port that the logger cannot
+/// detach, including a service raw TX grant, returns UsbSerialJtagActive.
 pub fn enter_light_sleep(config: Config) Error!WakeCause {
-    if (config.diagnostics) |diagnostics| diagnostics.* = .{};
+    return enter_light_sleep_with_diagnostics(config, config.diagnostics);
+}
+
+/// Serialize sleep against USB users and shutdown. Quiesce direct and
+/// call-driven TX through return. An enabled port that the logger cannot
+/// detach, including a service raw TX grant, returns UsbSerialJtagActive.
+pub fn enter_light_sleep_with_diagnostics(config: Config, diagnostic_output: anytype) Error!WakeCause {
+    if (diagnostic_output) |diagnostics| diagnostics.* = .{};
     if (config.timer_ticks) |ticks| {
         if (ticks == 0 or ticks >= (@as(u48, 1) << 47)) return error.InvalidTimer;
     }
@@ -179,23 +180,20 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
 
-    if (config.usb_policy == .unchanged and !config.allow_usb_loss and USB.CONF0.read().USB_PAD_ENABLE == 1)
-        return error.UsbSerialJtagActive;
+    const usb_state = try usb_serial_jtag.Disconnect.admit_sleep(config.usb_policy);
 
     const sysclk = SYSTEM.SYSCLK_CONF.read();
     if (sysclk.SOC_CLK_SEL > 1) return error.UnsupportedClock;
     const rom_cpu_ticks_per_us = rom.functions.ets_get_cpu_frequency();
-    const disconnected = if (!host_test and config.usb_policy == .disconnect_and_reenumerate)
-        try usb_serial_jtag.Disconnect.begin(config.usb_reattach)
-    else
-        null;
+    // This chip has no radio refusal in Disconnect.begin.
+    var disconnected = usb_serial_jtag.Disconnect.begin_admitted(usb_state, config.usb_reattach, config.usb_policy == .detach_and_wait_for_host) catch unreachable;
     // Registered before clock/power restoration defers: reconnect runs last,
     // while the critical section still excludes the logger and USB ISR.
-    defer if (!host_test) if (disconnected) |connection| {
-        config.mark(.restore_usb);
-        const reset_seen = connection.finish();
-        if (config.diagnostics) |diagnostics| diagnostics.usb_bus_reset = reset_seen;
-    };
+    defer {
+        if (!host_test) config.mark(.restore_usb);
+        const reset_seen = disconnected.finish(true);
+        if (diagnostic_output) |diagnostics| diagnostics.usb_bus_reset = reset_seen;
+    }
     const options = RTC.OPTIONS0.read();
     const power = RTC.DIG_PWC.read();
     const timer1 = RTC.TIMER1.read();
@@ -334,8 +332,24 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
     config.mark(.timer);
     RTC.WAKEUP_STATE.write(.{ .RTC_WAKEUP_ENA = @as(u17, if (config.gpio != null) 4 else 0) |
         @as(u17, if (config.timer_ticks != null) 8 else 0) });
+    // The write-only alarm strobe cannot cancel the comparator. Replace
+    // the owned compare, as deep sleep does, before acknowledging MAIN_TIMER.
+    defer if (config.timer_ticks != null) {
+        RTC.WAKEUP_STATE.write(.{});
+        const parked = rtc_ticks() +% @import("sleep_c3_plan.zig").half_range;
+        RTC.SLP_TIMER0.write(.{ .SLP_VAL_LO = @truncate(parked) });
+        RTC.SLP_TIMER1.write(.{ .SLP_VAL_HI = @truncate(parked >> 32) });
+        RTC.SLP_TIMER1.write(.{
+            .SLP_VAL_HI = @truncate(parked >> 32),
+            .RTC_MAIN_TIMER_ALARM_EN = 1,
+        });
+        if (host_test) microzig.fence() else asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+        RTC.INT_CLR_RTC.write(.{ .RTC_MAIN_TIMER_INT_CLR = 1 });
+    };
+    var timer_target: u48 = 0;
     if (config.timer_ticks) |ticks| {
         const target = rtc_ticks() +% ticks;
+        timer_target = target;
         RTC.SLP_TIMER0.write(.{ .SLP_VAL_LO = @truncate(target) });
         RTC.SLP_TIMER1.write(.{ .SLP_VAL_HI = @truncate(target >> 32) });
         // TRM v1.4 §9.8 regs 9.3, 9.14, 9.17: the main timer event
@@ -361,15 +375,21 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
     RTC.INT_CLR_RTC.write(.{ .SLP_WAKEUP_INT_CLR = 1, .SLP_REJECT_INT_CLR = 1 });
     defer RTC.INT_CLR_RTC.write(.{ .SLP_WAKEUP_INT_CLR = 1, .SLP_REJECT_INT_CLR = 1 });
     config.mark(.request);
-    RTC.STATE0.modify(.{ .RTC_SLP_REJECT_CAUSE_CLR = 1, .SLEEP_EN = 1 });
+    // The request trace callback can use up the lead. Refuse here, before
+    // the pads drop, instead of requesting an expired sleep.
+    if (config.timer_ticks != null) {
+        const remaining = timer_target -% rtc_ticks();
+        if (remaining < 4 or remaining >= (@as(u48, 1) << 47)) return error.TimerExpired;
+    }
+    request_sleep(&disconnected);
     defer RTC.STATE0.modify(.{ .SLEEP_EN = 0 });
     // Runs before the interrupt-clear defer, preserving evidence on all
     // requested-sleep paths. Cause registers are RO (§9.8 regs 9.54, 9.56).
-    defer if (config.diagnostics) |diagnostics| {
+    defer if (diagnostic_output) |diagnostics| {
         diagnostics.* = .{
             .wake = RTC.SLP_WAKEUP_CAUSE.read().WAKEUP_CAUSE,
             .reject = RTC.SLP_REJECT_CAUSE.read().REJECT_CAUSE,
-            .interrupt_raw = RTC.INT_RAW_RTC.raw,
+            .interrupt_raw = @bitCast(RTC.INT_RAW_RTC.read()),
         };
     };
     for (0..1_000_000) |_| {
@@ -438,4 +458,51 @@ test "C3 light sleep preserves an edge just before masking" {
     }));
     try expect.expectEqual(@as(u32, bit | sibling), microzig.peek(&GPIO.STATUS));
     try expect.expectEqual(@as(usize, 0), microzig.writes(&GPIO.STATUS_W1TC));
+}
+
+test "C3 light sleep refuses a timer that expires in the request trace, before the pads drop" {
+    const expect = @import("std").testing;
+    microzig.reset();
+    microzig.seed(&USB.CONF0, @bitCast(@as(@TypeOf(USB.CONF0.read()), .{ .USB_PAD_ENABLE = 1 })));
+    usb_serial_jtag.test_record_sleep(false);
+    const Late = struct {
+        fn step(at: Step) void {
+            if (at == .request) microzig.ticks +%= 1 << 20;
+        }
+    };
+    try expect.expectError(error.TimerExpired, enter_light_sleep(.{
+        .usb_policy = .detach,
+        .timer_ticks = 32,
+        .trace = Late.step,
+    }));
+    try expect.expectEqual(@as(usize, 0), microzig.writes(&RTC.STATE0));
+    try expect.expectEqual(1, USB.CONF0.read().USB_PAD_ENABLE);
+}
+
+test "C3 GPIO wake retires its timer fallback before USB recovery" {
+    const expect = @import("std").testing;
+    microzig.reset();
+    microzig.sleep_status = 1;
+    microzig.seed(&RTC.SLP_WAKEUP_CAUSE, @bitCast(@as(@TypeOf(RTC.SLP_WAKEUP_CAUSE.read()), .{ .WAKEUP_CAUSE = 4 })));
+    microzig.seed(&USB.CONF0, @bitCast(@as(@TypeOf(USB.CONF0.read()), .{ .USB_PAD_ENABLE = 1 })));
+    usb_serial_jtag.test_record_sleep(false);
+    const wake = try enter_light_sleep(.{
+        .usb_policy = .detach,
+        .timer_ticks = 32,
+        .gpio = .{ .pin = 4, .level = 1 },
+    });
+    try expect.expect(wake.gpio);
+    const strobe = try microzig.next(0, &RTC.STATE0, true);
+    const retired = try microzig.next(strobe + 1, &RTC.SLP_TIMER0, true);
+    var cleared = false;
+    for (microzig.log[retired + 1 .. microzig.len]) |access| {
+        if (access.address == @intFromPtr(&RTC.INT_CLR_RTC) and access.write and access.value & (1 << 10) != 0)
+            cleared = true;
+        if (access.address == microzig.delay_address and access.value == 10_000) {
+            try expect.expect(cleared);
+            try expect.expectEqual(0, microzig.peek(&RTC.INT_RAW_RTC) & (1 << 10));
+            return;
+        }
+    }
+    return error.MissingDetachHold;
 }

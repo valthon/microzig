@@ -110,10 +110,7 @@ fn light_test(periods: Periods, attachment: *usj.Attachment, us: u32, rom_rate: 
     const delay = Periods.cycles(periods.slow, us);
     std.log.info("SELFTEST {s} timer hz={d} ticks={d}", .{ test_name, before.frequencies.cpu_clk_freq, delay });
 
-    // Disconnect requires interrupts masked from begin() through finish().
-    const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
-    const config: sleep.Config = .{ .timer_ticks = delay, .bench = .{ .watchdog_runs = true }, .diagnostics = &d };
+    const config: sleep.Config = .{ .usb_policy = .detach_and_wait_for_host, .usb_reattach = .{ .attachment = attachment }, .timer_ticks = delay, .bench = .{ .watchdog_runs = true }, .diagnostics = &d };
     const result = if (rom_rate) |rate| probe_rate: {
         const rom = hal.rom.functions;
         const real_rate = rom.ets_get_cpu_frequency();
@@ -129,8 +126,7 @@ fn light_test(periods: Periods, attachment: *usj.Attachment, us: u32, rom_rate: 
         };
         break :probe_rate wake;
     } else sleep.enter_light_sleep(config);
-    const reset = usb.finish();
-    usb_cs.leave();
+    const reset = d.usb_bus_reset;
     try console.check_usb();
     const cause = try result;
 
@@ -171,17 +167,15 @@ fn reject_test(periods: Periods, attachment: *usj.Attachment) !void {
     defer p.GPIO.STATUS_W1TC.write(.{ .STATUS_W1TC = unrelated_mask });
     var d: sleep.Diagnostics = .{};
     std.log.info("SELFTEST {s} reject hz={d}", .{ test_name, before.frequencies.cpu_clk_freq });
-    // Disconnect requires interrupts masked from begin() through finish().
-    const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result = sleep.enter_light_sleep(.{
+        .usb_policy = .detach_and_wait_for_host,
+        .usb_reattach = .{ .attachment = attachment },
         .timer_ticks = Periods.cycles(periods.slow, 500_000),
         .digital_gpio = .{ .pin = driven_pin, .level = 1 },
         .bench = .{ .watchdog_runs = true },
         .diagnostics = &d,
     });
-    const reset = usb.finish();
-    usb_cs.leave();
+    const reset = d.usb_bus_reset;
     try console.check_usb();
     std.log.info("SELFTEST {s} reject=0x{x} gpio=0x{x} usb_reset={?}", .{ test_name, d.reject, d.raw_gpio, reset });
     if (result != error.Rejected or d.reject & 4 == 0) return error.GpioReject;
@@ -214,14 +208,12 @@ fn boot_test(periods: Periods, attachment: *usj.Attachment) !void {
     marker[0] = tag;
     marker[1] = ~tag;
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
-    // Disconnect requires interrupts masked from begin() through finish().
-    const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
-    const result = if (stage == 2) sleep.enter_deep_sleep(config) else sleep.enter_light_sleep(config);
+    var prepared = config;
+    prepared.usb_policy = .detach_and_wait_for_host;
+    prepared.usb_reattach = .{ .attachment = attachment };
+    const result = if (stage == 2) sleep.enter_deep_sleep(prepared) else sleep.enter_light_sleep(prepared);
     marker[0] = 0;
     marker[1] = 0;
-    _ = usb.finish();
-    usb_cs.leave();
     try console.check_usb();
     _ = result catch |err| return err;
     return error.UnexpectedReturn;

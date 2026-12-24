@@ -44,7 +44,7 @@
 //! recognizable as fewer than eight edges. Capture continuously before load_ram.
 //!
 //! s6: reconnect() without sleep, then 100 ms and 500 ms sleeps using the
-//! disconnect_and_reenumerate policy, all four sharing one
+//! detach_and_wait_for_host policy, all four sharing one
 //! usb_serial_jtag.Attachment owned by the test. Before the first phase,
 //! usb_serial_jtag.wait_for_host (<=2 s) records an attached host in that
 //! Attachment; its result and wait time repeat on USB as the info line
@@ -77,7 +77,7 @@
 //! Appended GPIO check: index 13 (0x7d/0xad); index 12 remains DISPLAY.
 //! After the three nonce phases, GPIO0 needs no external stimulus: its pull-up
 //! is already high before rising-edge CPU delivery is enabled. High-level
-//! GPIO wake has a 500 ms timer fallback and disconnect_and_reenumerate USB.
+//! GPIO wake has a 500 ms timer fallback and detach_and_wait_for_host USB.
 //! Reopen the port after this fourth detach; no nonce exchange is needed.
 //! gpio_interrupt passes only for GPIO-only wake, clear GPIO.STATUS bit 0,
 //! zero ISR entries, and exact GPIO.PIN[0] restoration. USB reports the raw
@@ -129,9 +129,9 @@
 //! 3 timer_500ms, 4 cpu_stalled_500ms, 5 gpio_pullup,
 //! 6 output_retained, 7 ram_retained, 8 clocks_restored,
 //! 9 host_sof, 10 cdc_in, 11 usb_loss_guard. s3 omits indices 3..5.
-//! cdc_in (10) is a note, not a check, in s3/s4: allow_usb_loss leaves the
-//! endpoints dead after wake by design, so it is never emitted or counted; the
-//! final OLED screen says DONE USBLOST when the IN probe was not consumed.
+//! s3/s4 detach without waiting for the host. The beacon omits cdc_in
+//! (index 10), and the OLED reports DONE USBLOST when the host did not
+//! consume the IN probe.
 //! Each frame ends 0x63=all checks passed or 0x64=at least one failed.
 //! Before USB probing and in every result frame, diagnostics use 0xb1/b2/b3
 //! for the 100ms/500ms/GPIO call, then 0xc0 + five 0xd0|nibble bytes for
@@ -424,7 +424,7 @@ fn enter(config: sleep.Config, stage: u8) sleep.Error!sleep.WakeCause {
     if (use_oled) display_deferred = true;
     progress(stage);
     var traced = config;
-    traced.allow_usb_loss = true;
+    traced.usb_policy = .detach;
     traced.trace = trace;
     traced.diagnostics = &sleep_diagnostics[(stage >> 4) - 1];
     const cause = sleep.enter_light_sleep(traced) catch |err| {
@@ -484,6 +484,10 @@ const Result = struct {
 fn timer_check(ms: u32, ticks: u48, stage: u8, result: *Result, stalled: *Result) sleep.Error!void {
     // Draw outside both clocks' measurement windows: I2C traffic is active CPU time.
     if (use_oled) progress(stage);
+    const detached = USB.CONF0.read().USB_PAD_ENABLE != 0;
+    const hold_ms: u32 = if (detached) 10 else 0;
+    const hold_ticks = (ticks * hold_ms + ms - 1) / ms;
+    const expected = ticks + hold_ticks;
     const before = sleep.rtc_ticks();
     const active_before = hal.systimer.unit(1).read();
     const cause = enter(.{ .timer_ticks = ticks }, stage) catch |err| {
@@ -499,14 +503,14 @@ fn timer_check(ms: u32, ticks: u48, stage: u8, result: *Result, stalled: *Result
     result.cause = cause.raw;
     // RTC comparison is independent of the counter used to prove CPU stall.
     // Permit 10% entry/wakeup overhead and RC drift, but never early wake.
-    result.passed = cause.timer and !cause.gpio and elapsed >= ticks and
-        elapsed <= ticks + ticks / 10;
+    result.passed = cause.timer and !cause.gpio and elapsed >= expected and
+        elapsed <= expected + ticks / 10;
     stalled.rtc = elapsed;
     stalled.active_us = active_us;
     // TRM v1.4 §10.2: UNIT1_CORE0_STALL_EN stops counting on CPU stall.
     // §9.3.3: the independent RTC continues through sleep. The awake control
     // below first proves UNIT1 counts normally; a busy delay would fail here.
-    stalled.passed = result.passed and active_us < @as(u64, ms) * 1000 / 4;
+    stalled.passed = result.passed and active_us < @as(u64, hold_ms) * 1000 + @as(u64, ms) * 1000 / 4;
 }
 
 pub fn main() void {
@@ -661,6 +665,7 @@ pub fn main() void {
             };
 
             if (use_oled) progress(0x30);
+            const hold_ticks = if (USB.CONF0.read().USB_PAD_ENABLE != 0) ticks100 / 10 else 0;
             const gpio_before = sleep.rtc_ticks();
             const high_before = wake_pin.read() == 1;
             // Timer is a fallback: missing GPIO wake must terminate and FAIL.
@@ -677,7 +682,7 @@ pub fn main() void {
             if (cause) |woke| {
                 results[5].cause = woke.raw;
                 results[5].passed = high_before and wake_pin.read() == 1 and
-                    woke.gpio and !woke.timer and elapsed < ticks100;
+                    woke.gpio and !woke.timer and elapsed < ticks100 + hold_ticks;
             }
         }
         const restored_before = sleep.rtc_ticks();
@@ -732,9 +737,8 @@ pub fn main() void {
     }
 }
 
-/// s3 omits the 500 ms and GPIO checks. In s3/s4, cdc_in (index 10) is not a
-/// check: with allow_usb_loss the endpoints stay dead after wake by design
-/// (README "C3 light sleep and USB-Serial-JTAG"); it is reported as a note.
+/// s3 omits the 500 ms and GPIO checks. s3/s4 report cdc_in (index 10)
+/// as a note because sleep reattaches without waiting for the host.
 fn counted(i: usize) bool {
     if (build_stage == 3 and i >= 3 and i <= 5) return false;
     return i != 10;
@@ -987,7 +991,7 @@ fn stage_six() noreturn {
             if (use_oled) display_deferred = true;
             const config: sleep.Config = .{
                 .timer_ticks = ticks,
-                .usb_policy = .disconnect_and_reenumerate,
+                .usb_policy = .detach_and_wait_for_host,
                 .usb_reattach = reattach,
                 .diagnostics = &diagnostics,
                 .trace = trace,
@@ -1073,7 +1077,7 @@ fn stage_six() noreturn {
         const cause = sleep.enter_light_sleep(.{
             .timer_ticks = @intCast(@as(u64, rtc_elapsed) * 500_000 / sys_us),
             .gpio = .{ .pin = 0, .level = 1 },
-            .usb_policy = .disconnect_and_reenumerate,
+            .usb_policy = .detach_and_wait_for_host,
             .usb_reattach = reattach,
             .trace = trace,
         }) catch |err| failed: {

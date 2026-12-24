@@ -1,5 +1,28 @@
 //! Host bus for the generated ESP32-C3 register layout.
 pub const chip = @import("chip");
+pub const config = .{ .chip_name = "ESP32-C3" };
+pub const drivers = @import("drivers");
+pub const cpu = struct {
+    pub const TrapFrame = opaque {};
+};
+
+pub const usb_sleep_trace = struct {
+    pub var active = false;
+    pub const reset_address = 13;
+
+    pub fn read_conf0() @TypeOf(chip.peripherals.USB_DEVICE.CONF0.read()) {
+        return chip.peripherals.USB_DEVICE.CONF0.read();
+    }
+
+    pub fn detach_hold() void {
+        testing_rom.delay_us(10_000);
+    }
+
+    pub fn reset_wait() void {
+        append(reset_address, 0, false);
+    }
+};
+
 pub const mmio = @This();
 const rtc = chip.peripherals.RTC_CNTL;
 const gpio = chip.peripherals.GPIO;
@@ -23,6 +46,7 @@ pub var rom_cpu_ticks_per_us: u32 = initial_rom_cpu_ticks_per_us;
 pub var sleep_status: u32 = 0;
 pub var reject_on_final_read = false;
 pub var expire_after_strobe = false;
+pub var gpio_latch_on_alarm_load: u6 = 0;
 pub var rising_edge_before_pin_write: ?u5 = null;
 pub var gpio_status: []const u6 = &.{};
 var gpio_status_index: usize = 0;
@@ -57,12 +81,14 @@ pub fn reset() void {
 
 pub fn reset_with_raw(pending: u32) void {
     @memset(&values, 0);
+    usb_sleep_trace.active = false;
     len = 0;
     reset_reason = 0;
     rom_cpu_ticks_per_us = initial_rom_cpu_ticks_per_us;
     sleep_status = 0;
     reject_on_final_read = false;
     expire_after_strobe = false;
+    gpio_latch_on_alarm_load = 0;
     rising_edge_before_pin_write = null;
     gpio_status = &.{};
     gpio_status_index = 0;
@@ -150,10 +176,14 @@ pub fn Mmio(comptime Packed: type) type {
             }
             if (address == @intFromPtr(&rtc.INT_RAW_RTC)) {
                 if (request_live) {
-                    status_after_request += 1;
+                    status_after_request +|= 1;
                     if (reject_on_final_read and status_after_request == 2) latch_sleep(2);
                 }
                 value = peek(self);
+                // Keep the first read of a run of identical terminal polls.
+                if (request_live and len != 0 and log[len - 1].address == address and
+                    !log[len - 1].write and log[len - 1].value == value)
+                    return @bitCast(value);
             }
             if (address == @intFromPtr(&rtc.GPIO_WAKEUP) and gpio_status_index < gpio_status.len) {
                 // Advance the detector stimulus only on bracketed input reads.
@@ -173,8 +203,8 @@ pub fn Mmio(comptime Packed: type) type {
             const previous = peek(self);
             if (rising_edge_before_pin_write) |pin| {
                 if (address == @intFromPtr(&gpio.PIN[pin])) {
-                    const config: @TypeOf(gpio.PIN[0].read()) = @bitCast(previous);
-                    if (config.PIN_INT_TYPE == 1)
+                    const cfg: @TypeOf(gpio.PIN[0].read()) = @bitCast(previous);
+                    if (cfg.PIN_INT_TYPE == 1)
                         seed(&gpio.STATUS, peek(&gpio.STATUS) | (@as(u32, 1) << pin));
                     rising_edge_before_pin_write = null;
                 }
@@ -187,19 +217,19 @@ pub fn Mmio(comptime Packed: type) type {
             if (address == @intFromPtr(&gpio.STATUS_W1TC)) seed(&gpio.STATUS, peek(&gpio.STATUS) & ~value);
             for (0..22) |pin| {
                 if (address != @intFromPtr(&gpio.PIN[pin])) continue;
-                const config: @TypeOf(gpio.PIN[0].read()) = @bitCast(value);
+                const cfg: @TypeOf(gpio.PIN[0].read()) = @bitCast(value);
                 const bit = @as(u32, 1) << @as(u5, @intCast(pin));
                 const high = peek(&gpio.IN) & bit != 0;
-                if ((config.PIN_INT_TYPE == 5 and high) or (config.PIN_INT_TYPE == 4 and !high))
+                if ((cfg.PIN_INT_TYPE == 5 and high) or (cfg.PIN_INT_TYPE == 4 and !high))
                     seed(&gpio.STATUS, peek(&gpio.STATUS) | bit);
             }
             for (0..6) |pin| {
                 if (address != @intFromPtr(&mux.GPIO[pin])) continue;
                 const before: @TypeOf(mux.GPIO[0].read()) = @bitCast(previous);
                 const after: @TypeOf(before) = @bitCast(value);
-                const config: @TypeOf(gpio.PIN[0].read()) = @bitCast(peek(&gpio.PIN[pin]));
+                const cfg: @TypeOf(gpio.PIN[0].read()) = @bitCast(peek(&gpio.PIN[pin]));
                 // Model an unloaded input falling when its pull changes polarity.
-                if (before.FUN_WPU == 1 and after.FUN_WPD == 1 and config.PIN_INT_TYPE == 2)
+                if (before.FUN_WPU == 1 and after.FUN_WPD == 1 and cfg.PIN_INT_TYPE == 2)
                     seed(&gpio.STATUS, peek(&gpio.STATUS) | (@as(u32, 1) << @intCast(pin)));
             }
             if (address == @intFromPtr(&rtc.PAD_HOLD)) {
@@ -208,8 +238,8 @@ pub fn Mmio(comptime Packed: type) type {
                 for (0..6) |pin| {
                     const bit = @as(u32, 1) << @intCast(pin);
                     if (released_high & bit == 0) continue;
-                    const config: @TypeOf(gpio.PIN[0].read()) = @bitCast(peek(&gpio.PIN[pin]));
-                    if (config.PIN_INT_TYPE == 1)
+                    const cfg: @TypeOf(gpio.PIN[0].read()) = @bitCast(peek(&gpio.PIN[pin]));
+                    if (cfg.PIN_INT_TYPE == 1)
                         seed(&gpio.STATUS, peek(&gpio.STATUS) | bit);
                 }
             }
@@ -229,6 +259,8 @@ pub fn Mmio(comptime Packed: type) type {
                     advance_to(active_compare);
                     old_compare_expires_on_strobe = false;
                 }
+                seed(&rtc.GPIO_WAKEUP, peek(&rtc.GPIO_WAKEUP) | gpio_latch_on_alarm_load);
+                gpio_latch_on_alarm_load = 0;
                 compare_programmed = true;
                 active_compare = @as(u48, value & 0xffff) << 32 | peek(&rtc.SLP_TIMER0);
             }
@@ -268,7 +300,11 @@ pub const testing_rom = struct {
 
     pub fn ets_delay_us(us: u32) void {
         append(delay_address, us, false);
-        ticks +%= if (request_live) 150 else 1;
+        const elapsed: u48 = if (us == 10_000) 1500 else if (request_live) 150 else 1;
+        const alarm_distance = active_compare -% ticks;
+        if (us == 10_000 and compare_programmed and alarm_distance != 0 and alarm_distance <= elapsed)
+            advance_to(active_compare);
+        ticks +%= elapsed;
         seed(&rtc.TIME_LOW0, @truncate(ticks));
         seed(&rtc.TIME_HIGH0, @intCast(ticks >> 32));
         if (compare_programmed and (expire_after_strobe or active_compare == ticks)) {
@@ -368,12 +404,12 @@ pub const bench_hal = struct {
             return ticks;
         }
 
-        pub fn enter_deep_sleep(config: Config) api.Error!noreturn {
-            return enter_deep_sleep_bench(config, null);
+        pub fn enter_deep_sleep(cfg: Config) api.Error!noreturn {
+            return enter_deep_sleep_bench(cfg, null);
         }
 
-        pub fn enter_deep_sleep_bench(config: Config, _: ?Bench) api.Error!noreturn {
-            on_entry(config);
+        pub fn enter_deep_sleep_bench(cfg: Config, _: ?Bench) api.Error!noreturn {
+            on_entry(cfg);
             return error.Rejected;
         }
     };

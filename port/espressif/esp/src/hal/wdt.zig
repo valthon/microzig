@@ -271,11 +271,16 @@ fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
             return result;
         }
 
-        pub fn begin(slow_period: u32, bench_ticks: ?u48, reset_ticks: ?u48) error{ InvalidTimer, WatchdogActive }!Self {
+        const period_scale = @as(u64, 1_000_000) << 19;
+        const bench_grace_seconds = 5;
+        // Conservative ceiling for the sleep slow clocks, including C6's
+        // external 32 kHz source (C6 TRM v1.2 §8.2.4.2, H2 TRM v1.2 §7.2.4.1).
+        const max_slow_hz = 1_000_000;
+
+        /// Check configuration and ownership under the same mask as begin.
+        /// The calibrated slow-clock period is needed only for a derived hold.
+        pub fn admit(bench_ticks: ?u48, reset_ticks: ?u48) error{ InvalidTimer, WatchdogActive }!void {
             std.debug.assert(!microzig.interrupt.globally_enabled());
-            if (chip != variant)
-                @compileError("Sleep guard used on the wrong chip");
-            if (slow_period == 0) return error.InvalidTimer;
             if (reset_ticks) |ticks| {
                 const fallback = bench_ticks orelse return error.InvalidTimer;
                 if (comptime variant == .esp32_c6 and @import("lp_companion_config.zig").enabled) {
@@ -285,25 +290,43 @@ fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
                     if (ticks == 0 or ticks >= fallback) return error.InvalidTimer;
                 }
             }
+            if (bench_ticks) |fallback| {
+                const worst_ticks = if (reset_ticks) |ticks| @as(u64, ticks) else @as(u64, fallback) + max_slow_hz * bench_grace_seconds;
+                if (rounded_hold(worst_ticks, true) > 0xffff_ffff) return error.InvalidTimer;
+                if (p.LP_WDT.CONFIG0.read().WDT_EN != 0) return error.WatchdogActive;
+            }
+        }
+
+        fn rounded_hold(ticks: u64, bench: bool) u64 {
+            const shift: u5 = @as(u5, p.EFUSE.RD_REPEAT_DATA1.read().WDT_DELAY_SEL) + 1;
+            // IDF divides the effective stage-0 duration by the eFuse factor.
+            const quantum = @as(u64, 1) << shift;
+            return if (bench) (ticks + quantum - 1) >> shift else ticks >> shift;
+        }
+
+        pub fn begin(slow_period: u32, bench_ticks: ?u48, reset_ticks: ?u48) error{ InvalidTimer, WatchdogActive }!Self {
+            if (chip != variant)
+                @compileError("Sleep guard used on the wrong chip");
+            try admit(bench_ticks, reset_ticks);
+            if (slow_period == 0) return error.InvalidTimer;
             const rtc = p.LP_WDT;
             const enabled = rtc.CONFIG0.read().WDT_EN != 0;
-            if (enabled and bench_ticks != null) return error.WatchdogActive;
             const saved: Self = .{
                 .installed = !enabled,
                 .bench = bench_ticks != null,
-                .saved_config = rtc.CONFIG0.raw,
-                .saved_hold = rtc.CONFIG1.raw,
-                .saved_interrupt = rtc.INT_ENA.raw,
+                .saved_config = @bitCast(rtc.CONFIG0.read()),
+                .saved_hold = @bitCast(rtc.CONFIG1.read()),
+                .saved_interrupt = @bitCast(rtc.INT_ENA.read()),
                 .saved_chip_reset = if (variant == .esp32_h2) rtc.CONFIG5.read().CHIP_RESET_EN else {},
             };
             if (enabled) return saved; // Preserve the user's policy, as IDF does.
-            const hz: u64 = (@as(u64, 1_000_000) << 19) / slow_period;
-            const ticks = if (reset_ticks) |ticks| @as(u64, ticks) else if (bench_ticks) |sleep_ticks| @as(u64, sleep_ticks) + hz * 5 else hz;
-            const shift: u5 = @as(u5, p.EFUSE.RD_REPEAT_DATA1.read().WDT_DELAY_SEL) + 1;
-            // IDF's LL divides the effective stage-0 duration by the eFuse factor.
+            const hz = period_scale / slow_period;
+            // A bad measurement is a preparation failure. For a valid
+            // measurement the implicit hold is bounded by admission.
+            if (bench_ticks != null and reset_ticks == null and hz > max_slow_hz) return error.InvalidTimer;
+            const ticks = if (reset_ticks) |ticks| @as(u64, ticks) else if (bench_ticks) |sleep_ticks| @as(u64, sleep_ticks) + hz * bench_grace_seconds else hz;
             // Round bench time upward so the recovery deadline is never shortened.
-            const quantum = @as(u64, 1) << shift;
-            const hold = if (bench_ticks != null) (ticks + quantum - 1) >> shift else ticks >> shift;
+            const hold = rounded_hold(ticks, bench_ticks != null);
             if (hold == 0 or hold > 0xffff_ffff) return error.InvalidTimer;
             const protection = shared.unlock(&rtc.WPROTECT, key);
             defer protection.lock();
@@ -340,7 +363,7 @@ fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
             rtc.INT_CLR.write(.{ .LP_WDT_INT_CLR = 1 });
             shared.modify(&rtc.INT_ENA, .{ .LP_WDT_INT_ENA = 0 });
             rtc.CONFIG1.write(.{ .WDT_STG0_HOLD = @intCast(hold) });
-            if (bench_ticks != null) {
+            if (!@hasDecl(microzig, "usb_sleep_trace") and bench_ticks != null) {
                 if (variant == .esp32_h2) {
                     record[0] = 0;
                     record[1] = 0;
@@ -355,7 +378,7 @@ fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
         }
 
         pub inline fn milestone(self: Self, step: u32, address: usize) void {
-            if (variant == .esp32_h2 and self.bench) {
+            if (!@hasDecl(microzig, "usb_sleep_trace") and variant == .esp32_h2 and self.bench) {
                 record[0] = step;
                 record[1] = address;
                 asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
@@ -367,6 +390,7 @@ fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
         /// Zero leaves the record alone. Pass the witness as a scalar because
         /// the compiler can pass an optional integer by address in flash.
         pub noinline fn reset_from_iram(witness: u32) linksection(".ram_text") noreturn {
+            if (@hasDecl(microzig, "usb_sleep_trace")) @panic("unexpected H2 sleep guard reset");
             if (variant != .esp32_h2)
                 @compileError("This terminal reset sequence is for ESP32-H2");
             const rtc = p.LP_WDT;
@@ -427,7 +451,7 @@ fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
             if (variant == .esp32_h2)
                 shared.modify(&rtc.CONFIG5, .{ .CHIP_RESET_EN = self.saved_chip_reset });
             rtc.CONFIG0.write_raw(self.saved_config);
-            if (self.bench) {
+            if (!@hasDecl(microzig, "usb_sleep_trace") and self.bench) {
                 record[2] = 0;
                 record[3] = 0;
             }

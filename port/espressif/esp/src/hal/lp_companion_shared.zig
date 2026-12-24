@@ -2,12 +2,18 @@ const microzig = @import("microzig");
 const abi = @import("lp_companion_abi.zig");
 const config = @import("lp_companion_config.zig");
 
-pub const memory: *volatile abi.Layout = @ptrFromInt(abi.address);
+pub const memory: *volatile abi.Layout = if (@hasDecl(microzig, "test_companion_memory"))
+    &microzig.test_companion_memory
+else
+    @ptrFromInt(abi.address);
 pub const p = microzig.chip.peripherals;
 pub const pmu = p.PMU;
 
 // HP's cold launch debug policy, retained across HP resets.
-pub const debug_resume: *volatile u8 = @ptrFromInt(0x5000_3fdc);
+pub const debug_resume: *volatile u8 = if (@hasDecl(microzig, "test_companion_debug_resume"))
+    &microzig.test_companion_debug_resume
+else
+    @ptrFromInt(0x5000_3fdc);
 // Cleared with LP RAM on cold launch. Only HP writes this during stop.
 pub const stop_submitted: *volatile u8 = @ptrFromInt(0x5000_3fdd);
 
@@ -16,6 +22,7 @@ pub const stop_submitted: *volatile u8 = @ptrFromInt(0x5000_3fdd);
 pub const sleep_request_cycles = 5 * 16;
 
 pub fn fence() void {
+    if (@hasDecl(microzig, "test_companion_periods")) return;
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
 }
 

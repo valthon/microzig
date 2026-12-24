@@ -77,7 +77,7 @@ pub const Plan = struct {
     pub fn apply(self: *const Plan, byte: u8) void {
         for (self.rows[0..self.len]) |r| {
             milestone(byte, @intFromPtr(r.reg));
-            r.reg.write_raw(if (r.mask == 0xffffffff) r.value else (r.reg.raw & ~r.mask) | r.value);
+            r.reg.write_raw(if (r.mask == 0xffffffff) r.value else (r.reg.read().value & ~r.mask) | r.value);
         }
     }
 };
@@ -103,7 +103,7 @@ pub const Calibration = struct {
         // hal/esp32c6/include/hal/efuse_ll.h:74–116 and efuse_hal.c:28–31.
         // BLK_VERSION_MAJOR here is the system-data version in BLOCK1,
         // not the ADC calibration version exposed by hal.efuse.items.
-        const version = p.EFUSE.RD_MAC_SPI_SYS_3.raw;
+        const version: u32 = @bitCast(p.EFUSE.RD_MAC_SPI_SYS_3.read());
         const encoding = ((version >> 30) & 3) * 100 + ((version >> 27) & 7);
         const ef = p.EFUSE.RD_MAC_SPI_SYS_2.read();
         return from_fuses(.{
@@ -337,7 +337,7 @@ pub fn apply_companion_row(r: Row, comptime lp: bool) void {
     const lp_mask = lp_policy_mask(r);
     const mask = r.mask & (if (lp) lp_mask else ~lp_mask);
     if (mask == 0) return;
-    r.reg.write_raw(if (mask == 0xffffffff) r.value else (r.reg.raw & ~mask) | (r.value & mask));
+    r.reg.write_raw(if (mask == 0xffffffff) r.value else (r.reg.read().value & ~mask) | (r.value & mask));
 }
 
 pub fn validate_companion_clock(periods: @import("clocks/sleep_c6.zig").Periods) error{UnsupportedClock}!void {
@@ -354,7 +354,19 @@ pub fn apply_companion_cold(periods: @import("clocks/sleep_c6.zig").Periods, pow
     init_plan(cal).apply(0x30);
     // IDF v6.1.1 pmu_init.c:216–231 applies o-code after both power
     // tables and the force defaults, before installing a sleep policy.
-    if (power_on) try @import("pmu_analog_c6.zig").ocode_init(periods.slow);
+    if (power_on) {
+        const analog = @import("pmu_analog_c6.zig");
+        if (analog.software_ocode_due()) {
+            // Startup is masked and no radio client has started.
+            const Disconnect = @import("usb_serial_jtag.zig").Disconnect;
+            var detached = Disconnect.begin(.{}, false) catch unreachable;
+            const calibrated = analog.ocode_with_usb_off(periods.slow, &detached);
+            // The PHY clock decides the reattach, as after a sleep; an
+            // o-code failure with BBPLL restored still returns its error.
+            _ = detached.finish(!@import("clocks/esp32_c6.zig").pll_uncalibrated);
+            try calibrated;
+        } else try analog.ocode_with_usb_off(periods.slow, null);
+    }
     for (deep.rows[0..deep.len]) |r| {
         if (!std.mem.eql(u8, r.name, "LP_SLEEP_LP_DIG_POWER") and
             !std.mem.eql(u8, r.name, "LP_SLEEP_BIAS") and

@@ -193,7 +193,7 @@ Keep the existing `Error` tags. Check in this order:
    omits RC_FAST/256 bias and external-clock failover profiles.
    [TRM §§5.10.1, 6.2, 9.3.2 and registers 9.22, 9.25][trm] [Datasheet §§2.1, 4.1.3.3][data]
    [IDF C3 external 32 kHz pad setup][xtal-pad-src]
-3. Return `UsbSerialJtagActive` for enabled USB pads without `allow_usb_loss`.
+3. Return `UsbSerialJtagActive` for enabled USB pads with the default `.refuse` USB policy.
    Return `Rejected` for pre-held selected RTC pads, global digital autohold enable,
    latched global autohold, global digital force-hold, RTC global force-hold with
    RTC GPIO selected, any held flash pad, or an enabled caller RWDT whose
@@ -213,8 +213,10 @@ without a compare. After arming, store the entry snapshot and actual low/high
 target fields before the final admission check. An app can put diagnostics in
 retained memory to inspect a successful attempt. Copy the original raw diagnostic
 fields on confirmed hardware reject before cleanup. Raw wake on reject may be
-from an earlier attempt. Software refusals leave those raw fields zero. `usb_bus_reset` stays null and deep entry ignores `trace`, so no
-application callback consumes the guarded interval.
+from an earlier attempt. Software refusals leave those raw fields zero. A return after hardware rejection records
+`usb_bus_reset` when a host was counted and the reset wait ran. The value is `true` for a
+fresh reset, `false` at the timeout, and `null` when no reset wait ran. Deep entry ignores
+`trace`, so no application callback consumes the guarded interval.
 
 Add `gpio_mask: u6 = 0` to `WakeCause`. Existing light sleep keeps its original fields and
 returns zero for the new mask. `BootCause{ reset: ResetReason, wake: WakeCause }` is returned
@@ -391,19 +393,14 @@ Retained digital output state and arbitrary domain overrides are outside this pr
 [TRM §§5.9–5.10, 9.3.1 and register 9.30][trm]
 [IDF GPIO sleep profiles][isolation-profile] [IDF deep isolation][isolation-src]
 
-USB-Serial/JTAG loses the entire session for deep sleep. `allow_usb_loss = true` is
-required when pads are enabled, irrespective of `usb_policy`. Both values of the light
-`usb_policy` and `usb_reattach` have no deep effect. Leave USB registers alone on entry
-and reject, and use normal USB boot and HAL init on a successful reset. The host waits
-for detach and looks up and reopens the CDC device after reboot. No light-sleep
-disconnect/replay state survives. IDF's pad/clock backup and restore are invoked in
-its light-sleep branch. Flush outstanding application USB logs with
-`hal.usb_serial_jtag.logger.flush(deadline)` before calling, with interrupts enabled,
-and handle a flush timeout before deciding to sleep. For UART, drain TX to idle before
-calling. The sleep function has no logging or transport drain.
-[TRM §§7.3, 30.3.4, 30.4][trm] [IDF light-only call site][usb-caller]
-[IDF console path][usb-src]
-[MicroZig logger contract](usb_serial_jtag_logger.md)
+Both sleep modes use `usb_policy`. With the pads enabled, `.refuse` returns
+`UsbSerialJtagActive`, `.detach` detaches without host accounting, and
+`.detach_and_wait_for_host` also uses `usb_reattach` to account for the host.
+USB-Serial/JTAG loses the entire session on a successful deep sleep.
+When sleep is admitted with pads enabled, the IRAM handoff clears the pad enable
+and overrides the pulls in one CONF0 write immediately before the sleep request.
+A refusal before the request leaves USB attached. After a hardware rejection, the
+detach hold and any bus reset wait follow clock and watchdog restoration.
 
 When RWDT is disabled, arm the IDF safety net with 136,000 effective RC_SLOW
 cycles before eFuse scaling. IDF passes the C3 nominal frequency as the

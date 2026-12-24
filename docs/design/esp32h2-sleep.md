@@ -30,7 +30,11 @@ controller lifecycle constraints in [ESP32-H2 BLE](esp32-h2-ble.md).
 - Light sleep restores clocks, cache, owned sources and pads before returning. Deep success
   reboots from flash. Once requested, keep sources armed until wake, reject or reset.
 - Read raw evidence before clearing owned latches. After reset, use the current reset reason
-  to interpret wake status. Sleep leaves USB pad and IRQ policy with the console. The PHY
+  to interpret wake status. Sleep retires its own wake sources before console recovery. With the USB pads enabled, `.refuse` returns
+  `UsbSerialJtagActive`. `.detach` detaches and reattaches when sleep returns.
+  `.detach_and_wait_for_host` additionally uses `usb_reattach` and reports the
+  bounded bus reset wait in `Diagnostics.usb_bus_reset` on light or deep
+  sleep returns, including errors. The field is null when the wait did not run. The PHY
   depends on BBPLL and USB powers off in deep sleep. (TRM §§11.4.2.2, 11.6, 33.4.)
 
 ## Design tables
@@ -49,7 +53,7 @@ TRM is [H2 TRM v1.2][trm], datasheet is [H2 datasheet v1.3][datasheet], and IDF 
 | Prepare | Validate selectors and wake pads before PMU writes, then initialize once, install guard, switch to XTAL and arm sources. | Unwind on error, else issue SLEEP_REQ from IRAM. |
 | Requested | PMU decides reject or sleep. | Reject goes to Restore; accepted request goes to Asleep. |
 | Asleep | Light stalls HP; deep powers it down. | Light wake returns to Restore; deep wake or watchdog reset starts Boot. |
-| Restore | Capture evidence, disarm owned sources and restore hardware. | Return to Active. If shared target drain fails, retain that target as Uncertain. A PLL restore failure goes through terminal USB detach and PLL retry to watchdog reset. |
+| Restore | Capture evidence, disarm owned sources and restore hardware. | Return to Active. If shared target drain fails, retain that target as Uncertain. A PLL restore failure leaves the USB pads off through PLL retry and watchdog reset. |
 
 Light retains CPU context, HP SRAM, flash supply and peripherals; deep retains LP SRAM and the slow clock (TRM §§11.4–11.6).
 In the H2 IDF power plan, set `xpd_bbpll` and `xpd_bbpll_i2c` to zero in HP_SLEEP and one in HP_ACTIVE (`pmu_param.h`, `pmu_param.c`).
@@ -62,14 +66,13 @@ Poll for `BUS_CLK_UPDATE` to clear, then immediately tell ROM the CPU runs at 32
 Only then can the IRAM path call a ROM delay. MSPI selects XTAL while cache is suspended.
 Restore the saved MSPI gates, divider and source after PLL calibration, then restore and
 latch the saved CPU/AHB/APB state, restore the exact saved ROM value and select the saved crypto
-clock source. Resume cache before
-flash access. The caller may then restore its console. If PLL restore fails, keep CPU and
-MSPI on XTAL with cache suspended. With the USB peripheral bus clock enabled and the block
-out of reset, force the USB pad and both pull-ups off and D+ pull-down on, as
-`usb_serial_jtag.zig:Disconnect.begin` does for C6 sleep. Gate BBPLL output and power down
-BBPLL and its analog I2C circuit in the order used by ESP-IDF v6.1.1
-`esp_hal_clock/esp32h2/include/hal/clk_tree_ll.h:clk_ll_bbpll_disable`. Wait 100 ms on XTAL
-for a host-visible detach and retry PLL calibration once with the regular bound. Keep a
+clock source. Resume cache before flash access. The final RAM lead check precedes the USB pad write and the sleep
+request. On return, wake sources and the sleep watchdog are released before the
+USB detach hold and any bus reset wait. If PLL restore fails, keep CPU and
+MSPI on XTAL with cache suspended and leave the USB pads off. Gate BBPLL output
+and power down BBPLL and its analog I2C circuit in the order used by ESP-IDF
+v6.1.1 `esp_hal_clock/esp32h2/include/hal/clk_tree_ll.h:clk_ll_bbpll_disable`.
+Retry PLL calibration once with the regular bound. Keep a
 recalibrated BBPLL running into reset. If the retry also fails, power it down and still
 request the watchdog reset. In that case USB recovery depends on clock initialization
 during boot. A failed bus update goes directly to watchdog reset because its clock source
@@ -77,8 +80,7 @@ is unknown.
 
 The USB controller's bus clock and its BBPLL-derived 48 MHz PHY clock are separate
 (TRM v1.2 §§7.2.4, 33.4). During the PLL fault, an APB-accessible controller can still
-have an unusable PHY. The C6-style test intentionally detaches USB before arming
-the LP timer. USB recovery requires a fresh enumeration after the terminal watchdog
+have an unusable PHY. USB recovery requires a fresh enumeration after the terminal watchdog
 reset. RWDT action 4 resets HP and LP (`0x10`) and leaves analog outside its reset
 scope (TRM v1.2 Figure 7.1-1, Table 7.1-1 and Table 14.2-1).
 
@@ -371,7 +373,7 @@ transitions and comparator drain on the board. Disassembly verifies the PLL faul
 executes from IRAM and calls ROM delays with the flash cache suspended.
 
 Hardware testing used the Waveshare ESP32-H2-Zero rev v1.2 with the ESP-IDF v6.0.2
-loader and native USB Serial/JTAG. The application owns console detachment. A fresh
+loader and native USB Serial/JTAG. The sleep policy controls console detachment. A fresh
 nonce exchange after wake or reset verifies that the reopened console reaches the firmware.
 
 | Bench case | Pass conditions |

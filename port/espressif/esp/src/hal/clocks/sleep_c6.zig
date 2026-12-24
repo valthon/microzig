@@ -129,7 +129,7 @@ pub fn calibrate() error{Timeout}!Periods {
         },
     });
     const slow = try measure(if (source == 0) 0 else 2, 1024, false);
-    const rev = p.EFUSE.RD_MAC_SPI_SYS_3.raw;
+    const rev: u32 = @bitCast(p.EFUSE.RD_MAC_SPI_SYS_3.read());
     const eco1 = ((rev >> 22) & 3) * 100 + ((rev >> 18) & 15) >= 1;
     diag.milestone(0x27, @intFromPtr(&p.PCR.CTRL_TICK_CONF));
     p.PCR.CTRL_TICK_CONF.modify(.{ .FOSC_TICK_NUM = 255, .TICK_ENABLE = @intFromBool(eco1) });
@@ -141,6 +141,18 @@ pub fn calibrate() error{Timeout}!Periods {
         @as(u32, @intCast((@as(u64, 1_000_000) << 19) / (clocks.xtal_clk_freq / 2)));
     return .{ .slow = slow, .fast = selected_fast };
 }
+/// Leave an application-owned TIMG0 one-shot running (C6 TRM v1.2,
+/// TIMG_RTCCALICFG and TIMG_RTCCALICFG2). Continuous calibration is
+/// handled as part of the existing oscillator measurement procedure.
+pub fn check_calibration_available() error{CalibrationBusy}!void {
+    const gate = p.PCR.TIMERGROUP0_CONF.read();
+    if (gate.TG0_CLK_EN == 0 or gate.TG0_RST_EN != 0) return;
+    const cfg = p.TIMG0.RTCCALICFG.read();
+    if (cfg.RTC_CALI_START_CYCLING == 0 and cfg.RTC_CALI_START != 0 and
+        cfg.RTC_CALI_RDY == 0 and p.TIMG0.RTCCALICFG2.read().RTC_CALI_TIMEOUT == 0)
+        return error.CalibrationBusy;
+}
+
 fn measure(select: u2, cycles: u15, divided_fast: bool) error{Timeout}!u32 {
     const t = p.TIMG0;
     diag.milestone(0x28, @intFromPtr(&t.RTCCALICFG));

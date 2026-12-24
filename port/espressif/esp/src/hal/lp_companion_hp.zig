@@ -52,13 +52,13 @@ fn capture_boot() callconv(.c) void {
     defer cs.leave();
     if (boot_evidence != null) return;
     const reset = p.LP_CLKRST.RESET_CAUSE.read().RESET_CAUSE;
-    const rev0 = abi.is_revision_zero(p.EFUSE.RD_MAC_SPI_SYS_3.raw);
+    const rev0 = abi.is_revision_zero(@bitCast(p.EFUSE.RD_MAC_SPI_SYS_3.read()));
     const classification: abi.Boot = if (abi.is_cold_reset(reset, rev0)) .cold else abi.classify(reset, rev0, mem.header, expected_crc);
     config.bench("before_boot_capture", .{classification});
     const before = pmu.SLP_WAKEUP_STATUS0.read().WAKEUP_CAUSE;
-    const store9 = p.LP_AON.STORE9.raw;
-    const hp_interrupts = pmu.INT_RAW.raw;
-    const lp_interrupts = pmu.LP_INT_RAW.raw;
+    const store9 = @as(u32, @bitCast(p.LP_AON.STORE9.read()));
+    const hp_interrupts = @as(u32, @bitCast(pmu.INT_RAW.read()));
+    const lp_interrupts = @as(u32, @bitCast(pmu.LP_INT_RAW.read()));
     const ext1_pins = p.LP_AON.EXT_WAKEUP_CNTL.read().EXT_WAKEUP_STATUS;
     const after = pmu.SLP_WAKEUP_STATUS0.read().WAKEUP_CAUSE;
     shared.fence();
@@ -73,6 +73,15 @@ fn capture_boot() callconv(.c) void {
         .classification = classification,
         .cause = abi.decode(classification, before, after, store9, classification == .deep_attach and mem.sequence != mem.header.consumed, descriptor.pmu_sleep, ext1_pins),
     };
+}
+
+pub fn test_capture_cold_boot() void {
+    if (!@hasDecl(microzig, "test_companion_periods")) @compileError("sleep recording backend required");
+    phase = .boot;
+    boot_evidence = null;
+    startup_error = null;
+    preflight_complete = false;
+    capture_boot();
 }
 
 pub fn startup_phase() Phase {
@@ -184,7 +193,10 @@ fn start_or_attach() Error!void {
 
     const debug = descriptor.debug_pmu_sleep and debugger_attached();
     // The private word records the cold choice across HP-only resets.
-    const ram: [*]volatile u32 = @ptrFromInt(abi.sram_base);
+    const ram: [*]volatile u32 = if (@hasDecl(microzig, "test_companion_ram"))
+        &microzig.test_companion_ram
+    else
+        @ptrFromInt(abi.sram_base);
     for (0..0x3fe0 / 4) |index| ram[index] = 0;
     for (0..(image.len + 3) / 4) |index| {
         var bytes: [4]u8 = @splat(0);
@@ -220,7 +232,27 @@ fn start_or_attach() Error!void {
     shared.fence();
 }
 
-const sleep_periods: *volatile clocks.Periods = @ptrFromInt(0x5000_3fd4);
+const sleep_periods: *volatile clocks.Periods = if (@hasDecl(microzig, "test_companion_periods"))
+    &microzig.test_companion_periods
+else
+    @ptrFromInt(0x5000_3fd4);
+
+pub fn test_sleep_context(test_phase: Phase) void {
+    if (!@hasDecl(microzig, "test_companion_periods")) @compileError("sleep recording backend required");
+    phase = test_phase;
+    cold_setup = false;
+    boot_evidence = .{
+        .reset = 1,
+        .before = 0,
+        .after = 0,
+        .store9 = 0,
+        .lp_interrupts = 0,
+        .hp_interrupts = 0,
+        .ext1_pins = 0,
+        .classification = .cold,
+        .cause = abi.decode(.cold, 0, 0, 0, false, false, 0),
+    };
+}
 
 pub fn debugger_attached() bool {
     // ESP-IDF v6.1.1 assist_debug_ll.h:132–135 and lp_core.c:139–169.
