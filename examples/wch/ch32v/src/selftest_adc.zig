@@ -26,13 +26,13 @@ pub fn main() void {
     while (true) {
         if (!usb.command_received()) continue;
         for ([_]bool{ false, true }) |offset| {
-            usb.usb_cdc_write("ADC SDK offset={} VDDA={} mV ambient={} C\r\n", .{ offset, bench.vdda_mv, bench.ambient_c });
-            conversions(offset) catch |err| usb.usb_cdc_write("FAIL ADC conversions: {s}\r\n", .{@errorName(err)});
+            usb.reply("ADC SDK offset={} VDDA={} mV ambient={} C\r\n", .{ offset, bench.vdda_mv, bench.ambient_c });
+            conversions(offset) catch |err| usb.reply("FAIL ADC conversions: {s}\r\n", .{@errorName(err)});
         }
-        measure_settle() catch |err| usb.usb_cdc_write("FAIL TSVREFE sweep: {s}\r\n", .{@errorName(err)});
-        continuous() catch |err| usb.usb_cdc_write("FAIL ADC continuous: {s}\r\n", .{@errorName(err)});
-        shortest_read() catch |err| usb.usb_cdc_write("FAIL ADC shortest read: {s}\r\n", .{@errorName(err)});
-        usb.usb_cdc_write("ADC bench complete. Send a byte to repeat.\r\n", .{});
+        measure_settle() catch |err| usb.reply("FAIL TSVREFE sweep: {s}\r\n", .{@errorName(err)});
+        continuous() catch |err| usb.reply("FAIL ADC continuous: {s}\r\n", .{@errorName(err)});
+        shortest_read() catch |err| usb.reply("FAIL ADC shortest read: {s}\r\n", .{@errorName(err)});
+        usb.reply("ADC bench complete. Send a byte to repeat.\r\n", .{});
     }
 }
 
@@ -46,7 +46,7 @@ fn shortest_read() !void {
     defer input.deinit();
     const uptime = hal.time.get_time_since_boot().to_us();
     const sample = try input.read(.in0, timeout);
-    usb.usb_cdc_write("PASS ADC shortest read: code={} uptime={} us\r\n", .{ sample, uptime });
+    usb.reply("PASS ADC shortest read: code={} uptime={} us\r\n", .{ sample, uptime });
 }
 
 fn millivolts(sample: u16) i32 {
@@ -60,10 +60,10 @@ fn vref_in_range(mv: i32) bool {
 fn measurements(comptime name: []const u8, values: [2]u16) void {
     const vref = millivolts(values[0]);
     const temp = adc.temperature_c(millivolts(values[1]));
-    usb.usb_cdc_write("{s} " ++ name ++ " Vrefint={} mV (code {})\r\n", .{
+    usb.reply("{s} " ++ name ++ " Vrefint={} mV (code {})\r\n", .{
         pass(vref_in_range(vref)), vref, values[0],
     });
-    usb.usb_cdc_write("{s} " ++ name ++ " temperature={} C (code {}, sensor {} mV)\r\n", .{
+    usb.reply("{s} " ++ name ++ " temperature={} C (code {}, sensor {} mV)\r\n", .{
         pass(@abs(@as(i64, temp) - bench.ambient_c) <= 12), temp, values[1], millivolts(values[1]),
     }); // DS V2.7 Table 4-30.
 }
@@ -84,7 +84,7 @@ fn conversions(offset: bool) !void {
     var probe: [2]u16 = @splat(0xa55a);
     const expired = input.scan(.Ch1, channels, &probe, .from_us(0));
     const refused = if (expired) |_| false else |err| err == error.Timeout;
-    usb.usb_cdc_write("{s} expired ADC scan preserves the buffer\r\n", .{
+    usb.reply("{s} expired ADC scan preserves the buffer\r\n", .{
         pass(refused and probe[0] == 0xa55a and probe[1] == 0xa55a),
     });
     try compare_dma_to_single(&input);
@@ -116,7 +116,7 @@ fn compare_dma_to_single(input: *ADC) !void {
     }
     // Pass when the mean DMA-minus-single difference is within one code: a bench
     // allowance for the averaged spread, not a datasheet figure.
-    usb.usb_cdc_write("{s} DMA vs single over {} pairs: mean difference Vrefint={}/{} temperature={}/{} code(s), limit=1; single range Vrefint={}..{} temperature={}..{}\r\n", .{
+    usb.reply("{s} DMA vs single over {} pairs: mean difference Vrefint={}/{} temperature={}/{} code(s), limit=1; single range Vrefint={}..{} temperature={}..{}\r\n", .{
         pass(@abs(difference[0]) <= rounds and @abs(difference[1]) <= rounds),
         rounds,
         difference[0],
@@ -175,16 +175,16 @@ fn measure_settle() !void {
         } else first = null;
         // One sweep step is a single sample, so it is reported, not judged; the
         // verdict is the first stable step below.
-        usb.usb_cdc_write("STEP TSVREFE nominal wait {} us (upper bound {} SysTick ticks) Vrefint={} mV code={} 50 us range={}..{} {s}\r\n", .{
+        usb.reply("STEP TSVREFE nominal wait {} us (upper bound {} SysTick ticks) Vrefint={} mV code={} 50 us range={}..{} {s}\r\n", .{
             requested, ticks, mv, code, low, high, if (stable) "in range" else "outside",
         });
     }
     if (first) |i| {
         const limit_ticks = hal.systick_deadline.TickDeadline.from_us(0, .from_us(adc.internal_settle_us), hclk).budget;
-        usb.usb_cdc_write("{s} TSVREFE first stable step={} us (upper bound {} ticks at {} ticks/us), provisional={} us\r\n", .{
+        usb.reply("{s} TSVREFE first stable step={} us (upper bound {} ticks at {} ticks/us), provisional={} us\r\n", .{
             pass(measured_ticks[i] <= limit_ticks), waits[i], measured_ticks[i], ticks_per_us, adc.internal_settle_us,
         });
-    } else usb.usb_cdc_write("FAIL TSVREFE no stable reading\r\n", .{});
+    } else usb.reply("FAIL TSVREFE no stable reading\r\n", .{});
 }
 
 const off_hold_us = 20_000;
@@ -232,7 +232,7 @@ fn continuous() !void {
     input.enable_internal();
     var ring: [4]u16 = @splat(0xffff);
     var stream = input.start_continuous(.Ch1, channels, &ring) catch |err| {
-        usb.usb_cdc_write("FAIL continuous arm: {s}\r\n", .{@errorName(err)});
+        usb.reply("FAIL continuous arm: {s}\r\n", .{@errorName(err)});
         return err;
     };
 
@@ -242,7 +242,7 @@ fn continuous() !void {
         return err;
     };
     try result;
-    usb.usb_cdc_write("{s} circular passes written: ring={any}\r\n", .{
+    usb.reply("{s} circular passes written: ring={any}\r\n", .{
         pass(ring[0] != 0xffff and ring[1] != 0xffff and ring[2] != 0xffff and ring[3] != 0xffff), ring,
     });
 }
@@ -258,7 +258,7 @@ fn continuous_checks(stream: *adc.Continuous) !void {
     while (true) {
         until.check(hal.time.get_time_since_boot()) catch {
             const channel = hal.dma.Channel.Ch1;
-            usb.usb_cdc_write("FAIL continuous latest: NoData={} Overrun={} remaining={} DMA_INTFR={x} ADC_STATR={x}\r\n", .{
+            usb.reply("FAIL continuous latest: NoData={} Overrun={} remaining={} DMA_INTFR={x} ADC_STATR={x}\r\n", .{
                 no_data, overruns, channel.get_remaining_count(), channel.get_regs().INTFR.raw, regs.STATR.raw,
             });
             return error.Timeout;
@@ -276,7 +276,7 @@ fn continuous_checks(stream: *adc.Continuous) !void {
         };
         break;
     }
-    usb.usb_cdc_write("PASS continuous latest: Vrefint={} mV temperature={} C codes={any}\r\n", .{
+    usb.reply("PASS continuous latest: Vrefint={} mV temperature={} C codes={any}\r\n", .{
         millivolts(out[0]), adc.temperature_c(millivolts(out[1])), out,
     });
     const Delays = struct {
@@ -294,10 +294,10 @@ fn continuous_checks(stream: *adc.Continuous) !void {
 fn expect_overrun(stream: *adc.Continuous, out: []u16, comptime delay: fn () void, us: u32) !void {
     const watched = stream.latest_after_copy(out, delay);
     if (watched) |_| {
-        usb.usb_cdc_write("FAIL latest after {} us: accepted copy\r\n", .{us});
+        usb.reply("FAIL latest after {} us: accepted copy\r\n", .{us});
     } else |err| {
         if (err != error.Overrun) return err;
-        usb.usb_cdc_write("PASS latest after {} us: {s}\r\n", .{ us, @errorName(err) });
+        usb.reply("PASS latest after {} us: {s}\r\n", .{ us, @errorName(err) });
     }
 }
 

@@ -32,25 +32,55 @@ pub fn init() void {
     device.init();
 }
 
-/// Wait for a byte from the host so reset reports go to an open terminal.
+/// A terminal session: the core configuration generation and the CDC session generation.
+const Identity = struct { configuration: u32, session: u32 };
+
+/// The session whose byte started the current run. Its report goes only there.
+var owner: ?Identity = null;
+
+fn identity() ?Identity {
+    const drivers = controller.drivers() orelse return null;
+    return .{
+        .configuration = controller.get_configuration_generation(),
+        .session = drivers.serial.session().generation,
+    };
+}
+
+/// Wait for a byte from the host so reset reports go to an open terminal: the
+/// session that sent it.
 pub fn wait_for_host() void {
     while (true) {
         device.poll(false, &controller);
-        if (controller.drivers()) |drivers| {
-            var command: [64]u8 = undefined;
-            if (drivers.serial.read(&command) != 0) return;
+        const current = identity() orelse continue;
+        var command: [64]u8 = undefined;
+        if (controller.drivers().?.serial.read(&command) != 0) {
+            owner = current;
+            return;
         }
     }
 }
 
-/// Takes what the host has sent, without waiting.
-pub fn read(buffer: []u8) []const u8 {
-    const drivers = controller.drivers() orelse return "";
-    return buffer[0..drivers.serial.read(buffer)];
+/// What one `read` took.
+pub const Received = struct {
+    bytes: []const u8 = "",
+    /// The bytes come from another session than the last ones: a partial line belongs to
+    /// a session that has ended.
+    new_session: bool = false,
+};
+
+/// Takes what the host has sent, without waiting. The session that sent it owns the run
+/// from then on, so `print` writes there.
+pub fn read(buffer: []u8) Received {
+    const current = identity() orelse return .{};
+    const bytes = buffer[0..controller.drivers().?.serial.read(buffer)];
+    if (bytes.len == 0) return .{};
+    const new_session = !std.meta.eql(owner, @as(?Identity, current));
+    owner = current;
+    return .{ .bytes = bytes, .new_session = new_session };
 }
 
-/// The state of the CDC port that shows a close at 1200 baud, or null while the
-/// device is not configured.
+/// The CDC port's closes at 1200 baud since image start and its terminal session, or null
+/// while the device is not configured.
 pub fn port() ?board.uf2_loader.Host.Port {
     const drivers = controller.drivers() orelse return null;
     return .{
@@ -61,7 +91,8 @@ pub fn port() ?board.uf2_loader.Host.Port {
 }
 
 /// A bounded CDC write. Wait for packet completion so reset checks can start
-/// as soon as this returns and the last line has reached the host.
+/// as soon as this returns and the last line has reached the host. Returns
+/// `error.Disconnected` once the session `wait_for_host` saw has ended.
 pub fn print(comptime fmt: []const u8, args: anytype) error{ Disconnected, Timeout }!void {
     try print_checkpoint({}, fmt, args);
 }
@@ -85,8 +116,10 @@ const Serial = @TypeOf(controller.drivers().?.serial);
 noinline fn wait_tx_ready(deadline: Deadline) error{ Disconnected, Timeout }!*Serial {
     while (true) {
         try deadline.check(clock.get_time_since_boot());
-        const drivers = controller.drivers() orelse return error.Disconnected;
-        if (drivers.serial.tx_ready.load(.acquire)) return &drivers.serial;
+        const current = identity() orelse return error.Disconnected;
+        if (!std.meta.eql(current, owner orelse return error.Disconnected)) return error.Disconnected;
+        const serial = &controller.drivers().?.serial;
+        if (serial.tx_ready.load(.acquire)) return serial;
         device.poll(false, &controller);
     }
 }
