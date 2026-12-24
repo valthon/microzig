@@ -46,9 +46,18 @@ const suite = if (measuring or gaps) root.suite else "ieee802154_timed";
 
 /// The suite's name in a result line. A measuring image adds the override
 /// that was in force.
-fn label() []const u8 {
+pub fn label() []const u8 {
     return if (measuring) root.label() else suite;
 }
+
+/// What a coexistence image's other protocol does during a measurement.
+pub const Load = enum {
+    /// It has not been started.
+    none,
+    /// It runs and sends nothing.
+    idle,
+    active,
+};
 
 pub const channel = protocol.channel;
 pub const step_us = verdict.step_us;
