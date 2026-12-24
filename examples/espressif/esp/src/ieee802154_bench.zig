@@ -25,7 +25,7 @@ pub const Kind = enum { close, turnaround, ramp, cca_ed, watchdog, sfd_service_l
 
 pub fn options() microzig.Options {
     return .{
-        .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+        .cpu = .{ .interrupt_stack = .{ .enable = true, .size = @max(8192, portable.minimum_interrupt_stack) } },
         .interrupts = .{
             .interrupt29 = portable.interrupt_handler,
             .interrupt30 = if (is_h2) null else hal.radio.interrupt_handler,

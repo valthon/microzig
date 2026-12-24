@@ -19,6 +19,8 @@ const pause = @import("../ieee802154_pause.zig");
 const callbacks = @import("../callback_context.zig");
 const heap_record = @import("../heap_record.zig");
 const pair_admission = @import("../ieee802154_admission.zig");
+/// The least `cpu.interrupt_stack.size` for this image's options and optimize mode.
+pub const minimum_interrupt_stack = @import("stacks.zig").interrupt(core.enhanced, @import("builtin").mode);
 pub const has_crc_injection = variant.has_crc_injection;
 pub const CompareTrial = mac.CompareTrial;
 pub const TraceSample = trace.TraceSample;
@@ -234,6 +236,9 @@ pub const Radio = struct {
                 @compileError("portable IEEE 802.15.4 wake collides with the H2 PHY scheduler");
             if (!variant.is_h2 and rtos.enable and (rtos.interrupt == mac.slot or rtos.cpu_interrupt == option.wake))
                 @compileError("portable IEEE 802.15.4 IRQ resources collide with RTOS");
+            const interrupt_stack = microzig.options.cpu.interrupt_stack;
+            if (interrupt_stack.enable and interrupt_stack.size < minimum_interrupt_stack)
+                @compileError(std.fmt.comptimePrint("portable IEEE 802.15.4 needs cpu.interrupt_stack.size of at least {d}", .{minimum_interrupt_stack}));
             // esp-openthread.md proposal 8: the radio deadline's alarm.
             if (core.enhanced and (mac.deadline_alarm == rtos.systimer_alarm or
                 (variant.is_h2 and mac.deadline_alarm == .alarm0) or
@@ -1105,7 +1110,7 @@ pub const Radio = struct {
         // After Enable and idle RX, the continuation opens a still-due window.
         if (comptime core.enhanced) {
             self.state.extension().timed.hold_windows = false;
-            if (self.state.phase != .D) self.state.dispatch_interrupt(&self.executor);
+            if (self.state.phase != .D) @call(.never_inline, core.State.dispatch_interrupt, .{ &self.state, &self.executor });
         }
     }
 
@@ -1128,7 +1133,10 @@ pub const Radio = struct {
         return self.state.dispatch_association_locked(&self.executor, call, pause.held_state_locked(self), pause.status_locked(self).episode != null);
     }
 
-    fn settle_locked(self: *Radio, call: core.Call) core.Reply {
+    /// The admission task's dispatch. Not inlined, like the one that resumes
+    /// a window: a caller that holds the frame of one dispatch while it makes
+    /// the next needs a stack for both.
+    noinline fn settle_locked(self: *Radio, call: core.Call) core.Reply {
         var unused: ?Interface.Event = null;
         return self.state.dispatch(&self.executor, &call, &unused);
     }

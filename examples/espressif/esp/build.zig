@@ -802,7 +802,7 @@ pub fn build(b: *std.Build) void {
         \\var controller: radio.bluetooth.Controller = .{};
         \\var wifi: radio.wifi.Wifi = .{};
         \\var mac: radio.ieee802154_portable.Radio = .{};
-        \\var storage: [112 * 1024]u8 align(16) = undefined;
+        \\var storage: [selected.heap_kib * 1024]u8 align(16) = undefined;
         \\var heap: radio.SharedHeap = undefined;
         \\const clock_config: hal.clocks.Config = .init_comptime(160_000_000);
         \\pub fn init() void {
@@ -838,27 +838,70 @@ pub fn build(b: *std.Build) void {
         \\}
     );
     const pair_target = esp.with_portable_ieee802154_coex(esp.chips.esp32_c6);
-    for ([_]struct { name: []const u8, wifi: bool, ble: bool, enhanced: bool = false }{
+    const stack_depth_checker = b.addExecutable(.{
+        .name = "check-stack-depth",
+        .root_module = b.createModule(.{
+            .root_source_file = mz_dep.path("port/espressif/esp/tools/check_stack_depth.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const stacks = @TypeOf(esp).ieee802154_stacks;
+    for ([_]struct { name: []const u8, wifi: bool, ble: bool, enhanced: bool = false, heap_kib: usize = 112 }{
         .{ .name = "coex-wifi-rtos-slot28", .wifi = true, .ble = false },
         .{ .name = "coex-ble-unobserved", .wifi = false, .ble = true },
         .{ .name = "coex-triple-unobserved", .wifi = true, .ble = true },
         .{ .name = "coex-wifi-enhanced", .wifi = true, .ble = false, .enhanced = true },
         .{ .name = "coex-ble-enhanced", .wifi = false, .ble = true, .enhanced = true },
-    }) |selection| {
+        // Too large for a heap that all three radios can start from: a link and stack fixture.
+        .{ .name = "coex-triple-enhanced", .wifi = true, .ble = true, .enhanced = true, .heap_kib = 16 },
+    }) |selection| for ([_]std.builtin.OptimizeMode{ .small, .safe, .fast }) |mode| {
         const probe = mb.add_firmware(.{
-            .name = selection.name,
+            .name = if (mode == .small) selection.name else b.fmt("{s}-{t}", .{ selection.name, mode }),
             .target = pair_target,
-            .optimize = .ReleaseSmall,
+            .optimize = mode,
             .root_source_file = unobserved_coex_source,
         });
         const probe_options = b.addOptions();
         probe_options.addOption(bool, "wifi", selection.wifi);
         probe_options.addOption(bool, "ble", selection.ble);
         probe_options.addOption(bool, "enhanced", selection.enhanced);
+        probe_options.addOption(usize, "heap_kib", selection.heap_kib);
         probe.exe.root_module.addOptions("probe_options", probe_options);
         probe.exe.getEmittedBin().addStepDependencies(pair_step);
-        add_identity_elf_probe(mb, probe, identity_elf_probes, standalone_identity_check, maybe_example);
-    }
+        if (selection.wifi) add_stack_check(b, stack_depth_checker, probe, pair_step, "hal.radio.ieee802154_pause.run", stacks.admission_task(selection.enhanced, mode));
+        add_stack_check(b, stack_depth_checker, probe, pair_step, "_interrupt29_handler_c", stacks.interrupt(selection.enhanced, mode));
+        // The identity gate holds the ReleaseSmall images that both sides build.
+        if (mode == .small and selection.heap_kib == 112)
+            add_identity_elf_probe(mb, probe, identity_elf_probes, standalone_identity_check, maybe_example);
+    };
+    const small_interrupt_stack = mb.add_firmware(.{
+        .name = "enhanced-with-default-interrupt-stack",
+        .target = pair_target,
+        .optimize = .ReleaseSmall,
+        .root_source_file = b.addWriteFiles().add("enhanced_with_default_interrupt_stack.zig",
+            \\const microzig = @import("microzig");
+            \\const radio = microzig.hal.radio;
+            \\pub const panic = microzig.panic;
+            \\pub const std_options = microzig.std_options(.{});
+            \\pub const esp_ieee802154_portable: radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
+            \\pub const ieee802154_enhanced = true;
+            \\pub const microzig_options: microzig.Options = .{
+            \\    .cpu = .{ .interrupt_stack = .{ .enable = true } },
+            \\    .interrupts = .{
+            \\        .interrupt26 = radio.wifi_connect_154_interrupt_handler,
+            \\        .interrupt29 = radio.ieee802154_portable.interrupt_handler,
+            \\        .interrupt30 = radio.interrupt_handler,
+            \\        .interrupt31 = microzig.hal.rtos.interrupt_handler,
+            \\    },
+            \\    .hal = .{ .rtos = .{ .enable = true }, .radio = .{ .radios = .{ .wifi = true, .ieee802154 = true } } },
+            \\};
+            \\comptime { _ = microzig.export_startup(); }
+            \\var mac: radio.ieee802154_portable.Radio = .{};
+            \\pub fn main() !void { try mac.init(undefined); }
+        ),
+    });
+    small_interrupt_stack.exe.expect_errors = .{ .contains = b.fmt("portable IEEE 802.15.4 needs cpu.interrupt_stack.size of at least {d}", .{stacks.interrupt(true, .small)}) };
+    pair_step.dependOn(&small_interrupt_stack.exe.step);
     const needs_coex_layout = "select the portable IEEE 802.15.4 coexistence target";
     const needs_c6 = "radio coexistence requires ESP32-C6";
     const h2_unported = "Radio drivers are not ported to ESP32-H2";
@@ -963,7 +1006,7 @@ pub fn build(b: *std.Build) void {
         \\        .interrupt30 = if (h2) null else microzig.hal.radio.interrupt_handler,
         \\        .interrupt31 = if (h2) null else microzig.hal.rtos.interrupt_handler,
         \\    },
-        \\    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+        \\    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = @max(8192, portable.minimum_interrupt_stack) } },
         \\    .hal = .{
         \\        .rtos = .{ .enable = !h2 },
         \\        .radio = .{ .radios = .{ .wifi = false, .ieee802154 = true } },
@@ -973,7 +1016,9 @@ pub fn build(b: *std.Build) void {
         \\    if (portable.timing_qualified != probe.timed) @compileError("a standalone image offers timed operations with the opt-in, and with the fault record only to the launch bench");
         \\    _ = microzig.export_startup();
         \\}
-        \\var storage: [32 * 1024]u8 = undefined;
+        \\// The Debug interrupt stack leaves less for a heap.
+        \\const heap_kib = if (@import("builtin").mode == .debug) 16 else 32;
+        \\var storage: [heap_kib * 1024]u8 = undefined;
         \\var device: portable.Radio = .{};
         \\pub fn main() void {
         \\    var heap = std.heap.FixedBufferAllocator.init(&storage);
@@ -1021,6 +1066,7 @@ pub fn build(b: *std.Build) void {
             check.addArg("--esp154");
             step2_firmware.dependOn(&check.step);
         } else fixture.exe.getEmittedBin().addStepDependencies(step2_firmware);
+        add_stack_check(b, stack_depth_checker, fixture, step2_firmware, "_interrupt29_handler_c", stacks.interrupt(case.enhanced, .small));
         add_identity_elf_probe(mb, fixture, identity_elf_probes, standalone_identity_check, maybe_example);
     }
     // The enhanced probes again with the fault record, and with its cost
@@ -1057,6 +1103,23 @@ pub fn build(b: *std.Build) void {
         check.addFileArg(fixture.exe.getEmittedBin());
         check.addArg("--esp154");
         step2_firmware.dependOn(&check.step);
+        add_stack_check(b, stack_depth_checker, fixture, step2_firmware, "_interrupt29_handler_c", stacks.interrupt(true, .small));
+    };
+    // The slot-29 handler's stack in the other optimize modes, on the C6: the
+    // H2 has the same driver, and its enhanced image does not link in Debug.
+    for ([_]bool{ false, true }) |enhanced| for ([_]std.builtin.OptimizeMode{ .safe, .fast, .debug }) |mode| {
+        const fixture = mb.add_firmware(.{
+            .name = b.fmt("portable-c6-{s}-stack-probe-{t}", .{ if (enhanced) "enhanced-record-cost" else "entropy", mode }),
+            .target = esp.with_portable_ieee802154(esp.chips.esp32_c6),
+            .root_source_file = if (enhanced) record_probe else enhanced_probe,
+            .optimize = mode,
+        });
+        const options = b.addOptions();
+        options.addOption(bool, "enhanced", enhanced);
+        options.addOption(bool, "cost", enhanced);
+        options.addOption(bool, "timed", false);
+        fixture.exe.root_module.addOptions("probe", options);
+        add_stack_check(b, stack_depth_checker, fixture, step2_firmware, "_interrupt29_handler_c", stacks.interrupt(enhanced, mode));
     };
 
     const usj_pend_source = b.addWriteFiles().add("usj_pend_probe.zig",
@@ -1815,7 +1878,17 @@ pub fn build(b: *std.Build) void {
                     check.addArg("--radio-fatal");
                 ram_placement_step.dependOn(&check.step);
                 b.getInstallStep().dependOn(&check.step);
+                if (coex_peer != null) {
+                    const enhanced = std.mem.startsWith(u8, example.name, "selftest_ieee802154_timed");
+                    if (wifi_pair) add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), "hal.radio.ieee802154_pause.run", stacks.admission_task(enhanced, optimize));
+                    add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), "_interrupt29_handler_c", stacks.interrupt(enhanced, optimize));
+                }
             }
+
+            // The Wi-Fi library gives its task 3584 bytes. The event path may take half: the library's
+            // own calls and `on_event` need the rest.
+            if (std.mem.eql(u8, example.name, "compile_wifi") and optimize != .debug)
+                add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), "hal.radio.osi.esp_event_post", 3584 / 2);
 
             if (std.mem.startsWith(u8, example.name, "selftest_usj_hold_")) {
                 const options = b.addOptions();
@@ -2363,6 +2436,14 @@ fn add_identity_elf_probe(mb: *MicroBuild, fw: *MicroBuild.Firmware, step: *std.
     step.dependOn(&mb.add_install_firmware(fw, .{ .format = .elf }).step);
     if (selected) |filter| if (std.mem.indexOf(u8, fw.exe.name, filter) == null) return;
     if (check) |run| run.addArgs(&.{ "--elf-image", fw.exe.name });
+}
+
+/// Fail `step` if the deepest call chain from `entry` does not fit `size` bytes.
+fn add_stack_check(b: *std.Build, checker: *std.Build.Step.Compile, fw: *MicroBuild.Firmware, step: *std.Build.Step, entry: []const u8, size: usize) void {
+    const check = b.addRunArtifact(checker);
+    check.addFileArg(fw.exe.getEmittedBin());
+    check.addArgs(&.{ entry, b.fmt("{d}", .{size}) });
+    step.dependOn(&check.step);
 }
 
 fn add_lp_companion(

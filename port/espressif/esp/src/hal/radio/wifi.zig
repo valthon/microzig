@@ -1873,34 +1873,48 @@ pub fn on_event_post(id: i32, data: ?*anyopaque, data_size: usize) void {
     };
     log.debug("event received: {t}", .{event_type});
 
-    const event = switch (event_type) {
-        .StaNeighborRep => Event{ .StaNeighborRep = NeighborReport.decode(data, data_size) orelse {
+    // Filled in place. This runs on the Wi-Fi task, whose stack has no room for a temporary of
+    // each payload type.
+    var event: Event = undefined;
+    switch (event_type) {
+        .StaNeighborRep => event = .{ .StaNeighborRep = NeighborReport.decode(data, data_size) orelse {
             log.warn("dropping a neighbor report whose length disagrees with its size ({} bytes)", .{data_size});
             return;
         } },
-        inline else => |tag| blk: {
-            const PayloadType = @FieldType(Event, @tagName(tag));
-            if (PayloadType == void) break :blk @unionInit(Event, @tagName(tag), {});
-
-            // Purposely skipping the assert if the type is void. There are
-            // some todos where we use void for the payload instead of the
-            // actual payload type.
-            // Some events carry no data in some cases: the supplicant posts StaWpsErSuccess with
-            // (null, 0) for a single credential, which it has already installed itself
-            // (wifi_station_wps_success; ESP-IDF's WPS example). That arrives as a zero count.
-            const ptr: *const PayloadType = @ptrCast(@alignCast(data orelse
-                break :blk @unionInit(Event, @tagName(tag), std.mem.zeroes(PayloadType))));
-            assert(data_size == @sizeOf(PayloadType));
-
-            break :blk @unionInit(Event, @tagName(tag), ptr.*);
-        },
-    };
+        inline else => |tag| fill_event(tag, &event, data, data_size),
+    }
 
     if (wifi_options.on_event) |on_event| {
         const scope = if (wifi_transition_enabled) enter_producer() orelse return else callbacks.Scope.enter();
         defer scope.leave();
         on_event(event);
     }
+}
+
+/// A function, so that Debug does not collect the temporaries of every tag in one frame.
+fn fill_event(comptime tag: EventType, event: *Event, data: ?*anyopaque, data_size: usize) void {
+    const PayloadType = @FieldType(Event, @tagName(tag));
+    // Purposely skipping the assert if the type is void. There are
+    // some todos where we use void for the payload instead of the
+    // actual payload type.
+    if (PayloadType == void) {
+        event.* = @unionInit(Event, @tagName(tag), {});
+        return;
+    }
+
+    // Some events carry no data in some cases: the supplicant posts StaWpsErSuccess with
+    // (null, 0) for a single credential, which it has already installed itself
+    // (wifi_station_wps_success; ESP-IDF's WPS example). That arrives as a zero count.
+    var zero: PayloadType = undefined;
+    const payload: *const PayloadType = if (data) |posted| payload: {
+        assert(data_size == @sizeOf(PayloadType));
+        break :payload @ptrCast(@alignCast(posted));
+    } else payload: {
+        // Not a constant: an image with 802.15.4 coexistence keeps those in RAM.
+        @memset(std.mem.asBytes(&zero), 0);
+        break :payload &zero;
+    };
+    event.* = @unionInit(Event, @tagName(tag), payload.*);
 }
 
 pub const StaState = enum(u32) {

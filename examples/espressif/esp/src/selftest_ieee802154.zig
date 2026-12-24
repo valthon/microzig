@@ -48,7 +48,7 @@ pub const microzig_options: microzig.Options = .{
         .interrupt30 = hal.radio.interrupt_handler,
         .interrupt31 = hal.rtos.interrupt_handler,
     },
-    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = @max(8192, ieee.minimum_interrupt_stack) } },
     .hal = .{
         .rtos = .{ .enable = true },
         .radio = .{ .radios = .{ .wifi = false, .ieee802154 = true } },

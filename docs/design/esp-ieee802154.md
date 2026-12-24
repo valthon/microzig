@@ -466,16 +466,16 @@ are compiled in only for an enhanced image whose root declares
 
 | Read site | Clock | Detect | Publish | Stop | Recover |
 | --- | --- | --- | --- | --- | --- |
-| [portable.zig:426](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L426) Peer park backstop sample | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
-| [portable.zig:449](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L449) Cold park bound | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
-| [portable.zig:469](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L469) Bench mask-spin deadline | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | End bench delay on timeout | Coex lifecycle |
-| [portable.zig:470](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L470) Bench mask-spin poll | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | End bench delay on timeout | Coex lifecycle |
-| [portable.zig:500](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L500) Park transaction entry | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
-| [portable.zig:511](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L511) Bench owed-ACK park stimulus | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable.zig:524](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L524) Park settlement entry | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable.zig:818](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L818) Bench foreground SFD bracket | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable.zig:1234](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1234) Foreground RNG word check | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable.zig:1243](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1243) Foreground entropy time | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable.zig:431](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L431) Peer park backstop sample | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
+| [portable.zig:454](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L454) Cold park bound | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
+| [portable.zig:474](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L474) Bench mask-spin deadline | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | End bench delay on timeout | Coex lifecycle |
+| [portable.zig:475](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L475) Bench mask-spin poll | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | End bench delay on timeout | Coex lifecycle |
+| [portable.zig:505](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L505) Park transaction entry | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
+| [portable.zig:516](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L516) Bench owed-ACK park stimulus | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable.zig:529](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L529) Park settlement entry | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable.zig:823](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L823) Bench foreground SFD bracket | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable.zig:1242](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1242) Foreground RNG word check | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable.zig:1251](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1251) Foreground entropy time | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
 | [portable_coex_recovery.zig:39](../../port/espressif/esp/src/hal/radio/ieee802154/portable_coex_recovery.zig#L39) K overrun probe baseline | Public SYSTIMER | C1, raw progress distinguishes overrun | C2 for a clock fault | Retire K before probing | C5 for a clock fault |
 | [portable_coex_recovery.zig:43](../../port/espressif/esp/src/hal/radio/ieee802154/portable_coex_recovery.zig#L43) K overrun probe progress | Public SYSTIMER | C1, raw progress distinguishes overrun | C2 for a clock fault | Retire K before probing | C5 for a clock fault |
 | [portable_core.zig:211](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L211) Recovery baseline | Raw SYSTIMER | Timeout, backward step or no advance by bound | C2 on failed Enable | C3 blocks acquisition | C5 rebase on advance |

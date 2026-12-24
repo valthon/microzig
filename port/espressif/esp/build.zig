@@ -4,6 +4,7 @@ const microzig = @import("microzig/build-internals");
 
 const Self = @This();
 pub const P4_Revision = @import("src/hal/p4_revision.zig").Family;
+pub const ieee802154_stacks = @import("src/hal/radio/ieee802154/stacks.zig");
 const h2_runtime_rom = "ld/esp32_h2/runtime_rom.ld";
 
 /// The factory app slot of ESP-IDF's partitions_singleapp.csv, which the
@@ -849,6 +850,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/sleep_c3_plan.zig"),
+            .target = b.graph.host,
+        }),
+    })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "check-stack-depth",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_stack_depth.zig"),
             .target = b.graph.host,
         }),
     })).step);

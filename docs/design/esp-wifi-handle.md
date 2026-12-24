@@ -132,7 +132,9 @@ and halts. See the
 
 The cache update and the routing decision happen in one critical section. `Options.on_event` runs
 afterwards, in the task that posted the event (observed to be the Wi-Fi task for station events), so it can still
-run after `deinit` released the handle; it is given the event by value. Teardown from `on_event`
+run after `deinit` released the handle; it is given the event by value. The event is built once, in
+place: the library gives the Wi-Fi task a small stack, which the event path shares with the library's
+calls and with `on_event`, and the build of `compile_wifi` checks that path's stack use. Teardown from `on_event`
 is refused or times out (see `Wifi.stop`): schedule it from an application task. The soft-AP
 station count `get_ap_station_count` belongs in an application task too. The blob answers it in
 the Wi-Fi task: a caller in another task waits for the Wi-Fi task to run the request, and a caller

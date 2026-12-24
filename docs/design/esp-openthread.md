@@ -981,6 +981,8 @@ address either.
 ### 14. Opt-in and examples
 
 - `pub const ieee802154_enhanced = true;` in the ESP image root enables the portable MAC extensions.
+  With an interrupt stack, the image must raise `cpu.interrupt_stack.size` above its default to
+  at least `ieee802154_portable.minimum_interrupt_stack`; a smaller one is a compile error.
   Like `rng_sar_entropy`, the root declaration preserves the default HAL options type. Off, the capability bits stay false and the new state and
   code are not referenced. An image without an 802.15.4 driver is then unchanged byte for byte. One with
   a driver can differ: the interface gains entries, and code that the driver uses with and without the
