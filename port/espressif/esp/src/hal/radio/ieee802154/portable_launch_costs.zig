@@ -34,6 +34,9 @@ pub const Chip = struct {
     window: u64,
     /// The interrupt's entry to the guard sample of a window's close.
     close: u64,
+    /// `transmit` of the longest secured frame with a cold cache, its masked
+    /// sections in flash too: an upper estimate from the emulation, not a reading.
+    admission: u64,
 
     pub fn us(chip: *const Chip, count: u64) u64 {
         return count * ticks_per_us * chip.cycles_per_tick;
@@ -45,9 +48,9 @@ pub const Chip = struct {
 };
 
 /// ESP32-C6 at 80 MHz.
-pub const c6: Chip = .{ .is_h2 = false, .cycles_per_tick = 5, .service = 3658, .retire = 6391, .configure = 2395, .prepare = .init(.{ .unsecured = 975, .mic = 3532, .engine = 1703 }), .launch = 9715, .route = 222, .now1 = 240, .now2 = 266, .timer1 = 84, .timer0 = 73, .window = 7145, .close = 4605 };
+pub const c6: Chip = .{ .is_h2 = false, .cycles_per_tick = 5, .service = 3658, .retire = 6391, .configure = 2395, .prepare = .init(.{ .unsecured = 975, .mic = 3532, .engine = 1703 }), .launch = 9715, .route = 222, .now1 = 240, .now2 = 266, .timer1 = 84, .timer0 = 73, .window = 7145, .close = 4605, .admission = 46_800 };
 /// ESP32-H2 at 96 MHz.
-pub const h2: Chip = .{ .is_h2 = true, .cycles_per_tick = 6, .service = 3796, .retire = 7126, .configure = 2689, .prepare = .init(.{ .unsecured = 1062, .mic = 5067, .engine = 2139 }), .launch = 12426, .route = 377, .now1 = 325, .now2 = 372, .timer1 = 102, .timer0 = 123, .window = 8250, .close = 5154 };
+pub const h2: Chip = .{ .is_h2 = true, .cycles_per_tick = 6, .service = 3796, .retire = 7126, .configure = 2689, .prepare = .init(.{ .unsecured = 1062, .mic = 5067, .engine = 2139 }), .launch = 12426, .route = 377, .now1 = 325, .now2 = 372, .timer1 = 102, .timer0 = 123, .window = 8250, .close = 5154, .admission = 77_600 };
 pub const chips = [_]Chip{ c6, h2 };
 
 pub fn of(is_h2: bool) Chip {
@@ -230,7 +233,7 @@ test "every budget keeps the margin over its slowest measured cost" {
     const preparation = enhanced_mac.tx_preparation_lead_us * us;
     const margin = enhanced_mac.timed_launch_margin_us * us;
     // Either chip's slowest, since the constants serve both.
-    var slowest: struct { launch: u64 = 0, service: u64 = 0, retire: u64 = 0, configure: u64 = 0, route: u64 = 0, now1: u64 = 0, window: u64 = 0, close: u64 = 0 } = .{};
+    var slowest: struct { launch: u64 = 0, service: u64 = 0, retire: u64 = 0, configure: u64 = 0, route: u64 = 0, now1: u64 = 0, window: u64 = 0, close: u64 = 0, admission: u64 = 0 } = .{};
     for (&chips) |*chip| {
         errdefer std.debug.print("h2={}\n", .{chip.is_h2});
         inline for (@typeInfo(@TypeOf(slowest)).@"struct".field_names) |name|
@@ -248,6 +251,7 @@ test "every budget keeps the margin over its slowest measured cost" {
     const work = with_margin(slowest.service + slowest.retire + slowest.configure + slowest.route + slowest.now1);
     try expect(work <= enhanced_mac.timed_stage_work_us * us);
     try expect(latency + work + preparation + margin <= enhanced_mac.timed_stage_lead_us * us);
+    try expect(with_margin(slowest.admission) <= enhanced_mac.timed_admission_us * us);
     const command = with_margin(slowest.launch) + 2 * (preparation + enhanced_mac.tx_command_late_tolerance_us * us);
     try expect(command <= enhanced_mac.tx_launch_reserve_us * us);
     try expect(with_margin(slowest.launch) <= enhanced_mac.tx_launch_steps_us * us);

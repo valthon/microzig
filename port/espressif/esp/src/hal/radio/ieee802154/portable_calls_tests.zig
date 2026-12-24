@@ -4,6 +4,7 @@ const std = @import("std");
 const Interface = @import("drivers").base.IEEE802154_Radio;
 const requirements = @import("openthread_radio_requirements");
 const core = @import("portable_core.zig");
+const enhanced_mac = @import("portable_enhanced.zig");
 const host = @import("portable_host_radio.zig");
 const HostRadio = host.HostRadio;
 
@@ -23,6 +24,21 @@ test "the driver declares what the OpenThread adapter requires" {
     try radio.init(host.qualified_cpu_hz / 2);
     try std.testing.expectError(error.Unsupported, requirements.check(radio.interface()));
     try expect(radio.interface().capabilities().receive_after_transmit);
+}
+
+test "the declared lead leaves the launch stage its lead once the admission is over" {
+    if (!core.enhanced) return;
+    for ([_]u64{ enhanced_mac.timed_admission_us - 1, enhanced_mac.timed_admission_us }, [_]bool{ true, false }) |spent, waiting| {
+        var radio: HostRadio = undefined;
+        try radio.init(host.qualified_cpu_hz);
+        const interface = radio.interface();
+        try interface.enable();
+        const target = interface.now_us() + try interface.tx_at_lead_us();
+        radio.mac.now += spent;
+        // With CCA, whose launch offset is the longer.
+        try interface.transmit(&.{ .bytes = &.{ 0x41, 0x88, 1, 0xff, 0xff, 0xff, 0xff, 0, 0 }, .channel = 11, .max_frame_retries = 0, .tx_at_us = target });
+        try expect_equal(waiting, radio.mac.state.extension().timed.queued != null);
+    }
 }
 
 fn translate(request: *const Interface.TxRequest) !core.Tx {

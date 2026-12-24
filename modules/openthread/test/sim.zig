@@ -533,6 +533,9 @@ pub const SimRadio = struct {
     /// Each timed SFD lands this many local microseconds after `tx_at_us`,
     /// and `tx_at_lateness_us` declares it.
     tx_at_lateness_us: u16 = 0,
+    /// `transmit` misses a time closer than this many local microseconds, and
+    /// `tx_at_lead_us` declares it.
+    tx_at_lead_us: u16 = 0,
     keys: [3]Key = undefined,
     key_index: u8 = 0,
     csl: ?Radio.Csl = null,
@@ -1418,7 +1421,8 @@ pub const SimRadio = struct {
             const late = target +| self.tx_at_lateness_us;
             const sfd = self.oscillator.medium_time(late);
             const lead = shr_us + @as(u64, if (request.csma_ca) cca_us else 0);
-            missed = sfd -| now < lead or self.oscillator.at(sfd) != late;
+            missed = sfd -| now < lead or self.oscillator.at(sfd) != late or
+                target -| now_us(ptr) < self.tx_at_lead_us;
             start = if (missed) now else sfd - lead;
         }
         const csl_field = if (header) |parsed| if (request.security == .assign_counter or
@@ -1737,6 +1741,10 @@ pub const SimRadio = struct {
         return from_ptr(ptr).tx_at_lateness_us;
     }
 
+    fn declared_lead(ptr: *anyopaque) u16 {
+        return from_ptr(ptr).tx_at_lead_us;
+    }
+
     fn set_ack_probing(ptr: *anyopaque, peer: Radio.Peer, metrics: Radio.LinkMetrics) Radio.Error!void {
         const self = from_ptr(ptr);
         if (metrics.lqi and metrics.link_margin and metrics.rssi) return error.InvalidArgument;
@@ -1801,6 +1809,7 @@ pub const SimRadio = struct {
         .set_csl_sample_time = set_csl_sample_time,
         .clock_accuracy = clock_accuracy,
         .tx_at_lateness_us = declared_lateness,
+        .tx_at_lead_us = declared_lead,
         .set_ack_probing = set_ack_probing,
         .set_alternate_short_address = set_alternate_short_address,
     };

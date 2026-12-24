@@ -5,6 +5,7 @@ const as_void = @import("portable_lifecycle.zig").as_void;
 const std = @import("std");
 const calls = @import("portable_calls.zig");
 const core = @import("portable_core.zig");
+const enhanced_mac = @import("portable_enhanced.zig");
 const fixture = @import("portable_fixture.zig");
 const qualification = @import("portable_qualification.zig");
 const reference = @import("reference_model.zig");
@@ -134,6 +135,7 @@ pub const HostRadio = struct {
 
         pub const sensitivity_dbm: i8 = -106;
         pub const clock_accuracy: Interface.ClockAccuracy = .{ .ppm = 50, .uncertainty_10us = 50 };
+        pub const tx_at_lead_us = enhanced_mac.tx_at_lead_us(is_h2);
 
         /// A power step of 1 dB, so that a test sees the translation.
         pub fn effective_power(dbm: i8) i8 {

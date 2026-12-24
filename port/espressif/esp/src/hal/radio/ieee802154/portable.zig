@@ -1638,6 +1638,7 @@ const Table = calls.Table(Radio, struct {
     pub const mask = mask_driver;
     pub const sensitivity_dbm = variant.sensitivity_dbm;
     pub const clock_accuracy = option.clock_accuracy;
+    pub const tx_at_lead_us = enhanced_mac.tx_at_lead_us(variant.is_h2);
     pub const effective_power = variant.effective_power;
 
     pub inline fn entropy(self: *Radio) u32 {
