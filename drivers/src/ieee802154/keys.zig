@@ -262,12 +262,28 @@ pub const TxPlan = struct {
         return plan;
     }
 
+    /// The header of a resend, hashed with the key that it named then.
+    pub const Fingerprint = struct { key_identity: u64, value: u64 };
+
+    /// Hash a resend's header before the radio mask, for `admit_hashed`. Only
+    /// the caller may install keys meanwhile.
+    pub fn hash_header(self: *const TxPlan, state: *State, bytes: []const u8) ?Fingerprint {
+        if (self.resend_counter == null) return null;
+        const key = state.keys.lookup(self.index) orelse return null;
+        return .{ .key_identity = key.identity, .value = tx_header_fingerprint(key, bytes[0..self.payload], self.aux + 1) };
+    }
+
     pub fn admit(self: *TxPlan, state: *State, bytes: []const u8) Interface.Error!void {
+        return self.admit_hashed(state, bytes, null);
+    }
+
+    pub inline fn admit_hashed(self: *TxPlan, state: *State, bytes: []const u8, hashed: ?*const Fingerprint) Interface.Error!void {
         if (self.security == .none) return;
         const key = state.keys.lookup(self.index) orelse return error.InvalidFrame;
         self.key_identity = key.identity;
         if (self.resend_counter) |counter| {
-            const fingerprint = tx_header_fingerprint(key, bytes[0..self.payload], self.aux + 1);
+            const known = if (hashed) |known| if (known.key_identity == key.identity) known.value else null else null;
+            const fingerprint = known orelse tx_header_fingerprint(key, bytes[0..self.payload], self.aux + 1);
             if (state.matches_tx_seal(key, counter, fingerprint, &self.payload_digest)) {
                 self.csl_offset = null;
                 return;
@@ -307,4 +323,37 @@ test "counter return requires the same live key and an untouched next counter" {
     try keys.install(&input);
     try expect(!keys.return_counter(1, replaced));
     try equal(input.frame_counter, keys.lookup(1).?.next);
+}
+
+test "a resend's hash counts only for the key it was made with" {
+    const equal = std.testing.expectEqual;
+    // Version 2 with extended addresses, level 3 and key index 1.
+    const header = [_]u8{ 0x29, 0xec, 9, 0x34, 0x12 } ++ @as([8]u8, @splat(2)) ++ @as([8]u8, @splat(1)) ++ [_]u8{ 0x0b, 10, 0, 0, 0, 1 };
+    const bytes = header ++ @as([20]u8, @splat(0xda));
+    var input: Interface.MacKeys = .{
+        .index = 1,
+        .previous = @splat(1),
+        .current = @splat(2),
+        .next = @splat(3),
+        .frame_counter = 11,
+    };
+    for ([_]bool{ false, true }) |replaced| {
+        var state: State = .{};
+        try state.keys.install(&input);
+        var plan: TxPlan = try .prepare(&bytes, .keep_counter);
+        const key = state.keys.lookup(1).?;
+        state.record_tx_seal(key, 10, bytes[0..plan.payload], plan.aux + 1, &plan.payload_digest);
+        const hashed = plan.hash_header(&state, &bytes).?;
+        if (replaced) {
+            input.current = @splat(4);
+            try state.keys.install(&input);
+        }
+        // The seal of the old key does not make this a resend with the new one.
+        try plan.admit_hashed(&state, &bytes, &hashed);
+        try equal(if (replaced) null else @as(?u32, 10), plan.resend_counter);
+        try equal(state.keys.lookup(1).?.identity, plan.key_identity);
+    }
+    const first: TxPlan = try .prepare(&bytes, .assign_counter);
+    var state: State = .{};
+    try equal(null, first.hash_header(&state, &bytes));
 }
