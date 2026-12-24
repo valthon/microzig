@@ -26,8 +26,17 @@ pub const Host = struct {
     /// The CDC port, or null while the device is not configured.
     port: ?Port = null,
 
-    /// The rate counts as that of the last drop, so poll faster than a host reopens the port.
-    pub const Port = struct { bit_rate: u32, dtr_drops: u32 };
+    /// The CDC port's close record and terminal session ("Close record" and "CDC ACM
+    /// terminal sessions" in docs/design/usb-device.md).
+    pub const Port = struct {
+        /// `touches` of the CDC runtime's `closes()`: the closes at 1200 baud since the
+        /// image started, closes under earlier configurations included. Wraps.
+        touches: u32,
+        /// The device's configuration generation.
+        configuration: u32,
+        /// The CDC session generation in that configuration, which changes at every DTR edge.
+        session: u32,
+    };
 };
 
 /// Keeps the image running while the host talks to it. The line `uf2`, closing the
@@ -96,11 +105,30 @@ const HostWatch = struct {
     heard_us: ?u64 = null,
     /// How much of `command` the current line has matched, or null after a mismatch.
     matched: ?usize = 0,
-    seen_drops: ?u32 = null,
+    seen: ?Seen = null,
+    /// The close record's `touches` this watch last acted on. The record starts at zero
+    /// with the image, so this does too.
+    touches: u32 = 0,
 
+    const Seen = struct { configuration: u32, session: u32 };
     const command = "uf2";
 
+    /// `host.received` arrived in the session `host.port` shows.
     fn update(self: *HostWatch, now_us: u64, host: Host) enum { feed, loader } {
+        if (host.port) |port| {
+            const last = self.seen;
+            self.seen = .{ .configuration = port.configuration, .session = port.session };
+            // A line begun in a session that has ended is not this session's command.
+            if (last) |seen| {
+                if (seen.configuration != port.configuration or seen.session != port.session) self.matched = 0;
+            }
+            // A touch not acted on yet is a request, whatever closes, reopens or
+            // re-enumerations followed it, and one from before the first poll too.
+            if (port.touches != self.touches) {
+                self.touches = port.touches;
+                return .loader;
+            }
+        }
         for (host.received) |byte| {
             if (byte == '\r' or byte == '\n') {
                 if (self.matched == command.len) return .loader;
@@ -109,17 +137,16 @@ const HostWatch = struct {
                 self.matched = if (n < command.len and command[n] == byte) n + 1 else null;
             }
         }
-        if (host.port) |port| {
-            const seen = self.seen_drops orelse port.dtr_drops;
-            self.seen_drops = port.dtr_drops;
-            if (port.dtr_drops != seen and port.bit_rate == 1200) return .loader;
-        }
         if (host.received.len != 0 or self.heard_us == null) self.heard_us = now_us;
         return if (now_us - self.heard_us.? <= self.limit_us) .feed else .loader;
     }
 };
 
 const testing = std.testing;
+
+fn port_at(touches: u32, configuration: u32, session: u32) Host {
+    return .{ .port = .{ .touches = touches, .configuration = configuration, .session = session } };
+}
 
 test "the line uf2 asks for the loader" {
     for ([_][]const []const u8{ &.{"uf2\n"}, &.{"uf2\r\n"}, &.{ "u", "f", "2", "\r" }, &.{"hello\nuf2\n"}, &.{"\nuf2\n"} }) |parts| {
@@ -133,23 +160,56 @@ test "the line uf2 asks for the loader" {
     }
 }
 
-test "closing the port at 1200 baud asks for the loader" {
+test "a close at 1200 baud that detaches asks once, under the next configuration" {
     var watch: HostWatch = .{ .limit_us = 10 };
-    // Drops from before the first poll do not count.
-    try testing.expectEqual(.feed, watch.update(0, .{ .port = .{ .bit_rate = 1200, .dtr_drops = 7 } }));
-    try testing.expectEqual(.feed, watch.update(0, .{ .port = .{ .bit_rate = 115_200, .dtr_drops = 8 } }));
-    try testing.expectEqual(.feed, watch.update(0, .{ .port = .{ .bit_rate = 1200, .dtr_drops = 8 } }));
-    // Nor does losing the configuration.
+    // Open at 1200. The close detaches: no runtime, then a new configuration at the
+    // default rate whose record holds the touch.
+    try testing.expectEqual(.feed, watch.update(0, port_at(0, 1, 1)));
     try testing.expectEqual(.feed, watch.update(0, .{}));
-    try testing.expectEqual(.feed, watch.update(0, .{ .port = .{ .bit_rate = 1200, .dtr_drops = 8 } }));
-    try testing.expectEqual(.loader, watch.update(0, .{ .port = .{ .bit_rate = 1200, .dtr_drops = 9 } }));
+    try testing.expectEqual(.loader, watch.update(0, port_at(1, 2, 0)));
+    try testing.expectEqual(.feed, watch.update(0, port_at(1, 2, 0)));
+}
+
+test "a close at 1200 baud asks whatever followed it before the next poll" {
+    // Open in session 1; the touch closes it (2). Then a reopen at another rate (3), or a
+    // reopen and a close at another rate (4).
+    for ([_]u32{ 3, 4 }) |session| {
+        var watch: HostWatch = .{ .limit_us = 10 };
+        try testing.expectEqual(.feed, watch.update(0, port_at(0, 1, 1)));
+        try testing.expectEqual(.loader, watch.update(0, port_at(1, 1, session)));
+    }
+}
+
+test "a close at another rate is no request" {
+    var watch: HostWatch = .{ .limit_us = 10 };
+    try testing.expectEqual(.feed, watch.update(0, port_at(0, 1, 1)));
+    try testing.expectEqual(.feed, watch.update(0, port_at(0, 1, 2)));
+}
+
+test "a touch from before the first poll asks, and the count can wrap" {
+    var watch: HostWatch = .{ .limit_us = 10 };
+    try testing.expectEqual(.loader, watch.update(0, port_at(std.math.maxInt(u32), 1, 2)));
+    try testing.expectEqual(.feed, watch.update(0, port_at(std.math.maxInt(u32), 1, 2)));
+    try testing.expectEqual(.loader, watch.update(0, port_at(0, 1, 4)));
+}
+
+test "a line begun in an ended session is no command" {
+    var watch: HostWatch = .{ .limit_us = 10 };
+    var host = port_at(0, 1, 1);
+    host.received = "uf";
+    try testing.expectEqual(.feed, watch.update(0, host));
+    host = port_at(0, 1, 3);
+    host.received = "2\n";
+    try testing.expectEqual(.feed, watch.update(0, host));
+    host.received = "uf2\n";
+    try testing.expectEqual(.loader, watch.update(0, host));
 }
 
 test "the limit ends in the loader, and only received bytes extend it" {
     var watch: HostWatch = .{ .limit_us = 100 };
     try testing.expectEqual(.feed, watch.update(1000, .{}));
-    try testing.expectEqual(.feed, watch.update(1100, .{ .port = .{ .bit_rate = 9600, .dtr_drops = 1 } }));
+    try testing.expectEqual(.feed, watch.update(1100, port_at(0, 1, 1)));
     try testing.expectEqual(.feed, watch.update(1100, .{ .received = "?" }));
     try testing.expectEqual(.feed, watch.update(1200, .{}));
-    try testing.expectEqual(.loader, watch.update(1201, .{ .port = .{ .bit_rate = 9600, .dtr_drops = 2 } }));
+    try testing.expectEqual(.loader, watch.update(1201, port_at(0, 1, 2)));
 }

@@ -26,6 +26,10 @@ comptime {
 }
 
 const configured_usbd = @hasDecl(hal.usb, "PolledConfigured");
+/// The image runs USBD, and with it the EP0 gate service on vector 36 ("WCH PMA SETUP slot
+/// against a merged data stage" in docs/design/usb-device.md).
+/// Only `usbd.zig` has `PolledConfigured`: the board's `usb_driver` is `.usbd`.
+pub const ch32v_usbd = configured_usbd;
 const USB_Device = if (configured_usbd)
     hal.usb.PolledConfigured(board.usb_setup, .{}, usb_options(hal.usb.device_capabilities), USB_Configuration)
 else
@@ -325,6 +329,7 @@ test "WCH CDC follows endpoint retirement through the real DeviceController" {
             .ep_listen = listen,
             .ep_open = open,
             .ep_close_all = close_all,
+            .ep_retire = retire,
             .set_address = set_address,
         };
 
@@ -353,6 +358,7 @@ test "WCH CDC follows endpoint retirement through the real DeviceController" {
         }
         fn listen(_: *Interface, _: types.Endpoint.Num, _: types.PacketLength) void {}
         fn open(_: *Interface, _: *const test_usb.descriptor.Endpoint) void {}
+        fn retire(_: *Interface, _: types.Endpoint, _: ?types.PacketLength) Interface.RetireError!void {}
         fn set_address(_: *Interface, _: u7) void {
             unreachable;
         }

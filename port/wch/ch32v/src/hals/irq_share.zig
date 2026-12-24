@@ -32,14 +32,32 @@ var can1_masked = false;
 /// The INTENR value CAN1 asked for last, written through `can1_intenr` alone.
 var can1_saved: u32 = 0;
 
-/// Sets a slot's service and enables the lines it uses.
-pub fn attach(slot: Slot, new: Service) void {
+/// Sets a slot's service and enables the lines it uses. The service is exported into
+/// `.ch32v_r0wait_roots` as `ch32v_irq_share_root_<slot>`, a root of the USBD placement check
+/// ("Merged-stage code placement" in docs/design/usb-device.md): `attach` and `detach` are
+/// the only writers of the table `dispatch` calls through, so every service it can call is in
+/// that section. A second, different service on the same slot in one image is a duplicate
+/// symbol. Host tests, which attach several services to one slot, leave the export out.
+pub fn attach(comptime slot: Slot, comptime new: Service) void {
+    if (comptime !is_test) {
+        comptime {
+            @export(&Root(new).word, .{ .name = "ch32v_irq_share_root_" ++ @tagName(slot) });
+        }
+    }
     const cs = CriticalSection.enter();
     defer cs.leave();
     services[@backingInt(slot)] = new;
     for (lines) |line| {
         if (uses(slot, line)) pfic.enable(line);
     }
+}
+
+/// One word of the roots section: a service's address.
+fn Root(comptime s: Service) type {
+    return struct {
+        // A function pointer type with the default calling convention cannot be exported.
+        const word: *const anyopaque linksection(".ch32v_r0wait_roots") = @ptrCast(s);
+    };
 }
 
 /// Clears a slot's service, and disables a line only when no attached slot uses it. A CAN1
@@ -77,7 +95,9 @@ pub fn handler() callconv(if (is_test) .auto else microzig.cpu.riscv_calling_con
 /// What both shared vectors run: the USBD service first, which carries the EP0 gate's
 /// deadline, then CAN1's unless its source is masked, then the application hook. An
 /// application's own handler on vector 36 calls it (`usbd_vector_from_application`).
-pub fn dispatch() void {
+/// `noinline`, so that its indirect calls stay in the function the placement check lists
+/// with its target set, the roots section, and do not move into a handler.
+pub noinline fn dispatch() void {
     if (services[@backingInt(Slot.usbd)]) |run| run();
     if (!can1_masked) {
         if (services[@backingInt(Slot.can1)]) |run| run();

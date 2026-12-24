@@ -27,7 +27,11 @@ const ByteTransport = struct {
         abort: *const fn (*anyopaque) void,
         receive: *const fn (*anyopaque, []u8) usize,
         dtr: *const fn (*anyopaque) bool,
-        dtr_drops: *const fn (*anyopaque) u32,
+        /// Identity of the terminal session, such as CDC ACM's session generation, which
+        /// changes at every DTR edge. On UART it never changes.
+        terminal: *const fn (*anyopaque) u32,
+        /// Identity of the link's configuration lifetime, such as the USB configuration
+        /// generation.
         session: *const fn (*anyopaque) u32,
     };
 };
@@ -41,7 +45,7 @@ pub const Rcp = struct {
     transport: Transport,
     phase: Phase = .closed,
     session: u32,
-    drops: u32,
+    terminal: u32,
     settle_start: u64 = 0,
     chunk: ?[]const u8 = null,
     // OpenThread v2026.12.0 ncp_config.h, OPENTHREAD_CONFIG_NCP_HDLC_TX_CHUNK_SIZE.
@@ -109,7 +113,7 @@ pub const Rcp = struct {
             .bootloader = args.bootloader,
             .phase = if (transport.always_open) .open else .closed,
             .session = transport.vtable.session(transport.context),
-            .drops = transport.vtable.dtr_drops(transport.context),
+            .terminal = transport.vtable.terminal(transport.context),
         };
         try self.adapter.init(args.radio, args.fatal);
         self.adapter.eui64 = args.eui64;
@@ -175,14 +179,17 @@ pub const Rcp = struct {
         bus.poll(context);
         _ = self.adapter.latch_quarantine();
         const session = bus.session(context);
-        const drops = bus.dtr_drops(context);
+        const terminal = bus.terminal(context);
         const dtr = bus.dtr(context);
-        if (self.session != session or self.drops != drops) {
-            self.session = session;
-            self.drops = drops;
+        // A closed RCP has already reset for the terminal that ended, or has not yet
+        // spoken since boot: it dropped all input and holds its output until open. A new
+        // terminal session on top of that, such as the rise that opens it, needs no reset.
+        if (self.session != session or (self.terminal != terminal and self.phase != .closed)) {
             self.phase = .closed;
             self.pseudo_reset(c.OT_PLAT_RESET_REASON_SOFTWARE);
         }
+        self.session = session;
+        self.terminal = terminal;
         if (dtr and self.phase == .closed) {
             self.phase = .settling;
             self.settle_start = self.owner.now_us();

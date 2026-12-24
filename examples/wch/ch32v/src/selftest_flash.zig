@@ -20,6 +20,7 @@ pub const microzig_options: microzig.Options = .{
     .interrupts = .{ .TIM3 = tim3_handler, .TIM4 = tim4_handler },
 };
 
+pub const ch32v_usbd = console.ch32v_usbd;
 pub const std_options = microzig.std_options(.{});
 
 comptime {

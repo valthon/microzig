@@ -3,7 +3,10 @@ const builtin = @import("builtin");
 const microzig = @import("../../../microzig.zig");
 const usb = @import("../../usb.zig");
 const assert = std.debug.assert;
-const log = std.log.scoped(.usb_hid_int_driver);
+/// The scope this driver logs in and the least verbose level it logs at on the normal
+/// path, for a port's log-level rule (`DeviceController.log_paths`).
+const driver_log_path: std.log.ScopeLevel = .{ .scope = .usb_hid_int_driver, .level = .debug };
+const log = std.log.scoped(driver_log_path.scope);
 
 const Driver = @This();
 
@@ -62,6 +65,7 @@ pub fn Runtime(report: usb.HID_Report.Finalized) type {
     const boot_layout = has_boot_keyboard_layout(report);
     const output_reports = comptime report.output_reports();
     return struct {
+        pub const log_path = driver_log_path;
         pub const ReportIn = report.in;
         pub const ReportOut = report.out;
 

@@ -115,9 +115,10 @@ pub const Probe = struct {
     /// What the connection has been through, to tell a reset of the bus from a host
     /// that did not read.
     pub fn show_link(self: *Probe) void {
-        const drops = if (self.console.serial()) |serial| serial.dtr_drops() else 0;
-        self.show("usb configured={d} times since the start, port closed={d}, lines cut={d}, lines without a connection={d}", .{
-            self.configurations, drops, self.cut_lines, self.unsent_lines,
+        // The session generation changes at every DTR edge, and starts again with each configuration.
+        const edges = if (self.console.serial()) |serial| serial.session().generation else 0;
+        self.show("usb configured={d} times since the start, port opened or closed={d} times in this configuration, lines cut={d}, lines without a connection={d}", .{
+            self.configurations, edges, self.cut_lines, self.unsent_lines,
         });
         self.show("log bytes={d} overwritten_lines={d}", .{ log.len, log.overwritten });
     }

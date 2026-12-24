@@ -2,6 +2,11 @@ const std = @import("std");
 const microzig = @import("microzig");
 const board = microzig.board;
 const usb = microzig.core.usb;
+
+/// The image runs USBD, and with it the EP0 gate service on vector 36 ("WCH PMA SETUP slot
+/// against a merged data stage" in docs/design/usb-device.md).
+/// The roots that use this console re-export it.
+pub const ch32v_usbd = true;
 const clock = microzig.hal.time;
 const USB_Device = microzig.hal.usb.PolledConfigured(board.usb_setup, .{}, .{
     .bcd_usb = .v2_00,
@@ -48,7 +53,11 @@ pub fn read(buffer: []u8) []const u8 {
 /// device is not configured.
 pub fn port() ?board.uf2_loader.Host.Port {
     const drivers = controller.drivers() orelse return null;
-    return .{ .bit_rate = drivers.serial.line_coding.bit_rate.native(), .dtr_drops = drivers.serial.dtr_drops() };
+    return .{
+        .touches = drivers.serial.closes().touches,
+        .configuration = controller.get_configuration_generation(),
+        .session = drivers.serial.session().generation,
+    };
 }
 
 /// A bounded CDC write. Wait for packet completion so reset checks can start

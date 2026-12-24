@@ -17,6 +17,7 @@ const changed_period = 2000;
 
 pub const panic = microzig.panic;
 pub const ch32v_usb_serial = microzig.board.selftest_serial_string;
+pub const ch32v_usbd = usb.ch32v_usbd;
 pub const std_options = microzig.std_options(.{});
 
 pub const microzig_options: microzig.Options = .{ .hal = .{ .timebase = .systick } };

@@ -85,6 +85,21 @@ pub const testing_io = struct {
     /// Writes to TASKS_EP0STALL made while the SETUP registers held SET_ADDRESS (bmRequestType
     /// 0x00, bRequest 5).
     pub var ep0_stall_writes_on_set_address: usize = 0;
+    /// The data toggle of each endpoint as DTOGGLE reads it back after a Nop select
+    /// (VALUE: 0 not set here, 1 Data0, 2 Data1), indexed by the select's IO bit and EP.
+    pub var toggles: [16]u2 = @splat(0);
+    /// Writes to DTOGGLE that set a value (Data0 or Data1), not Nop selects.
+    pub var toggle_writes: usize = 0;
+    /// Writes to EPINEN.
+    pub var epinen_writes: usize = 0;
+    /// Called on every `write_raw` with the register's address and the value, before the fake
+    /// applies it, so a test can place a write in time.
+    pub var on_write: ?*const fn (address: usize, value: u32) void = null;
+    /// The host's ACK of a packet on an endpoint flips its toggle (USB 2.0, 8.6).
+    pub fn flip_toggle(select: u8) void {
+        const i = (select >> 4 & 0x8) | (select & 0x7);
+        toggles[i] = if (toggles[i] == 2) 1 else 2;
+    }
     pub fn reset() void {
         out_packet = "";
         in_len = 0;
@@ -106,6 +121,10 @@ pub const testing_io = struct {
         ep0_stall_writes = 0;
         ep0_stall_writes_masked = 0;
         ep0_stall_writes_on_set_address = 0;
+        toggles = @splat(0);
+        toggle_writes = 0;
+        epinen_writes = 0;
+        on_write = null;
         usbd = .{};
         power = .{};
     }
@@ -113,14 +132,29 @@ pub const testing_io = struct {
 const Register = extern struct {
     raw: u32 = 0,
     full_value: usize = 0,
-    kind: enum(u8) { normal, lowpower, cause, out_task, in_task, stall, ep0_stall } = .normal,
+    kind: enum(u8) { normal, lowpower, cause, out_task, in_task, stall, ep0_stall, dtoggle } = .normal,
     pub fn write_raw(self: *Register, value: anytype) void {
         const v: u32 = @truncate(@as(u64, value));
+        if (testing_io.on_write) |hook| hook(@intFromPtr(self), v);
         if (self == &usbd.ENABLE and v == 0 and testing_io.defer_usbd_disable) return;
         if (self.kind == .cause) {
             self.raw &= ~v;
             return;
         }
+        if (self.kind == .dtoggle) {
+            // A Nop select reads back the selected endpoint's toggle; Data0 or Data1 sets it.
+            const i = (v >> 4 & 0x8) | (v & 0x7);
+            const toggle: u2 = @truncate(v >> 8);
+            if (toggle == 0) {
+                self.raw = (v & 0xFF) | @as(u32, testing_io.toggles[i]) << 8;
+            } else {
+                testing_io.toggles[i] = toggle;
+                testing_io.toggle_writes += 1;
+                self.raw = v;
+            }
+            return;
+        }
+        if (self == &usbd.EPINEN) testing_io.epinen_writes += 1;
         self.raw = v;
         self.full_value = @intCast(value);
         if (v == 1 and testing_io.dma_ready) {
@@ -177,7 +211,7 @@ const Usbd = extern struct {
     disarm_area: [0x808]u8 = @splat(0),
     BMREQUESTTYPE: Register = .{},
     BREQUEST: Register = .{},
-    DTOGGLE: Register = .{},
+    DTOGGLE: Register = .{ .kind = .dtoggle },
     ENABLE: Register = .{},
     EPDATASTATUS: Register = .{ .kind = .cause },
     EPIN: [8]Endpoint = @splat(.{}),
@@ -206,6 +240,7 @@ const Usbd = extern struct {
     TASKS_EP0STATUS: Register = .{},
     TASKS_STARTEPIN: [8]Register = @splat(.{ .kind = .in_task }),
     TASKS_STARTEPOUT: [8]Register = @splat(.{ .kind = .out_task }),
+    USBADDR: Register = .{},
     USBPULLUP: Register = .{},
     WINDEXH: Register = .{},
     WINDEXL: Register = .{},

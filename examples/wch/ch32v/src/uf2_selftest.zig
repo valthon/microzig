@@ -18,6 +18,7 @@ const console = @import("selftest_console.zig");
 const backup = microzig.hal.backup;
 const uf2_loader = microzig.board.uf2_loader;
 
+pub const ch32v_usbd = console.ch32v_usbd;
 pub const std_options = microzig.std_options(.{});
 
 pub const microzig_options: microzig.Options = .{ .hal = .{ .timebase = .systick } };
