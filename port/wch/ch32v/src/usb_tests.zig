@@ -7,5 +7,6 @@ test "USBHS EP0 discards retransmitted OUT without advancing state" {
 }
 
 test {
+    _ = @import("hals/irq_share.zig");
     _ = @import("hals/usbd.zig");
 }

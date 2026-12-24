@@ -394,12 +394,15 @@ pub fn build(b: *std.Build) void {
         root: bool = false,
         no_time: bool = false,
         chip: Variant = .v203_d6,
+        can1: bool = false,
     }{
         .{ .filter = "standard direct startup" },
         .{ .filter = "TIM2 RTC startup", .preset = .hsi },
         .{ .filter = "TIM2 admitted recovery" },
         .{ .filter = "TIM2 CAN mode deadline" },
         .{ .filter = "CAN admission reports" },
+        // V30x: CAN1 alone, and no undocumented filter-memory probe on the host.
+        .{ .filter = "CAN1 masking through can.zig", .chip = .v30x, .can1 = true },
         .{ .filter = "TIM2 IWDG startup", .preset = .hsi },
         .{ .filter = "TIM2 flash operation deadlines", .preset = .hsi },
         .{ .filter = "overridden SysTick", .preset = .hsi, .use_tim2_timebase = false },
@@ -425,6 +428,7 @@ pub fn build(b: *std.Build) void {
         options.addOption(bool, "yd_board", fixture.yd_board);
         options.addOption(bool, "root", fixture.root);
         options.addOption(bool, "no_time", fixture.no_time);
+        options.addOption(bool, "can1", fixture.can1);
         options.addOption(TestPreset, "preset", fixture.preset);
         const handoff_microzig = b.createModule(.{
             .root_source_file = b.path("src/hals/clock_handoff_microzig.zig"),

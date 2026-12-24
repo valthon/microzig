@@ -20,6 +20,7 @@ pub const chip = struct {
         pub const GPIOB = &gpio_ports[1];
         pub const GPIOC = &gpio_ports[2];
         pub const GPIOD = &gpio_ports[3];
+        pub const CAN1 = &can1;
     };
 
     pub const types = struct {
@@ -50,25 +51,45 @@ pub const hal = struct {
 
 pub const cpu = struct {
     pub const riscv_calling_convention: @import("std").builtin.CallingConvention = .auto;
+    /// The vectors the HALs under test name: TIM2, SysTick and CAN1's four (RM §9.3).
+    pub const Interrupt = enum { TIM2, SysTick, USB_HP_CAN1_TX, USB_LP_CAN1_RX0, CAN1_RX1, CAN1_SCE };
+
     pub const interrupt = struct {
-        var tim2_enabled: bool = false;
-        pub fn enable(_: enum { TIM2 }) void {
-            tim2_enabled = true;
+        var enabled_lines: [@typeInfo(Interrupt).@"enum".field_names.len]bool = @splat(false);
+        /// PFIC enable, disable and pending writes to vectors 35 and 36, which no HAL but
+        /// `irq_share` may make.
+        pub var shared_line_writes: usize = 0;
+
+        pub fn enable(line: Interrupt) void {
+            note(line);
+            enabled_lines[@backingInt(line)] = true;
         }
-        pub fn is_enabled(_: enum { TIM2 }) bool {
-            return tim2_enabled;
+        pub fn disable(line: Interrupt) void {
+            note(line);
+            enabled_lines[@backingInt(line)] = false;
         }
-        pub fn clear_pending(line: enum { TIM2, SysTick }) void {
+        pub fn is_enabled(line: Interrupt) bool {
+            return enabled_lines[@backingInt(line)];
+        }
+        pub fn clear_pending(line: Interrupt) void {
+            note(line);
             switch (line) {
                 .TIM2 => pfic.IPRR2.write_raw(1 << (44 - 32)),
                 .SysTick => pfic.IPRR1.write_raw(1 << 12),
+                else => {},
             }
+        }
+        fn note(line: Interrupt) void {
+            if (line == .USB_HP_CAN1_TX or line == .USB_LP_CAN1_RX0) shared_line_writes += 1;
         }
     };
 };
 
 pub const interrupt = struct {
     pub var enabled = true;
+    /// Runs when a critical section's leave enables interrupts again: a register model
+    /// takes the requests it held there.
+    pub var on_unmask: ?*const fn () void = null;
 
     pub fn globally_enabled() bool {
         return enabled;
@@ -85,6 +106,7 @@ pub const interrupt = struct {
 
         pub fn leave(section: CriticalSection) void {
             enabled = section.previous;
+            if (enabled) if (on_unmask) |hook| hook();
         }
     };
 };
@@ -338,10 +360,11 @@ const Apb1Reset = RccRegister(packed struct(u32) {
     PWRRST: u1 = 0,
     DACRST: u1 = 0,
     padding_30: u2 = 0,
-}, null, reset_tim2);
+}, null, reset_apb1);
 
-fn reset_tim2(value: u32) void {
+fn reset_apb1(value: u32) void {
     if (value & 1 != 0) tim2 = .{};
+    if (value & 1 << 25 != 0) can1_model.reset_registers();
 }
 
 const Apb2Reset = RccRegister(packed struct(u32) {
@@ -638,3 +661,323 @@ const ConnectivityConfig = struct {
         reg.value = value;
     }
 };
+
+/// CAN1 for the CAN HAL's host tests: the registers `can.zig` touches, with their reset values
+/// (CH32FV2x_V3x RM §24.7.1–8), the mode handshakes of §24.2.1–2, and the receive FIFOs of
+/// §24.7.4–5. Filter banks are plain words. A request answers at once, unless
+/// `ignore_init_request` or `ignore_requests` is set. No transmit mailbox is modelled.
+pub const can1_model = struct {
+    const Fifo = struct { frames: [3][4]u32 = undefined, len: u2 = 0 };
+
+    var fifos: [2]Fifo = .{ .{}, .{} };
+    /// An INRQ request that never reaches INAK, as a handshake the controller never answers.
+    pub var ignore_init_request = false;
+    /// Every mode request goes unanswered: INRQ, SLEEP and the leave of either.
+    pub var ignore_requests = false;
+    /// Runs after each CTLR write, once the model has answered it.
+    pub var on_control_write: ?*const fn () void = null;
+    /// Runs after each INTENR write, with the value written.
+    pub var on_intenr_write: ?*const fn (u32) void = null;
+    /// Called when a register change leaves a FIFO 0 source asserted (FMPIE0 with a frame,
+    /// FFIE0 with FULL0, FOVIE0 with FOVR0, RM §24.7.6): the test routes it to vector 36.
+    pub var raise_rx0: ?*const fn () void = null;
+
+    pub fn reset() void {
+        reset_registers();
+        ignore_init_request = false;
+        ignore_requests = false;
+        on_control_write = null;
+        on_intenr_write = null;
+        raise_rx0 = null;
+    }
+
+    /// RM §24.2.1: CAN leaves reset in sleep mode, and a reset empties both FIFOs.
+    pub fn reset_registers() void {
+        can1 = .{};
+        fifos = .{ .{}, .{} };
+    }
+
+    /// A frame arrives in `fifo` (RM §24.7.4–5): FMP counts it and FULL is set at the third;
+    /// a fourth sets FOVR and is dropped, as with RFLM set.
+    pub fn receive(fifo: u1, words: [4]u32) void {
+        const queue = &fifos[fifo];
+        const status = fifo_register(fifo);
+        if (queue.len == 3) {
+            status.raw |= 1 << 4;
+        } else {
+            queue.frames[queue.len] = words;
+            queue.len += 1;
+            if (queue.len == 3) status.raw |= 1 << 3;
+        }
+        publish(fifo);
+        check_rx0();
+    }
+
+    pub fn set_bus_off(bus_off: bool) void {
+        can1.ERRSR.raw = if (bus_off) can1.ERRSR.raw | 1 << 2 else can1.ERRSR.raw & ~@as(u32, 1 << 2);
+    }
+
+    pub fn pending(fifo: u1) u2 {
+        return fifos[fifo].len;
+    }
+
+    pub fn rx0_asserted() bool {
+        const enable = can1.INTENR.raw;
+        const status = can1.RFIFO0.raw;
+        return (enable & 1 << 1 != 0 and status & 3 != 0) or
+            (enable & 1 << 2 != 0 and status & 1 << 3 != 0) or
+            (enable & 1 << 3 != 0 and status & 1 << 4 != 0);
+    }
+
+    fn check_rx0() void {
+        if (rx0_asserted()) if (raise_rx0) |raise| raise();
+    }
+
+    fn fifo_register(fifo: u1) *CanFifo {
+        return if (fifo == 0) &can1.RFIFO0 else &can1.RFIFO1;
+    }
+
+    /// The output mailbox shows the oldest frame, and FMP the count.
+    fn publish(fifo: u1) void {
+        const queue = &fifos[fifo];
+        const status = fifo_register(fifo);
+        status.raw = (status.raw & ~@as(u32, 3)) | queue.len;
+        const words: [4]u32 = if (queue.len != 0) queue.frames[0] else @splat(0);
+        const mailbox: [4]*Word = if (fifo == 0)
+            .{ &can1.RXMIR0, &can1.RXMDTR0, &can1.RXMDLR0, &can1.RXMDHR0 }
+        else
+            .{ &can1.RXMIR1, &can1.RXMDTR1, &can1.RXMDLR1, &can1.RXMDHR1 };
+        for (mailbox, words) |register, word| register.raw = word;
+    }
+
+    fn release(fifo: u1) void {
+        const queue = &fifos[fifo];
+        if (queue.len == 0) return;
+        for (1..queue.len) |i| queue.frames[i - 1] = queue.frames[i];
+        queue.len -= 1;
+        publish(fifo);
+    }
+};
+
+/// A register whose read and write go through `raw` with field access, as Mmio's do.
+fn CanRegister(comptime Value: type) type {
+    return struct {
+        pub const underlying_type = Value;
+
+        pub fn read(reg: anytype) Value {
+            return @bitCast(reg.raw);
+        }
+
+        pub fn write(reg: anytype, value: Value) void {
+            reg.write_raw(@bitCast(value));
+        }
+
+        pub fn modify(reg: anytype, fields: anytype) void {
+            var value: Value = @bitCast(reg.raw);
+            inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |field|
+                @field(value, field) = @field(fields, field);
+            reg.write_raw(@bitCast(value));
+        }
+    };
+}
+
+const CanControlValue = packed struct(u32) {
+    INRQ: u1 = 0,
+    SLEEP: u1 = 1,
+    TXFP: u1 = 0,
+    RFLM: u1 = 0,
+    NART: u1 = 0,
+    AWUM: u1 = 0,
+    ABOM: u1 = 0,
+    TTCM: u1 = 0,
+    reserved_8: u7 = 0,
+    RST: u1 = 0,
+    DBF: u1 = 1,
+    reserved_17: u15 = 0,
+};
+
+/// RM §24.7.1, and the handshakes of §24.2.1–2: INRQ with SLEEP clear sets INAK and clears
+/// SLAK; SLEEP with INRQ clear sets SLAK and clears INAK; both clear leaves either mode. With
+/// ABOM clear, leaving initialization ends bus-off, as if the 128 sequences of 11 recessive
+/// bits followed at once (§24.7.1 ABOM).
+const CanControl = extern struct {
+    raw: u32 = @bitCast(CanControlValue{}),
+
+    const access = CanRegister(CanControlValue);
+    pub const underlying_type = CanControlValue;
+    pub const read = access.read;
+    pub const write = access.write;
+    pub const modify = access.modify;
+
+    pub fn write_raw(reg: *CanControl, value: u32) void {
+        reg.raw = value;
+        const request: CanControlValue = @bitCast(value);
+        const status = &can1.STATR;
+        const in_init = status.raw & 1 != 0;
+        if (request.INRQ == 1 and request.SLEEP == 1)
+            std.debug.panic("CAN1 model: INRQ and SLEEP requested together", .{});
+        if (can1_model.ignore_requests) {
+            // Nothing answers.
+        } else if (request.INRQ == 1) {
+            if (!can1_model.ignore_init_request) status.raw = (status.raw | 1) & ~@as(u32, 2);
+        } else if (request.SLEEP == 1) {
+            status.raw = (status.raw | 2) & ~@as(u32, 1);
+        } else {
+            if (in_init) can1_model.set_bus_off(false);
+            status.raw &= ~@as(u32, 3);
+        }
+        if (can1_model.on_control_write) |hook| hook();
+    }
+};
+
+const CanStatusValue = packed struct(u32) {
+    INAK: u1 = 0,
+    SLAK: u1 = 1,
+    ERRI: u1 = 0,
+    WKUI: u1 = 0,
+    SLAKI: u1 = 0,
+    reserved_5: u3 = 0,
+    TXM: u1 = 0,
+    RXM: u1 = 0,
+    SAMP: u1 = 1,
+    RX: u1 = 1,
+    reserved_12: u20 = 0,
+};
+
+/// RM §24.7.2: SLAKI, WKUI and ERRI are RW1; the rest read only.
+const CanStatus = extern struct {
+    raw: u32 = @bitCast(CanStatusValue{}),
+
+    const access = CanRegister(CanStatusValue);
+    pub const read = access.read;
+
+    pub fn write_raw(reg: *CanStatus, value: u32) void {
+        reg.raw &= ~(value & 0x1c);
+    }
+};
+
+/// RM §24.7.3: the mailbox flags are RW1; TME reads 1 with every mailbox empty.
+const CanTxStatus = extern struct {
+    raw: u32 = 0x1c00_0000,
+
+    pub fn write_raw(reg: *CanTxStatus, value: u32) void {
+        reg.raw &= ~(value & 0x000f_0f0f);
+    }
+};
+
+/// RM §24.7.4–5: FULL and FOVR are RW1, and RFOM releases the output mailbox.
+const CanFifo = extern struct {
+    raw: u32 = 0,
+
+    pub fn write_raw(reg: *CanFifo, value: u32) void {
+        reg.raw &= ~(value & 0x18);
+        if (value & 1 << 5 != 0) can1_model.release(if (reg == &can1.RFIFO0) 0 else 1);
+    }
+};
+
+const CanIntenrValue = packed struct(u32) {
+    TMEIE: u1 = 0,
+    FMPIE0: u1 = 0,
+    FFIE0: u1 = 0,
+    FOVIE0: u1 = 0,
+    FMPIE1: u1 = 0,
+    FFIE1: u1 = 0,
+    FOVIE1: u1 = 0,
+    reserved_7: u1 = 0,
+    EWGIE: u1 = 0,
+    EPVIE: u1 = 0,
+    BOFIE: u1 = 0,
+    LECIE: u1 = 0,
+    reserved_12: u3 = 0,
+    ERRIE: u1 = 0,
+    WKUIE: u1 = 0,
+    SLKIE: u1 = 0,
+    reserved_18: u14 = 0,
+};
+
+/// RM §24.7.6. An enable that meets its pending flag raises the source.
+const CanIntenr = extern struct {
+    raw: u32 = 0,
+
+    pub const underlying_type = CanIntenrValue;
+
+    pub fn write_raw(reg: *CanIntenr, value: u32) void {
+        reg.raw = value;
+        if (can1_model.on_intenr_write) |hook| hook(value);
+        can1_model.check_rx0();
+    }
+};
+
+const CanErrorValue = packed struct(u32) {
+    EWGF: u1 = 0,
+    EPVF: u1 = 0,
+    BOFF: u1 = 0,
+    reserved_3: u1 = 0,
+    LEC: u3 = 0,
+    reserved_7: u9 = 0,
+    TEC: u8 = 0,
+    REC: u8 = 0,
+};
+
+/// RM §24.7.7: LEC is the only writable field.
+const CanError = extern struct {
+    raw: u32 = 0,
+
+    const access = CanRegister(CanErrorValue);
+    pub const read = access.read;
+
+    pub fn write_raw(reg: *CanError, value: u32) void {
+        reg.raw = (reg.raw & ~@as(u32, 0x70)) | (value & 0x70);
+    }
+};
+
+var can1: extern struct {
+    CTLR: CanControl = .{},
+    STATR: CanStatus = .{},
+    TSTATR: CanTxStatus = .{},
+    RFIFO0: CanFifo = .{},
+    RFIFO1: CanFifo = .{},
+    INTENR: CanIntenr = .{},
+    ERRSR: CanError = .{},
+    // RM §24.7.8.
+    BTIMR: Mmio(packed struct(u32) {
+        BRP: u10 = 0,
+        reserved_10: u6 = 0,
+        TS1: u4 = 3,
+        TS2: u3 = 2,
+        reserved_23: u1 = 0,
+        SJW: u2 = 1,
+        reserved_26: u4 = 0,
+        LBKM: u1 = 0,
+        SILM: u1 = 0,
+    }) = .{ .raw = 0x0123_0000 },
+    TXMIR0: Word = .{ .raw = 0 },
+    TXMDTR0: Word = .{ .raw = 0 },
+    TXMDLR0: Word = .{ .raw = 0 },
+    TXMDHR0: Word = .{ .raw = 0 },
+    TXMIR1: Word = .{ .raw = 0 },
+    TXMDTR1: Word = .{ .raw = 0 },
+    TXMDLR1: Word = .{ .raw = 0 },
+    TXMDHR1: Word = .{ .raw = 0 },
+    TXMIR2: Word = .{ .raw = 0 },
+    TXMDTR2: Word = .{ .raw = 0 },
+    TXMDLR2: Word = .{ .raw = 0 },
+    TXMDHR2: Word = .{ .raw = 0 },
+    RXMIR0: Word = .{ .raw = 0 },
+    RXMDTR0: Word = .{ .raw = 0 },
+    RXMDLR0: Word = .{ .raw = 0 },
+    RXMDHR0: Word = .{ .raw = 0 },
+    RXMIR1: Word = .{ .raw = 0 },
+    RXMDTR1: Word = .{ .raw = 0 },
+    RXMDLR1: Word = .{ .raw = 0 },
+    RXMDHR1: Word = .{ .raw = 0 },
+    FCTLR: Mmio(packed struct(u32) { FINIT: u1 = 1, reserved_1: u7 = 0, CAN2SB: u6 = 14, reserved_14: u18 = 0 }) = .{ .raw = 0x0e01 },
+    FMCFGR: Word = .{ .raw = 0 },
+    FSCFGR: Word = .{ .raw = 0 },
+    FAFIFOR: Word = .{ .raw = 0 },
+    FWR: Word = .{ .raw = 0 },
+    // The banks are consecutive pairs from F0R1, as `can.zig:filter_register` indexes them.
+    F0R1: Word = .{ .raw = 0 },
+    F0R2: Word = .{ .raw = 0 },
+    banks: [27][2]Word = @splat(@splat(.{ .raw = 0 })),
+} = .{};
