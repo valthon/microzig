@@ -251,7 +251,12 @@ pub const Session = struct {
     }
 
     pub fn poll(self: *Session) !void {
-        while (bench.poll_with_fault_log(self.radio)) |event| switch (event) {
+        while (bench.poll_with_fault_log(self.radio)) |event| try self.handle(event);
+    }
+
+    /// Before the next `poll`, which takes the frame's buffer back.
+    pub fn handle(self: *Session, event: Radio.Event) !void {
+        switch (event) {
             .rx => |rx| {
                 if (protocol.decode_entries(rx.bytes)) |entries| {
                     self.page = entries;
@@ -274,7 +279,7 @@ pub const Session = struct {
             },
             .fault => return error.HardwareFault,
             else => {},
-        };
+        }
     }
 
     pub fn wait_until(self: *Session, at_us: u64) !void {
