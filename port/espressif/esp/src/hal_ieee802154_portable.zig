@@ -95,6 +95,7 @@ pub const sha = common.sha;
 pub const aes = common.aes;
 pub const rsa = common.rsa;
 pub const ecc = common.ecc;
+pub const mmu = common.mmu;
 
 pub const radio = struct {
     pub const ieee802154 = @compileError("select exactly one IEEE 802.15.4 driver");

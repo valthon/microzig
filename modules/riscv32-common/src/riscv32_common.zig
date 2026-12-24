@@ -130,7 +130,7 @@ pub const csr = struct {
     pub const hpmcounter30h = Csr(0xC9E, u32);
     pub const hpmcounter31h = Csr(0xC9F, u32);
 
-    // TODO: supervisor level csrs
+    pub const satp = Csr(0x180, sv32.Satp);
 
     pub const mvendorid = Csr(0xF11, u32);
     pub const marchid = Csr(0xF12, u32);
@@ -586,3 +586,5 @@ pub const utilities = struct {
         }
     };
 };
+
+pub const sv32 = @import("sv32.zig");

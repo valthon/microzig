@@ -370,3 +370,5 @@ pub const rsa = if (compatibility.has_clic) clic_unported("rsa") else @import("h
 pub const ecc = if (compatibility.has_clic) clic_unported("ecc") else @import("hal/ecc.zig");
 
 const rng_impl = @import("hal/rng.zig");
+
+pub const mmu = if (is_s31) @import("hal/mmu_s31.zig") else @compileError("hal.mmu requires ESP32-S31");

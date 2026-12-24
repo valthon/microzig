@@ -794,7 +794,7 @@ pub const csr = struct {
     pub const marchid = riscv32_common.csr.marchid;
     pub const mimpid = riscv32_common.csr.mimpid;
     pub const mhartid = riscv32_common.csr.mhartid;
-
+    pub const satp = riscv32_common.csr.satp;
     pub const mstatus = riscv32_common.csr.mstatus;
     pub const misa = riscv32_common.csr.misa;
     pub const mtvec = riscv32_common.csr.mtvec;

@@ -340,6 +340,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 .{ .name = "shared-registers", .module = shared_registers },
                 .{ .name = "interrupt-encoding", .module = interrupt_encoding },
                 .{ .name = "esp_image", .module = esp_image_mod },
+                .{ .name = "riscv32-common", .module = riscv32_common_mod },
             }) catch @panic("OOM"),
         },
         .linker_script = .{
@@ -847,6 +848,15 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
 
     const test_step = b.step("test", "Run platform agnostic unit tests");
+    const riscv32_common = b.dependency("microzig/modules/riscv32-common", .{});
+    test_step.dependOn(&riscv32_common.builder.top_level_steps.get("test").?.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/mmu_s31_test.zig"),
+            .target = b.graph.host,
+            .imports = &.{.{ .name = "riscv32-common", .module = riscv32_common.module("riscv32-common") }},
+        }),
+    })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/sleep_c3_plan.zig"),
