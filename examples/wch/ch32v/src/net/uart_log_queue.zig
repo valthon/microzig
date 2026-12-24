@@ -18,6 +18,12 @@ pub const Queue = struct {
         self.len += line.len;
     }
 
+    /// Drop every queued byte.
+    pub fn clear(self: *Queue) void {
+        self.head = 0;
+        self.len = 0;
+    }
+
     pub fn drain(self: *Queue, uart: anytype) void {
         // At most one pass over the hardware TX capacity per byte. Return
         // to the Ethernet poll as soon as TXE clears or this budget expires.

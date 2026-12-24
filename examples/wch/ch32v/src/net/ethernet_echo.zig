@@ -28,11 +28,14 @@ const application = @import("ethernet_echo").App(struct {
     }
     pub fn drain(queue: *Queue, clock: Clock) void {
         if (console != void) {
-            queue.drain(console.Port{});
+            // Lines go to the session open when they are sent; bytes left for a session
+            // that has since ended are dropped, not sent to the next one.
             console.poll(clock.now_ms());
+            log_owner.drain(queue);
         } else queue.drain(board.uart_setup.instance);
     }
 });
+var log_owner: if (console != void) console.QueueOwner else struct {} = .{};
 pub const panic = application.panic;
 pub const std_options = application.std_options;
 pub const init = application.init;

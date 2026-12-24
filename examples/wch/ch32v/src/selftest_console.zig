@@ -32,19 +32,37 @@ pub fn init() void {
     device.init();
 }
 
-/// Wait for a byte from the host so reset reports go to an open terminal.
+/// A terminal session: the core configuration generation and the CDC session generation.
+const Identity = struct { configuration: u32, session: u32 };
+
+/// The session whose byte started the current run. Its report goes only there.
+var owner: ?Identity = null;
+
+fn identity() ?Identity {
+    const drivers = controller.drivers() orelse return null;
+    return .{
+        .configuration = controller.get_configuration_generation(),
+        .session = drivers.serial.session().generation,
+    };
+}
+
+/// Wait for a byte from the host so reset reports go to an open terminal: the
+/// session that sent it.
 pub fn wait_for_host() void {
     while (true) {
         device.poll(false, &controller);
-        if (controller.drivers()) |drivers| {
-            var command: [64]u8 = undefined;
-            if (drivers.serial.read(&command) != 0) return;
+        const current = identity() orelse continue;
+        var command: [64]u8 = undefined;
+        if (controller.drivers().?.serial.read(&command) != 0) {
+            owner = current;
+            return;
         }
     }
 }
 
 /// A bounded CDC write. Wait for packet completion so reset checks can start
-/// as soon as this returns and the last line has reached the host.
+/// as soon as this returns and the last line has reached the host. Returns
+/// `error.Disconnected` once the session `wait_for_host` saw has ended.
 pub fn print(comptime fmt: []const u8, args: anytype) error{ Disconnected, Timeout }!void {
     try print_checkpoint({}, fmt, args);
 }
@@ -68,8 +86,10 @@ const Serial = @TypeOf(controller.drivers().?.serial);
 noinline fn wait_tx_ready(deadline: Deadline) error{ Disconnected, Timeout }!*Serial {
     while (true) {
         try deadline.check(clock.get_time_since_boot());
-        const drivers = controller.drivers() orelse return error.Disconnected;
-        if (drivers.serial.tx_ready.load(.acquire)) return &drivers.serial;
+        const current = identity() orelse return error.Disconnected;
+        if (!std.meta.eql(current, owner orelse return error.Disconnected)) return error.Disconnected;
+        const serial = &controller.drivers().?.serial;
+        if (serial.tx_ready.load(.acquire)) return serial;
         device.poll(false, &controller);
     }
 }
