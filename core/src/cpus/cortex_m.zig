@@ -435,9 +435,16 @@ pub inline fn enable_fpu() void {
         ::: .{ .r0 = true, .memory = true });
 }
 
+/// VTOR ignores the low bits of the address, and the table has to be aligned to
+/// a power of two no smaller than itself (Cortex-M33 Devices Generic User
+/// Guide, "Vector table").
+fn vector_table_align(comptime Table: type) comptime_int {
+    return @max(256, std.math.ceilPowerOfTwoAssert(usize, @sizeOf(Table)));
+}
+
 /// The RAM vector table used. You can swap interrupt handlers at runtime here.
 /// Available when using a RAM vector table or a RAM image.
-pub var ram_vector_table: VectorTable align(256) = if (using_ram_vector_table or is_ram_image)
+pub var ram_vector_table: VectorTable align(vector_table_align(VectorTable)) = if (using_ram_vector_table or is_ram_image)
     startup_logic.generate_vector_table()
 else
     @compileError("`ram_vector_table` is not available. Consider adding .cpu = .{ .ram_vector_table = true }" ++
@@ -684,9 +691,7 @@ pub const startup_logic = struct {
     else
         VectorTable;
 
-    // The vector table in flash must be aligned to 256 as VTOR ignores the lower 8 bits of the
-    // address.
-    const _vector_table: FlashVectorTable align(256) = if (is_ram_image) {
+    const _vector_table: FlashVectorTable align(vector_table_align(FlashVectorTable)) = if (is_ram_image) {
         @compileError("`_vector_table` is not available in a RAM image. Use `ram_vector_table` instead.");
     } else if (using_ram_vector_table)
         .{
