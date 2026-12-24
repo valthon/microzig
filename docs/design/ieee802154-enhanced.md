@@ -331,7 +331,9 @@ counter still equals the taken counter plus one. The nRF takes its TX counter at
   report holds an event slot, so the queue bounds the number of unreported counters and
   `unreported_counters` exceeds that bound.
 - **ACK before crypto.** An ACK's launch is armed in hardware before its MIC is computed, and crypto
-  never delays it.
+  never delays it. Where the MAC starts the ACK from a software signal, as on the ESP, the signal is
+  given with the MIC already in place, and before any other work on the received frame
+  ([ESP OpenThread](esp-openthread.md) proposal 17).
 - **One terminal.** A timed TX ends in exactly one `tx_done`, like any other.
 - **Launch never early, late within the bound.** A timed TX's launch is on its tick or at most
   `tx_at_lateness_us` after it; otherwise the TX ends `missed` or `failed`. The SFD follows the launch
