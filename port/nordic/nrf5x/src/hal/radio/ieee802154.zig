@@ -546,6 +546,9 @@ const Slot = struct {
     h10_fault: bool = false,
     extension_granted: bool = false,
     procedure_denied: bool = false,
+    // A denied attempt can draw a zero backoff. Its next attempt waits until this
+    // mask hold or callback ends, so that a run of denials cannot extend one hold.
+    denied_in_hold: bool = false,
     extension_finished_at: u32 = 0,
     armed: bool = false,
     withdrawing: bool = false,
@@ -769,6 +772,7 @@ const CoexMask = struct {
                         continue;
                     }
                     mask.record_hold(slot);
+                    slot.denied_in_hold = false;
                     if (slot.session.get() == .granted and slot.armed) irq.enable(.RADIO);
                     if (slot.exit_work != .torn_down or !slot.session.get().inside())
                         slot.exit_work = .none;
@@ -842,6 +846,9 @@ fn slot_signal(id: sdc.mpsl_timeslot_session_id_t, signal: u32) callconv(.c) [*c
         else => {},
     }
     slot.response.callback_action = sdc.MPSL_TIMESLOT_SIGNAL_ACTION_NONE;
+    defer if (slot.count == 0) {
+        slot.denied_in_hold = false;
+    };
     switch (signal) {
         sdc.MPSL_TIMESLOT_SIGNAL_START => self.coex_start_signal(),
         sdc.MPSL_TIMESLOT_SIGNAL_TIMER0 => if (slot.session.get().inside()) self.coex_timer0_signal(),
@@ -1836,6 +1843,8 @@ pub const Radio = struct {
             !coex.csma_denial_is_busy(config.coex_priority, config.csma_wait_for_slot, slot.high_requested)) return;
         const phase = self.busy_assessment();
         if (enhanced and phase == .rx and self.retarget_after_listening_tx()) return;
+        if (is_test) std.debug.assert(!slot.denied_in_hold);
+        slot.denied_in_hold = true;
         if (phase == .rx) self.finish_tx(.channel_access_failure);
         slot.continuation = if (phase == .rx) self.idle_phase() else phase;
         slot.waiting_for_procedure = false;
@@ -4406,6 +4415,7 @@ pub const Radio = struct {
 
     fn slot_due(self: *Radio) bool {
         const slot = self.backoff_tick orelse return false;
+        if (coex_enabled and self.coexistence().denied_in_hold) return false;
         return phy.tick_reached(counter_now(), slot);
     }
 
@@ -4432,7 +4442,7 @@ pub const Radio = struct {
     fn begin_backoff(self: *Radio, setup: ArmSetup) void {
         const tick = self.backoff_tick orelse self.draw_slot();
         self.backoff_tick = tick;
-        if (phy.tick_reached(counter_now(), tick)) {
+        if (self.slot_due()) {
             self.take_slot();
             self.start_replacement_arm(.tx_cca, setup);
             return;
@@ -4599,7 +4609,7 @@ pub const Radio = struct {
         // The setup above can cross the cutoff with IRQs masked. There is
         // no departing RX owner if this arm never issued RXEN.
         if (cutoff) |tick| {
-            if (phy.tick_reached(counter_now(), tick)) {
+            if (if (self.phase == .backoff) self.slot_due() else phy.tick_reached(counter_now(), tick)) {
                 switch (self.phase) {
                     .ack_rx => {
                         if (!self.retire_for_transition()) return;
@@ -14445,6 +14455,96 @@ test "coex driver: a refused procedure charges its next backoff in the same gran
         try std.testing.expectEqual(2, r.tx.backoffs);
         _ = microzig.Fixture.dispatch(.TIMER3, timer_interrupt);
         try std.testing.expectEqual(2, r.tx.backoffs);
+    }
+}
+
+/// A seed whose first backoffs are zero for these random masks.
+fn csma_zero_seed(masks: []const u8) u64 {
+    return for (0..1_000_000) |seed| {
+        var preview: std.Random.DefaultPrng = .init(seed);
+        for (masks) |mask| {
+            if (preview.random().int(u8) & mask != 0) break;
+        } else break seed;
+    } else unreachable;
+}
+
+test "coex driver: a run of zero backoffs after a refusal takes one mask hold per attempt" {
+    if (!coex_enabled) return error.SkipZigTest;
+    const Case = enum { interrupt, callback, two_resolves, listening_off, listening_on };
+    for (std.enums.values(Case)) |case| for ([_]bool{ false, true }) |listen| {
+        if (case == .listening_off and !listen or case == .listening_on and listen) continue;
+        var r: Radio = undefined;
+        const iface = try coex_test_begin(&r, .{ .rx_on_when_idle = listen, .min_be = 0, .max_be = 3 });
+        defer owner = null;
+        try iface.receive(25);
+        fake_start_slot();
+        r.coexistence().timing.margin = microzig.fx.tick +% (coex.mask_max_us + 625);
+        try iface.transmit(&.{ .bytes = &test_ack_request, .channel = 25, .max_csma_backoffs = 4 });
+        microzig.Fixture.advance_to_slot_compare(slot_kick_cc);
+        _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_TIMER0);
+        // The four backoffs after the refusal have exponents 1, 2, 3 and 3.
+        r.random = .init(csma_zero_seed(&.{ 1, 3, 7, 7 }));
+        if (case == .listening_off) try iface.set_rx_on_when_idle(false);
+        _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_EXTEND_FAILED);
+        // coex_denied asserts that no hold takes a second denial.
+        if (case == .listening_on) try iface.set_rx_on_when_idle(true);
+        while (r.operation == .tx) {
+            const attempts = r.tx.backoffs;
+            if (case == .two_resolves) {
+                // A driver call may resolve more than once in its hold.
+                const mask = CoexMask.take(.poll).?;
+                defer mask.leave();
+                for (0..2) |_| _ = r.resolve();
+            } else if (case == .callback) {
+                _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_RADIO);
+            } else try std.testing.expect(microzig.Fixture.dispatch(.TIMER3, timer_interrupt));
+            try std.testing.expectEqual(attempts + 1, r.tx.backoffs);
+            try std.testing.expect(!r.coexistence().denied_in_hold);
+        }
+        try std.testing.expectEqual(5, r.tx.backoffs);
+        try std.testing.expectEqual(.channel_access_failure, iface.poll().?.tx_done.status);
+    };
+}
+
+test "coex driver: a START or END deferred past a refusal leaves the next zero backoff to a later hold" {
+    if (!coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |ending| {
+        var r: Radio = undefined;
+        const iface = try coex_test_begin(&r, .{ .csma_wait_for_slot = false, .min_be = 0, .max_be = 3 });
+        defer owner = null;
+        try iface.receive(25);
+        if (ending) {
+            fake_start_slot();
+            r.coexistence().timing.margin = microzig.fx.tick +% (coex.mask_max_us + 625);
+        }
+        r.random = .init(csma_zero_seed(&.{ 0, 1, 3, 7, 7 }));
+        try iface.transmit(&.{ .bytes = &test_ack_request, .channel = 25, .max_csma_backoffs = 4 });
+        const attempts = r.tx.backoffs;
+        try std.testing.expect(attempts < 4);
+        {
+            const mask = CoexMask.take(.timer_interrupt).?;
+            defer mask.leave();
+            try std.testing.expect(r.resolve());
+            try std.testing.expectEqual(attempts + 1, r.tx.backoffs);
+            if (ending) {
+                microzig.Fixture.advance_to_slot_compare(slot_margin_cc);
+                _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_TIMER0);
+                try std.testing.expect(r.coexistence().end_pending);
+            } else {
+                fake_start_slot();
+                try std.testing.expect(r.coexistence().start_pending);
+                r.coexistence().timing.margin = microzig.fx.tick +% (coex.mask_max_us + 625);
+            }
+        }
+        try std.testing.expectEqual(!ending, r.coexistence().armed);
+        try std.testing.expectEqual(attempts + 1, r.tx.backoffs);
+        while (r.operation == .tx) {
+            const before = r.tx.backoffs;
+            try std.testing.expect(microzig.Fixture.dispatch(.TIMER3, timer_interrupt));
+            try std.testing.expectEqual(before + 1, r.tx.backoffs);
+        }
+        try std.testing.expectEqual(5, r.tx.backoffs);
+        try std.testing.expectEqual(.channel_access_failure, iface.poll().?.tx_done.status);
     }
 }
 
