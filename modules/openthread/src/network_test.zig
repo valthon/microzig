@@ -380,32 +380,25 @@ fn attach(network: *Network, device: *Device, listening: bool) !void {
     try network.wait_role(device, c.OT_DEVICE_ROLE_CHILD, 40 * second);
 }
 
-test "commissioned joiner obtains the dataset and exchanges fragmented echo" {
-    var devices: [2]Device = undefined;
-    var network: Network = undefined;
-    network.init(&devices, 11);
-    defer network.deinit();
-    const leader = &devices[0];
-    const joiner = &devices[1];
-    try network.form(leader);
+/// Starts the commissioner on `leader` and admits the joiner with `eui64`, or any joiner if null.
+fn admit_joiner(network: *Network, leader: *Device, eui64: ?*const c.otExtAddress) !void {
     {
         const scope = leader.node.enter();
         defer scope.leave();
         try ok(c.otCommissionerStart(leader.node.instance, null, null, null));
     }
-    const active = network.medium.now_us + 10 * second;
-    while (c.otCommissionerGetState(leader.node.instance) != c.OT_COMMISSIONER_STATE_ACTIVE and network.medium.now_us < active)
-        try network.step(active);
+    const end = network.medium.now_us + 10 * second;
+    while (c.otCommissionerGetState(leader.node.instance) != c.OT_COMMISSIONER_STATE_ACTIVE and network.medium.now_us < end)
+        try network.step(end);
     try std.testing.expectEqual(@as(c.otCommissionerState, c.OT_COMMISSIONER_STATE_ACTIVE), c.otCommissionerGetState(leader.node.instance));
-    const pskd = "J01NME";
-    {
-        const scope = leader.node.enter();
-        defer scope.leave();
-        try ok(c.otCommissionerAddJoiner(leader.node.instance, &.{ .m8 = .{ 2, 0, 0, 0, 0, 0, 0, 1 } }, pskd, 120));
-    }
-    try joiner.boot();
-    try joiner.child_mode(true);
-    try joiner.ipv6();
+    const scope = leader.node.enter();
+    defer scope.leave();
+    try ok(c.otCommissionerAddJoiner(leader.node.instance, eui64, pskd, 120));
+}
+
+const pskd = "J01NME";
+
+fn join(network: *Network, joiner: *Device) !c.otError {
     var result: ?c.otError = null;
     {
         const scope = joiner.node.enter();
@@ -414,11 +407,59 @@ test "commissioned joiner obtains the dataset and exchanges fragmented echo" {
     }
     const end = network.medium.now_us + 60 * second;
     while (result == null and network.medium.now_us < end) try network.step(end);
-    try ok(result orelse return error.JoinerTimedOut);
+    return result orelse error.JoinerTimedOut;
+}
+
+test "commissioned joiner obtains the dataset and exchanges fragmented echo" {
+    var devices: [2]Device = undefined;
+    var network: Network = undefined;
+    network.init(&devices, 11);
+    defer network.deinit();
+    const leader = &devices[0];
+    const joiner = &devices[1];
+    try network.form(leader);
+    try admit_joiner(&network, leader, &.{ .m8 = .{ 2, 0, 0, 0, 0, 0, 0, 1 } });
+    try joiner.boot();
+    try joiner.child_mode(true);
+    try joiner.ipv6();
+    try ok(try join(&network, joiner));
     try joiner.start();
     try network.wait_role(joiner, c.OT_DEVICE_ROLE_CHILD, 40 * second);
     try network.ping(joiner, leader, 512);
     try network.ping(leader, joiner, 512);
+    try network.audit();
+}
+
+test "a node that formed a network joins another once its PAN ID is broadcast" {
+    var devices: [2]Device = undefined;
+    var network: Network = undefined;
+    network.init(&devices, 11);
+    defer network.deinit();
+    const leader = &devices[0];
+    const joiner = &devices[1];
+    try network.form(joiner);
+    {
+        const scope = joiner.node.enter();
+        defer scope.leave();
+        try ok(c.otThreadSetEnabled(joiner.node.instance, false));
+    }
+    try network.form(leader);
+    try admit_joiner(&network, leader, null);
+
+    // The joiner discovers only networks that have its own PAN ID, and Thread leaves that set when it stops.
+    try std.testing.expect(c.otLinkGetPanId(joiner.node.instance) != network.dataset.mPanId);
+    try std.testing.expectEqual(@as(c.otError, c.OT_ERROR_NOT_FOUND), try join(&network, joiner));
+
+    {
+        const scope = joiner.node.enter();
+        defer scope.leave();
+        try ok(c.otLinkSetPanId(joiner.node.instance, 0xffff));
+    }
+    try std.testing.expect(!joiner.commissioned());
+    try ok(try join(&network, joiner));
+    try joiner.start();
+    try network.wait_role(joiner, c.OT_DEVICE_ROLE_CHILD, 40 * second);
+    try network.ping(joiner, leader, 16);
     try network.audit();
 }
 
