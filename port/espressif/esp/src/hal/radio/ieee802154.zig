@@ -5,15 +5,13 @@
 //!
 //! One stationary Radio, one calling task; methods are synchronous. Hardware
 //! handles FCS and legacy ACK turnaround while software polls event status.
-//! RX_DONE uses interrupt29 at priority 15 only for enhanced ACK turnaround.
-//! Applications still poll synchronous operations; no background RX queue.
+//! No CPU interrupt is used and there is no background RX queue. The driver
+//! sends no enhanced ACKs: the portable driver does.
 //! Between receive calls the MAC is idle. Coexistence uses the portable driver.
 //! Init requires radio.radios.ieee802154 and RTOS.
 const std = @import("std");
 pub const security = @import("ieee802154/security.zig");
 pub const header = @import("ieee802154/header.zig");
-pub const ack_diagnostics = @import("ieee802154/ack_diagnostics.zig");
-const ack_request = @import("ieee802154/ack_request.zig");
 const frames = @import("ieee802154_frame.zig");
 const rx = @import("ieee802154_rx.zig");
 const microzig = @import("microzig");
@@ -42,19 +40,12 @@ pub const Config = struct {
     /// ciphertext, MIC), even when `security` is set: no verification,
     /// decryption, replay or key-counter change. Treat them as unauthenticated.
     promiscuous: bool = false,
-    /// Hardware legacy ACKs; enhanced ACKs also require enhanced_ack.
-    /// Both are disabled in promiscuous RX.
+    /// Hardware ACKs for version 0 and 1 frames, disabled in promiscuous RX.
+    /// Version 2 frames get none.
     auto_ack: bool = true,
     /// Borrowed, stationary caller-owned key/replay tables, serialized by the
-    /// owning task. The ISR reserves ACK counters only while receive is active.
+    /// owning task.
     security: ?*security.Context = null,
-    enhanced_ack: bool = false,
-    /// Record each generated enhanced ACK and its first terminal event in
-    /// Radio.last_ack_tx, so the task can confirm the ACK was transmitted.
-    ack_diagnostics: bool = false,
-    /// Complete header IE list ending with its only terminator, a zero-length
-    /// HT2; HT1 is refused (header.validate_ack_ies). Borrowed until idle.
-    ack_header_ies: []const u8 = &.{},
     cca_threshold: i8 = -75,
     cca_mode: enum(u2) { carrier = 0, energy = 1, carrier_or_energy = 2, carrier_and_energy = 3 } = .energy,
     tx: TxConfig = .{},
@@ -75,7 +66,6 @@ pub const Error = security.Error || error{
     RxAborted,
     TxAborted,
     AckTransmitFailed,
-    MissingAckInterrupt,
     CcaFailed,
 };
 pub const InitError = radio.InitError || Error;
@@ -117,20 +107,6 @@ pub const Radio = struct {
     last_events: u13 = 0,
     last_tx_abort: ?u5 = null,
     last_rx_abort: ?u5 = null,
-    /// Read only after receive/transmit returns (MAC IRQ is then unmapped).
-    /// Each receive resets this; set for enhanced-ACK requests only when
-    /// Config.ack_diagnostics is enabled.
-    last_ack_tx: ?ack_diagnostics.Ack = null,
-    ack_dma: [128]u8 align(4) = @splat(0),
-    pending_events: std.atomic.Value(u32) = .init(0),
-    ack_failed: std.atomic.Value(bool) = .init(false),
-    /// Why the ACK generator refused a request; a refusal reserves no counter.
-    /// Written before ack_failed is released; read after it is acquired.
-    rx_rejection: ?security.Error = null,
-    // Accessed with interrupts masked; configuration/keys/DMA remain stationary
-    // throughout receive. The ISR never touches replay state or task plaintext;
-    // it reserves ACK counters only for requests ack_request.prepare accepts.
-    receiving: bool = false,
     tx_security: ?struct { key: usize, offset: u7 } = null,
 
     /// Initialize in place; do not copy or move the handle until deinit.
@@ -195,45 +171,11 @@ pub const Radio = struct {
         self.last_rx_wire = null;
         self.last_events = 0;
         self.last_rx_abort = null;
-        self.last_ack_tx = null;
         configure_mac(self.config);
         clear_events(Event.all);
-        _ = self.pending_events.swap(0, .acq_rel);
-        self.ack_failed.store(false, .release);
-        self.rx_rejection = null;
-        {
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            self.receiving = true;
-            if (self.config.enhanced_ack and self.config.auto_ack and !self.config.promiscuous) {
-                microzig.cpu.interrupt.map(.zb_mac, .interrupt29);
-                microzig.cpu.interrupt.set_type(.interrupt29, .level);
-                microzig.cpu.interrupt.set_priority(.interrupt29, .highest);
-                microzig.cpu.interrupt.enable(.interrupt29);
-            }
-        }
         defer self.stop();
-        defer {
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            if (self.config.enhanced_ack and self.config.auto_ack and !self.config.promiscuous) {
-                microzig.cpu.interrupt.map(.zb_mac, null);
-                microzig.cpu.interrupt.disable(.interrupt29);
-            }
-            self.receiving = false;
-        }
         var io: Rx_IO = .{ .device = self };
-        // A request the ACK generator refused got no ACK: return why. For
-        // the incoming-security refusals (policy, counter 0xffffffff, key,
-        // sender, MIC length) that is the error the check below returns.
-        // Three cases differ from the task path: a key whose counters are
-        // exhausted drops even a genuine frame (CounterExhausted), a
-        // secured ACK-type frame with AR set returns InvalidFrame where the
-        // task would authenticate it, and an unsecured request that cannot
-        // be answered (one that fails to parse, such as an unterminated
-        // header IE list) returns InvalidFrame or UnsupportedFrame where
-        // without enhanced ACKs it is delivered.
-        var result = rx.receive(&io, timeout_us) catch |err| return ack_request.receive_error(err, self.rx_rejection);
+        var result = try rx.receive(&io, timeout_us);
         const delivered = try header.deliver(self.config.security, self.config.promiscuous, result.data[0..result.len], self.config.pan_id);
         result.len = @intCast(delivered.len);
         result.protection = delivered.protection;
@@ -355,9 +297,6 @@ pub const Radio = struct {
     }
 
     fn stop(self: *Radio) void {
-        if (self.last_ack_tx) |*trace| {
-            trace.finish(.stopped, mac.EVENT_STATUS.read().EVENT_STATUS);
-        }
         command(.stop);
         const deadline = now() + 10_000;
         while (true) {
@@ -500,19 +439,27 @@ const Rx_IO = struct {
     }
 
     pub fn poll(self: *Rx_IO) rx.Events {
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
-        service_events(self.device);
-        const events: u13 = @truncate(self.device.pending_events.swap(0, .acq_rel));
+        const events = mac.EVENT_STATUS.read().EVENT_STATUS;
         const reason = mac.RX_STATUS.read().RX_ABORT_STATUS;
-        if (events & Event.rx_done != 0)
-            asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+        self.device.last_events |= events;
+        if (events & Event.rx_abort != 0) self.device.last_rx_abort = reason;
+        clear_events(events);
+        if (events & Event.rx_done != 0) self.record_wire();
         return .{
             .abort = if (events & Event.rx_abort != 0) reason else null,
             .done = events & Event.rx_done != 0,
             .ack_done = events & Event.ack_tx_done != 0,
-            .ack_failed = self.device.ack_failed.swap(false, .acq_rel),
         };
+    }
+
+    fn record_wire(self: *Rx_IO) void {
+        const device = self.device;
+        asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+        const size = dma_load(&device.rx_dma, 0) & 0x7f;
+        if (size < 5) return;
+        var raw: Frame = .{ .data = undefined, .len = @intCast(size - 2), .rssi = @bitCast(dma_load(&device.rx_dma, size - 1)), .lqi = dma_load(&device.rx_dma, size), .protection = .of_wire(dma_load(&device.rx_dma, 1)) };
+        for (raw.data[0..raw.len], 1..) |*byte, i| byte.* = dma_load(&device.rx_dma, i);
+        device.last_rx_wire = raw;
     }
 
     pub fn load(self: *Rx_IO, index: usize) u8 {
@@ -521,10 +468,6 @@ const Rx_IO = struct {
 
     pub fn auto_ack(self: *Rx_IO) bool {
         return self.device.config.auto_ack and !self.device.config.promiscuous;
-    }
-
-    pub fn enhanced_ack(self: *Rx_IO) bool {
-        return self.device.config.enhanced_ack;
     }
 
     pub fn set_pending(_: *Rx_IO) void {
@@ -545,17 +488,9 @@ fn release_owner() void {
 }
 
 fn validate_config(config: Config) Error!void {
-    if (config.enhanced_ack and comptime !std.meta.eql(microzig.options.interrupts.interrupt29, @as(?microzig.cpu.InterruptHandler, interrupt_handler))) return error.MissingAckInterrupt;
     if (config.channel < 11 or config.channel > 26) return error.InvalidChannel;
     try config.tx.validate();
-    // Bound the ISR's key and peer lookups and IE walk independently of
-    // caller storage.
-    if (config.ack_header_ies.len > 80) return error.InvalidSecurityConfig;
-    if (config.security) |ctx| {
-        if (config.enhanced_ack and !ack_request.within_table_limits(ctx.keys.len, ctx.peers.len)) return error.InvalidSecurityConfig;
-        try ctx.validate();
-    }
-    try header.validate_ack_ies(config.ack_header_ies);
+    if (config.security) |ctx| try ctx.validate();
 }
 
 fn configure_mac(config: Config) void {
@@ -564,7 +499,7 @@ fn configure_mac(config: Config) void {
     mac.CTRL_CFG.modify(.{
         .HW_AUTO_ACK_TX_EN = @intFromBool(config.auto_ack and !config.promiscuous),
         .HW_AUTO_ACK_RX_EN = 0,
-        .HW_ENHANCE_ACK_TX_EN = @intFromBool(config.enhanced_ack and config.auto_ack and !config.promiscuous),
+        .HW_ENHANCE_ACK_TX_EN = 0,
         .PAN_COORDINATOR = 0,
         .PROMISCUOUS_MODE = @intFromBool(config.promiscuous),
         .AUTOPEND_ENHANCE = 0,
@@ -608,103 +543,6 @@ fn dma_load(buffer: *const [128]u8, index: usize) u8 {
 
 fn now() u64 {
     return time.get_time_since_boot().to_us();
-}
-
-/// Slot 29 is required only by IEEE802154 images using this driver. Mapping
-/// exists only during enhanced-ACK receive; priority 15, level-triggered.
-/// The ISR owns no buffers: receive keeps config/keys and both DMA buffers
-/// stationary; task accesses receiving/config/keys with this IRQ unmapped or
-/// interrupts masked. pending_events/ack_failed transfer completion atomically.
-pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
-    .c = struct {
-        fn handler(_: *microzig.cpu.TrapFrame) linksection(".ram_text") callconv(.c) void {
-            if (owner) |device| service_events(device);
-        }
-    }.handler,
-};
-
-fn service_events(device: *Radio) void {
-    const events = mac.EVENT_STATUS.read().EVENT_STATUS;
-    device.last_events |= events;
-    if (events & Event.rx_abort != 0) device.last_rx_abort = mac.RX_STATUS.read().RX_ABORT_STATUS;
-    clear_events(events);
-    if (events & Event.rx_done != 0 and events & Event.rx_abort == 0 and device.receiving and device.config.enhanced_ack and device.config.auto_ack and !device.config.promiscuous) {
-        asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
-        const len = dma_load(&device.rx_dma, 0) & 0x7f;
-        if (len >= 5 and len <= 127 and dma_load(&device.rx_dma, 1) & 0x20 != 0 and dma_load(&device.rx_dma, 2) & 0x30 == 0x20) {
-            arm_enhanced_ack(device, len - 2) catch |err| {
-                if (device.last_ack_tx) |*trace| {
-                    trace.generation_error = @errorName(err);
-                    trace.finish(.stopped, events);
-                }
-                device.ack_failed.store(true, .release);
-                // IDF dev.c:477–481 stops RX if the generator cannot build an ACK.
-                command(.stop);
-            };
-        }
-    }
-    if (events & (Event.ack_tx_done | Event.rx_abort) != 0) {
-        if (device.last_ack_tx) |*trace| {
-            trace.finish(.event, events);
-        }
-    }
-    if (events & Event.rx_done != 0) {
-        asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
-        const size = dma_load(&device.rx_dma, 0) & 0x7f;
-        if (size >= 5 and size <= 127) {
-            var raw: Frame = .{ .data = undefined, .len = @intCast(size - 2), .rssi = @bitCast(dma_load(&device.rx_dma, size - 1)), .lqi = dma_load(&device.rx_dma, size), .protection = .of_wire(dma_load(&device.rx_dma, 1)) };
-            for (raw.data[0..raw.len], 1..) |*byte, i| byte.* = dma_load(&device.rx_dma, i);
-            device.last_rx_wire = raw;
-        }
-    }
-    _ = device.pending_events.fetchOr(events, .release);
-}
-
-fn arm_enhanced_ack(device: *Radio, len: usize) Error!void {
-    // IDF v5.5.1 esp_ieee802154_dev.c:452–474: RX_DONE -> build ACK ->
-    // TXDMA -> sec_update -> generate_done_notify. No software TX_START:
-    // the MAC owns the 12-symbol (192 us) turnaround, IEEE §6.7.4.
-    if (device.config.ack_diagnostics) device.last_ack_tx = .{ .level = 0, .received_counter = 0 };
-    // Match IDF isr_handle_rx_done/event_end_process for unsecured requests too.
-    mac.SEC_CTRL.modify(.{ .SEC_EN = 0 });
-    mac.ACK_FRAME_PENDING_EN.modify(.{ .ACK_FRAME_PENDING_EN = 0 });
-    var received: [125]u8 = undefined;
-    for (received[0..len], 1..) |*byte, i| byte.* = dma_load(&device.rx_dma, i);
-    // The request is not authenticated yet (that runs in the task after
-    // turnaround). prepare reserves an ACK counter only for a request that
-    // passes every check needing no crypto and that it can answer; any
-    // refusal reserves nothing and is reported by receive.
-    const trace: ?*ack_diagnostics.Ack = if (device.last_ack_tx) |*t| t else null;
-    const prepared = ack_request.prepare(device.config.security, device.ack_dma[1..126], received[0..len], device.config.ack_header_ies, device.config.pan_id, trace) catch |err| return reject(device, err);
-    const ack_len = prepared.len;
-    device.ack_dma[0] = @intCast(ack_len + 2);
-    @memset(device.ack_dma[1 + ack_len ..][0..2], 0);
-    mac.TXDMA_ADDR.write(.{ .TXDMA_ADDR = @intFromPtr(&device.ack_dma) });
-    if (prepared.key) |index| {
-        const value = device.config.security.?.keys[index].value;
-        const aux = prepared.auxiliary.?;
-        // header.ack emits no payload. Avoid parsing the generated ACK twice
-        // just to recover its security offset and select the accelerator.
-        if (aux.level < 5) {
-            // Generated ACKs have no message. M=0 therefore needs neither
-            // AES nor key expansion. MIC-only needs B0, AD blocks and S0.
-            if (aux.level < 4) {
-                const cipher = @import("ieee802154/ack_aes.zig").Cipher.init(&value);
-                defer cipher.deinit();
-                const end = ack_len - security.mic_len(aux.level);
-                try security.seal_with_cipher(cipher, security.nonce(device.config.extended_address, aux.counter, aux.level), aux.level, device.ack_dma[1..][0..end], end, device.ack_dma[1 + end ..][0 .. ack_len - end]);
-            }
-            mac.SEC_CTRL.modify(.{ .SEC_EN = 0 });
-        } else configure_security(value, device.config.extended_address, @intCast(ack_len - security.mic_len(aux.level)));
-    } else mac.SEC_CTRL.modify(.{ .SEC_EN = 0 });
-    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
-    mac.ENHANCE_ACK_CFG.write(.{ .TX_ENH_ACK_GENERATE_DONE_NOTIFY = 1 });
-}
-
-/// The caller publishes ack_failed (release) after this returns.
-fn reject(device: *Radio, err: security.Error) Error {
-    device.rx_rejection = err;
-    return err;
 }
 
 fn configure_security(key: [16]u8, extended: [8]u8, offset: u7) void {

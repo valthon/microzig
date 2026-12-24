@@ -310,8 +310,7 @@ test "the version 2 window completes the longest enhanced ACK; the legacy window
     try std.testing.expectEqual(Result.ack_received, try wait_for_completion(&io, true, config.completion_wait_symbols(2)));
     try std.testing.expectEqual(@as(usize, 1), io.checks);
 
-    // An external peer can use the entire PHY frame, even though our local
-    // ACK generator configuration bounds its header IEs more tightly.
+    // A peer can use the entire PHY frame.
     var ies: [82]u8 = @splat(0);
     ies[0] = 78; // Header IE 0x1e, length 78; HT2 at the end.
     ies[1] = 0x0f;

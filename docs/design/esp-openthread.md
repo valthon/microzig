@@ -78,13 +78,12 @@ and seals it, before it settles anything else (proposal 17):
 - Level 4 (encryption only), unknown or mute key, exhausted counter: deliver unACKed, as the
   `enhanced_ack` contract says.
 
-Then Resolve signals generation done, and the MAC times the ACK. This is how the legacy in-tree
-driver (`port/espressif/esp/src/hal/radio/ieee802154.zig:arm_enhanced_ack`, `configure_security`)
-and ESP-IDF v6.1.1 (`components/ieee802154/driver/esp_ieee802154_dev.c:isr_handle_rx_done`,
-`components/openthread/src/port/esp_openthread_radio.c:ot_radio_enh_ack_generator`) do it. The
+Then Resolve signals generation done, and the MAC times the ACK. This is how ESP-IDF v6.1.1
+(`components/ieee802154/driver/esp_ieee802154_dev.c:isr_handle_rx_done`,
+`components/openthread/src/port/esp_openthread_radio.c:ot_radio_enh_ack_generator`) does it. The
 shared builder appends Header Termination 2 to ESP ACKs carrying CSL or probing IEs. ESP peer
-matching also accepts the implicit end of a header-only ACK at the MIC boundary, as allowed by
-IEEE 802.15.4-2020 Table 7-6.
+matching also accepts the implicit end of a header-only ACK at the MIC boundary, as allowed by IEEE
+802.15.4-2020 Table 7-6.
 
 The ESP MAC times a version-2 ACK from the generation-done signal (esp-ieee802154.md table 5,
 "Immediate ACK and Pending"), so "ACK before crypto" from
@@ -2088,10 +2087,9 @@ Rejected:
   an error from its AES hook instead of panicking.
 - `examples/shared/openthread_console.zig`: the command line that both examples put on their serial
   port.
-- Step 5 only: `port/espressif/esp/src/hal/radio/ieee802154.zig` loses the legacy secured-ACK path
-  (`arm_enhanced_ack`, the `enhanced_ack` branch of its event service and option); its
-  `configure_security` and `ieee802154/header.zig:seal_software` stay for its secured TX.
-  `examples/espressif/esp/src/selftest_ieee802154_sec.zig` loses its secured-ACK cases.
+- `port/espressif/esp/src/hal/radio/ieee802154.zig`: the legacy driver, which sends no enhanced ACK
+  and uses no interrupt. Its `configure_security` and `ieee802154/header.zig:seal_software` secure
+  its own TX, which `examples/espressif/esp/src/selftest_ieee802154_sec.zig` checks.
 
 ## Invariants
 
@@ -2532,14 +2530,12 @@ Each is one PR, after this design's review.
    lines that move. Proposal 17 starts with GAP-enhack's `ack_dma_odd`, which decides the ACK buffer's
    layout.
 5. **Retire the legacy secured-ACK path**, after step 4 has shown secured enhanced ACKs from the
-   portable driver on air (GAP-mic): `arm_enhanced_ack` and the `enhanced_ack` branch of the
-   legacy event service, its option, and the secured-ACK cases of `selftest_ieee802154_sec`. The
-   images that change are every image that installs the legacy driver's interrupt handler, since
-   the branch is reached by a run-time condition and every such image links it: the legacy
-   802.15.4 self-tests, `ieee802154_bench`, the `bench_*` examples and the coexistence examples on
-   the legacy driver; the PR lists them from a search for the handler. Gate: `image_compare.sh`
-   shows exactly that list changed and every other image unchanged; the legacy driver's host tests
-   pass; each changed image builds and its hardware self-test or bench run is repeated.
+   portable driver on air (GAP-mic): the ACK generator and its option, the interrupt handler that
+   only it needs, and the secured-ACK cases of `selftest_ieee802154_sec`. The images that change are
+   those that install the legacy driver's interrupt handler, which is `selftest_ieee802154_sec`
+   alone: the other 802.15.4 examples use the portable driver. Gate: `image_compare.sh` shows
+   exactly that image changed; the legacy driver's host tests pass; the self-test is repeated on
+   hardware.
 
 ## Prior art
 
@@ -2573,9 +2569,8 @@ Versions read: ESP-IDF v6.1.1, OpenThread v2026.12.0, Mbed TLS 3.6.8, ESPHome 20
   the SAR state or the entropy arm, because the RF lease alone brings no noise (GAP-rng).
 - **ESPHome 2026.11.3 `components/openthread`** (C++ under MIT): ESP-IDF's port in a task with a
   lock; enables Wi-Fi and 802.15.4 coexistence on the C6. Confirms the C6 Wi-Fi case is wanted.
-- **In this tree**: the legacy ESP driver's `arm_enhanced_ack`, `transmit_once` and
-  `header.seal_software` (secured ACK and TX, engine for levels 5–7 and software below; the
-  secured-ACK path is retired in step 5);
+- **In this tree**: the legacy ESP driver's `transmit_once` and `header.seal_software` (secured TX,
+  engine for levels 5–7 and software below);
   `port/nordic/nrf5x/src/hal/radio/ieee802154_enhanced.zig` (key slots, seal history, probing, to
   be shared); `drivers/src/ieee802154/ack.zig` and `ccm.zig` (ACK build, CSL phase,
   nonce); the portable driver on main and #169's coexistence adapter; `hal/nvs.zig` (considered

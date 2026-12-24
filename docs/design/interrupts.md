@@ -92,13 +92,11 @@ Applications use priorities 2–7.
   For an indexed site the core samples after masking and records the elapsed cycles before
   restoring interrupts, so the reading excludes the mask and restore instructions and the
   recording overhead. The legacy form samples before masking and records after restoring.
-- A HAL that owns a vector declares it: `hal.default_interrupts` on Cortex-M and WCH installs the
-  HAL's handler (and an app override is a compile error); `expect_handler` on ESP makes a missing
-  app handler a compile error. Exceptions today: ESP 802.15.4 checks its ACK handler in
-  `validate_config` and returns `error.MissingAckInterrupt` at run time, only with enhanced ACK;
-  stm32 `systick.zig:init` writes SysTick at run time and checks the flash-table case only with a
-  `std.debug.assert`, which ReleaseFast and ReleaseSmall builds do not check. New HAL code uses a
-  compile-time mechanism.
+- A HAL that owns a vector declares it: `hal.default_interrupts` on Cortex-M and WCH installs
+  the HAL's handler (and an app override is a compile error); `expect_handler` on ESP makes a
+  missing app handler a compile error. One exception today: stm32 `systick.zig:init` writes
+  SysTick at run time and checks the flash-table case only with a `std.debug.assert`, which
+  ReleaseFast and ReleaseSmall builds do not check. New HAL code uses a compile-time mechanism.
 - Singleton routing, for new drivers: one `var owner: ?*Handle = null`, set under a critical
   section at init; a second owner is rejected; a routed ISR or callback drops events when there
   is no owner. Clear `owner` under a critical section and keep old completions from reaching a
@@ -128,7 +126,7 @@ a new one.
 | Pattern | Where | Use when |
 | --- | --- | --- |
 | Fixed ring in the handle, foreground polls | ESP-NOW `radio/espnow_state.zig` | bare metal, no RTOS, bounded backlog |
-| Mostly polled: the foreground poll services hardware events itself under a critical section; the ISR runs only for enhanced-ACK turnaround and posts to atomics (`pending_events`, `ack_failed`) | ESP 802.15.4 `radio/ieee802154.zig` (`Rx_IO.poll`, `interrupt_handler`); the poll loops in `radio/ieee802154_rx.zig`, `radio/ieee802154_tx.zig` | operations short enough to block on |
+| No interrupt: the foreground poll reads and clears the hardware's event latches itself | ESP 802.15.4 `radio/ieee802154.zig` (`Rx_IO.poll`); the poll loops in `radio/ieee802154_rx.zig`, `radio/ieee802154_tx.zig` | operations short enough to block on |
 | RTOS queue, `put_one_from_isr` + yield | ESP BLE `radio/bluetooth.zig` | RTOS present; consumer blocks |
 | IRQ only as a wakeup; all work in foreground `poll` | nrf5x `hal/usbd.zig` | complex state better kept out of the ISR |
 | SWI5 coalesces notifications into a pending flag. Foreground `Ble.service` clears the flag and runs MPSL low-priority work. | nRF BLE `hal/radio/ble.zig` | Vendor interrupt signals foreground work. |
