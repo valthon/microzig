@@ -26,7 +26,16 @@ pub const adc = @import("adc.zig");
 pub const timer = @import("timer.zig");
 pub const i2c = @import("i2c.zig");
 pub const usart = @import("usart.zig");
-pub const usb = @import("usbhs.zig");
+pub const USB_Driver = enum { usbfs, usbhs };
+
+/// The board's `usb_driver` picks the controller behind `usb`, as on CH32V20x; USBHS without one.
+pub const usb = if (microzig.config.has_board and @hasDecl(microzig.board, "usb_driver"))
+    switch (microzig.board.usb_driver) {
+        .usbfs => @import("usbfs.zig"),
+        .usbhs => @import("usbhs.zig"),
+    }
+else
+    @import("usbhs.zig");
 pub const usbd = @import("usbd.zig");
 pub const usbfs = @import("usbfs.zig");
 
