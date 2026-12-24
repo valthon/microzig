@@ -9,6 +9,8 @@ const timer = @import("timer.zig");
 const fatal = @import("fatal.zig");
 const host_test = @import("callback_context.zig").host_test;
 const Radio = if (host_test) TestRadio else @import("ieee802154/portable.zig").Radio;
+const enhanced = if (host_test) false else @import("ieee802154/portable_enhanced.zig").enabled;
+const builtin = @import("builtin");
 
 pub const selected = @import("radios.zig").association_pause_selected;
 pub const Status = episode.Status;
@@ -48,11 +50,13 @@ var client_turns: usize = 0;
 var clock_failed = false;
 
 pub fn init(gpa: std.mem.Allocator) !void {
+    if (builtin.mode == .debug and !host_test)
+        @compileError("Wi-Fi with IEEE 802.15.4 does not fit the ESP32-C6 in Debug; select a release mode");
     timer.PauseDeadline.reserve();
     errdefer timer.PauseDeadline.close_locked();
     const worker = try rtos.spawn(gpa, run, .{}, .{
         .name = "radio_admission",
-        .stack_size = 4096,
+        .stack_size = comptime @import("ieee802154/stacks.zig").admission_task(enhanced, builtin.mode),
     });
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
@@ -268,7 +272,8 @@ const Worker = struct {
     }
 };
 
-fn run() void {
+// Not inlined: the stack depth check starts at this symbol.
+noinline fn run() void {
     while (wiring.worker_step(Worker)) {}
 }
 

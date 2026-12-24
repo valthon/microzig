@@ -70,6 +70,23 @@ storage. Static analysis of linked frames can help locate large visible
 call paths. Indirect vendor calls and ROM code prevent a static bound on
 total foreground use.
 
+**Driver stacks.** The admission task and the MAC interrupt handler each run
+the driver's reducer to its full depth. `radio/ieee802154/stacks.zig` holds the
+admission task's stack size and the least `cpu.interrupt_stack.size`. Both are
+larger with `ieee802154_enhanced`, whose frames are larger, and each belongs to
+an optimize mode, because inlining and safety checks change the frames. The
+driver rejects a smaller interrupt stack at compile time, and Wi-Fi with
+802.15.4 in Debug, whose image does not fit the ESP32-C6.
+`port/espressif/esp/tools/check_stack_depth.zig` adds up the frames along the
+deepest direct call chain in a linked image. The `test-coex-ieee802154` step
+checks the images of every radio combination and optimize mode that links, and
+building a coexistence example in ReleaseSmall checks that image. Both fail if a
+chain and a fixed reserve do not fit. The reserve stands for what the walk does
+not see: indirect calls, ROM code and nested interrupts. An overflow is silent:
+the task writes into the shared heap below its stack, where another task's stack
+can lie, and the interrupt handler into the code and data that the linker placed
+below the interrupt stack.
+
 **Bench evidence.** The coex qualification examples opt into MAC probe sidecars
 and extra snapshots with `esp_ieee802154_coex_bench`. The register, reset and
 RX-trace benches enable their own stimuli and trace buffers in the image root.
@@ -2319,7 +2336,7 @@ runs.
 selections, linked negative placement fixtures, Wi-Fi init with RX active,
 the shared arbitration backstop panic, atomic timer close, and the final join,
 clock readback and backstop panic probes. The examples' `test-coex-ieee802154` step links the portable pair
-and triple images and rejects legacy, wrong-layout and non-C6 selections.
+and triple images, checks their [driver stacks](#invariants) and rejects legacy, wrong-layout and non-C6 selections.
 The portable event fixtures exercise the reducer and lifecycle contracts.
 Test current versus retired break evidence, pre-SFD TX break, both ACK break directions,
 ED reject, co-latched DONE, backoff and response cutoffs, callback refusal before

@@ -18,7 +18,7 @@ pub const std_options = bench.std_options;
 pub const lp_deep_companion = true;
 pub const esp_ieee802154_portable: hal.radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
 pub const microzig_options: microzig.Options = .{
-    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = @max(8192, hal.radio.ieee802154_portable.minimum_interrupt_stack) } },
     .interrupts = .{
         .interrupt28 = hal.rtos.interrupt_handler,
         .interrupt29 = hal.radio.ieee802154_portable.interrupt_handler,
