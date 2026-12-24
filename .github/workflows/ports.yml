@@ -97,6 +97,11 @@ jobs:
       run: zig build test
       working-directory: examples/raspberrypi/rp2xxx
 
+    - name: examples/silabs/efr32
+      if: contains(fromJSON(needs.changes.outputs.ports), 'silabs/efr32')
+      run: zig build test
+      working-directory: examples/silabs/efr32
+
     - name: gigadevice/gd32
       if: contains(fromJSON(needs.changes.outputs.ports), 'gigadevice/gd32')
       run: zig build test
@@ -136,6 +141,11 @@ jobs:
       if: contains(fromJSON(needs.changes.outputs.ports), 'raspberrypi/rp2xxx')
       run: zig build test
       working-directory: port/raspberrypi/rp2xxx
+
+    - name: silabs/efr32
+      if: contains(fromJSON(needs.changes.outputs.ports), 'silabs/efr32')
+      run: zig build test
+      working-directory: port/silabs/efr32
 
     - name: stmicro/stm32
       if: contains(fromJSON(needs.changes.outputs.ports), 'stmicro/stm32')
@@ -246,6 +256,11 @@ jobs:
       if: contains(fromJSON(needs.changes.outputs.ports), 'raspberrypi/rp2xxx')
       run: zig build -Doptimize=ReleaseSmall
       working-directory: examples/raspberrypi/rp2xxx
+
+    - name: silabs/efr32
+      if: contains(fromJSON(needs.changes.outputs.ports), 'silabs/efr32')
+      run: zig build -Doptimize=ReleaseSmall
+      working-directory: examples/silabs/efr32
 
     - name: stmicro/stm32
       if: contains(fromJSON(needs.changes.outputs.ports), 'stmicro/stm32')

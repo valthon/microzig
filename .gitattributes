@@ -8,3 +8,6 @@ flake.lock -diff
 sim/aviron/testsuite/instructions/*.elf linguist-generated=true
 sim/aviron/testsuite/instructions/*.elf.json linguist-generated=true
 *.sh text eol=lf
+
+# The register converter reads its fixtures line by line and expects LF.
+port/silabs/efr32/tools/fixtures/** text eol=lf

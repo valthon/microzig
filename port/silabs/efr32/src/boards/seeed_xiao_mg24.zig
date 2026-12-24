@@ -1,0 +1,29 @@
+const hal = @import("microzig").hal;
+const Pin = hal.gpio.Pin;
+
+// Seeed XIAO MG24 schematic v1.1, sheets 4–6.
+pub const options: hal.BoardOptions = .{
+    .low_frequency = .lfxo,
+    .supply = .external_dvdd,
+    .hfxo_hz = 39_000_000,
+    .hfxo_tuning = 95,
+    .lfxo_tuning = 44,
+    .lfxo_gain = 2,
+};
+
+pub const pins = [_]Pin{
+    .{ .port = .c, .index = 0 }, .{ .port = .c, .index = 1 }, .{ .port = .c, .index = 2 },
+    .{ .port = .c, .index = 3 }, .{ .port = .c, .index = 4 }, .{ .port = .c, .index = 5 },
+    .{ .port = .c, .index = 6 }, .{ .port = .c, .index = 7 }, .{ .port = .a, .index = 3 },
+    .{ .port = .a, .index = 4 }, .{ .port = .a, .index = 5 }, .{ .port = .a, .index = 9 },
+    .{ .port = .a, .index = 8 }, .{ .port = .b, .index = 2 }, .{ .port = .b, .index = 3 },
+    .{ .port = .b, .index = 0 }, .{ .port = .b, .index = 1 }, .{ .port = .a, .index = 0 },
+    .{ .port = .d, .index = 2 },
+};
+pub const user_led: Pin = .{ .port = .a, .index = 7 };
+pub const usb_serial = hal.uart.Uart(pins[12], pins[11], 115_200);
+pub const antenna_power: Pin = .{ .port = .b, .index = 5 };
+pub const antenna_select: Pin = .{ .port = .b, .index = 4 };
+pub const battery_enable: Pin = .{ .port = .d, .index = 3 };
+pub const battery_read: Pin = .{ .port = .d, .index = 4 };
+pub const flash_cs: Pin = .{ .port = .a, .index = 6 };
