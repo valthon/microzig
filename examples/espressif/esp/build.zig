@@ -1885,6 +1885,11 @@ pub fn build(b: *std.Build) void {
                 }
             }
 
+            // The Wi-Fi library gives its task 3584 bytes. The event path may take half: the library's
+            // own calls and `on_event` need the rest.
+            if (std.mem.eql(u8, example.name, "compile_wifi") and optimize != .debug)
+                add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), "hal.radio.osi.esp_event_post", 3584 / 2);
+
             if (std.mem.startsWith(u8, example.name, "selftest_usj_hold_")) {
                 const options = b.addOptions();
                 options.addOption(bool, "service_mode", std.mem.endsWith(u8, example.name, "_service") or usj_product);

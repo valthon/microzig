@@ -32,7 +32,14 @@ pub fn main() void {
     @import("wifi_antenna.zig").apply();
 }
 
-fn on_event(_: wifi.Event) void {}
+var last_event: wifi.Event = undefined;
+
+fn on_event(event: wifi.Event) void {
+    // The whole payload, as a hook that keeps it: `build.zig` checks the stack that this takes.
+    last_event = event;
+    std.mem.doNotOptimizeAway(&last_event);
+}
+
 fn on_packet_received(comptime _: wifi.Interface, _: []const u8) void {}
 fn on_packet_transmitted(_: wifi.Interface, _: []const u8, _: bool) void {}
 
