@@ -254,7 +254,6 @@ fn nvic_all_off() void {
 // ---------------------------------------------------------------- USB
 
 const USB_Device = hal.usb.Polled(.{});
-const USB_Serial = usb.drivers.CDC.Runtime;
 var usb_device: USB_Device = undefined;
 var usb_ready = false;
 var usb_controller: usb.DeviceController(.{
@@ -267,25 +266,25 @@ var usb_controller: usb.DeviceController(.{
     .{ .serial = usb.drivers.CDC{ .itf_notifi_str = "PIO selftest", .itf_data_str = "PIO selftest data" } },
 )}) = .init;
 
-fn serial() ?*USB_Serial {
-    return if (usb_controller.drivers()) |d| &d.serial else null;
-}
+/// The terminal of the command being handled. Every line of its output goes there or nowhere,
+/// even after a test polls USB across a reopen.
+var emit_owner: ?cdc_write.Identity = null;
 
 var line_buf: [256]u8 = undefined;
 
 /// Write one CRLF-terminated line; gives up after 500 ms so a host that stops
 /// reading cannot wedge the test (the watchdog would otherwise end it).
 fn emit(comptime fmt: []const u8, args: anytype) void {
-    if (serial() == null) return;
+    const owner = emit_owner orelse cdc_write.identity(&usb_controller) orelse return;
     const tx = std.mem.print(&line_buf, fmt ++ "\r\n", args) catch return;
-    cdc_write.write(&usb_device, &usb_controller, tx, now_us, now_us() + 500_000);
+    _ = cdc_write.write(&usb_device, &usb_controller, owner, tx, now_us, now_us() + 500_000);
     feed();
 }
 
 /// For the last line before a reboot: keep servicing USB for 100 ms so the
 /// host collects it before the device disappears.
 fn emit_last(comptime fmt: []const u8, args: anytype) void {
-    if (serial() == null) return;
+    if (cdc_write.identity(&usb_controller) == null) return;
     emit(fmt, args);
     const start = now_us();
     while (now_us() - start < 100_000) usb_device.poll(&usb_controller);
@@ -1888,11 +1887,18 @@ pub fn run(comptime with_usb: bool) noreturn {
     while (true) {
         feed();
         if (with_usb) usb_device.poll(&usb_controller);
-        if (serial()) |s| {
+        if (cdc_write.identity(&usb_controller)) |owner| {
             usb_ready = true;
             var buf: [64]u8 = undefined;
-            const n = s.read(&buf);
-            for (buf[0..n]) |c| handle(c);
+            const n = usb_controller.drivers().?.serial.read(&buf);
+            emit_owner = owner;
+            defer emit_owner = null;
+            for (buf[0..n]) |c| {
+                handle(c);
+                // A handler that polled across a reopen ends the batch: the rest was typed
+                // into the old terminal.
+                if (!cdc_write.Identity.eql(cdc_write.identity(&usb_controller), owner)) break;
+            }
         } else if (!usb_ready and now_us() - boot > usb_deadline_us) {
             reboot_to_bootsel();
         }

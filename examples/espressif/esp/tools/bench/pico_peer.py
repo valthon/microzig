@@ -5,6 +5,10 @@ Usage: python pico_peer.py load --port <MicroPython-port> <RAM-UF2>
 then python pico_peer.py mode --port <peer-port> <uart|spi|i2s|rmt|parl|lpuart|i2c> <c3|c6>.
 Use the pico2_w_ram_esp_peer UF2. Start the matching ESP self-test after
 selecting the mode, then run `python pico_peer.py status --port <peer-port>` after ESP DONE.
+Each command opens a new CDC terminal session, and the peer never delivers text from
+one session in the next: verdicts produced while the port is closed are dropped. Judge
+a run by `status` (its errors count and the clock, parity and width verdicts it repeats)
+or `lp_status`, or keep `log` open across the run to watch verdicts as they happen.
 Wire C6 GPIO0..7 to Pico GP8..15, GPIO18/19 to GP16/17; C3 GPIO0/1/3/10
 to Pico GP0/1/2/3. Connect GNDs, power each board from its own USB.
 UART uses L0 peer TX/L1 peer RX; SPI L0 MISO/L1 MOSI/L2 SCLK/L3 CS;
@@ -360,8 +364,8 @@ def exchange(port, command, expected, timeout=3, lp_deep=None, *, resync=False, 
         command += " " + request
         snapshot = f"LP_SNAPSHOT id={request} "
     with open_port(port) as device:
-        # Do not clear pending unsolicited verdicts when reopening the port.
-        # Invalidate any command interrupted partway through a write.
+        # A new session: only this command's replies arrive, never text queued
+        # in an earlier one. Invalidate any command interrupted partway through a write.
         if resync:
             device.write_timeout = max(0, deadline - time.monotonic())
         message = (("\0\n" if resync else "") + command + "\n").encode("ascii")

@@ -32,7 +32,9 @@ comptime {
 }
 
 fn panic_handler(message: []const u8, _: ?usize) noreturn {
-    if (usb_ready and hal.get_cpu_id() == 0) emit("PANIC {s}", .{message});
+    if (usb_ready and hal.get_cpu_id() == 0) {
+        if (cdc_write.identity(&controller)) |owner| _ = emit(owner, "PANIC {s}", .{message});
+    }
     boot_select();
 }
 
@@ -45,10 +47,12 @@ fn now() u64 {
     return timer.read();
 }
 
-fn emit(comptime pattern: []const u8, args: anytype) void {
+/// Send one line to the terminal session that issued the command. Returns false, with the line
+/// dropped, once that session has ended.
+fn emit(owner: cdc_write.Identity, comptime pattern: []const u8, args: anytype) bool {
     var buffer: [256]u8 = undefined;
     const line = std.mem.print(&buffer, pattern ++ "\r\n", args) catch @panic("Non-secure self-test line too long");
-    cdc_write.write(&device, &controller, line, now, now() + 500_000);
+    return cdc_write.write(&device, &controller, owner, line, now, now() + 500_000);
 }
 
 // Armv8-M system registers, RP2350 datasheet §3.7 (M33 registers).
@@ -154,7 +158,7 @@ fn check_core1_fpu() void {
     while (true) asm volatile ("wfe");
 }
 
-fn run_core1_fpu() bool {
+fn run_core1_fpu(owner: cdc_write.Identity) bool {
     reset_core1();
     defer reset_core1();
     @atomicStore(Core1Fpu, &core1_fpu, .pending, .release);
@@ -162,12 +166,12 @@ fn run_core1_fpu() bool {
     const deadline = now() + 500_000;
     while (@atomicLoad(Core1Fpu, &core1_fpu, .acquire) == .pending and now() < deadline) device.poll(&controller);
     const result = @atomicLoad(Core1Fpu, &core1_fpu, .acquire);
-    emit("INFO case=core1_fpu result={t}", .{result});
+    _ = emit(owner, "INFO case=core1_fpu result={t}", .{result});
     return result == .pass;
 }
 
 const cases = [_][]const u8{ "init_default", "init_granted", "no_dcp", "no_fpu" };
-fn run_case(index: usize) bool {
+fn run_case(owner: cdc_write.Identity, index: usize) bool {
     // Stop before overwriting RAM or shared records (§3.1.2).
     hal.hw.set_alias(chip.PSM).FRCE_OFF.write(.{ .PROC1 = 1 });
     const stopped_by = now() + 100_000;
@@ -209,7 +213,7 @@ fn run_case(index: usize) bool {
     asm volatile ("dmb" ::: .{ .memory = true });
     if (@atomicLoad(u32, &fault, .acquire) != 0) {
         const cpacr = shared.mailbox.cpacr;
-        emit("INFO case={s} route=secure_hardfault cfsr={x} bfar={x} pc={x} exc_return={x} cpacr_ns={x} nsacr_ns={x}", .{ cases[index], fault_cfsr, fault_bfar, fault_pc, fault_return, cpacr, shared.mailbox.nsacr });
+        _ = emit(owner, "INFO case={s} route=secure_hardfault cfsr={x} bfar={x} pc={x} exc_return={x} cpacr_ns={x} nsacr_ns={x}", .{ cases[index], fault_cfsr, fault_bfar, fault_pc, fault_return, cpacr, shared.mailbox.nsacr });
         // A withheld NSACR grant is a Secure NOCP UsageFault (CFSR bit 19)
         // in the payload, while the payload's recorded CPACR_NS still shows
         // the denied coprocessor enabled (rp2350-non-secure.md, N3).
@@ -218,31 +222,31 @@ fn run_case(index: usize) bool {
             cpacr & denied_bits == denied_bits;
     }
     if (shared.mailbox.status == 0) {
-        emit("INFO case={s} route=timeout", .{cases[index]});
+        _ = emit(owner, "INFO case={s} route=timeout", .{cases[index]});
         return false;
     }
     var detail: [64]u8 = undefined;
     for (0..64) |i| detail[i] = shared.mailbox.detail[i];
     const message = std.mem.sliceTo(&detail, 0);
-    emit("INFO case={s} status={} cpacr_ns={x} nsacr_ns={x} route=payload detail={s}", .{ cases[index], shared.mailbox.status, shared.mailbox.cpacr, shared.mailbox.nsacr, message });
+    _ = emit(owner, "INFO case={s} status={} cpacr_ns={x} nsacr_ns={x} route=payload detail={s}", .{ cases[index], shared.mailbox.status, shared.mailbox.cpacr, shared.mailbox.nsacr, message });
     if (index >= 2) return false;
     if (index == 0 and shared.mailbox.nsacr != 0) return false;
     if (index == 1 and (chip.WATCHDOG.CTRL.read().ENABLE != 1 or chip.RESETS.RESET.read().SPI1 != 1 or chip.CLOCKS.CLK_PERI_DIV.raw != 0x20000)) return false;
     return shared.mailbox.status == 1;
 }
-fn run_all() void {
+fn run_all(owner: cdc_write.Identity) void {
     var passed: usize = 0;
     // Secure and separate from the cases: an FPU context live in the trampoline
     // would change what they test.
-    const fpu_ok = run_core1_fpu();
+    const fpu_ok = run_core1_fpu(owner);
     if (fpu_ok) passed += 1;
-    emit("TEST core1_fpu {s} observed", .{if (fpu_ok) "PASS" else "FAIL"});
+    if (!emit(owner, "TEST core1_fpu {s} observed", .{if (fpu_ok) "PASS" else "FAIL"})) return;
     for (cases, 0..) |name, i| {
-        const ok = run_case(i);
+        const ok = run_case(owner, i);
         if (ok) passed += 1;
-        emit("TEST {s} {s} observed", .{ name, if (ok) "PASS" else "FAIL" });
+        if (!emit(owner, "TEST {s} {s} observed", .{ name, if (ok) "PASS" else "FAIL" })) return;
     }
-    emit("SUMMARY pass={} fail={} skip=0 board={s}", .{ passed, cases.len + 1 - passed, board });
+    _ = emit(owner, "SUMMARY pass={} fail={} skip=0 board={s}", .{ passed, cases.len + 1 - passed, board });
 }
 pub fn main() void {
     device = .init();
@@ -252,12 +256,18 @@ pub fn main() void {
             usb_ready = true;
             var buf: [64]u8 = undefined;
             const len = drivers.serial.read(&buf);
-            for (buf[0..len]) |command| switch (command) {
-                'i' => emit("BOARD {s} chip=RP2350 package=RP2350A arch=arm suite=non_secure", .{board}),
-                'r' => run_all(),
-                'b' => boot_select(),
-                else => {},
-            };
+            const owner = cdc_write.identity(&controller) orelse continue;
+            for (buf[0..len]) |command| {
+                switch (command) {
+                    'i' => _ = emit(owner, "BOARD {s} chip=RP2350 package=RP2350A arch=arm suite=non_secure", .{board}),
+                    'r' => run_all(owner),
+                    'b' => boot_select(),
+                    else => {},
+                }
+                // A command that polled across a reopen ends the batch: the rest was typed
+                // into the old terminal.
+                if (!cdc_write.Identity.eql(cdc_write.identity(&controller), owner)) break;
+            }
         }
     }
 }
