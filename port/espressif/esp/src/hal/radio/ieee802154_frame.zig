@@ -2,6 +2,7 @@
 //! esp_ieee802154_frame.c, esp_ieee802154_pib.c and ieee802154_ll.h.
 const std = @import("std");
 pub const header = @import("ieee802154/header.zig");
+pub const timing = @import("ieee802154/portable_timing.zig");
 pub const tx = @import("ieee802154_tx.zig");
 
 test {
@@ -35,6 +36,30 @@ pub fn power_index(power: i8) u5 {
     if (power >= 20) return 15;
     if (power <= -15) return 3;
     return @intCast(@divTrunc(@as(i16, power) + 15, 3) + 3);
+}
+
+pub const Detection = struct {
+    /// For ED_SCAN_DURATION, a 24-bit count of 16 us symbols.
+    symbols: u24,
+    /// From ED_START until the MAC must have reported ED_DONE.
+    timeout_us: u32,
+};
+
+/// An energy detection of at least `duration_us`, in whole symbols.
+pub fn detection(duration_us: u16) Detection {
+    return .{
+        .symbols = @intCast(timing.symbols(duration_us)),
+        .timeout_us = timing.rounded_symbols_us(duration_us) + 10_000,
+    };
+}
+
+test "an energy detection lasts at least as long as asked, in 16 us symbols" {
+    for ([_]u16{ 1, 16, 17, timing.cca_us, 65_535 }, [_]u24{ 1, 1, 2, 8, 4096 }) |us, symbols| {
+        const measure = detection(us);
+        try std.testing.expectEqual(symbols, measure.symbols);
+        try std.testing.expect(@as(u32, measure.symbols) * 16 >= us);
+        try std.testing.expect(measure.timeout_us > @as(u32, measure.symbols) * 16 + timing.ed_ramp_us);
+    }
 }
 
 test "reject truncated short and extended address headers before DMA" {

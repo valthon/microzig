@@ -2,8 +2,11 @@
 //! select the XIAO ESP32-C6 internal antenna (leave these pads unconnected).
 //! Roles use the full factory-derived extended address, not truncated shorts.
 //! Fixed public test key, NEVER a deployment key. Reset both within 10 seconds.
+//! Before it looks for its peer, each board times its own energy detections.
 const std = @import("std");
 const microzig = @import("microzig");
+const cycle_counter = @import("cycle_counter.zig");
+const energy_scan = @import("energy_scan_verdict.zig");
 const hal = microzig.hal;
 const ieee = hal.radio.ieee802154;
 const sec = ieee.security;
@@ -35,6 +38,19 @@ const pan: u16 = 0x3254;
 const checks = [_][]const u8{ "level1", "level2", "level3", "level4", "level5", "level6", "level7", "enhanced_ack", "legacy_ack", "tampered_mic", "replay" };
 // Vendor-specific header IE, one byte, then HT2. The ACK validator must accept it.
 const ack_ies = sec.hex("010fee803f");
+const Detection = struct { name: []const u8, us: u16, call: enum { energy_detect, cca } = .energy_detect };
+/// The calls that a board times without a peer.
+const detections = [_]Detection{
+    // Less than the 16 us of one symbol, so it is rounded up.
+    .{ .name = "energy_detect_15us", .us = 15 },
+    .{ .name = "energy_detect_1ms", .us = 1_000 },
+    .{ .name = "energy_detect_10ms", .us = 10_000 },
+    // The longest that the function accepts.
+    .{ .name = "energy_detect_longest", .us = std.math.maxInt(u16) },
+    // Eight symbols.
+    .{ .name = "cca", .us = 128, .call = .cca },
+};
+const cycles_per_us = hal.clocks.Config.default.cpu_clk_freq / 1_000_000;
 const test_key = sec.hex("c0c1c2c3c4c5c6c7c8c9cacbcccdcecf");
 const key_id: sec.KeyId = .{ .mode = 1, .index = 1 };
 
@@ -49,8 +65,45 @@ const Bench = struct {
     diagnostic_stage: u8 = 255,
 
     fn report(self: *Bench, stage: u8, ok: bool) void {
+        self.report_check(checks[stage], ok);
+    }
+
+    fn report_check(self: *Bench, name: []const u8, ok: bool) void {
         if (ok) self.pass += 1 else self.fail += 1;
-        std.log.info("SELFTEST ieee802154_sec {s}: {s}", .{ checks[stage], if (ok) "PASS" else "FAIL" });
+        std.log.info("SELFTEST ieee802154_sec {s}: {s}", .{ name, if (ok) "PASS" else "FAIL" });
+    }
+
+    /// Time energy_detect and cca. The CPU's cycle counter is neither the MAC's
+    /// clock nor the timer that bounds the driver's wait. Every call leaves the
+    /// MAC idle, as the checks with a peer need it.
+    fn time_detections(self: *Bench) void {
+        cycle_counter.start();
+        for (detections) |detection| {
+            const ok = if (self.time_detection(detection)) |times| ok: {
+                std.log.info("{s} asked_us={d} shortest_us={d} longest_us={d} limit_us={d}", .{ detection.name, detection.us, times.shortest_us, times.longest_us, energy_scan.detection_limit_us(detection.us) });
+                break :ok energy_scan.judge_detection(detection.us, times.shortest_us) == .in_time;
+            } else |err| failed: {
+                std.log.info("{s} asked_us={d} error={s}", .{ detection.name, detection.us, @errorName(err) });
+                break :failed false;
+            };
+            self.report_check(detection.name, ok);
+        }
+    }
+
+    fn time_detection(self: *Bench, detection: Detection) ieee.Error!struct { shortest_us: u32, longest_us: u32 } {
+        var shortest: u32 = std.math.maxInt(u32);
+        var longest: u32 = 0;
+        for (0..8) |_| {
+            const start = cycle_counter.read();
+            switch (detection.call) {
+                .energy_detect => _ = try self.device.energy_detect(detection.us),
+                .cca => _ = try self.device.cca(),
+            }
+            const cycles = cycle_counter.read() -% start;
+            shortest = @min(shortest, cycles);
+            longest = @max(longest, cycles);
+        }
+        return .{ .shortest_us = shortest / cycles_per_us, .longest_us = longest / cycles_per_us };
     }
 
     fn dump(stage: u8, label: []const u8, bytes: []const u8) void {
@@ -343,6 +396,7 @@ pub fn main() void {
     bench.device.init(heap.allocator(), .{ .channel = 25, .pan_id = pan, .short_address = 0xfffe, .extended_address = bench.local, .tx_power = 10, .security = &context, .enhanced_ack = true, .ack_diagnostics = true, .ack_header_ies = &ack_ies, .tx = .{ .max_frame_retries = 0 } }) catch |err| {
         fatal(err);
     };
+    bench.time_detections();
     // Discovery has a separate 14s deadline, permitting boots ten seconds apart.
     const finish = bench.deadline;
     bench.deadline = now() + 14_000_000;
