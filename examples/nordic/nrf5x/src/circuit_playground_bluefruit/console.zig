@@ -40,7 +40,9 @@ pub const Console = struct {
         cdc.poll(&self.device, &self.controller);
         self.send_offered();
         const port = self.serial() orelse return;
-        if (self.bootloader_watch.update(port.line_coding.bit_rate.native(), port.dtr_drops()))
+        const session = port.session();
+        const configuration = self.device.get_configuration_generation();
+        if (self.bootloader_watch.update(port.line_coding.bit_rate.native(), session.dtr, configuration, session.generation))
             microzig.board.reboot_to_bootloader();
     }
 
@@ -55,7 +57,8 @@ pub const Console = struct {
         if (generation != self.terminal_generation) self.terminal = .{};
         self.terminal_generation = generation;
         const port = self.serial() orelse return false;
-        return self.terminal.has_opened(port.dtr, port.dtr_drops(), nrf.time.get_time_since_boot().to_us());
+        const session = port.session();
+        return self.terminal.has_opened(session.dtr, session.generation, nrf.time.get_time_since_boot().to_us());
     }
 
     /// Hand over one line, which `poll` sends without waiting for the host. Returns

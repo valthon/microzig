@@ -1,7 +1,9 @@
 const std = @import("std");
 const configuration = @import("usb/configuration.zig");
 const assert = std.debug.assert;
-const log = std.log.scoped(.usb_ctrl);
+/// The control code's scope and the least verbose level it logs at on the normal path.
+const ctrl_log_path: std.log.ScopeLevel = .{ .scope = .usb_ctrl, .level = .debug };
+const log = std.log.scoped(ctrl_log_path.scope);
 
 pub const Configuration = configuration.Configuration;
 pub const ConfigurationOptions = configuration.Options;
@@ -125,6 +127,25 @@ pub const DeviceInterface = struct {
     pub const StallError = error{ NotSupported, Timeout, Unavailable };
     pub const StallAction = enum { set, clear, clear_and_retire_out };
 
+    /// Why `ep_retire` gave up the endpoint instead of retiring it in place.
+    /// `Unavailable`: a bus reset has latched and revoked the configuration; the port's
+    /// next poll consumes it first. `Detached`: the port stopped the whole USB function,
+    /// removed the pull-up and owns its restart. See "CDC ACM terminal sessions" in
+    /// docs/design/usb-device.md.
+    pub const RetireError = error{ Unavailable, Detached };
+
+    /// Whether the endpoints of the current configuration may still be used. The port's
+    /// poll stops dispatching as soon as this leaves `live`, and core or the port moves
+    /// it back to `live` only with a fresh configuration lifetime.
+    pub const Lifetime = enum {
+        live,
+        /// A bus reset revoked the configuration while a callback or submission was in
+        /// progress. The port consumes the reset at the start of its next poll.
+        unavailable,
+        /// The port stopped the USB function and schedules a fresh attachment.
+        detached,
+    };
+
     pub const VTable = struct {
         ep_writev: *const fn (*DeviceInterface, types.Endpoint.Num, []const []const u8) types.PacketLength,
         ep_readv: *const fn (*DeviceInterface, types.Endpoint.Num, []const []u8) types.PacketLength,
@@ -139,6 +160,24 @@ pub const DeviceInterface = struct {
         /// On error, leave the endpoint stall state unchanged.
         ep_set_stall: ?*const fn (*DeviceInterface, types.Endpoint, StallAction) StallError!void = null,
         set_address: *const fn (*DeviceInterface, u7) void,
+        /// Whether the SETUP that the current EP0 callback serves is still current: the
+        /// port still owns that request and sees no replacement SETUP, bus reset or
+        /// detach. A read-only veto with the same meaning in SETUP dispatch and in
+        /// completion dispatch; the port's poll alone consumes those events. Without it,
+        /// every request is current. See "EP0 stale arms" in docs/design/usb-device.md.
+        ep0_current: ?*const fn (*DeviceInterface) bool = null,
+        /// Retires one open, non-control bulk endpoint of the current configuration
+        /// without closing it: payload, readiness and unreported completions of every
+        /// packet armed or queued before the call, including a zero-length packet. Halt and
+        /// the data sequence are kept: a packet the host already took is accounted for once,
+        /// and an arm it never took uses no PID. An OUT endpoint is given
+        /// `replacement_out_len` and returns with one empty listen of that length armed; an
+        /// IN endpoint is given null and returns idle. No callback is made for a retired
+        /// packet. Called only from SETUP dispatch in the port's poll.
+        ///
+        /// A port that cannot retire in place stops the whole function and returns
+        /// `Detached` (see `retire_by_detach`). Required by CDC.
+        ep_retire: ?*const fn (*DeviceInterface, types.Endpoint, ?types.PacketLength) RetireError!void = null,
         signal_resume: ?*const fn (*DeviceInterface) RemoteWakeupError!void = null,
         /// The device hands the data stage of a control write to the controller, packet by
         /// packet, and leaves the answer to the request until the controller has seen the
@@ -153,6 +192,11 @@ pub const DeviceInterface = struct {
         /// * If the controller returns from `on_setup_req` or from `on_buffer(.out(.ep0))`
         ///   having called neither, it has refused the request, and the device answers
         ///   the host with STALL.
+        /// * A capture that fails the device's own check that it belongs to the current
+        ///   request is retired: it is not delivered, and no listen, status or STALL is
+        ///   written for it. STALL answers only a failure of the current request, such as
+        ///   a packet longer than the listen ("EP0 stale arms" and "WCH control-write
+        ///   guard" in docs/design/usb-device.md).
         ///
         /// Without it the controller accepts such a request when the SETUP packet arrives,
         /// as it always has, and never sees the data: whether the host's packets are
@@ -160,6 +204,9 @@ pub const DeviceInterface = struct {
         control_out_data: bool = false,
     };
 
+    /// Called only through the methods below, each `noinline`, so that a call into the
+    /// port stays in a function a post-link check can name ("Merged-stage code placement"
+    /// in docs/design/usb-device.md).
     vtable: *const VTable,
     halted: EndpointSet = .{},
     opened: EndpointSet = .{},
@@ -167,9 +214,50 @@ pub const DeviceInterface = struct {
     /// (USB 2.0 §5.6.5), and halt requests for them are refused.
     isochronous: EndpointSet = .{},
     configuring: bool = false,
+    /// Set by the port before attachment: `ep_retire` cannot retire in place on this
+    /// controller and stops the function at the first call instead.
+    retire_by_detach: bool = false,
+    /// Whether this configuration's endpoints are still usable (`Lifetime`).
+    lifetime: Lifetime = .live,
+
+    /// Whether the endpoints of the current configuration may be used. False once a
+    /// port or core has revoked them, until a fresh configuration lifetime begins.
+    pub fn live(self: *const DeviceInterface) bool {
+        return self.lifetime == .live;
+    }
+
+    /// Retire an open bulk endpoint in place (`VTable.ep_retire`).
+    pub noinline fn ep_retire(self: *DeviceInterface, ep: types.Endpoint, replacement_out_len: ?types.PacketLength) RetireError!void {
+        assert(ep.num != .ep0 and self.opened.contains(ep));
+        assert((ep.dir == .out) == (replacement_out_len != null));
+        const retire = self.vtable.ep_retire.?;
+        retire(self, ep, replacement_out_len) catch |err| {
+            self.revoke(switch (err) {
+                error.Unavailable => .unavailable,
+                error.Detached => .detached,
+            });
+            return err;
+        };
+    }
+
+    /// Record that the current configuration's endpoints are no longer usable. A port
+    /// calls this when a submission finds a bus reset already latched, or when it stops
+    /// the function; its poll then returns without further dispatch. Detach outranks
+    /// unavailability. Only the lifetime changes here: core's `drivers()` still returns
+    /// the runtime, and its configuration generation changes at the port's next reset
+    /// branch (`on_bus_reset`).
+    pub fn revoke(self: *DeviceInterface, lifetime: Lifetime) void {
+        assert(lifetime != .live);
+        if (self.lifetime != .detached) self.lifetime = lifetime;
+    }
+
+    /// Whether the EP0 request being served is still the current one (`VTable.ep0_current`).
+    pub noinline fn ep0_current(self: *DeviceInterface) bool {
+        return if (self.vtable.ep0_current) |query| query(self) else true;
+    }
 
     /// Called by drivers to send a packet.
-    pub fn ep_writev(self: *@This(), ep_num: types.Endpoint.Num, data: []const []const u8) types.PacketLength {
+    pub noinline fn ep_writev(self: *@This(), ep_num: types.Endpoint.Num, data: []const []const u8) types.PacketLength {
         return self.vtable.ep_writev(self, ep_num, data);
     }
 
@@ -181,14 +269,20 @@ pub const DeviceInterface = struct {
     /// Called by drivers to retrieve a received packet.
     /// Must be called exactly once for each packet.
     /// Buffers in `data` must collectively be long enough to fit the whole packet.
-    pub fn ep_readv(self: *@This(), ep_num: types.Endpoint.Num, data: []const []u8) types.PacketLength {
+    pub noinline fn ep_readv(self: *@This(), ep_num: types.Endpoint.Num, data: []const []u8) types.PacketLength {
         return self.vtable.ep_readv(self, ep_num, data);
     }
 
     /// Called by drivers to report readiness to receive up to `len` bytes.
     /// After being called it may not be called again until a packet is received.
-    pub fn ep_listen(self: *@This(), ep_num: types.Endpoint.Num, len: types.PacketLength) void {
+    pub noinline fn ep_listen(self: *@This(), ep_num: types.Endpoint.Num, len: types.PacketLength) void {
         return self.vtable.ep_listen(self, ep_num, len);
+    }
+
+    /// Disable and disarm all non-control endpoints (`VTable.ep_close_all`), where the
+    /// port has the entry.
+    noinline fn ep_close_all(self: *@This()) void {
+        if (self.vtable.ep_close_all) |close| close(self);
     }
 
     /// Opens an endpoint according to the descriptor. Note that if the endpoint
@@ -210,7 +304,7 @@ pub const DeviceInterface = struct {
     /// selected is harmless (the controller drops it); one reported after the
     /// endpoint was opened again would reach the new configuration's driver as
     /// if its own packet had completed.
-    pub fn ep_open(self: *@This(), desc: *const descriptor.Endpoint) void {
+    pub noinline fn ep_open(self: *@This(), desc: *const descriptor.Endpoint) void {
         if (desc.endpoint.num != .ep0) {
             self.halted.set(desc.endpoint, false);
             self.opened.set(desc.endpoint, true);
@@ -229,7 +323,7 @@ pub const DeviceInterface = struct {
         return self.set_halt(ep, .set);
     }
 
-    fn set_halt(self: *@This(), ep: types.Endpoint, action: StallAction) StallError!void {
+    noinline fn set_halt(self: *@This(), ep: types.Endpoint, action: StallAction) StallError!void {
         if (self.isochronous.contains(ep)) return error.NotSupported;
         const set_stall = self.vtable.ep_set_stall orelse return error.NotSupported;
         const stalled = action == .set;
@@ -239,12 +333,12 @@ pub const DeviceInterface = struct {
     }
 
     /// Immediately sets the device address.
-    pub fn set_address(self: *@This(), addr: u7) void {
+    pub noinline fn set_address(self: *@This(), addr: u7) void {
         return self.vtable.set_address(self, addr);
     }
 
     /// Ask the port to drive resume signalling to wake the host.
-    pub fn signal_resume(self: *@This()) RemoteWakeupError!void {
+    pub noinline fn signal_resume(self: *@This()) RemoteWakeupError!void {
         const signal = self.vtable.signal_resume orelse return error.NotSupported;
         return signal(self);
     }
@@ -424,10 +518,28 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             break :blk max;
         };
 
+        /// The scopes the control path logs in, each with the least verbose level it logs
+        /// at on the normal path: this controller's own, then the `log_path` of each bound
+        /// driver that declares one. A port whose control path must not log (the WCH USBD
+        /// placement rule) checks that every level here is compiled out.
+        pub const log_paths: []const std.log.ScopeLevel = blk: {
+            var paths: []const std.log.ScopeLevel = &.{ctrl_log_path};
+            for (@typeInfo(configurations[0].RuntimeData).@"struct".field_types) |Driver| {
+                if (@hasDecl(Driver, "log_path")) paths = paths ++ .{@as(std.log.ScopeLevel, Driver.log_path)};
+            }
+            break :blk paths;
+        };
+
         /// A pending SET_ADDRESS takes effect after status completes at the old address.
         new_address: ?u7,
         /// 0 - no config set
         cfg_num: u16,
+        /// Advances at every accepted configuration selection or retirement
+        /// (`get_configuration_generation`).
+        configuration_generation: u32 = 0,
+        /// A bus reset revoked the configuration during SETUP dispatch. Drivers are hidden
+        /// until the port's reset branch retires them through `on_bus_reset`.
+        revoked: bool = false,
         remote_wakeup_enabled: bool = false,
         suspend_phase: SuspendPhase = .awake,
         in_suspend_callback: bool = false,
@@ -465,7 +577,22 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
         /// or null in case host has not yet configured the device.
         pub fn drivers(self: *@This()) ?*configurations[0].RuntimeData {
             assert(!self.in_suspend_callback);
+            if (self.revoked) return null;
             return if (self.driver_data) |*ret| ret else null;
+        }
+
+        /// Identity of the current configuration lifetime. It changes at every accepted
+        /// SET_CONFIGURATION (the same value included), bus reset and detach. A revocation
+        /// returned from a class request (`revoke_configuration`) acts at once: `Detached`
+        /// changes it there, and `Unavailable` hides the drivers there but changes it only
+        /// at the port's next reset branch (`on_bus_reset`). A revocation recorded only
+        /// through `DeviceInterface.revoke` (from a submission, or when a port stops the
+        /// function) neither hides the drivers nor changes it: both happen at that next
+        /// reset branch. It stays the same across a refused SET_CONFIGURATION. Foreground callers that
+        /// keep state across polls compare it, with any class session identity, after each
+        /// poll and discard that state when it changed.
+        pub fn get_configuration_generation(self: *const @This()) u32 {
+            return self.configuration_generation;
         }
 
         /// Called by the device implementation when a setup request has been received.
@@ -482,12 +609,25 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             // And so is a control write whose data had not all arrived.
             self.cancel_control_transfer();
 
+            // A SETUP superseded before dispatch is not handled, and the answer of a
+            // handler is used only while its SETUP is still current (USB 2.0, 8.5.3).
+            if (!device_itf.ep0_current()) return;
             const ret = switch (setup.request_type.recipient) {
                 .device => self.process_device_setup(device_itf, setup),
-                .interface => self.process_interface_setup(device_itf, setup),
+                .interface => self.process_interface_setup(device_itf, setup) catch |err| {
+                    // The port stopped the function or a reset revoked the configuration
+                    // inside the request. No reply, STALL or further EP0 access: the
+                    // port's poll returns as soon as it sees the revoked lifetime.
+                    self.revoke_configuration(device_itf, err);
+                    return;
+                },
                 .endpoint => self.process_endpoint_setup(device_itf, setup),
                 else => nak,
             };
+            // The port's `ep0_current` also reports a reset latched since dispatch. A
+            // request that already retired class state then gets no reply; the reset
+            // branch retires that state as ordinary configuration loss.
+            if (!self.control_current(device_itf)) return;
             if (ret) |data| {
                 if (data.len == 0) {
                     // Receive the data before status, even if the driver leaves it unseen
@@ -499,6 +639,8 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
                 } else {
                     const limited = data[0..@min(data.len, setup.length.native())];
                     const len = device_itf.ep_writev(.ep0, &.{limited});
+                    // A zero return is ambiguous: the port may have refused the arm.
+                    if (!self.control_current(device_itf)) return;
                     assert(len <= device_descriptor.max_packet_size0);
                     self.tx_slice = limited[len..];
                     // The host takes a packet shorter than the endpoint's maximum, or the
@@ -511,6 +653,28 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             }
         }
 
+        /// Called by the port's poll, once, for a status IN completion whose owner and
+        /// handshake it can prove, with that request's state still installed: commits the
+        /// address of an accepted SET_ADDRESS, zero included. It invokes no class handler
+        /// and publishes no EP0 response, so the port may call it while a replacement
+        /// SETUP is pending if it can prove the status completed first. Ambiguous status
+        /// and status overtaken by reset or detach are retired without this call.
+        pub fn on_ep0_status_in(self: *@This(), device_itf: *DeviceInterface) void {
+            assert(!self.in_suspend_callback);
+            if (self.new_address) |address| {
+                self.new_address = null;
+                device_itf.set_address(address);
+            }
+        }
+
+        /// Whether the current EP0 request still owns the control pipe. An obsolete one
+        /// is dropped here: the replacement SETUP, or reset, is the port's to report.
+        fn control_current(self: *@This(), device_itf: *DeviceInterface) bool {
+            if (device_itf.ep0_current()) return true;
+            self.cancel_control_transfer();
+            return false;
+        }
+
         /// Called by the device implementation when a packet has been sent or received.
         /// A completion that arrives while no configuration is selected is dropped.
         pub fn on_buffer(self: *@This(), device_itf: *DeviceInterface, comptime ep: types.Endpoint) void {
@@ -520,22 +684,26 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             const driver = comptime configurations[0].endpoint2driver[@backingInt(ep.dir)][@backingInt(ep.num)];
             const handler = comptime @field(endpoint2handler, @tagName(ep.dir))[@backingInt(ep.num)];
 
-            if (comptime ep == types.Endpoint.in(.ep0)) {
-                // We use this opportunity to finish the delayed
-                // SetAddress request, if there is one:
-                if (self.new_address) |address| {
-                    self.new_address = null;
-                    device_itf.set_address(address);
-                }
+            // A completion of an obsolete request advances nothing. The pending address
+            // is committed only through `on_ep0_status_in`, never by a data IN
+            // completion, a terminating zero-length packet included.
+            if (comptime ep.num == .ep0) {
+                if (!self.control_current(device_itf)) return;
+            }
+            // Nothing completes for a revoked configuration (`DeviceInterface.Lifetime`).
+            if (!device_itf.live()) return;
 
+            if (comptime ep == types.Endpoint.in(.ep0)) {
                 if (self.tx_slice) |slice| {
                     if (slice.len > 0) {
                         const len = device_itf.ep_writev(.ep0, &.{slice});
+                        if (!self.control_current(device_itf)) return;
                         self.tx_slice = slice[len..];
                     } else if (self.tx_zlp) {
                         // The last packet was full and the host expects more.
                         self.tx_zlp = false;
                         device_itf.ep_ack(.ep0);
+                        if (!self.control_current(device_itf)) return;
                     } else {
                         // Otherwise, we've just finished sending tx_slice.
                         // We expect an ensuing status phase where the host
@@ -565,6 +733,29 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             }
         }
 
+        /// A class request ended with its endpoints revoked (`DeviceInterface.RetireError`).
+        /// Both outcomes hide the drivers from foreground at once. `Unavailable` leaves the
+        /// runtime for the port's next reset branch, which retires it and changes the
+        /// configuration identity through `on_bus_reset`. `Detached` retires it here in
+        /// software only, with no `ep_close_all` or class callback, and changes the
+        /// identity now: the port has stopped the hardware and owns its restart.
+        fn revoke_configuration(self: *@This(), device_itf: *DeviceInterface, err: DeviceInterface.RetireError) void {
+            self.cancel_control_transfer();
+            switch (err) {
+                error.Unavailable => self.revoked = true,
+                error.Detached => {
+                    self.configuration_generation +%= 1;
+                    self.revoked = false;
+                    self.driver_data = null;
+                    self.cfg_num = 0;
+                    self.remote_wakeup_enabled = false;
+                    device_itf.halted = .{};
+                    device_itf.opened = .{};
+                    device_itf.isochronous = .{};
+                },
+            }
+        }
+
         fn cancel_control_transfer(self: *@This()) void {
             self.new_address = null;
             self.tx_slice = null;
@@ -580,7 +771,10 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             self.on_resume(device_itf);
             log.debug("on_bus_reset", .{});
 
+            self.revoked = false;
             self.process_set_config(device_itf, 0);
+            // The reset ends the revoked lifetime, and a fresh one starts with it.
+            device_itf.lifetime = .live;
 
             // Driver allocations outlive each configuration, including across detach.
             self.cancel_control_transfer();
@@ -727,14 +921,17 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             try device_itf.set_halt(ep, .clear);
         }
 
-        fn process_interface_setup(self: *@This(), device_itf: *DeviceInterface, setup: *const types.SetupPacket) ?[]const u8 {
+        fn process_interface_setup(self: *@This(), device_itf: *DeviceInterface, setup: *const types.SetupPacket) DeviceInterface.RetireError!?[]const u8 {
             const itf_num: u8 = @truncate(setup.index.native());
             switch (itf_num) {
                 inline else => |itf| if (comptime itf < configurations[0].interface2driver.len) {
                     const drv = configurations[0].interface2driver[itf];
                     if (self.driver_data) |*data| {
                         const Driver = @FieldType(configurations[0].RuntimeData, drv);
-                        const ret = @field(data, drv).class_request(setup);
+                        // A driver whose request can retire endpoints returns an error
+                        // union (`DeviceInterface.RetireError`).
+                        const raw = @field(data, drv).class_request(setup);
+                        const ret = if (comptime @typeInfo(@TypeOf(raw)) == .error_union) try raw else raw;
                         // Accepted control writes need a data stage before status, whether
                         // the driver takes the data or leaves it to be discarded.
                         const accepted = if (ret) |reply| reply.len == 0 else false;
@@ -775,6 +972,8 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             const wanted: usize = setup.length.native();
             var packet: [device_descriptor.max_packet_size0]u8 = undefined;
             const len = device_itf.ep_readv(.ep0, &.{&packet});
+            // A read cancelled by a replacement is not a zero-length packet.
+            if (!self.control_current(device_itf)) return;
             if (len > wanted - self.rx_len) {
                 log.warn("Control write: more data than wLength ({})", .{wanted});
                 self.rx_setup = null;
@@ -788,8 +987,10 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
                 return;
             }
             self.rx_setup = null;
-            if (self.rx_discard or self.control_out_deliver(&setup, self.rx_data[0..self.rx_len]))
-                device_itf.ep_ack(.ep0);
+            const accepted = self.rx_discard or
+                self.control_out_deliver(&setup, self.rx_data[0..self.rx_len]);
+            if (!self.control_current(device_itf)) return;
+            if (accepted) device_itf.ep_ack(.ep0);
         }
 
         /// Hands the data stage of a control write to the driver of the interface the
@@ -842,7 +1043,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             // endpoints, as they do after any other SET_CONFIGURATION.
 
             if (self.driver_data) |*data_old| {
-                if (device_itf.vtable.ep_close_all) |close| close(device_itf);
+                device_itf.ep_close_all();
                 configurations[0].deinit(device_itf, data_old);
             }
 
@@ -850,6 +1051,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             device_itf.opened = .{};
             device_itf.isochronous = .{};
             self.cfg_num = cfg_num;
+            self.configuration_generation +%= 1;
             if (cfg_num == 0)
                 self.driver_data = null
             else {
@@ -917,6 +1119,16 @@ const TestDevice = struct {
     /// What the next `ep_readv` returns: the packet the host sent.
     rx_packet: []const u8 = "",
     pending_out: ?types.Endpoint = null,
+    /// What `ep0_current` answers, and the calls that make the request obsolete.
+    current: bool = true,
+    cancel_on_read: bool = false,
+    cancel_on_open: bool = false,
+    /// `ep_retire` calls, the call that fails with `retire_error`, and whether a retirement
+    /// leaves the request superseded by a reset latched after it.
+    retire_calls: usize = 0,
+    retire_fail_call: usize = 0,
+    retire_error: ?DeviceInterface.RetireError = null,
+    reset_after_retire: bool = false,
 
     fn record(dev: *TestDevice, event: u8) void {
         if (!dev.record_endpoint_calls) return;
@@ -930,7 +1142,9 @@ const TestDevice = struct {
         .ep_listen = ep_listen,
         .ep_open = ep_open,
         .ep_close_all = ep_close_all,
+        .ep_retire = ep_retire,
         .set_address = set_address,
+        .ep0_current = ep0_current,
     };
 
     /// The same device, handing the data stage of a control write to the controller.
@@ -940,8 +1154,10 @@ const TestDevice = struct {
         .ep_listen = ep_listen,
         .ep_open = ep_open,
         .ep_close_all = ep_close_all,
+        .ep_retire = ep_retire,
         .set_address = set_address,
         .control_out_data = true,
+        .ep0_current = ep0_current,
     };
 
     const vtable_halt: DeviceInterface.VTable = blk: {
@@ -971,6 +1187,10 @@ const TestDevice = struct {
         return @fieldParentPtr("interface", itf);
     }
 
+    fn ep0_current(itf: *DeviceInterface) bool {
+        return from(itf).current;
+    }
+
     fn ep_writev(itf: *DeviceInterface, ep_num: types.Endpoint.Num, data: []const []const u8) types.PacketLength {
         const dev = from(itf);
         if (ep_num == .ep0) dev.control.reply();
@@ -990,6 +1210,10 @@ const TestDevice = struct {
     fn ep_readv(itf: *DeviceInterface, _: types.Endpoint.Num, data: []const []u8) types.PacketLength {
         const dev = from(itf);
         dev.read_calls += 1;
+        if (dev.cancel_on_read) {
+            dev.current = false;
+            return 0;
+        }
         var rest = dev.rx_packet;
         for (data) |dst| {
             const len = @min(dst.len, rest.len);
@@ -1013,6 +1237,7 @@ const TestDevice = struct {
         const dev = from(itf);
         dev.record('o');
         dev.opened += 1;
+        if (dev.cancel_on_open) dev.current = false;
         dev.stalled.set(desc.endpoint, false);
     }
 
@@ -1035,6 +1260,15 @@ const TestDevice = struct {
 
     fn set_address(itf: *DeviceInterface, address: u7) void {
         from(itf).address = address;
+    }
+
+    fn ep_retire(itf: *DeviceInterface, ep: types.Endpoint, _: ?types.PacketLength) DeviceInterface.RetireError!void {
+        const dev = from(itf);
+        dev.record('r');
+        dev.retire_calls += 1;
+        if (dev.retire_calls == dev.retire_fail_call) return dev.retire_error.?;
+        if (ep.dir == .out) dev.data_armed = true;
+        if (dev.reset_after_retire) dev.current = false;
     }
 };
 
@@ -1228,7 +1462,7 @@ test "a new setup request drops an address whose status packet the host never to
         ctl.on_setup_req(&dev.interface, &set_address);
         try std.testing.expectEqual(1, dev.written);
         try std.testing.expectEqual(null, dev.address);
-        ctl.on_buffer(&dev.interface, ep0_in);
+        ctl.on_ep0_status_in(&dev.interface);
         try std.testing.expectEqual(5, dev.address);
     }
 
@@ -1241,6 +1475,7 @@ test "a new setup request drops an address whose status packet the host never to
         ctl.on_setup_req(&dev.interface, &test_get_descriptor(0x0100, 18));
         try std.testing.expectEqual(2, dev.written);
         ctl.on_buffer(&dev.interface, ep0_in);
+        ctl.on_ep0_status_in(&dev.interface);
         try std.testing.expectEqual(null, dev.address);
     }
 }
@@ -1261,7 +1496,7 @@ test "SET_ADDRESS zero takes effect after its status packet" {
     try std.testing.expectEqual(1, dev.written);
     try std.testing.expectEqual(0, dev.last_written_len);
     try std.testing.expectEqual(5, dev.address);
-    ctl.on_buffer(&dev.interface, .in(.ep0));
+    ctl.on_ep0_status_in(&dev.interface);
     try std.testing.expectEqual(0, dev.address);
 }
 
@@ -1457,6 +1692,24 @@ const Test_HID_Controller = DeviceController(test_options(), &.{test_configurati
         .clock_us = TestDevice.read_time_us,
     },
 })});
+
+fn test_lists_path(comptime paths: []const std.log.ScopeLevel, comptime i: usize, comptime scope: @EnumLiteral(), comptime level: std.log.Level) bool {
+    return comptime i < paths.len and paths[i].scope == scope and paths[i].level == level;
+}
+
+test "USB DeviceController lists the log path of each bound driver" {
+    const Keyboard = drivers.HID_Interrupt.Runtime(HID_Report.Finalized.boot_keyboard);
+    inline for (.{ drivers.CDC.Runtime, Keyboard, drivers.EchoExample.Runtime }) |Runtime| {
+        try std.testing.expect(@hasDecl(Runtime, "log_path"));
+    }
+    const cdc = DeviceController(test_options(), &.{test_configuration(.{ .serial = drivers.CDC{} })});
+    try std.testing.expectEqual(2, cdc.log_paths.len);
+    try std.testing.expect(test_lists_path(cdc.log_paths, 0, .usb_ctrl, .debug));
+    try std.testing.expect(test_lists_path(cdc.log_paths, 1, .usb_cdc, .debug));
+    try std.testing.expect(test_lists_path(Test_HID_Controller.log_paths, 1, .usb_hid_int_driver, .debug));
+    const echo = DeviceController(test_options(), &.{test_configuration(.{ .echo = drivers.EchoExample{} })});
+    try std.testing.expect(test_lists_path(echo.log_paths, 1, .usb_echo, .info));
+}
 
 test "the controller's HID runtime can be passed to a helper using the public type" {
     const Keyboard = drivers.HID_Interrupt.Runtime(HID_Report.Finalized.boot_keyboard);
@@ -2251,6 +2504,131 @@ test "input-only HID keeps the reserved OUT endpoint size from its supplied type
 const TestDiscardController = DeviceController(test_options(), &.{test_configuration(.{
     .echo = drivers.EchoExample{},
 })});
+
+fn test_set_address(address: u16) types.SetupPacket {
+    return .{
+        .request_type = .{ .recipient = .device, .type = .standard, .direction = .out },
+        .request = @backingInt(types.SetupRequest.set_address),
+        .value = .from(address),
+        .index = .from(0),
+        .length = .from(0),
+    };
+}
+
+test "EP0 vetoes a SETUP superseded before dispatch" {
+    var dev: TestDevice = .{ .current = false };
+    var ctl: TestDiscardController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    try std.testing.expectEqual(0, dev.opened);
+    try std.testing.expectEqual(0, dev.written);
+    try std.testing.expectEqual(0, dev.listened);
+    try std.testing.expect(ctl.drivers() == null);
+}
+
+test "EP0 replacement during a handler withholds its answer" {
+    var dev: TestDevice = .{ .cancel_on_open = true };
+    var ctl: TestDiscardController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    // The handler already ran: class state is not rolled back, but no status follows.
+    try std.testing.expect(dev.opened != 0);
+    try std.testing.expectEqual(0, dev.written);
+}
+
+test "EP0 discards a superseded continuation, ZLP, listen and status" {
+    const opts = comptime blk: {
+        var o = test_options();
+        o.device_capabilities.max_packet_size0 = 8;
+        break :blk o;
+    };
+    const Controller = DeviceController(opts, &.{test_configuration(.{ .echo = drivers.EchoExample{} })});
+    // 16 bytes of an 18-byte descriptor: the second packet is a continuation.
+    // 255 of 18: after three packets (8, 8, 2) nothing; with wLength 16 the reply is
+    // exact. A reply of 16 short of wLength 32 ends with a terminating ZLP.
+    for ([_]u16{ 16, 32 }) |length| {
+        var ctl: Controller = .init;
+        var dev: TestDevice = .{ .packet_size = 8 };
+        ctl.on_setup_req(&dev.interface, &test_get_descriptor(0x0300, length));
+        while (ctl.tx_slice) |slice| {
+            if (slice.len == 0) break;
+            ctl.on_buffer(&dev.interface, .in(.ep0));
+        }
+        if (length == 16) {
+            // Rewind: replace before the second packet instead.
+            ctl = .init;
+            dev = .{ .packet_size = 8 };
+            ctl.on_setup_req(&dev.interface, &test_get_descriptor(0x0300, length));
+        }
+        const written = dev.written;
+        dev.current = false;
+        ctl.on_buffer(&dev.interface, .in(.ep0));
+        try std.testing.expectEqual(written, dev.written);
+        try std.testing.expectEqual(null, ctl.tx_slice);
+        try std.testing.expect(!ctl.tx_zlp);
+    }
+
+    // A superseded OUT completion is neither read, rearmed nor answered.
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: TestDiscardController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 16));
+    const written = dev.written;
+    const listened = dev.listened;
+    dev.rx_packet = &@as([8]u8, @splat(0x42));
+    dev.current = false;
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expectEqual(0, dev.read_calls);
+    try std.testing.expectEqual(written, dev.written);
+    try std.testing.expectEqual(listened, dev.listened);
+    try std.testing.expectEqual(null, ctl.rx_setup);
+}
+
+test "EP0 cancelled OUT read is not a zero-length success" {
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: TestDiscardController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 8));
+    const written = dev.written;
+    const listened = dev.listened;
+    dev.cancel_on_read = true;
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expectEqual(1, dev.read_calls);
+    try std.testing.expectEqual(written, dev.written);
+    try std.testing.expectEqual(listened, dev.listened);
+    try std.testing.expectEqual(null, ctl.rx_setup);
+}
+
+test "EP0 ambiguous status cannot set address" {
+    // An ordinary IN completion, a terminating data ZLP included, never commits.
+    var dev: TestDevice = .{};
+    var ctl: TestDiscardController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_address(5));
+    ctl.on_buffer(&dev.interface, .in(.ep0));
+    try std.testing.expectEqual(null, dev.address);
+    // Neither does status IN once reset has retired the request.
+    ctl.on_bus_reset(&dev.interface);
+    ctl.on_ep0_status_in(&dev.interface);
+    try std.testing.expectEqual(null, dev.address);
+}
+
+test "EP0 proven earlier status commits address without arming" {
+    for ([_]u7{ 5, 0 }) |address| {
+        var dev: TestDevice = .{ .address = 9 };
+        var ctl: TestDiscardController = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_address(address));
+        const written = dev.written;
+        // B is pending: A's status completed before it, and the port proved it.
+        dev.current = false;
+        ctl.on_ep0_status_in(&dev.interface);
+        try std.testing.expectEqual(address, dev.address);
+        try std.testing.expectEqual(written, dev.written);
+        try std.testing.expectEqual(0, dev.listened);
+        try std.testing.expectEqual(0, dev.opened);
+        // Once only.
+        dev.address = 9;
+        ctl.on_ep0_status_in(&dev.interface);
+        try std.testing.expectEqual(9, dev.address);
+    }
+}
 
 test "control write without class_data drains one packet before status" {
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
@@ -3167,27 +3545,19 @@ test "SET_CONFIGURATION with the current value opens the endpoints again" {
     try std.testing.expectEqual(3, dev.opened);
     try std.testing.expectEqual(1, dev.listened);
 
-    var line_state: types.SetupPacket = .{
-        .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
-        .request = @backingInt(drivers.CDC.ManagementRequestType.SetControlLineState),
-        .index = .from(0),
-        .length = .from(0),
-        .value = .from(1),
-    };
-    try std.testing.expectEqual(ack, ctl.drivers().?.serial.class_request(&line_state));
-    line_state.value = .from(0);
-    try std.testing.expectEqual(ack, ctl.drivers().?.serial.class_request(&line_state));
-    try std.testing.expectEqual(1, ctl.drivers().?.serial.dtr_drops());
+    try expect_setup_reply(&ctl, &dev, test_line_state(1), ack);
+    try std.testing.expectEqual(drivers.CDC.Runtime.Phase.open, ctl.drivers().?.serial.session().phase);
 
     // The host selects the same configuration again, which puts its data toggles back at
     // DATA0. Only `ep_open` does that on the device's side, and the driver starts over.
+    const generation = ctl.get_configuration_generation();
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     try std.testing.expect(ctl.drivers() != null);
     try std.testing.expectEqual(6, dev.opened);
     try std.testing.expectEqual(2, dev.listened);
-
-    try std.testing.expectEqual(1, ctl.drivers().?.serial.dtr_drops());
-    try std.testing.expect(!ctl.drivers().?.serial.dtr);
+    try std.testing.expect(ctl.get_configuration_generation() != generation);
+    try std.testing.expect(!ctl.drivers().?.serial.session().dtr);
+    try std.testing.expectEqual(drivers.CDC.Runtime.Phase.initial, ctl.drivers().?.serial.session().phase);
 
     // Deselecting twice opens nothing and leaves no driver.
     ctl.on_setup_req(&dev.interface, &test_set_configuration(0));
@@ -3196,29 +3566,118 @@ test "SET_CONFIGURATION with the current value opens the endpoints again" {
     try std.testing.expectEqual(6, dev.opened);
 }
 
-test "bus reset preserves the CDC DTR drop count" {
-    var dev: TestDevice = .{};
-    var ctl: HaltTestController = .init;
-    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
-    var line_state: types.SetupPacket = .{
+fn test_line_state(value: u16) types.SetupPacket {
+    return .{
         .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
         .request = @backingInt(drivers.CDC.ManagementRequestType.SetControlLineState),
-        .index = .from(0),
+        .index = .from(halt_test_cdc.itf_notifi.interface_number),
         .length = .from(0),
-        .value = .from(1),
+        .value = .from(value),
     };
-    const serial = &ctl.drivers().?.serial;
-    try std.testing.expectEqual(ack, serial.class_request(&line_state));
-    line_state.value = .from(0);
-    try std.testing.expectEqual(ack, serial.class_request(&line_state));
-    line_state.value = .from(1);
-    try std.testing.expectEqual(ack, serial.class_request(&line_state));
+}
 
-    ctl.on_bus_reset(&dev.interface);
-    try std.testing.expect(ctl.drivers() == null);
+test "the configuration generation changes at every accepted selection and reset only" {
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    var ctl: HaltTestController = .init;
+    var last = ctl.get_configuration_generation();
+    const Step = enum { select, reselect, refused, line_state, deselect, deselect_again, reset };
+    for ([_]Step{ .select, .reselect, .refused, .line_state, .deselect, .deselect_again, .select, .reset }) |step| {
+        switch (step) {
+            .select, .reselect => ctl.on_setup_req(&dev.interface, &test_set_configuration(1)),
+            .refused => try expect_setup_reply(&ctl, &dev, test_set_configuration(2), nak),
+            .line_state => try expect_setup_reply(&ctl, &dev, test_line_state(1), ack),
+            .deselect, .deselect_again => ctl.on_setup_req(&dev.interface, &test_set_configuration(0)),
+            .reset => ctl.on_bus_reset(&dev.interface),
+        }
+        const now = ctl.get_configuration_generation();
+        try std.testing.expectEqual(step == .refused or step == .line_state, now == last);
+        last = now;
+    }
+}
+
+test "a DTR edge that detaches retires the configuration in software with no reply" {
+    var dev: TestDevice = .{
+        .interface = .{ .vtable = &TestDevice.vtable_halt, .retire_by_detach = true },
+        .retire_fail_call = 1,
+        .retire_error = error.Detached,
+    };
+    var ctl: HaltTestController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
-    try std.testing.expectEqual(1, ctl.drivers().?.serial.dtr_drops());
-    try std.testing.expect(!ctl.drivers().?.serial.dtr);
+    // The first rise on a detach controller retires nothing.
+    try expect_setup_reply(&ctl, &dev, test_line_state(1), ack);
+    try std.testing.expectEqual(0, dev.retire_calls);
+
+    const generation = ctl.get_configuration_generation();
+    const written = dev.written;
+    const listened = dev.listened;
+    dev.record_endpoint_calls = true;
+    ctl.on_setup_req(&dev.interface, &test_line_state(0));
+    try std.testing.expectEqual(DeviceInterface.Lifetime.detached, dev.interface.lifetime);
+    try std.testing.expectEqualStrings("r", dev.endpoint_calls[0..dev.endpoint_calls_len]);
+    try std.testing.expectEqual(written, dev.written);
+    try std.testing.expectEqual(listened, dev.listened);
+    try std.testing.expectEqual(0, dev.closed);
+    try std.testing.expect(ctl.drivers() == null);
+    try std.testing.expect(ctl.get_configuration_generation() != generation);
+    try std.testing.expect(!dev.interface.opened.contains(halt_test_cdc.ep_in.endpoint));
+
+    // The fresh attachment's reset starts a new lifetime without closing old endpoints.
+    ctl.on_bus_reset(&dev.interface);
+    try std.testing.expect(dev.interface.live());
+    try std.testing.expectEqual(0, dev.closed);
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    try std.testing.expectEqual(drivers.CDC.Runtime.Phase.initial, ctl.drivers().?.serial.session().phase);
+}
+
+test "a reset inside a DTR edge hides the drivers until the reset branch retires them once" {
+    inline for (.{ 1, 2 }) |fail_call| {
+        var dev: TestDevice = .{
+            .interface = .{ .vtable = &TestDevice.vtable_halt },
+            .retire_fail_call = fail_call,
+            .retire_error = error.Unavailable,
+        };
+        var ctl: HaltTestController = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        const generation = ctl.get_configuration_generation();
+        const written = dev.written;
+        ctl.on_setup_req(&dev.interface, &test_line_state(1));
+        try std.testing.expectEqual(fail_call, dev.retire_calls);
+        try std.testing.expectEqual(DeviceInterface.Lifetime.unavailable, dev.interface.lifetime);
+        try std.testing.expectEqual(written, dev.written);
+        try std.testing.expect(ctl.drivers() == null);
+        try std.testing.expectEqual(0, dev.closed);
+
+        ctl.on_bus_reset(&dev.interface);
+        try std.testing.expectEqual(1, dev.closed);
+        try std.testing.expect(dev.interface.live());
+        try std.testing.expect(ctl.drivers() == null);
+        try std.testing.expectEqual(generation +% 1, ctl.get_configuration_generation());
+    }
+}
+
+test "a reset latched after a DTR edge retired the pair withholds the reply" {
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt }, .reset_after_retire = true };
+    var ctl: HaltTestController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const written = dev.written;
+    ctl.on_setup_req(&dev.interface, &test_line_state(1));
+    try std.testing.expectEqual(2, dev.retire_calls);
+    try std.testing.expectEqual(written, dev.written);
+    try std.testing.expect(!dev.control.needs_stall());
+}
+
+test "completions are not dispatched once the port revoked the configuration" {
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    var ctl: HaltTestController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const serial = &ctl.drivers().?.serial;
+    try std.testing.expectEqual(4, serial.write("data"));
+    try std.testing.expect(serial.flush());
+    try std.testing.expect(!serial.session().tx_idle);
+    dev.interface.revoke(.unavailable);
+    ctl.on_buffer(&dev.interface, halt_test_cdc.ep_in.endpoint);
+    try std.testing.expect(!serial.session().tx_idle);
+    try std.testing.expectEqual(drivers.CDC.Runtime.Phase.fault, serial.session().phase);
 }
 
 test "SET_CONFIGURATION stalls unadvertised values without touching endpoints" {

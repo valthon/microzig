@@ -153,7 +153,8 @@ pub fn std_options(comptime overrides: StdOptions) std.Options {
     };
 }
 
-fn no_op_log(
+/// The default `logFn`: every log call reaches an empty function.
+pub fn no_op_log(
     comptime _: std.log.Level,
     comptime _: @TypeOf(.enum_literal),
     comptime _: []const u8,

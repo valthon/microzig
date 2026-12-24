@@ -2,6 +2,11 @@ const std = @import("std");
 const microzig = @import("microzig");
 const board = microzig.board;
 const usb = microzig.core.usb;
+
+/// The image runs USBD, and with it the EP0 gate service on vector 36 ("WCH PMA SETUP slot
+/// against a merged data stage" in docs/design/usb-device.md).
+/// The roots that use this console re-export it.
+pub const ch32v_usbd = true;
 const clock = microzig.hal.time;
 const USB_Device = microzig.hal.usb.PolledConfigured(board.usb_setup, .{}, .{
     .bcd_usb = .v2_00,

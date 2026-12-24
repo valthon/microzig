@@ -51,6 +51,32 @@ pub fn build(b: *std.Build) void {
     const gnu_objcopy = b.findProgram(.{ .names = &.{"riscv64-unknown-elf-objcopy"} });
 
     const qtpy = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203;
+
+    // USBD's EP0 gate service runs from the dispatcher on vector 36: an image without it
+    // does not compile.
+    for ([_]struct { name: []const u8, file: []const u8, diagnostic: []const u8 }{
+        .{ .name = "usbd-init-needs-declaration", .file = "src/usbd_gate_undeclared.zig", .diagnostic = "Declare pub const ch32v_usbd = true in the firmware root to start USBD" },
+        .{ .name = "usbd-vector-rejects-handler", .file = "src/usbd_gate_vector_handler.zig", .diagnostic = "Interrupt USB_LP_CAN1_RX0 runs the USBD EP0 gate service in an image that declares ch32v_usbd." },
+    }) |case| {
+        const invalid = mb.add_firmware(.{
+            .name = case.name,
+            .target = qtpy,
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path(case.file),
+        });
+        invalid.exe.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&invalid.exe.step);
+    }
+    // The accept path: a vector 36 handler that calls the dispatcher, with
+    // `usbd_vector_from_application` set, links, and its patched ELF exists, so the USBD
+    // placement check passed with the SysTick time base on the path.
+    const from_application = mb.add_firmware(.{
+        .name = "usbd-vector-from-application",
+        .target = qtpy,
+        .optimize = .ReleaseSmall,
+        .root_source_file = b.path("src/usbd_gate_from_application.zig"),
+    });
+    from_application.get_emitted_elf().addStepDependencies(test_step);
     var flash_bench_chip = qtpy.chip;
     const flash_bench_memory = b.allocator.dupe(microzig.MemoryRegion, qtpy.chip.memory_regions) catch @panic("out of memory");
     // The stall benchmark is the only image that deliberately keeps code
@@ -58,6 +84,16 @@ pub fn build(b: *std.Build) void {
     flash_bench_memory[0].length = 192 * 1024;
     flash_bench_chip.memory_regions = flash_bench_memory;
     const flash_bench = qtpy.derive(.{ .chip = flash_bench_chip });
+    add_usbd_placement_fixtures(b, mb, test_step, qtpy, flash_bench);
+    var adc_bench_chip = qtpy.chip;
+    const adc_bench_memory = b.allocator.dupe(microzig.MemoryRegion, qtpy.chip.memory_regions) catch @panic("out of memory");
+    // The ADC bench with the USB console outgrows the 32 KiB of R0WAIT by the tail of its
+    // read-only data and the `.data` load image, which the linker script places after all
+    // code. Nothing asserts that the code stays inside R0WAIT (the image does not link the
+    // flash driver): code past it would run with wait states.
+    adc_bench_memory[0].length = 64 * 1024;
+    adc_bench_chip.memory_regions = adc_bench_memory;
+    const adc_bench = qtpy.derive(.{ .chip = adc_bench_chip });
 
     const available_examples = [_]Example{
         // CH32V003
@@ -86,7 +122,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = mb.ports.ch32v.boards.ch32v203.suzuduino_uno_v1b, .name = "suzuduino_usb_cdc", .file = "src/usb_cdc.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_usb_cdc", .file = "src/usb_cdc.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_usb_cdc", .file = "src/usb_cdc.zig" },
-        .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_selftest_adc", .file = "src/selftest_adc.zig" },
+        .{ .target = adc_bench, .name = "qtpy_ch32v203_selftest_adc", .file = "src/selftest_adc.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_selftest_timer", .file = "src/selftest_timer.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_selftest_can", .file = "src/selftest_can.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_dma", .file = "src/dma.zig" },
@@ -206,13 +242,14 @@ pub fn build(b: *std.Build) void {
             fw.exe.root_module.addOptions("adc_bench", options);
         }
 
-        // Keep the accelerometer example within the LANA TNY's 32 KiB.
+        // Keep the accelerometer example within the LANA TNY's 32 KiB, and
+        // the QT Py images within its 32 KiB of zero-wait flash.
         // ReleaseSmall panic handling does not unwind.
-        if (optimize == .small and std.mem.eql(u8, example.name, "lana_tny_i2c_accel"))
+        if (optimize == .small and (std.mem.eql(u8, example.name, "lana_tny_i2c_accel") or example.target == qtpy or example.target == adc_bench))
             fw.exe.root_module.unwind_tables = .none;
 
         if (example.compile_only) {
-            b.getInstallStep().dependOn(&fw.exe.step);
+            fw.get_emitted_elf().addStepDependencies(b.getInstallStep());
             continue;
         }
 
@@ -233,7 +270,7 @@ pub fn build(b: *std.Build) void {
             const bin_filename = b.fmt("{s}.bin", .{example.name});
             const objcopy_run = b.addSystemCommand(&.{objcopy_path});
             objcopy_run.addArgs(&.{ "-O", "binary" });
-            objcopy_run.addArtifactArg2(fw.exe, .{});
+            objcopy_run.addFileArg(fw.get_emitted_elf());
             const bin_output = objcopy_run.addOutputFileArg2(bin_filename, .{});
             b.getInstallStep().dependOn(&b.addInstallFileWithDir(
                 bin_output,
@@ -242,6 +279,106 @@ pub fn build(b: *std.Build) void {
             ).step);
         }
     }
+}
+
+/// The firmware fixtures of the USBD placement rule ("Merged-stage code placement" in
+/// docs/design/usb-device.md): the check run on an ELF, the stock images it passes, the ASSERT
+/// on a lowered R0WAIT bound and the log-level rule.
+fn add_usbd_placement_fixtures(
+    b: *std.Build,
+    mb: *MicroBuild,
+    test_step: *std.Build.Step,
+    qtpy: *const microzig.Target,
+    flash_bench: *const microzig.Target,
+) void {
+    const check = qtpy.dep.artifact("ch32v-usbd-placement-check");
+
+    // A hook the dispatcher calls is on the path: outside the group it fails the check, on
+    // the stock layout and past R0WAIT on the flash bench layout alike.
+    for ([_]struct { name: []const u8, target: *const microzig.Target, file: []const u8, hook: []const u8 }{
+        .{ .name = "usbd-placement-hook-outside-group", .target = qtpy, .file = "src/usbd_placement_hook.zig", .hook = "usbd_placement_fixture_hook" },
+        .{ .name = "usbd-placement-hook-past-r0wait", .target = flash_bench, .file = "src/usbd_placement_hook_probe.zig", .hook = "usbd_placement_probe_hook" },
+    }) |case| {
+        const fw = mb.add_firmware(.{
+            .name = case.name,
+            .target = case.target,
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path(case.file),
+        });
+        fw.exe.root_module.unwind_tables = .none;
+        const run = b.addRunArtifact(check);
+        run.addFileArg(fw.exe.getEmittedBin());
+        run.expectExitCode(1);
+        run.expectStdErrMatch(case.hook);
+        // The hook alone: the rest of the image passes.
+        run.expectStdErrMatch(": 1 USBD placement failures\n");
+        test_step.dependOn(&run.step);
+    }
+
+    // The stock USBD images pass: each patched ELF exists only when the check passed.
+    for ([_]struct { name: []const u8, target: *const microzig.Target, file: []const u8 }{
+        .{ .name = "usbd-placement-qtpy-usb-cdc", .target = qtpy, .file = "src/usb_cdc.zig" },
+        .{ .name = "usbd-placement-lana-tny-usb-cdc", .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .file = "src/usb_cdc.zig" },
+        .{ .name = "usbd-placement-qtpy-selftest-can", .target = qtpy, .file = "src/selftest_can.zig" },
+    }) |case| {
+        const fw = mb.add_firmware(.{
+            .name = case.name,
+            .target = case.target,
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path(case.file),
+        });
+        // As the examples build them: the QT Py images do not unwind.
+        if (case.target == qtpy) fw.exe.root_module.unwind_tables = .none;
+        fw.get_emitted_elf().addStepDependencies(test_step);
+    }
+
+    // The placed group of a CDC image is far larger than 4 KiB.
+    const flash_ld_path = qtpy.dep.builder.root.joinString(b.allocator, "src/linker/flash.ld") catch @panic("out of memory");
+    const flash_ld = std.Io.Dir.cwd().readFileAlloc(b.graph.io, flash_ld_path, b.graph.arena, .limited(64 * 1024)) catch |err|
+        std.debug.panic("cannot read {s}: {t}", .{ flash_ld_path, err });
+    const low_r0wait = qtpy.derive(.{ .linker_script = .{
+        .file = b.addWriteFiles().add("flash.ld", b.fmt("ch32v_r0wait_size = {d};\n{s}", .{ 4 * 1024, flash_ld })),
+        .generate = .memory_regions,
+    } });
+    const past_r0wait = mb.add_firmware(.{
+        .name = "usbd-placement-group-past-r0wait",
+        .target = low_r0wait,
+        .optimize = .ReleaseSmall,
+        .root_source_file = b.path("src/usbd_log_rule.zig"),
+    });
+    past_r0wait.exe.root_module.addOptions("usbd_log_rule_case", log_rule_case(b, false, .debug, .info, .info));
+    past_r0wait.exe.root_module.unwind_tables = .none;
+    past_r0wait.exe.expect_errors = .{ .contains = "CH32V USBD path requires the placed group to end inside R0WAIT" };
+    _ = past_r0wait.exe.getEmittedBin(); // Exercise the linker rather than a compile-only probe.
+    test_step.dependOn(&past_r0wait.exe.step);
+
+    for ([_]struct { name: []const u8, own_log_fn: bool, log_level: std.log.Level, usb_ctrl: std.log.Level, usb_cdc: std.log.Level, diagnostic: ?[]const u8 }{
+        .{ .name = "usbd-log-rule-ctrl-debug", .own_log_fn = true, .log_level = .info, .usb_ctrl = .debug, .usb_cdc = .info, .diagnostic = "USBD log-level rule: scope usb_ctrl logs at debug on the USBD path; set it quieter in log_scope_levels, or use microzig.no_op_log" },
+        .{ .name = "usbd-log-rule-cdc-debug", .own_log_fn = true, .log_level = .info, .usb_ctrl = .info, .usb_cdc = .debug, .diagnostic = "USBD log-level rule: scope usb_cdc logs at debug on the USBD path; set it quieter in log_scope_levels, or use microzig.no_op_log" },
+        .{ .name = "usbd-log-rule-no-op-log", .own_log_fn = false, .log_level = .debug, .usb_ctrl = .debug, .usb_cdc = .debug, .diagnostic = null },
+    }) |case| {
+        const fw = mb.add_firmware(.{
+            .name = case.name,
+            .target = qtpy,
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path("src/usbd_log_rule.zig"),
+        });
+        fw.exe.root_module.addOptions("usbd_log_rule_case", log_rule_case(b, case.own_log_fn, case.log_level, case.usb_ctrl, case.usb_cdc));
+        fw.exe.root_module.unwind_tables = .none;
+        if (case.diagnostic) |diagnostic| fw.exe.expect_errors = .{ .contains = diagnostic };
+        _ = fw.exe.getEmittedBin();
+        test_step.dependOn(&fw.exe.step);
+    }
+}
+
+fn log_rule_case(b: *std.Build, own_log_fn: bool, log_level: std.log.Level, usb_ctrl: std.log.Level, usb_cdc: std.log.Level) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(bool, "own_log_fn", own_log_fn);
+    // By name: an option of an enum type becomes a new enum, not `std.log.Level`.
+    options.addOption([]const u8, "log_level", @tagName(log_level));
+    options.addOption([]const u8, "usb_ctrl", @tagName(usb_ctrl));
+    options.addOption([]const u8, "usb_cdc", @tagName(usb_cdc));
+    return options;
 }
 
 const Example = struct {

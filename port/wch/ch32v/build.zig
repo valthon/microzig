@@ -99,11 +99,25 @@ const BaseChip = struct {
                 .root_source_file = self.hal_file,
                 .imports = hal_imports,
             },
+            .patch_elf = if (variant == .legacy) null else check_usbd_placement,
         };
 
         return ret;
     }
 };
+
+/// The USBD placement check ("Merged-stage code placement" in docs/design/usb-device.md),
+/// installed so that a firmware fixture can run it on an ELF.
+const usbd_placement_check_name = "ch32v-usbd-placement-check";
+
+/// `patch_elf` of the V20x and V30x targets: runs the USBD placement check on the linked ELF
+/// and returns the copy it writes only when the check passes, so that everything MicroZig
+/// builds from the ELF depends on the check. An image without USBD is copied unchecked.
+fn check_usbd_placement(dep: *std.Build.Dependency, elf: std.Build.LazyPath) std.Build.LazyPath {
+    const run = dep.builder.addRunArtifact(dep.artifact(usbd_placement_check_name));
+    run.addFileArg(elf);
+    return run.addOutputFileArg("checked.elf");
+}
 
 // Generated with:
 // curl 'https://www.wch-ic.com/api/product_tables/47?page=1&limit=100' |
@@ -317,6 +331,24 @@ fn variant_module(b: *std.Build, variant: Variant, flash_size: u64) *std.Build.M
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run platform agnostic unit tests");
+
+    const placement_source = b.path("tools/check_usbd_placement.zig");
+    const placement_check = b.addExecutable(.{
+        .name = usbd_placement_check_name,
+        .root_module = b.createModule(.{
+            .root_source_file = placement_source,
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    b.installArtifact(placement_check);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "usbd-placement-check",
+        .root_module = b.createModule(.{
+            .root_source_file = placement_source,
+            .target = b.graph.host,
+        }),
+    })).step);
 
     for ([_][]const u8{
         "../../../examples/wch/ch32v/src/selftest_wdg_report.zig",

@@ -379,12 +379,38 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             .control_out_data = true,
             .set_address = set_address,
             .signal_resume = signal_resume,
+            .ep0_current = ep0_current,
+            .ep_retire = ep_retire,
         };
 
         endpoints: [config.max_endpoints_count][2]HardwareEndpointData,
         out_listen_lengths: [config.max_endpoints_count]u10 = @splat(0),
         control: usb.ControlRequest = .{},
+        /// EP0 transfer generation: advances with every SETUP and bus reset. An EP0 arm
+        /// records the generation it was published for, and a completion of an older one
+        /// is retired. See "EP0 stale arms" in docs/design/usb-device.md.
+        ep0_generation: u32 = 0,
+        ep0_in_generation: u32 = 0,
+        ep0_out_generation: u32 = 0,
+        /// Poll dispatched the current SETUP and has not retired it.
+        ep0_owned: bool = false,
+        /// The current request is a control write: host-to-device with wLength > 0.
+        ep0_write_data: bool = false,
+        /// The last EP0 OUT arm published was a control read's status arm.
+        ep0_out_status_arm: bool = false,
+        /// The armed EP0 IN packet is the status stage, not data.
+        ep0_status_in: bool = false,
+        /// The current transfer failed while an older EP0 OUT arm held the buffer; EP0 OUT
+        /// is stalled once that arm's completion is retired (`ep0_out_done`).
+        ep0_out_stall_pending: bool = false,
+        /// The EP0 OUT packet captured from DPRAM for one `ep_readv`.
+        ep0_rx: [64]u8 = undefined,
+        ep0_rx_len: ?u10 = null,
         flash_reset_status: FlashResetStatus = .idle,
+        /// When `ep_retire` stopped USBCTRL for a controlled detach (`retire_by_detach`).
+        detached_at: u64 = 0,
+        /// BUFF_STATUS bits of the OUT listens that `ep_retire` kept in this SETUP dispatch.
+        retire_kept_out: u32 = 0,
         owner_generation: u32,
         bus: Bus = .{},
         data_buffer: []align(64) u8,
@@ -400,6 +426,9 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
         pub fn poll(self: *@This(), controller: anytype) void {
             comptime usb.validate_controller(@TypeOf(controller));
             if (!self.owns_usbctrl()) return;
+            // `ep_retire` stopped the function: USBCTRL is held in reset, and nothing
+            // touches it or its DPRAM until the restart.
+            if (self.interface.lifetime == .detached) return self.restart_after_detach();
 
             // Check which interrupt flags are set.
             const ints = peripherals.USB.INTS.read();
@@ -409,10 +438,25 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             // Co-latched SETUP or reset makes EP0 completion ownership ambiguous.
             if (self.finish_latched_flash_reset()) return;
 
+            if (self.interface.lifetime == .unavailable) {
+                // A submission or retirement found a bus reset latched and revoked the
+                // configuration, and the poll stopped dispatching there. Take the reset
+                // first now, and retire with it every SETUP and completion that latched
+                // with it: by the reasoning at the reset branch below they came before
+                // the reset, and dispatching them now would hand the revoked
+                // configuration's events to the next one. Normal polls keep the reset last.
+                peripherals.USB.SIE_STATUS.write(.{ .SETUP_REC = 1 });
+                peripherals.USB.BUFF_STATUS.write_raw(~@as(u32, 0)); // W1C
+                self.bus_reset(controller, &packet);
+                self.bus.finish_poll(controller, &self.interface, observed, packet, time.get_time_since_boot().to_us());
+                return;
+            }
+
             // Setup request received?
-            if (ints.SETUP_REQ != 0) {
+            if (ints.SETUP_REQ != 0) setup_req: {
                 log.debug("-- setup request --", .{});
                 self.flash_reset_status = .idle;
+                self.retire_ep0();
 
                 // Withdraw data, stale completions and STALL from the old transfer.
                 // USB 2.0, 5.5.5; RP2040 datasheet 4.1.4, EP_STALL_ARM;
@@ -420,8 +464,9 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 withdraw_buffer(.in(.ep0), 0);
 
                 // A new SETUP cancels the preceding OUT data/status buffer too
-                // (USB 2.0, 5.5.5). The next OUT data packet starts at DATA1.
-                withdraw_buffer(.out(.ep0), 0);
+                // (USB 2.0, 5.5.5). A completion it took is decided once the
+                // request is known.
+                const stale_out = retire_ep0_out();
                 // Clear this status flag only (RP2040 datasheet 4.1.4, SIE_STATUS).
                 peripherals.USB.SIE_STATUS.write(.{ .SETUP_REC = 1 });
 
@@ -430,9 +475,23 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                     peripherals.USB_DPRAM.SETUP_PACKET_LOW.raw,
                     peripherals.USB_DPRAM.SETUP_PACKET_HIGH.raw,
                 });
+                // A SETUP or reset that latched during the copy leaves the snapshot's
+                // provenance unproved: leave the latch for the next poll. A completion
+                // `retire_ep0_out` found was seen before that SETUP was acknowledged, so
+                // it cannot hold the later request's data.
+                if (ep0_superseded()) break :setup_req;
+                self.ep0_owned = true;
+                self.ep0_write_data = setup.request_type.direction == .out and setup.length.native() != 0;
 
                 log.debug("setup {any}", .{setup});
                 self.control.setup(&setup);
+                if (stale_out) |length| if (!self.stale_ep0_out_harmless(length)) {
+                    // The packet may be this write's data, already ACKed and dropped.
+                    self.bus.before_packet(controller, &self.interface, &packet);
+                    if (!self.interface.live()) return;
+                    self.fail_ep0();
+                    break :setup_req;
+                };
                 if (flash_reset) |*reset| {
                     // RP2040-E2 prevents safe flash-status ownership on B0/B1.
                     if (ep_abort_usable()) reset.target = .{
@@ -444,20 +503,30 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                     reset.target = null;
                 };
                 self.bus.before_packet(controller, &self.interface, &packet);
+                // A revoked lifetime ends the poll at once: the next one starts with the reset,
+                // and a detached controller is not touched again.
+                if (!self.interface.live()) return;
                 controller.on_setup_req(&self.interface, &setup);
+                if (!self.interface.live()) return;
+                self.retire_late_out();
+                if (!self.interface.live()) return;
                 if (self.flash_reset_status == .requested) self.flash_reset_status = .idle;
-                if (self.control.needs_stall() and !ep0_superseded()) self.stall_control();
+                if (self.control.needs_stall() and ep0_current(&self.interface)) self.fail_ep0();
             }
 
             // Events on one or more buffers?
             if (ints.BUFF_STATUS != 0) {
                 log.debug("-- buffer status --", .{});
 
+                // Read after SETUP dispatch: a completion that `ep_retire` took back has been
+                // acknowledged and is no longer in it.
                 const buff_status = peripherals.USB.BUFF_STATUS.raw;
 
                 inline for (0..2 * config.max_endpoints_count) |shift| {
                     const bit = @as(u32, 1) << shift;
-                    if (buff_status & bit != 0) {
+                    // A bit cleared since the snapshot was consumed by a handler in this
+                    // poll (`ep_listen` retiring a stale EP0 OUT completion).
+                    if (buff_status & bit != 0 and peripherals.USB.BUFF_STATUS.raw & bit != 0) {
                         // Here we exploit knowledge of the ordering of buffer control
                         // registers in the peripheral. Each endpoint has a pair of
                         // registers, IN being first
@@ -481,7 +550,8 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                         if (state.AVAILABLE_0 == 0) {
                             // STATUS clears STALL (RP2040 datasheet 4.1.2.8.2–3,
                             // RP2350 datasheet 12.7.3.8.2–3). Restore STALL before the
-                            // callback can arm another packet on a halted endpoint.
+                            // callback can arm another packet on a halted endpoint. EP0 is
+                            // never halted (core refuses it), so this never meets EP0 OUT.
                             if (self.interface.halted.contains(ep)) {
                                 state.STALL = 1;
                                 ctrl.write(state);
@@ -497,12 +567,16 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                             peripherals.USB.BUFF_STATUS.write_raw(bit);
 
                             log.debug("buffer ep{} {t}", .{ ep_num, ep.dir });
-                            const control_out = ep == usb.types.Endpoint.out(.ep0);
-                            if (!control_out or self.control.out_packet()) {
+                            if (comptime ep == usb.types.Endpoint.in(.ep0)) {
+                                self.ep0_in_done(controller, &packet);
+                            } else if (comptime ep == usb.types.Endpoint.out(.ep0)) {
+                                self.ep0_out_done(state, controller, &packet);
+                            } else {
                                 self.bus.before_packet(controller, &self.interface, &packet);
+                                if (!self.interface.live()) return;
                                 controller.on_buffer(&self.interface, ep);
-                                if (control_out and self.control.needs_stall()) self.stall_control();
                             }
+                            if (!self.interface.live()) return;
                         }
                     }
                 }
@@ -519,17 +593,153 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             // SET_CONFIGURATION seen together with the reset would leave the device
             // configured. The datasheet's example (pico-examples, dev_lowlevel.c) and
             // TinyUSB check the reset last as well.
-            if (ints.BUS_RESET != 0) {
-                log.debug("-- bus reset --", .{});
-
-                peripherals.USB.SIE_STATUS.write(.{ .BUS_RESET = 1 });
-                self.interface.set_address(0);
-                self.control = .{};
-                self.flash_reset_status = .idle;
-                self.bus.before_packet(controller, &self.interface, &packet);
-                controller.on_bus_reset(&self.interface);
-            }
+            if (ints.BUS_RESET != 0) self.bus_reset(controller, &packet);
             self.bus.finish_poll(controller, &self.interface, observed, packet, time.get_time_since_boot().to_us());
+        }
+
+        fn bus_reset(self: *@This(), controller: anytype, packet: *bool) void {
+            log.debug("-- bus reset --", .{});
+
+            peripherals.USB.SIE_STATUS.write(.{ .BUS_RESET = 1 });
+            self.interface.set_address(0);
+            self.control = .{};
+            self.retire_ep0();
+            withdraw_buffer(.in(.ep0), 0);
+            // Reset ends every request, so a completion found here has no transfer
+            // to fail; one that lands later finds no owned request.
+            _ = retire_ep0_out();
+            self.flash_reset_status = .idle;
+            self.retire_kept_out = 0;
+            // The reset ends a revoked lifetime and starts a fresh one.
+            self.interface.lifetime = .live;
+            self.bus.before_packet(controller, &self.interface, packet);
+            controller.on_bus_reset(&self.interface);
+        }
+
+        /// A completion of the EP0 IN buffer: data, a terminating ZLP or status.
+        fn ep0_in_done(self: *@This(), controller: anytype, packet: *bool) void {
+            // An arm older than the current SETUP, or one with a replacement or reset
+            // visible, is retired: co-latched flags give no ordering proof.
+            if (self.ep0_in_generation != self.ep0_generation or !ep0_current(&self.interface)) return;
+            self.bus.before_packet(controller, &self.interface, packet);
+            if (!self.interface.live()) return;
+            if (self.ep0_status_in) {
+                // Status IN of a no-data request or control write: commit its effects
+                // and end the transfer. Idle leaves EP0 OUT unarmed.
+                self.ep0_status_in = false;
+                if (comptime @hasDecl(@TypeOf(controller.*), "on_ep0_status_in"))
+                    controller.on_ep0_status_in(&self.interface);
+                self.ep0_owned = false;
+                return;
+            }
+            controller.on_buffer(&self.interface, .in(.ep0));
+        }
+
+        /// A completion of the EP0 OUT buffer: control-write data or control-read status.
+        fn ep0_out_done(self: *@This(), state: anytype, controller: anytype, packet: *bool) void {
+            if (self.ep0_out_stall_pending) {
+                // The transfer already failed behind this arm, which has now given the
+                // buffer back: stall OUT unless a SETUP or reset has ended the transfer.
+                // The packet is never delivered.
+                self.ep0_out_stall_pending = false;
+                if (!ep0_superseded()) stall_ep0_out();
+                return;
+            }
+            if (self.ep0_out_generation != self.ep0_generation) {
+                // ACKed into an arm published before the current SETUP. The ACK cannot be
+                // revoked on this peripheral: the packet is never delivered.
+                if (!self.stale_ep0_out_harmless(state.LENGTH_0)) self.fail_ep0();
+                return;
+            }
+            if (!ep0_current(&self.interface)) return;
+            if (state.FULL_0 == 0 or state.LENGTH_0 > self.out_listen_lengths[0] or
+                state.LENGTH_0 > self.ep0_rx.len)
+            {
+                self.fail_ep0();
+                return;
+            }
+            const ep = self.hardware_endpoint_get_by_address(.out(.ep0));
+            dpram_memcpy(self.ep0_rx[0..state.LENGTH_0], ep.data_buffer[0..state.LENGTH_0]);
+            // A replacement during the copy invalidates delivery.
+            if (!ep0_current(&self.interface)) return;
+            if (!self.control.out_packet()) {
+                // Control-read status OUT ends the read.
+                self.ep0_owned = false;
+                return;
+            }
+            self.ep0_rx_len = state.LENGTH_0;
+            defer self.ep0_rx_len = null;
+            self.bus.before_packet(controller, &self.interface, packet);
+            if (!self.interface.live()) return;
+            controller.on_buffer(&self.interface, .out(.ep0));
+            if (self.control.needs_stall() and ep0_current(&self.interface)) self.fail_ep0();
+        }
+
+        /// Rule 1 of "EP0 stale arms" in docs/design/usb-device.md, for a completion taken
+        /// by an EP0 OUT arm published for an older transfer than the current SETUP. That
+        /// completion is never delivered. It is harmless only when it cannot be the current
+        /// transfer's data: no current request is a control write, or it is a zero-length
+        /// packet on a control read's status arm. Otherwise the current write fails.
+        fn stale_ep0_out_harmless(self: *@This(), length: u10) bool {
+            if (!ep0_current(&self.interface) or !self.ep0_write_data) return true;
+            return self.ep0_out_status_arm and length == 0;
+        }
+
+        /// Ends the current EP0 transfer: arms published for it can no longer complete it.
+        fn retire_ep0(self: *@This()) void {
+            self.ep0_generation +%= 1;
+            self.ep0_owned = false;
+            self.ep0_write_data = false;
+            self.ep0_status_in = false;
+            self.ep0_out_stall_pending = false;
+            self.ep0_rx_len = null;
+        }
+
+        /// Fails the current EP0 transfer with STALL (USB 2.0, 8.5.3.4, 9.2.7): the one
+        /// path for every EP0 STALL, refusal included. IN stalls at once. An OUT buffer
+        /// still AVAILABLE is never written or aborted (see `retire_ep0_out`); OUT stalls
+        /// once `ep0_out_done` retires that arm's completion, unless a SETUP or reset has
+        /// ended the transfer by then. Only the hardware clears AVAILABLE, so a clear read
+        /// is final and the STALL write cannot race a completion.
+        fn fail_ep0(self: *@This()) void {
+            self.control = .{};
+            self.ep0_owned = false;
+            self.flash_reset_status = .idle;
+            const out_held = buffer_control[0].out.read().AVAILABLE_0 != 0;
+            self.ep0_out_stall_pending = out_held;
+            // EP0 stalls only with its EP_STALL_ARM bit set, and SETUP clears both bits
+            // (RP2040 Datasheet 4.1.2.8.1 and Table 431; RP2350 Datasheet 12.7.3.8.1
+            // and Table 1319).
+            peripherals.USB.EP_STALL_ARM.write_raw(if (out_held) 1 else 3);
+            buffer_control[0].in.modify(.{ .STALL = 1 });
+            if (!out_held) buffer_control[0].out.modify(.{ .STALL = 1 });
+        }
+
+        /// Stalls an EP0 OUT buffer the hardware has given back, keeping the IN stall.
+        fn stall_ep0_out() void {
+            peripherals.USB.EP_STALL_ARM.write_raw(3);
+            buffer_control[0].out.modify(.{ .STALL = 1 });
+        }
+
+        /// Takes back an idle EP0 OUT buffer and drops its completion. An armed one is
+        /// left to the hardware: EP_ABORT on an armed OUT buffer ACKs and discards the
+        /// host's packet with DATA_SEQ_ERROR (observed on RP2040 B2; not described in
+        /// RP2040 Datasheet Table 429), and B0/B1 have no usable abort (RP2040-E2). Its
+        /// completion is retired by generation in `ep0_out_done` or `ep_listen`.
+        /// Returns the length of a completion the idle buffer still held, for the caller
+        /// to decide by `stale_ep0_out_harmless`.
+        fn retire_ep0_out() ?u10 {
+            const ctrl = &buffer_control[0].out;
+            const state = ctrl.read();
+            if (state.AVAILABLE_0 != 0) return null;
+            // BUFF_STATUS is set before AVAILABLE clears (RP2040 Datasheet §4.1.2.8.2,
+            // RP2350 Datasheet §12.7.3.8.2), so read after a clear AVAILABLE it shows
+            // every completion of this buffer.
+            const bit = buffer_status_bit(0, true);
+            const completed = peripherals.USB.BUFF_STATUS.raw & bit != 0;
+            ctrl.write(.{ .PID_0 = 0 });
+            peripherals.USB.BUFF_STATUS.write_raw(bit);
+            return if (completed) state.LENGTH_0 else null;
         }
 
         fn from_interface(itf: *usb.DeviceInterface) *@This() {
@@ -538,8 +748,9 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
 
         fn signal_resume(itf: *usb.DeviceInterface) usb.RemoteWakeupError!void {
             const self = from_interface(itf);
-            // A retired handle's bus state is not the bus that the next owner drives.
-            if (!self.owns_usbctrl()) return error.NotSuspended;
+            // A retired handle's bus state is not the bus that the next owner drives, and a
+            // revoked configuration has no wakeup to drive.
+            if (!self.owns_usbctrl() or !itf.live()) return error.NotSuspended;
             return self.bus.signal_resume();
         }
 
@@ -634,7 +845,9 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 .owner_generation = usbctrl_generation,
                 .endpoints = undefined,
                 .data_buffer = rp2xxx_buffers.data_buffer(),
-                .interface = .{ .vtable = &vtable },
+                // Chosen before attachment: without a usable EP_ABORT no armed IN buffer can
+                // be retired in place, and the function is stopped instead (`ep_retire`).
+                .interface = .{ .vtable = &vtable, .retire_by_detach = !ep_abort_usable() },
             };
 
             @memset(std.mem.asBytes(&self.endpoints), 0);
@@ -646,9 +859,6 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             // Present full-speed device by enabling pullup on DP. This is the point
             // where the host will notice our presence.
             peripherals.USB.SIE_CTRL.modify(.{ .PULLUP_EN = 1 });
-
-            // Listen for ACKs
-            self.interface.ep_listen(.ep0, device_capabilities.max_packet_size);
 
             flash_reset = .{ .owner_generation = self.owner_generation, .reboot = reboot_to_flash };
             return self;
@@ -665,7 +875,15 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
         pub fn deinit(self: *@This(), controller: anytype) void {
             comptime usb.validate_controller(@TypeOf(controller));
             if (!self.owns_usbctrl()) return;
+            if (self.interface.lifetime == .detached) {
+                // Core retired the configuration at the stop, and USBCTRL is still held in
+                // reset: release the owner in RAM and finish the detach hold.
+                self.release_detached_owner();
+                while (!self.detach_held()) {}
+                return;
+            }
             _ = self.finish_latched_flash_reset();
+            self.retire_ep0();
             const was_attached = peripherals.USB.SIE_CTRL.read().PULLUP_EN != 0;
             self.flash_reset_status = .idle;
             flash_reset = null;
@@ -695,6 +913,18 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             log.debug("writev {t} {}: {any}", .{ ep_num, data[0].len, data[0] });
 
             const self = from_interface(itf);
+            if (ep_num == .ep0) {
+                if (!ep0_current(itf)) return 0;
+            } else {
+                // Nothing is armed for a revoked configuration. A bus reset already latched
+                // revokes it here: the poll takes the reset first and retires this
+                // configuration with it (`usb.DeviceInterface.Lifetime`).
+                if (!itf.live()) return 0;
+                if (bus_reset_latched()) {
+                    itf.revoke(.unavailable);
+                    return 0;
+                }
+            }
             const bufctrl_ptr = &buffer_control[@backingInt(ep_num)].in;
             var bufctrl = bufctrl_ptr.read();
             // RP2040 datasheet §4.1.4 and RP2350 datasheet §12.7.5: AVAILABLE hands
@@ -744,15 +974,37 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 }
             }
 
+            if (ep_num == .ep0) {
+                self.ep0_in_generation = self.ep0_generation;
+                // A control read's IN packets, a terminating ZLP included, are data.
+                self.ep0_status_in = self.control.direction == .out;
+            }
+            // On RP2040 B2 and RP2350, publish EP0 IN under EP_ABORT, which holds the
+            // endpoint at NAK, and recheck SETUP and reset before and after release.
+            // B0/B1 have no usable abort (RP2040-E2) and publish with the rechecks only.
+            // A SETUP after the last recheck still finds the arm: the hardware gives no
+            // ordering proof (RP2040 datasheet 4.1.2.8, 4.1.4; RP2350 12.7.3.8, 12.7.5).
+            var hold: BufferWithdrawal = .{ .ep = .in(.ep0) };
+            const held = ep_num == .ep0 and ep_abort_usable();
+            if (held) {
+                peripherals.USB.EP_ABORT.write_raw(hold.bit());
+                if (!hold.wait_abort()) controller_fault("USB endpoint abort timed out: reset required");
+            }
             bufctrl.AVAILABLE_0 = 1;
             bufctrl_ptr.write(bufctrl);
-            if (flash_status) {
-                if (ep0_superseded()) {
-                    self.cancel_flash_status();
+            if (ep_num == .ep0) {
+                var vetoed = ep0_superseded();
+                if (held) {
+                    hold.end_abort();
+                    vetoed = vetoed or ep0_superseded();
+                }
+                if (vetoed) {
+                    withdraw_buffer(.in(.ep0), 0);
+                    if (flash_status) self.flash_reset_status = .idle;
                     return 0;
                 }
-                self.flash_reset_status = .armed;
             }
+            if (flash_status) self.flash_reset_status = .armed;
             if (ep_num == .ep0) self.control.reply();
 
             return len;
@@ -772,6 +1024,22 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             const self = from_interface(itf);
             assert(data.len > 0);
 
+            if (ep_num == .ep0) {
+                // EP0 OUT was copied from DPRAM on completion; it is read once.
+                if (!ep0_current(itf)) return 0;
+                const captured = self.ep0_rx_len orelse return 0;
+                self.ep0_rx_len = null;
+                var rest: []const u8 = self.ep0_rx[0..captured];
+                for (data) |dst| {
+                    const n = @min(dst.len, rest.len);
+                    @memcpy(dst[0..n], rest[0..n]);
+                    rest = rest[n..];
+                }
+                if (rest.len != 0) log.warn("discarding rx data on ep0, {} bytes received", .{captured});
+                return @intCast(captured - rest.len);
+            }
+
+            if (!itf.live()) return 0;
             const bufctrl = buffer_control[@backingInt(ep_num)].out.read();
             const ep = self.hardware_endpoint_get_by_address(.out(ep_num));
             var hw_buf: []align(1) u8 = ep.data_buffer[0..bufctrl.LENGTH_0];
@@ -795,14 +1063,46 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             log.debug("listen {t} {}", .{ ep_num, len });
 
             const self = from_interface(itf);
-            if (ep_num == .ep0) self.control.listen();
             const bufctrl_ptr = &buffer_control[@backingInt(ep_num)].out;
 
+            // The first EP0 OUT packet of a transfer, data or status, is DATA1 (USB 2.0,
+            // 8.5.3), whatever an older arm left in the register.
+            var first_ep0_arm = false;
+            if (ep_num == .ep0) {
+                if (!ep0_current(itf)) return;
+            } else if (!itf.live()) return;
             var bufctrl = bufctrl_ptr.read();
+            if (ep_num == .ep0) {
+                if (bufctrl.AVAILABLE_0 != 0) {
+                    // An arm published before this SETUP still holds the buffer and can
+                    // be withdrawn only by the hardware; it will take the next OUT
+                    // packet. Only a control write listens here (`ep_writev` arms a
+                    // read's status only on a free buffer), so this write fails.
+                    self.fail_ep0();
+                    return;
+                }
+                // Read after AVAILABLE cleared, BUFF_STATUS shows any completion that
+                // has not been retired (RP2040 Datasheet §4.1.2.8.2, RP2350 Datasheet
+                // §12.7.3.8.2).
+                const bit = buffer_status_bit(0, true);
+                first_ep0_arm = self.ep0_out_generation != self.ep0_generation;
+                if (peripherals.USB.BUFF_STATUS.raw & bit != 0) {
+                    // This transfer's own completion: poll delivers it first.
+                    if (!first_ep0_arm) return;
+                    // An older arm completed after the SETUP retired it.
+                    peripherals.USB.BUFF_STATUS.write_raw(bit);
+                    if (!self.stale_ep0_out_harmless(bufctrl.LENGTH_0)) {
+                        self.fail_ep0();
+                        return;
+                    }
+                }
+                self.control.listen();
+                self.ep0_out_status_arm = self.control.direction == .in;
+            }
             const ep = self.hardware_endpoint_get_by_address(.out(ep_num));
             assert(bufctrl.AVAILABLE_0 == 0);
             // Configure the OUT:
-            bufctrl.PID_0 ^= 1; // Flip DATA0/1
+            bufctrl.PID_0 = if (first_ep0_arm) 1 else bufctrl.PID_0 ^ 1; // Flip DATA0/1
             bufctrl.FULL_0 = 0; // Buffer is NOT full, we want the computer to fill it
             bufctrl.LENGTH_0 = @intCast(@min(len, ep.data_buffer.len)); // Up tho this many bytes
             self.out_listen_lengths[@backingInt(ep_num)] = bufctrl.LENGTH_0;
@@ -816,7 +1116,9 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 inline for (0..config.sync_noops) |_|
                     asm volatile ("nop");
             }
-            // Set available bit
+            // Set available bit. A completion of this arm is retired unless it belongs
+            // to the current transfer; an EP0 OUT arm is never withdrawn by abort.
+            if (ep_num == .ep0) self.ep0_out_generation = self.ep0_generation;
             bufctrl.AVAILABLE_0 = 1;
             bufctrl_ptr.write(bufctrl);
         }
@@ -855,6 +1157,11 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             return status.SETUP_REC != 0 or status.BUS_RESET != 0;
         }
 
+        fn ep0_current(itf: *usb.DeviceInterface) bool {
+            const self = from_interface(itf);
+            return self.owns_usbctrl() and self.ep0_owned and self.interface.live() and !ep0_superseded();
+        }
+
         fn finish_latched_flash_reset(self: *@This()) bool {
             if (self.flash_reset_status != .armed) return false;
 
@@ -885,17 +1192,8 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             microzig.hal.rom.reset_to_flash();
         }
 
-        fn stall_control(self: *@This()) void {
-            // USB 2.0, 9.2.7 / 8.5.3.4; RP2040 datasheet 4.1.4 and RP2350
-            // datasheet 12.7.5, EP_STALL_ARM / buffer control STALL.
-            self.control = .{};
-            self.flash_reset_status = .idle;
-            peripherals.USB.EP_STALL_ARM.write_raw(3);
-            buffer_control[0].in.modify(.{ .STALL = 1 });
-            buffer_control[0].out.modify(.{ .STALL = 1 });
-        }
-
         fn ep_set_stall(itf: *usb.DeviceInterface, ep: usb.types.Endpoint, action: usb.DeviceInterface.StallAction) usb.DeviceInterface.StallError!void {
+            if (!itf.live()) return error.Unavailable;
             // RP2040-E2 rules out EP_ABORT on B0/B1. A STATUS rewrite can race the
             // buffer-control read-modify-write without the abort handshake.
             if (!ep_abort_usable()) return error.NotSupported;
@@ -909,7 +1207,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 // STATUS may rewrite an armed buffer. Read again after taking ownership.
                 aborting = io.begin_abort();
                 if (aborting and !io.wait_abort())
-                    @panic("USB endpoint abort timed out: reset required");
+                    controller_fault("USB endpoint abort timed out: reset required");
                 state = ctrl.read();
             }
             defer if (aborting) io.end_abort();
@@ -926,6 +1224,185 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                     null;
                 clear_buffer_stall(&io, state, retire_out_capacity);
             }
+        }
+
+        /// Retires a bulk endpoint at a CDC session boundary, from SETUP dispatch. See
+        /// "CDC ACM terminal sessions" in docs/design/usb-device.md.
+        fn ep_retire(
+            itf: *usb.DeviceInterface,
+            ep: usb.types.Endpoint,
+            replacement_out_len: ?usb.types.PacketLength,
+        ) usb.DeviceInterface.RetireError!void {
+            const self = from_interface(itf);
+            assert(ep.num != .ep0 and @backingInt(ep.num) < config.max_endpoints_count);
+            if (itf.retire_by_detach) return self.stop_for_detach();
+            // The poll takes a latched reset first, and nothing of this configuration is
+            // published after it: check when acquiring each direction.
+            if (bus_reset_latched()) return error.Unavailable;
+            switch (ep.dir) {
+                .in => return self.retire_in(ep),
+                .out => {
+                    const capacity = self.hardware_endpoint_get_by_address(ep).data_buffer.len;
+                    return self.retire_out(ep, @intCast(@min(replacement_out_len.?, capacity)));
+                },
+            }
+        }
+
+        /// An IN buffer is taken back under EP_ABORT. RP2040 datasheet §4.1.4 and RP2350
+        /// datasheet §12.7.5, EP_ABORT and EP_ABORT_DONE: the endpoint NAKs while the bit
+        /// is set, and DONE reports that a transaction in progress, with its STATUS
+        /// writeback (RP2040 §4.1.2.8.2, RP2350 §12.7.3.8.2), has ended. DONE is the grant.
+        fn retire_in(self: *@This(), ep: usb.types.Endpoint) usb.DeviceInterface.RetireError!void {
+            assert(ep_abort_usable());
+            var io: BufferWithdrawal = .{ .ep = ep };
+            const held = io.begin_abort();
+            if (held and !io.wait_abort()) controller_fault("USB endpoint abort timed out: reset required");
+            if (bus_reset_latched()) {
+                if (held) io.end_abort();
+                return error.Unavailable;
+            }
+            // Resample after the grant. The host took the packet if the controller wrote it
+            // back or latched its completion, whose bit can precede the writeback: its PID
+            // stays, and the next write flips it once. A packet it never took returns its
+            // PID, so the next write publishes that PID again. Idle keeps the last one.
+            const state = buffer_control[@backingInt(ep.num)].in.read();
+            const taken = state.AVAILABLE_0 == 0 or io.completion_pending();
+            io.clear_completion();
+            io.write_control(.{
+                .PID_0 = if (taken) state.PID_0 else ~state.PID_0,
+                .STALL = @intFromBool(self.interface.halted.contains(ep)),
+            });
+            if (held) io.end_abort();
+            if (bus_reset_latched()) return error.Unavailable;
+        }
+
+        /// An OUT buffer is never aborted: EP_ABORT on an armed bulk OUT listen ACKs the
+        /// host's packet and discards it with DATA_SEQ_ERROR (observed on RP2040 B2; not
+        /// described in RP2040 Datasheet Table 429). An empty listen holds no packet of
+        /// the old session and is kept as the replacement; a completed buffer is taken
+        /// back and armed again. A kept listen that the controller completes before this
+        /// SETUP dispatch ends is retired by `retire_late_out`.
+        fn retire_out(self: *@This(), ep: usb.types.Endpoint, len: u10) usb.DeviceInterface.RetireError!void {
+            var io: BufferWithdrawal = .{ .ep = ep };
+            const state = buffer_control[@backingInt(ep.num)].out.read();
+            if (state.AVAILABLE_0 != 0 and !io.completion_pending()) {
+                assert(state.LENGTH_0 == len);
+                self.retire_kept_out |= io.bit();
+                return;
+            }
+            return self.rearm_completed_out(ep, len);
+        }
+
+        /// Drops a completed OUT buffer without reporting it and arms an empty listen of
+        /// `len` with the next PID, its fields settled before AVAILABLE as in `ep_listen`.
+        fn rearm_completed_out(self: *@This(), ep: usb.types.Endpoint, len: u10) usb.DeviceInterface.RetireError!void {
+            var io: BufferWithdrawal = .{ .ep = ep };
+            const ctrl = &buffer_control[@backingInt(ep.num)].out;
+            var state = ctrl.read();
+            if (state.AVAILABLE_0 != 0) {
+                // The completion latched before the STATUS writeback (RP2040 datasheet
+                // §4.1.2.8.2, RP2350 §12.7.3.8.2): the transaction has ended and the
+                // writeback follows. Bound the wait like an abort.
+                const deadline = time.deadline_in_us(ep_abort_timeout_us);
+                while (true) {
+                    state = ctrl.read();
+                    if (state.AVAILABLE_0 == 0) break;
+                    if (deadline.is_reached_by(time.get_time_since_boot()))
+                        controller_fault("USB OUT writeback timed out: reset required");
+                }
+            }
+            if (bus_reset_latched()) return error.Unavailable;
+            // Acknowledge this completion alone before the buffer goes back to hardware.
+            io.clear_completion();
+            // STATUS cleared STALL: a halted endpoint gets it back with the listen.
+            var listen: BufferControlMmio.underlying_type = .{
+                .PID_0 = ~state.PID_0,
+                .LENGTH_0 = len,
+                .STALL = @intFromBool(self.interface.halted.contains(ep)),
+            };
+            io.write_control(listen);
+            io.settle_control();
+            if (bus_reset_latched()) return error.Unavailable;
+            self.out_listen_lengths[@backingInt(ep.num)] = len;
+            listen.AVAILABLE_0 = 1;
+            io.write_control(listen);
+            if (bus_reset_latched()) return error.Unavailable;
+        }
+
+        /// Retires the completion of a listen that `ep_retire` kept, written back before
+        /// this SETUP dispatch ended. It is the old session's: the host sends the new
+        /// session's OUT only after it has seen the request's status, and the status
+        /// was published inside this dispatch. A completion after it is the new session's.
+        fn retire_late_out(self: *@This()) void {
+            var kept = self.retire_kept_out;
+            self.retire_kept_out = 0;
+            while (kept != 0) : (kept &= kept - 1) {
+                const num: u4 = @intCast(@ctz(kept) / 2);
+                const ep: usb.types.Endpoint = .out(@fromBackingInt(num));
+                var io: BufferWithdrawal = .{ .ep = ep };
+                if (buffer_control[num].out.read().AVAILABLE_0 != 0 and !io.completion_pending()) continue;
+                self.rearm_completed_out(ep, self.out_listen_lengths[num]) catch |err| {
+                    self.interface.revoke(switch (err) {
+                        error.Unavailable => .unavailable,
+                        error.Detached => .detached,
+                    });
+                    return;
+                };
+            }
+        }
+
+        /// RP2040 B0/B1 (RP2040-E2) cannot retire an armed IN buffer in place: stop the whole
+        /// function. Asserting RESETS.RESET.USBCTRL stops the SIE and clears
+        /// SIE_CTRL.PULLUP_EN, so the host sees the device leave (RP2040 datasheet §§2.14,
+        /// 4.1.4). It stays held until `restart_after_detach` runs `init` from poll.
+        fn stop_for_detach(self: *@This()) usb.DeviceInterface.RetireError {
+            resets.reset_block(.only(.usbctrl));
+            self.detached_at = time.get_time_since_boot().to_us();
+            self.retire_ep0();
+            self.retire_kept_out = 0;
+            configuration_generation +%= 1;
+            return error.Detached;
+        }
+
+        /// Whether the pull-up has been off for the host-visible disconnect interval
+        /// since the stop (USB 2.0 §7.1.7.3). Both readings count whole microseconds, so
+        /// the hold ends only once they differ by more than the interval: the time elapsed
+        /// is then more than the interval, never less.
+        fn detach_held(self: *const @This()) bool {
+            return time.get_time_since_boot().to_us() -% self.detached_at > detach_interval_ms * 1_000;
+        }
+
+        /// Releases the stopped owner in RAM alone, with USBCTRL still held in reset: the
+        /// old request's flash-reset status and target are dropped without their callback,
+        /// and no hardware teardown or `on_bus_reset` runs on it.
+        fn release_detached_owner(self: *@This()) void {
+            self.flash_reset_status = .idle;
+            flash_reset = null;
+        }
+
+        /// After the detach hold, acquires USBCTRL again through `init`, which takes a new
+        /// owner generation and rebuilds DPRAM for a fresh attachment.
+        fn restart_after_detach(self: *@This()) void {
+            if (!self.detach_held()) return;
+            self.release_detached_owner();
+            self.* = init();
+        }
+
+        fn bus_reset_latched() bool {
+            // RP2040 datasheet §4.1.4 and RP2350 datasheet §12.7.5, SIE_STATUS.BUS_RESET:
+            // the latch stays set until the poll acknowledges it.
+            return peripherals.USB.SIE_STATUS.read().BUS_RESET != 0;
+        }
+
+        /// A fence that does not complete leaves buffer ownership unproved, and EP_ABORT
+        /// holds only the addressed direction. Assert and hold RESETS.RESET.USBCTRL first,
+        /// as `deinit` does: it stops the SIE and clears SIE_CTRL.PULLUP_EN (RP2040
+        /// datasheet §§2.14, 4.1.4; RP2350 datasheet §§7.5.3, 12.7.5), so a panic handler
+        /// that stops here leaves the host a detached device. Nothing touches DPRAM after
+        /// the failed fence.
+        fn controller_fault(comptime message: []const u8) noreturn {
+            resets.reset_block(.only(.usbctrl));
+            @panic(message);
         }
 
         /// Identifies the active configuration across polls and USBCTRL lifetimes.
@@ -956,6 +1433,8 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             const self = from_interface(itf);
 
             assert(@backingInt(desc.endpoint.num) < config.max_endpoints_count);
+            // EP0 is configured only while no request owns it.
+            if (ep.num == .ep0 and self.ep0_owned) return;
 
             const ep_hard = self.hardware_endpoint_get_by_address(ep);
 
@@ -965,8 +1444,12 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             // does not write the buffer control register on a bus reset either, so the endpoint
             // may be opened while a buffer from its previous configuration is still AVAILABLE,
             // or has completed without `poll` having seen it. Take it back, and set the PID so
-            // that the first packet is DATA0.
-            withdraw_buffer(ep, 1);
+            // that the first packet is DATA0. EP0 OUT is never aborted (`retire_ep0_out`);
+            // with no request owning EP0, a completion found there has no transfer to fail.
+            if (ep == comptime usb.types.Endpoint.out(.ep0))
+                _ = retire_ep0_out()
+            else
+                withdraw_buffer(ep, 1);
 
             if (ep.num == .ep0) {
                 // ep0 has fixed data buffer
@@ -999,7 +1482,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 // Retain EP_ABORT and DPRAM ownership until a reset. RP2040 datasheet
                 // 4.1.4 and RP2350 datasheet 12.7.5, EP_ABORT_DONE: only DONE establishes
                 // that software can modify the buffer control register.
-                @panic("USB endpoint abort timed out: reset required");
+                controller_fault("USB endpoint abort timed out: reset required");
             };
         }
 
@@ -1859,6 +2342,8 @@ const TestInterrupts = @TypeOf(test_regs.INTS.read());
 const CountingController = struct {
     events: [16]u8 = undefined,
     len: usize = 0,
+    /// wValue of the last dispatched SETUP.
+    setup_value: ?u16 = null,
 
     fn record(self: *CountingController, event: u8) void {
         self.events[self.len] = event;
@@ -1877,7 +2362,8 @@ const CountingController = struct {
         self.record('r');
     }
 
-    pub fn on_setup_req(self: *CountingController, _: *usb.DeviceInterface, _: *const usb.types.SetupPacket) void {
+    pub fn on_setup_req(self: *CountingController, _: *usb.DeviceInterface, setup: *const usb.types.SetupPacket) void {
+        self.setup_value = setup.value.native();
         self.record('p');
     }
 
@@ -2286,4 +2772,1120 @@ test "rp2xxx a retired handle cannot drive resume on the next USBCTRL owner" {
     test_regs.SIE_STATUS.level = 1;
     try std.testing.expectError(error.NotSuspended, retired.interface.signal_resume());
     try std.testing.expectEqual(0, test_regs.SIE_CTRL.read().RESUME);
+}
+
+fn test_get_descriptor_setup(length: u16) usb.types.SetupPacket {
+    return .{
+        .request_type = .{ .recipient = .device, .type = .standard, .direction = .in },
+        .request = @backingInt(usb.types.SetupRequest.get_descriptor),
+        .value = .from(0x0100),
+        .index = .from(0),
+        .length = .from(length),
+    };
+}
+
+fn test_write_setup(length: u16) usb.types.SetupPacket {
+    return .{
+        .request_type = .{ .recipient = .device, .type = .vendor, .direction = .out },
+        .request = 0x42,
+        .value = .from(0),
+        .index = .from(0),
+        .length = .from(length),
+    };
+}
+
+fn complete_ep0_out(length: u10, full: u1) void {
+    buffer_control[0].out.modify(.{ .AVAILABLE_0 = 0, .FULL_0 = full, .LENGTH_0 = length });
+    peripherals.USB.BUFF_STATUS.raw |= 2;
+    peripherals.USB.INTS.modify(.{ .BUFF_STATUS = 1 });
+}
+
+/// Listens for a control write's data and acknowledges each packet it is given.
+const ListeningController = struct {
+    packets: usize = 0,
+    setups: usize = 0,
+
+    pub fn on_setup_req(self: *@This(), itf: *usb.DeviceInterface, setup: *const usb.types.SetupPacket) void {
+        self.setups += 1;
+        if (setup.request_type.direction == .out and setup.length.native() != 0)
+            itf.ep_listen(.ep0, 64)
+        else
+            _ = itf.ep_writev(.ep0, &.{"marker-A"});
+    }
+
+    pub fn on_buffer(self: *@This(), itf: *usb.DeviceInterface, comptime ep: usb.types.Endpoint) void {
+        if (ep != comptime usb.types.Endpoint.out(.ep0)) return;
+        var packet: [64]u8 = undefined;
+        _ = itf.ep_readv(.ep0, &.{&packet});
+        self.packets += 1;
+        itf.ep_ack(.ep0);
+    }
+
+    pub fn on_bus_reset(_: *@This(), _: *usb.DeviceInterface) void {}
+};
+
+test "RP EP0 idle, open and reset leave ordinary OUT unarmed" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    var dev = TestDevice.init();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    try std.testing.expectEqual(0, buffer_control[0].out.read().AVAILABLE_0);
+    latch_interrupts(.{ .BUS_RESET = 1 });
+    dev.poll(&ctl);
+    try std.testing.expectEqual(0, buffer_control[0].out.read().AVAILABLE_0);
+    try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+}
+
+test "RP never aborts an armed EP0 OUT but still aborts EP0 IN" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    var dev = TestDevice.init();
+    var ctl: ListeningController = .{};
+    defer dev.deinit(&ctl);
+    // A control read arms its data IN and its status OUT.
+    test_setup(&dev, &ctl, test_get_descriptor_setup(64));
+    try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+    try std.testing.expectEqual(1, buffer_control[0].out.read().AVAILABLE_0);
+    peripherals.USB.EP_ABORT.history = 0;
+    test_setup(&dev, &ctl, test_get_descriptor_setup(64));
+    // EP_ABORT on an armed OUT ACKs and discards the host's packet (observed on
+    // RP2040 B2; not described in RP2040 Datasheet Table 429).
+    try std.testing.expectEqual(0, peripherals.USB.EP_ABORT.history & buffer_status_bit(0, true));
+    try std.testing.expect(peripherals.USB.EP_ABORT.history & buffer_status_bit(0, false) != 0);
+    try std.testing.expectEqual(1, buffer_control[0].out.read().AVAILABLE_0);
+}
+
+/// A's EP0 OUT arm is still AVAILABLE when control write B listens: B fails with STALL.
+fn expect_stale_ep0_out_retired(comptime Device: type, a: usb.types.SetupPacket) !void {
+    var dev = Device.init();
+    var ctl: ListeningController = .{};
+    defer dev.deinit(&ctl);
+    peripherals.USB.EP_STALL_ARM.raw = 0;
+    peripherals.USB.EP_ABORT.history = 0;
+    // A's OUT arm is published; B replaces A before the host's OUT packet completes.
+    test_setup(&dev, &ctl, a);
+    try std.testing.expectEqual(1, buffer_control[0].out.read().AVAILABLE_0);
+    test_setup(&dev, &ctl, test_write_setup(8));
+    try std.testing.expectEqual(2, ctl.setups);
+    // B's status IN is refused at once; the armed OUT buffer is not touched.
+    try std.testing.expectEqual(1, peripherals.USB.EP_STALL_ARM.raw);
+    try std.testing.expectEqual(1, buffer_control[0].in.read().STALL);
+    try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+    try std.testing.expectEqual(1, buffer_control[0].out.read().AVAILABLE_0);
+    try std.testing.expectEqual(0, buffer_control[0].out.read().STALL);
+    try std.testing.expectEqual(0, peripherals.USB.EP_ABORT.history & buffer_status_bit(0, true));
+    complete_ep0_out(8, 1);
+    dev.poll(&ctl);
+    // The packet in A's buffer is neither delivered to B nor answered for it, and
+    // B's further data OUT is refused too.
+    try std.testing.expectEqual(0, ctl.packets);
+    try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+    try std.testing.expectEqual(0, buffer_control[0].out.read().AVAILABLE_0);
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & 2);
+    try std.testing.expectEqual(3, peripherals.USB.EP_STALL_ARM.raw);
+    try std.testing.expectEqual(1, buffer_control[0].in.read().STALL);
+    try std.testing.expectEqual(1, buffer_control[0].out.read().STALL);
+    // The next SETUP recovers the pipe (the hardware clears EP_STALL_ARM on SETUP:
+    // RP2040 Datasheet §4.1.2.8.1, RP2350 Datasheet §12.7.3.8.1).
+    peripherals.USB.EP_STALL_ARM.raw = 0;
+    test_setup(&dev, &ctl, test_write_setup(8));
+    try std.testing.expectEqual(0, buffer_control[0].in.read().STALL);
+    try std.testing.expectEqual(0, buffer_control[0].out.read().STALL);
+    complete_ep0_out(8, 1);
+    dev.poll(&ctl);
+    try std.testing.expectEqual(1, ctl.packets);
+    try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+}
+
+test "RP control write after an unfinished control read's status arm fails with STALL" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    try expect_stale_ep0_out_retired(TestDevice, test_get_descriptor_setup(64));
+}
+
+test "RP stale EP0 OUT completion stalls nothing once a reset ends the newer transfer" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    var dev = TestDevice.init();
+    var ctl: ListeningController = .{};
+    defer dev.deinit(&ctl);
+    peripherals.USB.EP_STALL_ARM.raw = 0;
+    test_setup(&dev, &ctl, test_write_setup(8));
+    test_setup(&dev, &ctl, test_write_setup(8));
+    try std.testing.expectEqual(1, peripherals.USB.EP_STALL_ARM.raw);
+    // A reset is latched with A's completion: B is no longer current, and the
+    // completion, handled before the reset, stalls nothing.
+    peripherals.USB.EP_STALL_ARM.raw = 0;
+    complete_ep0_out(8, 1);
+    latch_interrupts(.{ .BUS_RESET = 1, .BUFF_STATUS = 1 });
+    dev.poll(&ctl);
+    try std.testing.expectEqual(2, ctl.setups);
+    try std.testing.expectEqual(0, ctl.packets);
+    try std.testing.expectEqual(0, peripherals.USB.EP_STALL_ARM.raw);
+}
+
+test "RP stale EP0 OUT completion cannot advance a newer SETUP" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    try expect_stale_ep0_out_retired(TestDevice, test_write_setup(8));
+}
+
+test "RP2040 B0/B1 retires a stale EP0 OUT by generation without abort" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    peripherals.SYSINFO.CHIP_ID.write(.{ .REVISION = 1 });
+    defer peripherals.SYSINFO.CHIP_ID.write(.{ .REVISION = 2 });
+    peripherals.USB.EP_ABORT.history = 0;
+    try expect_stale_ep0_out_retired(polled_for_chip(.{ .max_endpoints_count = 2, .sync_noops = 0 }, .RP2040), test_write_setup(8));
+    try std.testing.expectEqual(0, peripherals.USB.EP_ABORT.history);
+}
+
+test "RP rejects an EP0 OUT completion without FULL or beyond its listen" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    for ([_][2]u10{ .{ 8, 0 }, .{ 65, 1 } }) |completion| {
+        var dev = TestDevice.init();
+        var ctl: ListeningController = .{};
+        defer dev.deinit(&ctl);
+        peripherals.USB.EP_STALL_ARM.raw = 0;
+        test_setup(&dev, &ctl, test_write_setup(8));
+        complete_ep0_out(completion[0], @intCast(completion[1]));
+        dev.poll(&ctl);
+        try std.testing.expectEqual(0, ctl.packets);
+        try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+        // The rejected transfer fails with STALL in both directions.
+        try std.testing.expectEqual(3, peripherals.USB.EP_STALL_ARM.raw);
+        try std.testing.expectEqual(1, buffer_control[0].in.read().STALL);
+        try std.testing.expectEqual(1, buffer_control[0].out.read().STALL);
+    }
+}
+
+test "RP replacement during the SETUP snapshot prevents obsolete dispatch" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Replacement = struct {
+        fn latch() void {
+            if (peripherals.USB.SIE_STATUS.ack.SETUP_REC == 0) return;
+            peripherals.USB.SIE_STATUS.after_write = null;
+            latch_setup(test_configuration_setup(0));
+        }
+    };
+    var dev = TestDevice.init();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    peripherals.USB.SIE_STATUS.after_write = Replacement.latch;
+    defer peripherals.USB.SIE_STATUS.after_write = null;
+    test_setup(&dev, &ctl, test_configuration_setup(1));
+    try ctl.expect("");
+    try std.testing.expectEqual(1, peripherals.USB.SIE_STATUS.read().SETUP_REC);
+    dev.poll(&ctl);
+    try ctl.expect("p");
+}
+
+test "RP EP0 IN publication is withdrawn when a SETUP latches across AVAILABLE" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Interrupt = struct {
+        fn latch_at_arm() void {
+            if (peripherals.USB.SIE_STATUS.bits.SETUP_REC != 0) return;
+            if (buffer_control[0].in.read().AVAILABLE_0 == 0) return;
+            peripherals.USB.SIE_STATUS.on_read = null;
+            latch_setup(test_get_descriptor_setup(64));
+        }
+    };
+    var dev = TestDevice.init();
+    var ctl: ListeningController = .{};
+    defer dev.deinit(&ctl);
+    peripherals.USB.EP_ABORT.history = 0;
+    peripherals.USB.SIE_STATUS.on_read = Interrupt.latch_at_arm;
+    defer peripherals.USB.SIE_STATUS.on_read = null;
+    test_setup(&dev, &ctl, test_get_descriptor_setup(64));
+    try std.testing.expect(peripherals.USB.SIE_STATUS.on_read == null);
+    // A's data is taken back under EP_ABORT before B is dispatched.
+    try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+    try std.testing.expect(peripherals.USB.EP_ABORT.history & buffer_status_bit(0, false) != 0);
+    try std.testing.expectEqual(1, ctl.setups);
+    dev.poll(&ctl);
+    try std.testing.expectEqual(2, ctl.setups);
+    try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+}
+
+test "RP status IN commits SET_ADDRESS only while its request is current" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const set_address: usb.types.SetupPacket = .{
+        .request_type = .{ .recipient = .device, .type = .standard, .direction = .out },
+        .request = @backingInt(usb.types.SetupRequest.set_address),
+        .value = .from(5),
+        .index = .from(0),
+        .length = .from(0),
+    };
+    for ([_]bool{ false, true }) |replaced| {
+        var dev = TestDevice.init();
+        var controller: TestController = .init;
+        defer dev.deinit(&controller);
+        peripherals.USB.ADDR_ENDP.write(.{ .ADDRESS = 0 });
+        test_setup(&dev, &controller, set_address);
+        try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+        // A replacement co-latched with the status completion gives no ordering proof.
+        if (replaced) latch_setup(test_get_descriptor_setup(18));
+        complete_status_in();
+        dev.poll(&controller);
+        try std.testing.expectEqual(@as(u7, if (replaced) 0 else 5), peripherals.USB.ADDR_ENDP.read().ADDRESS);
+        // A later completion of the next request never commits the dropped address.
+        complete_status_in();
+        dev.poll(&controller);
+        try std.testing.expectEqual(@as(u7, if (replaced) 0 else 5), peripherals.USB.ADDR_ENDP.read().ADDRESS);
+    }
+}
+
+test "RP a stale arm's data completion co-latched with a control write SETUP fails the write" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    var dev = TestDevice.init();
+    var ctl: ListeningController = .{};
+    defer dev.deinit(&ctl);
+    peripherals.USB.EP_STALL_ARM.raw = 0;
+    // Control read A leaves its status OUT armed. The host abandons A, sends SETUP B
+    // (a control write) and B's first data packet, which A's arm ACKs, before a poll.
+    test_setup(&dev, &ctl, test_get_descriptor_setup(64));
+    latch_setup(test_write_setup(8));
+    complete_ep0_out(8, 1);
+    dev.poll(&ctl);
+    // B's data cannot be told from data for A: B fails rather than waiting for it.
+    try std.testing.expectEqual(0, ctl.packets);
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & 2);
+    try std.testing.expectEqual(0, buffer_control[0].out.read().AVAILABLE_0);
+    try std.testing.expectEqual(3, peripherals.USB.EP_STALL_ARM.raw);
+    try std.testing.expectEqual(1, buffer_control[0].in.read().STALL);
+    try std.testing.expectEqual(1, buffer_control[0].out.read().STALL);
+}
+
+test "RP a stale status ZLP co-latched with the next SETUP does not fail it" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    for ([_]u16{ 0, 8 }) |length| {
+        var dev = TestDevice.init();
+        var ctl: ListeningController = .{};
+        defer dev.deinit(&ctl);
+        peripherals.USB.EP_STALL_ARM.raw = 0;
+        // A's status OUT completes and SETUP B follows before a poll: the normal case.
+        test_setup(&dev, &ctl, test_get_descriptor_setup(64));
+        latch_setup(test_write_setup(length));
+        complete_ep0_out(0, 1);
+        dev.poll(&ctl);
+        try std.testing.expectEqual(2, ctl.setups);
+        try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & 2);
+        try std.testing.expectEqual(0, peripherals.USB.EP_STALL_ARM.raw);
+        try std.testing.expectEqual(0, buffer_control[0].in.read().STALL);
+        try std.testing.expectEqual(0, buffer_control[0].out.read().STALL);
+        if (length == 0) {
+            // No-data B answers with status IN at once.
+            try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+            continue;
+        }
+        // Control write B listens for its first data packet, which is DATA1.
+        try std.testing.expectEqual(1, buffer_control[0].out.read().AVAILABLE_0);
+        try std.testing.expectEqual(1, buffer_control[0].out.read().PID_0);
+        complete_ep0_out(8, 1);
+        dev.poll(&ctl);
+        try std.testing.expectEqual(1, ctl.packets);
+        try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+    }
+}
+
+test "RP a stale arm's completion between SETUP retirement and the next listen is decided" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Completion = struct {
+        var length: u10 = 0;
+        fn land() void {
+            if (peripherals.USB.SIE_STATUS.ack.SETUP_REC == 0) return;
+            peripherals.USB.SIE_STATUS.after_write = null;
+            complete_ep0_out(length, 1);
+        }
+    };
+    for ([_]u10{ 8, 0 }) |length| {
+        var dev = TestDevice.init();
+        var ctl: ListeningController = .{};
+        defer dev.deinit(&ctl);
+        peripherals.USB.EP_STALL_ARM.raw = 0;
+        test_setup(&dev, &ctl, test_get_descriptor_setup(64));
+        // A's status arm is still AVAILABLE when the SETUP branch retires it, and
+        // completes before control write B's dispatch listens.
+        Completion.length = length;
+        peripherals.USB.SIE_STATUS.after_write = Completion.land;
+        defer peripherals.USB.SIE_STATUS.after_write = null;
+        test_setup(&dev, &ctl, test_write_setup(8));
+        try std.testing.expect(peripherals.USB.SIE_STATUS.after_write == null);
+        try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & 2);
+        if (length != 0) {
+            // Possibly B's data: B fails with STALL and is not armed over it.
+            try std.testing.expectEqual(0, buffer_control[0].out.read().AVAILABLE_0);
+            try std.testing.expectEqual(3, peripherals.USB.EP_STALL_ARM.raw);
+            try std.testing.expectEqual(1, buffer_control[0].in.read().STALL);
+            try std.testing.expectEqual(1, buffer_control[0].out.read().STALL);
+            dev.poll(&ctl);
+            try std.testing.expectEqual(0, ctl.packets);
+            continue;
+        }
+        // A's status ZLP: B listens normally, with DATA1.
+        try std.testing.expectEqual(0, peripherals.USB.EP_STALL_ARM.raw);
+        try std.testing.expectEqual(1, buffer_control[0].out.read().AVAILABLE_0);
+        try std.testing.expectEqual(1, buffer_control[0].out.read().PID_0);
+        try std.testing.expectEqual(0, buffer_control[0].out.read().STALL);
+        complete_ep0_out(8, 1);
+        dev.poll(&ctl);
+        try std.testing.expectEqual(1, ctl.packets);
+    }
+}
+
+test "RP a refused SETUP never writes STALL over a stale AVAILABLE OUT arm" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    // Answers control reads and leaves every other request unanswered: a refusal.
+    const Refusing = struct {
+        pub fn on_setup_req(_: *@This(), itf: *usb.DeviceInterface, setup: *const usb.types.SetupPacket) void {
+            if (setup.request_type.direction == .in) _ = itf.ep_writev(.ep0, &.{"marker-A"});
+        }
+        pub fn on_buffer(_: *@This(), _: *usb.DeviceInterface, comptime _: usb.types.Endpoint) void {}
+        pub fn on_bus_reset(_: *@This(), _: *usb.DeviceInterface) void {}
+    };
+    var dev = TestDevice.init();
+    var controller: Refusing = .{};
+    defer dev.deinit(&controller);
+    peripherals.USB.EP_STALL_ARM.raw = 0;
+    // Control read A leaves its status OUT armed; B is refused.
+    test_setup(&dev, &controller, test_get_descriptor_setup(18));
+    try std.testing.expectEqual(1, buffer_control[0].out.read().AVAILABLE_0);
+    test_setup(&dev, &controller, test_write_setup(0));
+    // IN stalls at once; the OUT arm is left to the hardware.
+    try std.testing.expectEqual(1, peripherals.USB.EP_STALL_ARM.raw);
+    try std.testing.expectEqual(1, buffer_control[0].in.read().STALL);
+    try std.testing.expectEqual(1, buffer_control[0].out.read().AVAILABLE_0);
+    try std.testing.expectEqual(0, buffer_control[0].out.read().STALL);
+    // Once the arm completes and is retired, OUT stalls too.
+    complete_ep0_out(0, 1);
+    dev.poll(&controller);
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & 2);
+    try std.testing.expectEqual(3, peripherals.USB.EP_STALL_ARM.raw);
+    try std.testing.expectEqual(1, buffer_control[0].out.read().STALL);
+}
+
+// CDC terminal sessions: retirement of the bulk pair at a DTR edge. See "CDC ACM
+// terminal sessions" in docs/design/usb-device.md.
+
+const CDC_Controller = test_controller(.{ .serial = usb.drivers.CDC{} });
+const CDC_Device = Polled(.{ .sync_noops = 0 });
+
+/// Forwards to a device controller and records what the poll dispatched to it.
+fn Recording(comptime Inner: type) type {
+    return struct {
+        inner: Inner = .init,
+        setups: usize = 0,
+        resets: usize = 0,
+        statuses: usize = 0,
+        /// BUFF_STATUS bits of the completions handed to the controller.
+        dispatched: u32 = 0,
+
+        pub fn on_setup_req(self: *@This(), itf: *usb.DeviceInterface, setup: *const usb.types.SetupPacket) void {
+            self.setups += 1;
+            self.inner.on_setup_req(itf, setup);
+        }
+
+        pub fn on_buffer(self: *@This(), itf: *usb.DeviceInterface, comptime ep: usb.types.Endpoint) void {
+            self.dispatched |= buffer_status_bit(@backingInt(ep.num), ep.dir == .out);
+            self.inner.on_buffer(itf, ep);
+        }
+
+        pub fn on_ep0_status_in(self: *@This(), itf: *usb.DeviceInterface) void {
+            self.statuses += 1;
+            self.inner.on_ep0_status_in(itf);
+        }
+
+        pub fn on_bus_reset(self: *@This(), itf: *usb.DeviceInterface) void {
+            self.resets += 1;
+            self.inner.on_bus_reset(itf);
+        }
+    };
+}
+
+fn test_dtr_setup(dtr: bool) usb.types.SetupPacket {
+    return .{
+        .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
+        .request = @backingInt(usb.drivers.CDC.ManagementRequestType.SetControlLineState),
+        .value = .from(@intFromBool(dtr)),
+        .index = .from(0),
+        .length = .from(0),
+    };
+}
+
+/// Counts `ep_retire` calls through a copied vtable and runs a hook after each one.
+const RetireProbe = struct {
+    var calls: usize = 0;
+    var last: ?usb.DeviceInterface.RetireError = null;
+    var before: ?*const fn () void = null;
+    var after: ?*const fn () void = null;
+    var vtable: usb.DeviceInterface.VTable = undefined;
+    var inner: *const fn (*usb.DeviceInterface, usb.types.Endpoint, ?usb.types.PacketLength) usb.DeviceInterface.RetireError!void = undefined;
+
+    fn install(itf: *usb.DeviceInterface) void {
+        calls = 0;
+        last = null;
+        before = null;
+        after = null;
+        vtable = itf.vtable.*;
+        inner = vtable.ep_retire orelse return;
+        vtable.ep_retire = retire;
+        itf.vtable = &vtable;
+    }
+
+    fn retire(itf: *usb.DeviceInterface, ep: usb.types.Endpoint, len: ?usb.types.PacketLength) usb.DeviceInterface.RetireError!void {
+        calls += 1;
+        if (before) |hook| hook();
+        inner(itf, ep, len) catch |err| {
+            last = err;
+            if (after) |hook| hook();
+            return err;
+        };
+        if (after) |hook| hook();
+    }
+};
+
+const CDC_Fixture = struct {
+    dev: CDC_Device,
+    ctl: Recording(CDC_Controller),
+    /// The bulk pair and notification endpoints, kept for after the drivers are retired.
+    in: usb.types.Endpoint,
+    out: usb.types.Endpoint,
+    notifi: usb.types.Endpoint,
+
+    fn init(self: *CDC_Fixture) void {
+        time.on_clock = null;
+        self.dev = CDC_Device.init();
+        self.ctl = .{};
+        RetireProbe.install(&self.dev.interface);
+        test_setup(&self.dev, &self.ctl, test_configuration_setup(1));
+        const descriptor = self.serial().descriptor;
+        self.in = descriptor.ep_in.endpoint;
+        self.out = descriptor.ep_out.endpoint;
+        self.notifi = descriptor.ep_notifi.endpoint;
+    }
+
+    fn deinit(self: *CDC_Fixture) void {
+        time.on_clock = null;
+        self.dev.deinit(&self.ctl);
+    }
+
+    fn serial(self: *CDC_Fixture) *usb.drivers.CDC.Runtime {
+        return &self.ctl.inner.drivers().?.serial;
+    }
+
+    fn endpoint(self: *const CDC_Fixture, dir: usb.types.Dir) usb.types.Endpoint {
+        return switch (dir) {
+            .in => self.in,
+            .out => self.out,
+        };
+    }
+
+    fn control(self: *CDC_Fixture, dir: usb.types.Dir) *volatile BufferControlMmio {
+        return buffer_control[@backingInt(self.endpoint(dir).num)].get(dir);
+    }
+
+    fn bit(self: *CDC_Fixture, dir: usb.types.Dir) u32 {
+        return buffer_status_bit(@backingInt(self.endpoint(dir).num), dir == .out);
+    }
+
+    fn notifi_bit(self: *CDC_Fixture) u32 {
+        return buffer_status_bit(@backingInt(self.notifi.num), false);
+    }
+
+    fn dtr(self: *CDC_Fixture, level: bool) void {
+        test_setup(&self.dev, &self.ctl, test_dtr_setup(level));
+    }
+
+    /// The host sends `data` into the armed OUT listen: the controller writes back
+    /// FULL, LENGTH and AVAILABLE and latches the completion.
+    fn host_out(self: *CDC_Fixture, data: []const u8) void {
+        const buffer = self.dev.hardware_endpoint_get_by_address(self.endpoint(.out)).data_buffer;
+        @memcpy(buffer[0..data.len], data);
+        self.control(.out).modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 1, .LENGTH_0 = @as(u10, @intCast(data.len)), .STALL = 0 });
+        self.complete(.out);
+    }
+
+    /// The host takes the armed IN packet.
+    fn host_in(self: *CDC_Fixture) void {
+        self.control(.in).modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 0, .STALL = 0 });
+        self.complete(.in);
+    }
+
+    fn complete(self: *CDC_Fixture, dir: usb.types.Dir) void {
+        peripherals.USB.BUFF_STATUS.raw |= self.bit(dir);
+        peripherals.USB.INTS.modify(.{ .BUFF_STATUS = 1 });
+    }
+
+    /// Latches the DTR edge's SETUP and keeps the completions already latched visible.
+    fn latch_dtr(self: *CDC_Fixture, level: bool) void {
+        _ = self;
+        const pending = peripherals.USB.INTS.read().BUFF_STATUS;
+        latch_setup(test_dtr_setup(level));
+        peripherals.USB.INTS.modify(.{ .BUFF_STATUS = pending });
+    }
+
+    fn write(self: *CDC_Fixture, data: []const u8) !void {
+        try std.testing.expectEqual(data.len, self.serial().write(data));
+        _ = self.serial().flush();
+    }
+
+    fn expect_idle_in(self: *CDC_Fixture, pid: u1, stall: u1) !void {
+        const state = self.control(.in).read();
+        try std.testing.expectEqual(0, state.AVAILABLE_0);
+        try std.testing.expectEqual(0, state.FULL_0);
+        try std.testing.expectEqual(0, state.LENGTH_0);
+        try std.testing.expectEqual(pid, state.PID_0);
+        try std.testing.expectEqual(stall, state.STALL);
+    }
+
+    fn expect_listen(self: *CDC_Fixture, pid: u1, stall: u1) !void {
+        const state = self.control(.out).read();
+        try std.testing.expectEqual(1, state.AVAILABLE_0);
+        try std.testing.expectEqual(0, state.FULL_0);
+        try std.testing.expectEqual(64, state.LENGTH_0);
+        try std.testing.expectEqual(pid, state.PID_0);
+        try std.testing.expectEqual(stall, state.STALL);
+    }
+
+    /// The new session's first packet is delivered once.
+    fn expect_fresh_out_delivered(self: *CDC_Fixture) !void {
+        self.ctl.dispatched = 0;
+        self.host_out("new");
+        self.dev.poll(&self.ctl);
+        try std.testing.expectEqual(self.bit(.out), self.ctl.dispatched);
+        var received: [64]u8 = undefined;
+        // The first read pulls the completed packet into CDC's read buffer.
+        try std.testing.expectEqual(0, self.serial().read(&received));
+        const len = self.serial().read(&received);
+        try std.testing.expectEqualStrings("new", received[0..len]);
+        self.dev.poll(&self.ctl);
+        try std.testing.expectEqual(0, self.serial().read(&received));
+    }
+};
+
+test "RP CDC boundary retires an armed IN by abort and accounts a host ACK once" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Ack = enum { none, before_boundary, at_fence, latched_only };
+    const Fence = struct {
+        var bit: u32 = 0;
+        var control: *volatile BufferControlMmio = undefined;
+
+        // The host's ACK lands while EP_ABORT waits for the transaction to end:
+        // the STATUS writeback precedes DONE.
+        fn writeback(mask: u32) void {
+            if (mask & bit == 0) return;
+            peripherals.USB.EP_ABORT.on_write = null;
+            control.modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 0 });
+        }
+    };
+    for (std.enums.values(Ack)) |ack| {
+        var f: CDC_Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.dtr(true);
+        try f.write("abc");
+        try std.testing.expectEqual(1, f.control(.in).read().AVAILABLE_0);
+        try std.testing.expectEqual(0, f.control(.in).read().PID_0);
+        switch (ack) {
+            .none => {},
+            .before_boundary => f.host_in(),
+            .at_fence => {
+                // BUFF_STATUS precedes the AVAILABLE writeback.
+                f.complete(.in);
+                Fence.bit = f.bit(.in);
+                Fence.control = f.control(.in);
+                peripherals.USB.EP_ABORT.on_write = Fence.writeback;
+            },
+            .latched_only => f.complete(.in),
+        }
+        f.ctl.dispatched = 0;
+        f.latch_dtr(false);
+        f.dev.poll(&f.ctl);
+        peripherals.USB.EP_ABORT.on_write = null;
+
+        const taken = ack != .none;
+        try std.testing.expectEqual(.closed, f.serial().session().phase);
+        try std.testing.expectEqual(0, f.ctl.dispatched & f.bit(.in));
+        try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & f.bit(.in));
+        // Only a buffer still AVAILABLE is fenced by EP_ABORT.
+        if (ack != .before_boundary)
+            try std.testing.expect(peripherals.USB.EP_ABORT.history & f.bit(.in) != 0);
+        // A packet the host took keeps its PID; one it never took gives it back.
+        try f.expect_idle_in(@intFromBool(!taken), 0);
+
+        f.dtr(true);
+        try f.write("d");
+        try std.testing.expectEqual(@as(u1, @intFromBool(taken)), f.control(.in).read().PID_0);
+    }
+}
+
+test "RP CDC boundary retires an owed or armed terminating ZLP" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |armed| {
+        var f: CDC_Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.dtr(true);
+        const full: [64]u8 = @splat('x');
+        try f.write(&full);
+        try std.testing.expectEqual(0, f.control(.in).read().PID_0);
+        f.host_in();
+        if (armed) {
+            // The completion handler arms the ZLP that terminates the transfer.
+            f.dev.poll(&f.ctl);
+            const zlp = f.control(.in).read();
+            try std.testing.expectEqual(1, zlp.AVAILABLE_0);
+            try std.testing.expectEqual(0, zlp.LENGTH_0);
+            try std.testing.expectEqual(1, zlp.PID_0);
+        }
+        f.ctl.dispatched = 0;
+        f.latch_dtr(false);
+        f.dev.poll(&f.ctl);
+        // An owed ZLP is never armed and an armed one is taken back unsent: either way
+        // the last PID the host took is the full packet's.
+        try std.testing.expectEqual(0, f.ctl.dispatched & f.bit(.in));
+        try f.expect_idle_in(0, 0);
+        try std.testing.expect(f.serial().session().tx_idle);
+        f.dtr(true);
+        try f.write("d");
+        try std.testing.expectEqual(1, f.control(.in).read().PID_0);
+    }
+}
+
+test "RP CDC boundary keeps an empty OUT listen and scrubs a completed one" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Out = enum { kept, completed, dispatched, status_before_writeback };
+    const Writeback = struct {
+        var control: *volatile BufferControlMmio = undefined;
+
+        // The controller writes the buffer back while the retirement waits for it,
+        // after SETUP dispatch has started.
+        fn at_clock(_: u64) void {
+            if (peripherals.USB.SIE_STATUS.bits.SETUP_REC != 0) return;
+            time.on_clock = null;
+            control.modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 1, .LENGTH_0 = 3 });
+        }
+    };
+    for (std.enums.values(Out)) |out| {
+        var f: CDC_Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.dtr(true);
+        try f.expect_listen(0, 0);
+        switch (out) {
+            .kept => {},
+            .completed => f.host_out("old"),
+            .dispatched => {
+                // Delivered to the session but not read before the boundary.
+                f.host_out("old");
+                f.dev.poll(&f.ctl);
+                try std.testing.expectEqual(f.bit(.out), f.ctl.dispatched);
+            },
+            .status_before_writeback => {
+                f.complete(.out);
+                Writeback.control = f.control(.out);
+                time.on_clock = Writeback.at_clock;
+            },
+        }
+        f.ctl.dispatched = 0;
+        f.latch_dtr(false);
+        f.dev.poll(&f.ctl);
+        try std.testing.expect(time.on_clock == null);
+        try std.testing.expectEqual(0, f.ctl.dispatched & f.bit(.out));
+        try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & f.bit(.out));
+        // A kept listen still expects DATA0; a consumed DATA0 is followed by DATA1.
+        try f.expect_listen(@intFromBool(out != .kept), 0);
+        try std.testing.expectEqual(0, f.serial().available());
+        f.dtr(true);
+        try f.expect_fresh_out_delivered();
+    }
+}
+
+test "RP CDC boundary revalidates co-latched completions and preserves unrelated ones" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    var f: CDC_Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    f.dtr(true);
+    try f.write("abc");
+    f.host_in();
+    f.host_out("old");
+    peripherals.USB.BUFF_STATUS.raw |= f.notifi_bit();
+    f.ctl.dispatched = 0;
+    f.latch_dtr(false);
+    f.dev.poll(&f.ctl);
+    // The bulk completions belong to the retired session: the poll's snapshot is taken
+    // after SETUP dispatch, and only the notification completion remains for it.
+    try std.testing.expectEqual(f.notifi_bit(), f.ctl.dispatched);
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw);
+    try f.expect_idle_in(0, 0);
+    try f.expect_listen(1, 0);
+}
+
+test "RP CDC boundary keeps STALL on halted endpoints" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |busy| {
+        var f: CDC_Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.dtr(true);
+        if (busy) try f.write("abc");
+        try f.dev.interface.ep_halt(f.endpoint(.in));
+        try f.dev.interface.ep_halt(f.endpoint(.out));
+        // A completed OUT buffer's STATUS writeback cleared STALL.
+        if (busy) f.host_out("old");
+        f.latch_dtr(false);
+        f.dev.poll(&f.ctl);
+        try std.testing.expect(f.dev.interface.halted.contains(f.endpoint(.in)));
+        try std.testing.expect(f.dev.interface.halted.contains(f.endpoint(.out)));
+        // An armed IN the host never took gives back its PID, as the idle one keeps it.
+        try f.expect_idle_in(1, 1);
+        try f.expect_listen(@intFromBool(busy), 1);
+    }
+}
+
+test "RP CDC attributes a kept listen's completion during SETUP dispatch to the old session" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Late = struct {
+        var fixture: *CDC_Fixture = undefined;
+
+        // The kept listen completes while the rise's status is being published.
+        fn at_status(mask: u32) void {
+            if (mask & 1 == 0 or peripherals.USB.SIE_STATUS.bits.SETUP_REC != 0) return;
+            peripherals.USB.EP_ABORT.on_write = null;
+            fixture.host_out("old");
+        }
+    };
+    var f: CDC_Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try f.expect_listen(0, 0);
+    // The first rise from Initial retires the pair in place on this controller.
+    Late.fixture = &f;
+    peripherals.USB.EP_ABORT.on_write = Late.at_status;
+    f.ctl.dispatched = 0;
+    f.dtr(true);
+    try std.testing.expect(peripherals.USB.EP_ABORT.on_write == null);
+    try std.testing.expectEqual(2, RetireProbe.calls);
+    try std.testing.expectEqual(.open, f.serial().session().phase);
+    try std.testing.expectEqual(0, f.ctl.dispatched & f.bit(.out));
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & f.bit(.out));
+    try f.expect_listen(1, 0);
+    try f.expect_fresh_out_delivered();
+}
+
+test "RP data IN submission with a latched bus reset revokes instead of arming" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Controller = Recording(test_controller(.{ .echo = usb.drivers.EchoExample{} }));
+    var dev = CDC_Device.init();
+    var ctl: Controller = .{};
+    defer dev.deinit(&ctl);
+    test_setup(&dev, &ctl, test_configuration_setup(1));
+    const ep = ctl.inner.drivers().?.echo.descriptor.ep_in.endpoint;
+    peripherals.USB.SIE_STATUS.latch(.{ .BUS_RESET = 1 });
+    try std.testing.expectEqual(0, dev.interface.ep_writev(ep.num, &.{"old"}));
+    try std.testing.expectEqual(.unavailable, dev.interface.lifetime);
+    try std.testing.expectEqual(0, buffer_control[@backingInt(ep.num)].in.read().AVAILABLE_0);
+    // The next poll consumes the reset first and with it the SETUP and the completions
+    // that latched before it.
+    latch_setup(test_configuration_setup(1));
+    const out_bit = buffer_status_bit(@backingInt(ctl.inner.drivers().?.echo.descriptor.ep_out.endpoint.num), true);
+    peripherals.USB.BUFF_STATUS.raw |= out_bit;
+    latch_interrupts(.{ .SETUP_REQ = 1, .BUFF_STATUS = 1, .BUS_RESET = 1 });
+    const setups = ctl.setups;
+    ctl.dispatched = 0;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(1, ctl.resets);
+    try std.testing.expectEqual(setups, ctl.setups);
+    try std.testing.expectEqual(0, ctl.dispatched);
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw);
+    try std.testing.expectEqual(0, peripherals.USB.SIE_STATUS.read().SETUP_REC);
+    try std.testing.expectEqual(.live, dev.interface.lifetime);
+}
+
+test "RP poll that begins Unavailable consumes the reset before a co-latched SETUP" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    var dev = TestDevice.init();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    dev.interface.revoke(.unavailable);
+    latch_setup(test_configuration_setup(1));
+    peripherals.USB.BUFF_STATUS.raw |= 1 << 2;
+    latch_interrupts(.{ .SETUP_REQ = 1, .BUFF_STATUS = 1, .BUS_RESET = 1 });
+    dev.poll(&ctl);
+    // Only the reset is reported; the SETUP and the completion are retired with it.
+    try ctl.expect("b");
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw);
+    try std.testing.expectEqual(0, peripherals.USB.SIE_STATUS.read().SETUP_REC);
+    try std.testing.expectEqual(.live, dev.interface.lifetime);
+    dev.poll(&ctl);
+    try ctl.expect("b");
+}
+
+test "RP retires a SETUP and completions co-latched with the reset after an Unavailable exit" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Reset = struct {
+        fn latch() void {
+            RetireProbe.before = null;
+            peripherals.USB.SIE_STATUS.latch(.{ .BUS_RESET = 1 });
+        }
+    };
+    var f: CDC_Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    f.dtr(true);
+    try f.write("abc");
+    const generation = f.ctl.inner.get_configuration_generation();
+
+    RetireProbe.calls = 0;
+    RetireProbe.before = Reset.latch;
+    f.latch_dtr(false);
+    f.dev.poll(&f.ctl);
+    try std.testing.expectEqual(1, RetireProbe.calls);
+    try std.testing.expectEqual(error.Unavailable, RetireProbe.last.?);
+    try std.testing.expectEqual(.unavailable, f.dev.interface.lifetime);
+    try std.testing.expect(f.ctl.inner.drivers() == null);
+    // No reply and no STALL for the revoked request.
+    try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+    try std.testing.expectEqual(0, buffer_control[0].in.read().STALL);
+
+    // Before the next poll: a SETUP, the old request's status IN, the bulk pair and an
+    // unrelated completion, all co-latched with the reset.
+    latch_setup(test_get_descriptor_setup(18));
+    buffer_control[0].in.modify(.{ .AVAILABLE_0 = 0 });
+    peripherals.USB.BUFF_STATUS.raw |= 1 | f.bit(.in) | f.bit(.out) | f.notifi_bit();
+    f.control(.in).modify(.{ .AVAILABLE_0 = 0 });
+    f.control(.out).modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 1, .LENGTH_0 = 3 });
+    latch_interrupts(.{ .SETUP_REQ = 1, .BUFF_STATUS = 1, .BUS_RESET = 1 });
+    const setups = f.ctl.setups;
+    f.ctl.dispatched = 0;
+    f.dev.poll(&f.ctl);
+    try std.testing.expectEqual(setups, f.ctl.setups);
+    try std.testing.expectEqual(0, f.ctl.dispatched);
+    try std.testing.expectEqual(0, f.ctl.statuses);
+    try std.testing.expectEqual(1, f.ctl.resets);
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw);
+    const status = peripherals.USB.SIE_STATUS.read();
+    try std.testing.expectEqual(0, status.SETUP_REC);
+    try std.testing.expectEqual(0, status.BUS_RESET);
+    try std.testing.expectEqual(.live, f.dev.interface.lifetime);
+    try std.testing.expect(generation != f.ctl.inner.get_configuration_generation());
+    try std.testing.expectEqual(0, f.control(.in).read().AVAILABLE_0);
+    try std.testing.expectEqual(0, f.control(.out).read().AVAILABLE_0);
+
+    // Nothing is left for a later poll, and the fresh lifetime enumerates.
+    f.dev.poll(&f.ctl);
+    try std.testing.expectEqual(setups, f.ctl.setups);
+    test_setup(&f.dev, &f.ctl, test_configuration_setup(1));
+    try std.testing.expectEqual(.initial, f.serial().session().phase);
+}
+
+test "RP discards a SETUP latched together with a bus reset" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    // Latches a second SETUP once poll has acknowledged the co-latched one's SETUP_REC.
+    const Late = struct {
+        fn latch() void {
+            if (peripherals.USB.SIE_STATUS.ack.SETUP_REC == 0) return;
+            peripherals.USB.SIE_STATUS.after_write = null;
+            latch_setup(test_configuration_setup(2));
+        }
+    };
+    var dev = TestDevice.init();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    peripherals.USB.SIE_STATUS.after_write = Late.latch;
+    defer peripherals.USB.SIE_STATUS.after_write = null;
+    latch_setup(test_configuration_setup(1));
+    latch_interrupts(.{ .SETUP_REQ = 1, .BUS_RESET = 1 });
+    dev.poll(&ctl);
+    try ctl.expect("b");
+    try std.testing.expectEqual(null, ctl.setup_value);
+    try std.testing.expectEqual(0, peripherals.USB.SIE_STATUS.read().BUS_RESET);
+    try std.testing.expectEqual(1, peripherals.USB.SIE_STATUS.read().SETUP_REC);
+    dev.poll(&ctl);
+    try ctl.expect("bp");
+    try std.testing.expectEqual(2, ctl.setup_value.?);
+}
+
+test "RP CDC boundary returns Unavailable for a bus reset at each step" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Sweep = struct {
+        var at: usize = 0;
+        var reads: usize = 0;
+        var fired = false;
+        var in_at_latch: u32 = 0;
+        var out_at_latch: u32 = 0;
+        var fixture: *CDC_Fixture = undefined;
+
+        fn count() void {
+            reads += 1;
+            if (reads != at) return;
+            fired = true;
+            in_at_latch = fixture.control(.in).raw;
+            out_at_latch = fixture.control(.out).raw;
+            peripherals.USB.SIE_STATUS.latch(.{ .BUS_RESET = 1 });
+        }
+    };
+    var hits: usize = 0;
+    var unavailable: usize = 0;
+    var step: usize = 1;
+    while (step < 100) : (step += 1) {
+        var f: CDC_Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.dtr(true);
+        try f.write("abc");
+        f.host_out("old");
+        f.latch_dtr(false);
+        f.ctl.dispatched = 0;
+        RetireProbe.calls = 0;
+        Sweep.at = step;
+        Sweep.reads = 0;
+        Sweep.fired = false;
+        Sweep.fixture = &f;
+        peripherals.USB.SIE_STATUS.on_read = Sweep.count;
+        f.dev.poll(&f.ctl);
+        peripherals.USB.SIE_STATUS.on_read = null;
+        if (!Sweep.fired) break;
+        hits += 1;
+
+        if (f.dev.interface.lifetime == .unavailable) {
+            unavailable += 1;
+            try std.testing.expectEqual(error.Unavailable, RetireProbe.last.?);
+            // Nothing is published once the reset has latched: no bulk arm, no reply.
+            if (f.control(.out).read().AVAILABLE_0 != 0)
+                try std.testing.expectEqual(Sweep.out_at_latch, f.control(.out).raw);
+            if (f.control(.in).read().AVAILABLE_0 != 0)
+                try std.testing.expectEqual(Sweep.in_at_latch, f.control(.in).raw);
+            try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+            try std.testing.expectEqual(0, buffer_control[0].in.read().STALL);
+        }
+        // A retirement that started dispatches no completion of the old session.
+        if (RetireProbe.calls != 0)
+            try std.testing.expectEqual(0, f.ctl.dispatched & (f.bit(.in) | f.bit(.out)));
+
+        f.dev.poll(&f.ctl);
+        try std.testing.expectEqual(1, f.ctl.resets);
+        try std.testing.expectEqual(0, f.ctl.statuses);
+        try std.testing.expectEqual(.live, f.dev.interface.lifetime);
+        try std.testing.expect(f.ctl.inner.drivers() == null);
+        try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & (f.bit(.in) | f.bit(.out)));
+        try std.testing.expectEqual(0, f.control(.in).read().AVAILABLE_0);
+        try std.testing.expectEqual(0, f.control(.out).read().AVAILABLE_0);
+    }
+    try std.testing.expect(step < 100);
+    try std.testing.expect(unavailable >= 4);
+    try std.testing.expect(hits > unavailable);
+}
+
+test "RP2040 B0/B1 CDC fall stops USBCTRL, holds the detach and reacquires from poll" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+    const Device = polled_for_chip(.{ .sync_noops = 0 }, .RP2040);
+    const Sentinel = struct {
+        var touched = false;
+        var registers: @TypeOf(peripherals.USB.*) = undefined;
+        var dpram: @TypeOf(peripherals.USB_DPRAM.*) = undefined;
+        var stopped_at: u64 = 0;
+
+        fn touch() void {
+            touched = true;
+        }
+
+        // After Detached nothing may touch the controller or its DPRAM.
+        fn arm() void {
+            stopped_at = time.now_us;
+            peripherals.USB.SIE_STATUS.on_read = touch;
+            registers = peripherals.USB.*;
+            dpram = peripherals.USB_DPRAM.*;
+        }
+
+        fn expect_untouched() !void {
+            try std.testing.expect(!touched);
+            try std.testing.expect(std.mem.eql(u8, std.mem.asBytes(&registers), std.mem.asBytes(peripherals.USB)));
+            try std.testing.expect(std.mem.eql(u8, std.mem.asBytes(&dpram), std.mem.asBytes(peripherals.USB_DPRAM)));
+        }
+    };
+    peripherals.SYSINFO.CHIP_ID.write(.{ .REVISION = 1 });
+    defer peripherals.SYSINFO.CHIP_ID.write(.{ .REVISION = 2 });
+    time.on_clock = null;
+    microzig.hal.rom.flash_resets = 0;
+    var dev = Device.init();
+    var ctl: Recording(CDC_Controller) = .{};
+    defer dev.deinit(&ctl);
+    try std.testing.expect(dev.interface.retire_by_detach);
+    RetireProbe.install(&dev.interface);
+    test_setup(&dev, &ctl, test_configuration_setup(1));
+    const serial = &ctl.inner.drivers().?.serial;
+    const ep_in = serial.descriptor.ep_in.endpoint;
+    const ep_out = serial.descriptor.ep_out.endpoint;
+    const notifi = serial.descriptor.ep_notifi.endpoint;
+
+    // The first rise of an attachment does not detach.
+    test_setup(&dev, &ctl, test_dtr_setup(true));
+    try std.testing.expectEqual(0, RetireProbe.calls);
+    try std.testing.expectEqual(.open, serial.session().phase);
+    try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+    try std.testing.expectEqual(3, serial.write("abc"));
+    _ = serial.flush();
+    const generation = ctl.inner.get_configuration_generation();
+    const owner = dev.owner_generation;
+
+    // The fall's SETUP with the rise's status, the bulk pair and the notification
+    // all completed and pending.
+    latch_setup(test_dtr_setup(false));
+    buffer_control[0].in.modify(.{ .AVAILABLE_0 = 0 });
+    buffer_control[@backingInt(ep_in.num)].in.modify(.{ .AVAILABLE_0 = 0 });
+    buffer_control[@backingInt(ep_out.num)].out.modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 1, .LENGTH_0 = 3 });
+    peripherals.USB.BUFF_STATUS.raw |= 1 | buffer_status_bit(@backingInt(ep_in.num), false) |
+        buffer_status_bit(@backingInt(ep_out.num), true) | buffer_status_bit(@backingInt(notifi.num), false);
+    peripherals.USB.INTS.modify(.{ .BUFF_STATUS = 1 });
+    ctl.dispatched = 0;
+    RetireProbe.after = Sentinel.arm;
+    Sentinel.touched = false;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(1, RetireProbe.calls);
+    try std.testing.expectEqual(error.Detached, RetireProbe.last.?);
+    try std.testing.expectEqual(.detached, dev.interface.lifetime);
+    try std.testing.expectEqual(0, ctl.dispatched);
+    try std.testing.expectEqual(0, ctl.statuses);
+    try std.testing.expectEqual(0, ctl.resets);
+    try std.testing.expect(ctl.inner.drivers() == null);
+    try std.testing.expect(generation != ctl.inner.get_configuration_generation());
+    try std.testing.expect(!resets.reset_done(.only(.usbctrl)));
+    try std.testing.expectEqual(0, peripherals.USB.SIE_CTRL.read().PULLUP_EN);
+    try Sentinel.expect_untouched();
+
+    // An old flash-reset target and armed status are released without their callback.
+    var old_handle = dev;
+    flash_reset.?.target = .{ .interface = &dev.interface, .status = &dev.flash_reset_status };
+    dev.flash_reset_status = .armed;
+
+    // The hold lasts at least the detach interval from the stop.
+    time.now_us = Sentinel.stopped_at + detach_interval_ms * 1_000 - 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.detached, dev.interface.lifetime);
+    try Sentinel.expect_untouched();
+    time.now_us = Sentinel.stopped_at + detach_interval_ms * 1_000;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.live, dev.interface.lifetime);
+    try std.testing.expect(owner != dev.owner_generation);
+    try std.testing.expect(!old_handle.owns_usbctrl());
+    try std.testing.expect(flash_reset.?.target == null);
+    try std.testing.expectEqual(.idle, dev.flash_reset_status);
+    try std.testing.expectEqual(0, microzig.hal.rom.flash_resets);
+    try std.testing.expectEqual(0, ctl.resets);
+    try std.testing.expect(dev.interface.retire_by_detach);
+    try std.testing.expect(resets.reset_done(.only(.usbctrl)));
+    try std.testing.expectEqual(1, peripherals.USB.SIE_CTRL.read().PULLUP_EN);
+
+    // The fresh attachment enumerates, and its first rise does not detach.
+    RetireProbe.install(&dev.interface);
+    latch_interrupts(.{ .BUS_RESET = 1 });
+    dev.poll(&ctl);
+    test_setup(&dev, &ctl, test_configuration_setup(1));
+    const fresh = &ctl.inner.drivers().?.serial;
+    try std.testing.expectEqual(.initial, fresh.session().phase);
+    test_setup(&dev, &ctl, test_dtr_setup(true));
+    try std.testing.expectEqual(0, RetireProbe.calls);
+    try std.testing.expectEqual(.open, fresh.session().phase);
+    try std.testing.expectEqual(3, fresh.write("new"));
+    _ = fresh.flush();
+    try std.testing.expectEqual(1, buffer_control[@backingInt(ep_in.num)].in.read().AVAILABLE_0);
+    try std.testing.expectEqual(0, buffer_control[@backingInt(ep_in.num)].in.read().PID_0);
+    try std.testing.expectEqual(1, buffer_control[@backingInt(ep_out.num)].out.read().AVAILABLE_0);
 }

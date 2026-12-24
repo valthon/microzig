@@ -257,16 +257,6 @@ pub fn is_set_address(request_type: u8, request: u8) bool {
     return request_type == 0x00 and request == 0x05;
 }
 
-/// Whether a request other than SET_ADDRESS is served even though it may have taken over a
-/// status task written for the request before it: it has no data stage (wLength 0).
-/// Completing its status stage is the answer the controller gives such a request when it
-/// accepts it, so a status stage the old task let through gave it nothing it would not have
-/// had (docs/design/usb-device.md, "Nordic EP0 action racing a new SETUP", Decision, step 3).
-/// SET_ADDRESS is left to the peripheral after any task, before this is asked.
-pub fn served_after_status(packet: Setup) bool {
-    return packet.length == 0;
-}
-
 /// Whether a SETUP packet is SET_CONFIGURATION: a standard request to the device, host to
 /// device (bmRequestType 0x00), with bRequest 9.
 fn is_set_configuration(packet: Setup) bool {
@@ -705,13 +695,6 @@ test "a refused request answers nothing" {
     // The next SETUP packet starts afresh.
     ep0.setup(get_descriptor(255));
     try std.testing.expectEqual(Action.stall, ep0.setup_handled());
-}
-
-test "only a request without data is served after a status task" {
-    try std.testing.expect(served_after_status(set_line_coding(0)));
-    try std.testing.expect(served_after_status(.{ .request_type = 0x00, .request = 9, .length = 0 }));
-    try std.testing.expect(!served_after_status(set_line_coding(7)));
-    try std.testing.expect(!served_after_status(get_descriptor(18)));
 }
 
 test "SET_ADDRESS is told by bmRequestType and bRequest alone" {

@@ -133,6 +133,8 @@ const SieStatus = struct {
     on_read: ?*const fn () void = null,
     /// Runs after a read has taken its snapshot: an event that follows the sample.
     after_read: ?*const fn () void = null,
+    /// Runs after an acknowledgment write: an event that follows the clear.
+    after_write: ?*const fn () void = null,
 
     pub fn read(self: *@This()) Bits {
         if (self.on_read) |on_read| on_read();
@@ -158,6 +160,7 @@ const SieStatus = struct {
             self.bits.BUS_RESET = 0;
             registers.INTS.modify(.{ .BUS_RESET = 0 });
         }
+        if (self.after_write) |after_write| after_write();
     }
 
     pub fn latch(self: *@This(), mask: Bits) void {
@@ -174,10 +177,18 @@ const SieStatus = struct {
 
 const EndpointAbort = struct {
     raw: u32 = 0,
+    /// Every bit ever written, for checking which buffers were aborted.
+    history: u32 = 0,
+    /// Buffers whose abort never reports DONE: a controller that does not go idle.
+    withheld: u32 = 0,
+    /// If set, runs on every write before DONE is reported: an event at the fence.
+    on_write: ?*const fn (u32) void = null,
 
     pub fn write_raw(self: *@This(), mask: u32) void {
         self.raw = mask;
-        registers.EP_ABORT_DONE.raw |= mask;
+        self.history |= mask;
+        if (self.on_write) |on_write| on_write(mask);
+        registers.EP_ABORT_DONE.raw |= mask & ~self.withheld;
     }
 };
 
