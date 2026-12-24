@@ -32,7 +32,9 @@ what happens next.
 | Cortex-M0, or a core of the second row without an MPU | none | |
 
 The smallest region an MPU supports differs between chips, so the code probes it through RBAR
-instead of assuming it. The guard is one such region, aligned to its size. Privileged code
+instead of assuming it. The guard is one such region, aligned to its size, and at least 128 bytes
+when `microzig_options.cpu.enable_fpu` is set, so that the larger exception frame of code with
+floating-point state cannot step over it ([nrf52-fpu.md](nrf52-fpu.md)). Privileged code
 keeps the default memory map wherever no enabled region applies (PRIVDEFENA). The whole MPU is off
 inside HardFault and NMI, so that a fault handler can still run.
 
@@ -90,8 +92,10 @@ cores have no protection.
   `stack_bounds.zig`.
 - MPU register layouts for the M0+, M3, M4 and M7: `mpu_test.zig`. Both run in core's `zig build
   test`.
-- Overflow faults before it reaches `.bss`: on hardware, an RP2040 (MPU) and an RP2350 (MSPLIM). The
-  M3, M4 and M7 paths, the second core, heap claims and the opt-out are untested on hardware.
+- Overflow faults before it reaches `.bss`: on hardware, an RP2040 (MPU) and an RP2350 (MSPLIM).
+- An exception frame with floating-point state faults in the guard and writes nothing below it: on
+  hardware, an nRF52840 (M4 MPU), by `selftest_fpu`.
+- The M3 and M7 paths, the second core, heap claims and the opt-out are untested on hardware.
 
 ## Open questions
 

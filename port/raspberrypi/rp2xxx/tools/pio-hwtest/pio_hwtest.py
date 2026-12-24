@@ -315,7 +315,7 @@ SELFTEST_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".
 SHA_SELFTEST_SRC = os.path.join(os.path.dirname(os.path.dirname(SELFTEST_SRC)),
                                "rp2350_only", "sha256_selftest.zig")
 SHA_BOARD = "Raspberry Pi Pico 2 W"
-NON_SECURE_CASES = ("init_default", "init_granted", "no_dcp", "no_fpu")
+NON_SECURE_CASES = ("core1_fpu", "init_default", "init_granted", "no_dcp", "no_fpu")
 
 
 def table_names(path=SELFTEST_SRC):

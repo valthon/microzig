@@ -474,13 +474,13 @@ class NonSecureVerdictTests(unittest.TestCase):
     def transcript(self):
         return (["BOARD Raspberry Pi Pico 2 W chip=RP2350 package=RP2350A arch=arm suite=non_secure"]
                 + [f"TEST {name} PASS observed" for name in hw.NON_SECURE_CASES]
-                + ["SUMMARY pass=4 fail=0 skip=0 board=Raspberry Pi Pico 2 W"])
+                + [f"SUMMARY pass={len(hw.NON_SECURE_CASES)} fail=0 skip=0 board=Raspberry Pi Pico 2 W"])
 
     def test_complete(self):
         self.assertEqual(hw.verdict(self.transcript(), suite="non_secure"), (0, []))
 
     def test_incomplete_or_wrong_image(self):
-        for index in range(6):
+        for index in range(len(self.transcript())):
             lines = self.transcript()
             del lines[index]
             self.assertNotEqual(hw.verdict(lines, suite="non_secure")[0], 0)

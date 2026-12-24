@@ -44,7 +44,7 @@ launched it (a MicroZig Secure image, a pico-sdk one, or the fixture below).
 | --- | --- | --- | --- |
 | `low_power.capture_boot_evidence` | runs | skipped (`low_power` is a `@compileError` there) | nothing |
 | `enable_dcp` (when `use_dcp`) | sets `CPACR.CP4` | sets `CPACR_NS.CP4` (N3) | set `NSACR.CP4`, or the image sets `hal.use_dcp = false` |
-| FPU (core `_start`, when `cpu.enable_fpu`) | sets `CPACR.CP10/CP11` | sets `CPACR_NS.CP10/CP11` (N3) | set `NSACR.CP10` and `NSACR.CP11`, or build soft-float |
+| FPU (core `_start`, when `cpu.enable_fpu`) | sets `CPACR.CP10/CP11` and the [context mode](nrf52-fpu.md#fpu-state-at-startup) | the same on the Non-secure copies (N3), and `FPCCR.LSPEN`, which both states share (Armv8-M ARM DDI0553B.y D1.2, FPCCR) | set `NSACR.CP10` and `NSACR.CP11`, or build soft-float; set `FPCCR.LSPENS` if it needs `LSPEN` to stay clear |
 | `watchdog.disable` | runs | skipped (N1) | own the watchdog: disable it or service it |
 | SIO spinlock clear | Secure bank | Non-secure bank (SIO is banked, §3.1.1) | nothing |
 | `sha256.init_lease` | runs | skipped (`rp2350-sha256.md`) | nothing |
@@ -135,6 +135,10 @@ test needs a Secure stage.
 | `init_granted` | as `init_default`, and ACCESSCTRL grants `NSP` to WATCHDOG, RESETS, CLOCKS and SPI1 (so SPI1's reset control is Non-secure-accessible, §10.6.2.2). Start state that a Secure `init_sequence` would change: the watchdog runs with a long timeout, one granted-but-unused block (SPI1) is held in reset, and one generator that `clock_config` programs has a different divider | payload `pass`; core 0 sees `WATCHDOG.CTRL.ENABLE` still 1, SPI1 still in reset, the divider unchanged | N1 holds when granted |
 | `no_dcp` | `NSACR = CP10 \| CP11` | Secure HardFault, `CFSR.NOCP`, stacked PC in the payload; recorded `CPACR_NS.CP4` set | N3 for the DCP, and the fixture's fault capture |
 | `no_fpu` | `NSACR = CP4` | Secure HardFault, `CFSR.NOCP`, stacked PC in the payload; recorded `CPACR_NS.CP10/CP11` set | N3 for the FPU |
+
+Before these cases, `core1_fpu` launches a Secure function on core 1 that checks the FPU state
+`launch_core1_with_stack` sets up ([nrf52-fpu.md](nrf52-fpu.md)) and one division. It is separate
+because an FPU context live in the launcher would change what the cases test.
 
 After `init_granted` the launcher restores ACCESSCTRL (`CFGRESET`, §10.6.3), stops the watchdog,
 releases SPI1 and restores the divider.

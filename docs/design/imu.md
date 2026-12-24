@@ -1492,7 +1492,8 @@ Interface questions from DRIVER_DESIGN §7:
   is never lost.
 - **Notification:** the glue ISR calls `interrupt`; the consumer services until
   `more == false`, then waits with the check made atomic with going to sleep: interrupts
-  masked, `if (!imu.pending()) wfi`, interrupts unmasked. A Cortex-M `WFI` wakes on an
+  masked, `if (!imu.pending()) wfi`, interrupts unmasked. On an nRF52 the sleep is
+  `hal.power.wait_for_interrupt` ([nrf52-fpu.md](nrf52-fpu.md)). A Cortex-M `WFI` wakes on an
   interrupt that becomes pending while masked: its wakeup events include an exception that
   would preempt if PRIMASK were 0 (ARMv7-M Architecture Reference Manual, WFI; the phase 2
   self-test exercises it on the board), so an edge that lands

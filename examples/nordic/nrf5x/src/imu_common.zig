@@ -133,7 +133,7 @@ pub fn wait(imu: IMU) void {
     // clear wakes the core even while PRIMASK is set.
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    if (!imu.pending()) asm volatile ("wfi" ::: .{ .memory = true });
+    if (!imu.pending()) nrf.power.wait_for_interrupt();
 }
 
 var adapter: Bus = .init(bus, .from_ms(20));
@@ -386,7 +386,7 @@ pub fn main() !void {
             }
         }
         if (report != null or recovery != .active or next < count) {
-            asm volatile ("wfi" ::: .{ .memory = true });
+            nrf.power.wait_for_interrupt();
         } else if (!more) wait(imu);
     }
 }

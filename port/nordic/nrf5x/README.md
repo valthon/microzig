@@ -2,6 +2,17 @@
 
 HALs and register definitions for nrf5x devices
 
+## Floating point
+
+The nRF52 chips build for the hard-float ABI, so `f32` arithmetic runs on the FPU. `f64` stays in
+software. Interrupt handlers may use the FPU. C or assembly archives that an application links must
+be built for the same ABI (`-mfloat-abi=hard -mfpu=fpv4-sp-d16`); the linker does not reject others.
+
+Sleep with `hal.power.wait_for_interrupt()`, not `microzig.cpu.wfi()`. The FPU's exception flags keep
+its interrupt pending, which Nordic says can wake the chip unexpectedly; the call clears them
+([nRF52840 anomaly 87](https://docs.nordicsemi.com/r/bundle/errata_nrf52840_rev3/page/err/nrf52840/rev3/latest/anomaly_840_87.html)).
+See the [design](../../../docs/design/nrf52-fpu.md).
+
 ## Bluetooth LE on nRF52840
 
 In the build, derive the firmware target with the Nordic port's `with_ble` and set
@@ -347,6 +358,13 @@ magnitudes, and PDM sample variation. The microphone check accepts quiet-room
 noise. The board needs only its USB connection.
 
 Evidence: ran on a XIAO nRF52840 Sense.
+
+### FPU self-test
+
+Build `xiao_nrf52840_sense_selftest_fpu` from `examples/nordic/nrf5x`. The USB CDC harness reports
+the FPU state after startup, the FPU registers of the foreground and two nested interrupt handlers,
+the anomaly 87 clear, wakes and awake cycles while sleeping, and a stack guard fault. The board
+needs only its USB connection.
 
 ## IEEE 802.15.4 on nRF52840
 

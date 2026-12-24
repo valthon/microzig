@@ -25,7 +25,7 @@ All in `port/nordic/nrf5x/src/hal/`, exported from `hal.zig`.
 | DMA streams | `pwm.zig:Pwm`, `pdm.zig:Pdm` | start, poll events, stop; never waits |
 | Blocking with DMA | `saadc.zig:sample_buffer`, `qspi.zig:QSPI`, `ecb.zig:encrypt_block` | returns once the DMA has finished; without that confirmation SAADC and QSPI return an error and keep the buffer, and ECB panics |
 | Blocking without DMA | `nvmc.zig:Region`, `temp.zig:read`, `rng.zig:fill` | returns the result or a timeout |
-| System | `clocks.zig`, `time.zig`, `power.zig`, `wdt.zig` | clocks, time base, reset reason, watchdog |
+| System | `clocks.zig`, `time.zig`, `power.zig`, `wdt.zig` | clocks, time base, sleep ([nrf52-fpu.md](nrf52-fpu.md#sleep)) and reset reason, watchdog |
 
 `drivers.zig:InternalFlash` and `QspiFlash` put NVMC and QSPI behind the [key-value
 store](kv-store.md).
@@ -169,5 +169,6 @@ mode. An error before the comparator is turned off changes nothing.
   overflows ([#246](https://github.com/valthon/microzig/issues/246)).
 - `hal.time` uses the RC oscillator without BLE, calibrated once at start, even on a board with a
   32.768 kHz crystal. Later temperature changes are not corrected.
-- SAADC, TEMP, RNG, POWER and WDT are written for the nRF52840 but do not refuse other chips.
+- SAADC, TEMP, RNG, WDT and the reset reason in `power.zig` are written for the nRF52840 but do not
+  refuse other chips.
 - The CryptoCell has no driver ([#187](https://github.com/valthon/microzig/issues/187)).
