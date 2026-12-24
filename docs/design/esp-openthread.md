@@ -1177,12 +1177,14 @@ after a terminal as it does with idle RX already on, so the limits below are als
   864 µs, so the bound does not count on it (esp-ieee802154.md table 5, "Legacy sender ACK wait"). A
   peer that received the frame, and whose ACK was lost, counts from its ACK's end. A parent that answers
   a data request without CSMA-CA begins 192 to 512 µs after it (IEEE §7.5.6.3), at most 1,056 µs after
-  the request's end. The watchdog's wait covers that, and by the same clause a device waits for the
-  frame only once it has the ACK. A parent that uses CSMA-CA, as OpenThread does, can begin at any time,
-  during the wait too. A frame that begins before the receiver is up is lost, and the repeat covers it:
-  a unicast's sender gets no ACK, and a device whose request got no ACK asks again. So nothing requires
-  the time after `no_ack` to be as short as after `sent`, or the wait to end when the ACK can no longer
-  come.
+  the request's end, so during the wait. By the same clause a device waits for that frame only once it
+  has the ACK. A parent that uses CSMA-CA, as OpenThread does, can begin at any time, during the wait
+  too. The wait receives only the ACK, so a frame that begins before the receiver is up is lost. For a
+  unicast the repeat covers that: its sender gets no ACK, and a device whose request got no ACK asks
+  again. Nothing covers a broadcast. It has no ACK and the MAC does not repeat it, so this station misses
+  one that begins during the wait, as it misses one that begins while it transmits, and only a layer
+  above can send it again. That holds for every length of the wait, so nothing requires the time after
+  `no_ack` to be as short as after `sent`, or the wait to end when the ACK can no longer come.
 - After an ACK with Frame Pending, a parent without CSMA-CA can begin after the turnaround alone, 192 µs,
   sooner than the bound. The receiver then has only the rest of the preamble and can lose the frame,
   which the parent sends again.
