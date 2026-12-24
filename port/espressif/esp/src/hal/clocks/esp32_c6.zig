@@ -5,6 +5,8 @@ const PCR = peripherals.PCR;
 const PMU = peripherals.PMU;
 const rom = microzig.hal.rom;
 const clocks = microzig.hal.clocks;
+const sleep_clock = @import("sleep_c6.zig");
+const analog = @import("../pmu_analog_c6.zig");
 
 // helpful links:
 // - https://github.com/espressif/esp-idf/blob/master/components/esp_hw_support/port/esp32c6/rtc_clk.c
@@ -57,26 +59,12 @@ pub const Config = struct {
     cpu_clk_freq: u32,
     apb_clk_freq: u32,
 
-    /// Initializes a clock config for this cpu frequency.
+    /// Initializes a clock config for an exact whole-MHz CPU frequency.
     pub fn init(cpu_clk_freq: u32) clocks.Error!Config {
-        const cpu_clk_source: CPU_ClockSource = if (cpu_clk_freq <= xtal_clk_freq and cpu_clk_freq != 0) blk: {
-            const quotient = xtal_clk_freq / cpu_clk_freq;
-            if (quotient > 32) return error.InvalidCpuClockFrequency;
-            const div: u10 = @intCast(quotient);
-            const real_freq: u32 = (xtal_clk_freq + div / 2) / div;
-
-            if (real_freq != cpu_clk_freq) {
+        const cpu_clk_source: CPU_ClockSource = if (cpu_clk_freq <= xtal_clk_freq) blk: {
+            if (cpu_clk_freq == 0 or cpu_clk_freq % 1_000_000 != 0 or xtal_clk_freq % cpu_clk_freq != 0)
                 return error.InvalidCpuClockFrequency;
-            }
-
-            // The cpu and ahb low speed dividers only accept powers of two.
-            if (!std.math.isPowerOfTwo(div)) {
-                return error.InvalidCpuClockFrequency;
-            }
-
-            break :blk .{
-                .xtal_clk = div,
-            };
+            break :blk .{ .xtal_clk = @intCast(xtal_clk_freq / cpu_clk_freq) };
         } else if (cpu_clk_freq == 80_000_000) .{
             .pll_clk = .{ .cpu_freq = .@"80mhz" },
         } else if (cpu_clk_freq == 120_000_000) .{
@@ -92,17 +80,25 @@ pub const Config = struct {
 
     /// Initializes a clock config for this cpu frequency at comptime. Triggers a compilation error
     /// if the frequency is invalid.
-    pub fn init_comptime(cpu_clk_freq: u32) Config {
+    pub fn init_comptime(comptime cpu_clk_freq: u32) Config {
         return init(cpu_clk_freq) catch {
             @compileError(std.fmt.comptimePrint("Invalid cpu clock frequency: {}", .{cpu_clk_freq}));
         };
     }
 
-    /// Initializes a clock config from a cpu clock source.
-    pub fn init_from_cpu_clock_source(cpu_clk_source: CPU_ClockSource) Config {
+    /// Initializes a clock config from a source and validates its divider.
+    pub fn init_from_cpu_clock_source(cpu_clk_source: CPU_ClockSource) clocks.Error!Config {
         const cpu_clk_freq: u32 = switch (cpu_clk_source) {
             .pll_clk => |pll_clk| pll_clk.cpu_freq.freq(),
-            .xtal_clk => |div| xtal_clk_freq / div,
+            .xtal_clk => |div| blk: {
+                // The ROM delay calibration stores an integer count of CPU ticks per microsecond.
+                // ESP-IDF v6.1.1 rtc_clk_cpu_freq_mhz_to_config also takes whole MHz.
+                if (div == 0 or xtal_clk_freq % (@as(u32, div) * 1_000_000) != 0)
+                    return error.InvalidCpuClockFrequency;
+                // C6 TRM v1.2 Table 8.2-2 lists power-of-two LS dividers.
+                if (!std.math.isPowerOfTwo(div)) return error.InvalidCpuClockFrequency;
+                break :blk xtal_clk_freq / div;
+            },
         };
 
         const apb_clk_freq: u32 = switch (cpu_clk_source) {
@@ -117,14 +113,24 @@ pub const Config = struct {
         };
     }
 
-    /// Applies this clock config.
+    /// Applies this clock config. Panics on a PLL calibration timeout,
+    /// leaving CPU and AHB on undivided XTAL.
     pub fn apply(config: Config) void {
+        const valid = init_from_cpu_clock_source(config.cpu_clk_source) catch |err| @panic(@errorName(err));
+        if (config.cpu_clk_freq != valid.cpu_clk_freq or config.apb_clk_freq != valid.apb_clk_freq)
+            @panic("Clock frequencies do not match the CPU clock source");
+
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
 
         switch (config.cpu_clk_source) {
             .pll_clk => |pll_clk| {
+                const needs_calibration = pll_uncalibrated;
+                if (needs_calibration) sleep_clock.Saved.switch_to_undivided_xtal();
                 bbpll_enable();
+                if (needs_calibration) {
+                    calibrate_bbpll_on_xtal() catch @panic("ESP32-C6 PLL calibration timeout");
+                }
                 switch_to_pll(pll_clk.cpu_freq);
             },
             .xtal_clk => |div| {
@@ -211,13 +217,22 @@ fn rom_cpu_frequency_update(freq: u32) void {
     rom.functions.ets_update_cpu_frequency(freq / 1_000_000);
 }
 
-/// Powers up the bbpll and ungates it.
-///
-/// NOTE: unlike the esp32c3 the analog side of the pll is not configured here. The esp32c6 rom
-/// does not export the regi2c helpers, the analog registers have to be driven through the
-/// HP I2C_ANA_MST peripheral instead (see `../analog/esp32_c6.zig`). The rom bootloader already calibrates the pll to 480 MHz
-/// before it hands over control, so re-running that calibration is only needed once this hal
-/// starts powering the pll down again.
+/// The bootloader hands off a calibrated BBPLL. The HAL sets this after a
+/// power-down and keeps it set until calibration succeeds. Access this state
+/// with HP interrupts masked.
+pub var pll_uncalibrated: bool = false;
+
+/// Call with interrupts masked, BBPLL powered and CPU/AHB on undivided XTAL.
+pub fn calibrate_bbpll_on_xtal() analog.Error!void {
+    std.debug.assert(pll_uncalibrated);
+    std.debug.assert(PCR.SYSCLK_CONF.read().SOC_CLK_SEL == 0);
+    std.debug.assert(PCR.CPU_FREQ_CONF.read().CPU_LS_DIV_NUM == 0);
+    std.debug.assert(PCR.AHB_FREQ_CONF.read().AHB_LS_DIV_NUM == 0);
+    try analog.calibrate_pll();
+    pll_uncalibrated = false;
+}
+
+/// Powers up and ungates BBPLL.
 fn bbpll_enable() void {
     PMU.IMM_HP_CK_POWER.write(.{
         .TIE_HIGH_XPD_BB_I2C = 1,

@@ -50,7 +50,7 @@ fn measure_cpu_hz() u64 {
     const start_ticks = timer_ticks() orelse return 0;
     const start_cycles = cycle_count();
     // 100 milliseconds at the documented 16 MHz systimer rate keeps snapshot
-    // overhead below the tolerance even at 1.25 MHz. The cycle bound is
+    // overhead below the tolerance even at 5 MHz. The cycle bound is
     // independent of the timer and covers even a stalled systimer.
     while (cycle_count() -% start_cycles < 32_000_000) {
         const ticks = timer_ticks() orelse return 0;
@@ -127,8 +127,8 @@ pub fn main() void {
     csr.mpccr.write_raw(0);
     csr.mpcmr.write(.{ .count_en = 1, .count_sat = 0 });
 
-    // Every supported frequency, including all six power-of-two XTAL dividers.
-    const frequencies = [_]u32{ 1_250_000, 2_500_000, 5_000_000, 10_000_000, 20_000_000, 40_000_000, 80_000_000, 120_000_000, 160_000_000 };
+    // Exercise every ordered transition among the supported XTAL and PLL rates.
+    const frequencies = [_]u32{ 5_000_000, 10_000_000, 20_000_000, 40_000_000, 80_000_000, 120_000_000, 160_000_000 };
     const transitions = comptime blk: {
         @setEvalBranchQuota(100_000);
         const Transition = struct {

@@ -179,7 +179,12 @@ Keep the existing `Error` tags. Check in this order:
    when neither source is specified.
 2. Mask interrupts. Return `UnsupportedClock` unless RTC_SLOW_CLK uses RC_SLOW and
    the active CPU uses a valid XTAL divider or the C3 HAL 80/160 MHz PLL configuration
-   from `hal/clocks/esp32_c3.zig`. Read the active registers. When selecting GPIO0/1,
+   from `hal/clocks/esp32_c3.zig`. HAL XTAL configs require whole MHz for the
+   ROM delay rate. The rollback host test uses 1 MHz (XTAL / 40), the slowest HAL
+   rate: it checks that applying it sets the ROM to one tick per microsecond, then
+   sets a different ROM value and checks that rollback restores the divider and
+   that value.
+   Read the active registers. When selecting GPIO0/1,
    also require software ownership of oscillator power (`XTAL32K_XPD_FORCE=1`),
    `XPD_XTAL_32K=0`, `XTAL32K_EXT_CLK_FO=0`, `XTAL32K_WDT_EN=0` and
    `DIG_XTAL32K_EN=0`. Return `InvalidPin` on a conflict before changing pulls or

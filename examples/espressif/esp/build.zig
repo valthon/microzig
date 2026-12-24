@@ -1885,16 +1885,17 @@ pub fn build(b: *std.Build) void {
                 const generated_chip = fw.exe.root_module.import_table.get("microzig").?.import_table.get("chip").?;
                 const host_chip = b.createModule(.{ .root_source_file = generated_chip.root_source_file });
                 host_chip.addImport("microzig", host_tests.root_module);
-                const pmu = b.createModule(.{ .root_source_file = mz_dep.path("port/espressif/esp/src/hal/pmu_c6.zig") });
-                pmu.addImport("microzig", host_tests.root_module);
+                const hal = b.createModule(.{ .root_source_file = mz_dep.path("port/espressif/esp/src/hal/test_sleep_c6.zig") });
+                hal.addImport("microzig", host_tests.root_module);
                 host_tests.root_module.addImport("chip", host_chip);
-                host_tests.root_module.addImport("pmu", pmu);
-                host_tests.root_module.addImport("mmio", b.createModule(.{ .root_source_file = mz_dep.path("core/src/mmio.zig") }));
+                host_tests.root_module.addImport("hal", hal);
+                hal.addImport("shared-registers", c3_host_module.import_table.get("shared-registers").?);
                 const run_tests = b.addRunArtifact(host_tests);
                 // Both the explicit host-test step and the batch example gate
                 // run these tests, so literal IDF regressions block acceptance.
-                b.step("test-sleep-c6", "Compare C6 PMU plans to literal IDF profiles").dependOn(&run_tests.step);
+                b.step("test-sleep-c6", "Test C6 sleep clocks and compare PMU plans to IDF profiles").dependOn(&run_tests.step);
                 b.getInstallStep().dependOn(&run_tests.step);
+                test_step.dependOn(&run_tests.step);
                 const check_vectors = b.addSystemCommand(&.{ "python3", "tools/sleep_c6_idf_reference.py", "--check" });
                 b.step("check-sleep-c6-idf", "Regenerate and compare C6 vectors using ESP-IDF v5.5.1").dependOn(&check_vectors.step);
             }

@@ -1,6 +1,6 @@
 // Host-test checklist for docs/design/esp32c3-sleep.md.
 // Design rule                                      | Test
-// Source, clock, crystal and pad admission         | c3_deep_source_validation, c3_deep_clock_admission, C3 enters and rolls back with the 500 kHz XTAL clock config, c3_deep_pad_ownership
+// Source, clock, crystal and pad admission         | c3_deep_source_validation, c3_deep_clock_admission, C3 enters and rolls back with the 1 MHz XTAL clock config, c3_deep_pad_ownership
 // Post-settle and bracketed GPIO decisions          | c3_deep_gpio_masks_and_admission
 // Early refusal preserves previous owners           | both refusal phases restore the previous RTC GPIO enable selection, c3_deep_gpio_masks_and_admission
 // Half-range, wrap and re-arm across an old match  | c3_deep_timer_order_and_wrap, c3_deep_rearm_during_old_expiry, C3 programs and samples the entire 48-bit timer
@@ -1335,7 +1335,7 @@ test "c3_deep_gpio_masks_and_admission" {
         const after_arm = if (scenario >= 4) try expect_entry_compare(32) else 0;
         var rollback = try microzig.next(after_arm, &rtc.STATE0, false);
         if (scenario == 7) rollback = try microzig.next(rollback + 1, &rtc.STATE0, false);
-        try expect_rollback(rollback, true, scenario >= 4, true, 40);
+        try expect_rollback(rollback, true, scenario >= 4, true, microzig.initial_rom_cpu_ticks_per_us);
         const first = try microzig.next(0, &gpio_regs.IN, false);
         try expect_event(first - 1, microzig.delay_address, 1010, false);
         try expect_access(first - 2, &mux.GPIO[4], true);
@@ -1426,7 +1426,7 @@ test "c3_deep_late_refusals" {
             if (ticks == 32) try expect_event(rollback - 3, @intFromPtr(&rtc.INT_RAW_RTC), 1 << 10, false);
             try expect_event(rollback - 2, @intFromPtr(&gpio_regs.IN), 16, false);
             try expect_access(rollback - 1, &rtc.GPIO_WAKEUP, false);
-            try expect_rollback(rollback, false, true, !caller_owned, 40);
+            try expect_rollback(rollback, false, true, !caller_owned, microzig.initial_rom_cpu_ticks_per_us);
             const park_low = try microzig.next(entry_end, &rtc.SLP_TIMER0, true);
             try expect.expectEqual(@as(u32, 1 << 10), microzig.log[park_low + 4].pending_before_ack & (1 << 10));
             if (caller_owned) {
@@ -1447,19 +1447,30 @@ test "c3_deep_late_refusals" {
     }
 }
 
-test "C3 enters and rolls back with the 500 kHz XTAL clock config" {
+test "C3 clock config rejects fractional MHz" {
     const expect = @import("std").testing;
-    const crystal = comptime @import("clocks/esp32_c3.zig").Config.init_comptime(500_000);
+    const Config = @import("clocks/esp32_c3.zig").Config;
+    try expect.expectError(error.InvalidCpuClockFrequency, Config.init(500_000));
+    try expect.expectError(error.InvalidCpuClockFrequency, Config.init(13_333_333));
+    for ([_]u10{ 0, 3, 80, 1023 }) |div|
+        try expect.expectError(error.InvalidCpuClockFrequency, Config.init_from_cpu_clock_source(.{ .xtal_clk = div }));
+    try expect.expectEqual(@as(u32, 1_000_000), (try Config.init_from_cpu_clock_source(.{ .xtal_clk = 40 })).cpu_clk_freq);
+}
+
+test "C3 enters and rolls back with the 1 MHz XTAL clock config" {
+    const expect = @import("std").testing;
+    const crystal = comptime @import("clocks/esp32_c3.zig").Config.init_comptime(1_000_000);
     microzig.reset();
     record = undefined;
     crystal.apply();
     const original = system.SYSCLK_CONF.read();
-    try expect.expectEqual(@as(u10, 79), original.PRE_DIV_CNT);
-    const saved_ticks_per_us = 1;
+    try expect.expectEqual(@as(u10, 39), original.PRE_DIV_CNT);
+    try expect.expectEqual(@as(u32, 1), microzig.rom_cpu_ticks_per_us);
+    const saved_ticks_per_us: u32 = 2;
     microzig.rom_cpu_ticks_per_us = saved_ticks_per_us;
     microzig.len = 0;
     try expect.expectError(error.TimerExpired, enter(.{ .allow_usb_loss = true, .timer_ticks = 1 }, null));
-    try expect.expectEqual(@as(u32, saved_ticks_per_us), microzig.rom_cpu_ticks_per_us);
+    try expect.expectEqual(saved_ticks_per_us, microzig.rom_cpu_ticks_per_us);
     const entry_end = try expect_entry_compare(1);
     try expect_rollback(try microzig.next(entry_end, &rtc.STATE0, false), false, true, true, saved_ticks_per_us);
     try expect.expectEqual(original, system.SYSCLK_CONF.read());
@@ -1483,7 +1494,7 @@ test "C3 programs and samples the entire 48-bit timer" {
         const entry_end = try expect_entry_compare(32);
         const request_write = try microzig.next(entry_end, &rtc.STATE0, true);
         try expect.expectEqual(@as(u32, 1), microzig.log[request_write].value >> 31);
-        try expect_rollback(try microzig.next(request_write + 1, &rtc.STATE0, false), false, true, true, 40);
+        try expect_rollback(try microzig.next(request_write + 1, &rtc.STATE0, false), false, true, true, microzig.initial_rom_cpu_ticks_per_us);
     }
 }
 
@@ -1503,7 +1514,7 @@ test "c3_deep_rearm_during_old_expiry" {
     const request_write = try microzig.next(pending + 1, &rtc.STATE0, true);
     try expect.expectEqual(@as(u32, 1), microzig.log[request_write].value >> 31);
     try expect.expect(!microzig.wake_delivered and !microzig.interrupt_delivered);
-    try expect_rollback(try microzig.next(request_write + 1, &rtc.STATE0, false), false, true, true, 40);
+    try expect_rollback(try microzig.next(request_write + 1, &rtc.STATE0, false), false, true, true, microzig.initial_rom_cpu_ticks_per_us);
 }
 
 test "C3 deep sleep preserves an edge just before masking" {

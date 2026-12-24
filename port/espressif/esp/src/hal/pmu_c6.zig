@@ -11,6 +11,7 @@ pub const idf_reference = @import("pmu_c6_idf.zig");
 /// SRAM, not MMIO. LP firmware/loaders must leave these 16 bytes alone.
 pub const milestone_address = 0x5000_3fe0;
 pub inline fn milestone(byte: u8, address: usize) void {
+    if (comptime @import("builtin").is_test) return;
     // Companion startup may be inspecting an unknown retained image.
     if (comptime @hasDecl(microzig, "options") and @import("lp_companion_config.zig").enabled) return;
     const record: *volatile [4]u32 = @ptrFromInt(milestone_address);

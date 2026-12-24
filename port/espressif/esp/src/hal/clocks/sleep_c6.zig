@@ -1,4 +1,4 @@
-//! Sleep-only C6 clock transaction. ESP-IDF v5.5.1 rtc_clk.c:174–180,
+//! C6 sleep clock transaction. ESP-IDF v5.5.1 rtc_clk.c:174–180,
 //! 252–270,335–345; rtc_time.c:35–246. TRM v1.2 §§8.2.4.1,14.3.6.
 const std = @import("std");
 const shared = @import("shared-registers");
@@ -25,48 +25,59 @@ pub const Saved = struct {
         };
     }
     pub fn to_xtal(_: Saved) void {
-        diag.milestone(0x20, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
-        diag.milestone(0x29, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
-        // rtc_clk_cpu_freq_to_xtal: AHB divider, CPU divider, then source.
-        p.PCR.AHB_FREQ_CONF.modify(.{ .AHB_LS_DIV_NUM = 0 });
+        switch_to_undivided_xtal();
+    }
+
+    pub fn switch_to_undivided_xtal() void {
+        diag.milestone(0x20, @intFromPtr(&p.PCR.CPU_FREQ_CONF));
+        // C6 TRM v1.2 §8.2.4.1: keep CPU an integer multiple of AHB.
+        // Speed up CPU first on XTAL. On PLL both LS dividers are inactive,
+        // so either order can prepare them before the source switch (compare
+        // ESP-IDF v6.1.1 esp32c6/rtc_clk.c: rtc_clk_cpu_freq_to_xtal).
         diag.milestone(0x29, @intFromPtr(&p.PCR.CPU_FREQ_CONF));
         p.PCR.CPU_FREQ_CONF.modify(.{ .CPU_LS_DIV_NUM = 0 });
+        diag.milestone(0x29, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
+        p.PCR.AHB_FREQ_CONF.modify(.{ .AHB_LS_DIV_NUM = 0 });
         diag.milestone(0x21, @intFromPtr(&p.PCR.SYSCLK_CONF));
         p.PCR.SYSCLK_CONF.modify(.{ .SOC_CLK_SEL = 0 });
         rom.ets_update_cpu_frequency(clocks.xtal_clk_freq / 1_000_000);
     }
     pub fn restore(self: Saved) analog.Error!void {
+        const pll = self.sys.SOC_CLK_SEL == 1;
+        // Calibrate whatever the saved CPU source: USB Serial/JTAG takes its
+        // 48 MHz clock from BBPLL even while the CPU runs on XTAL (C6 TRM
+        // v1.2 §32.2), and this runs from the undivided XTAL to_xtal left.
         var calibration: analog.Error!void = {};
-        if (self.sys.SOC_CLK_SEL == 1) {
-            // IDF recalibrates even though HP_ACTIVE has powered PLL back up.
+        if (clocks.pll_uncalibrated) {
+            // HP_ACTIVE can restore power before software restores calibration.
             diag.milestone(0x22, @intFromPtr(&p.PMU.IMM_HP_CK_POWER));
             p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_HIGH_XPD_BB_I2C = 1, .TIE_HIGH_XPD_BBPLL = 1, .TIE_HIGH_XPD_BBPLL_I2C = 1 });
             diag.milestone(0x29, @intFromPtr(&p.PMU.IMM_HP_CK_POWER));
             p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_HIGH_GLOBAL_BBPLL_ICG = 1 });
-            calibration = analog.calibrate_pll();
+            calibration = clocks.calibrate_bbpll_on_xtal();
+            // A PLL caller stays on XTAL40 with the ROM delay rate to_xtal
+            // set; an XTAL caller gets its clock back and the error.
+            if (pll) try calibration;
         }
         diag.milestone(0x23, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
-        // A genuinely uncalibrated PLL must not be selected. Restore the PLL
-        // dividers either way, but on failure keep the undivided XTAL that
-        // to_xtal left, so the ROM delay rate stays an exact integer, and
-        // report Timeout.
-        calibration catch |err| {
-            diag.milestone(0x29, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
-            p.PCR.AHB_FREQ_CONF.modify(.{ .AHB_HS_DIV_NUM = self.ahb.AHB_HS_DIV_NUM });
-            diag.milestone(0x29, @intFromPtr(&p.PCR.CPU_FREQ_CONF));
-            p.PCR.CPU_FREQ_CONF.modify(.{ .CPU_HS_DIV_NUM = self.cpu.CPU_HS_DIV_NUM, .CPU_HS_120M_FORCE = self.cpu.CPU_HS_120M_FORCE });
-            rom.ets_update_cpu_frequency(clocks.xtal_clk_freq / 1_000_000);
-            return err;
-        };
-        // On XTAL, slow AHB first, then CPU, and select the saved source last.
+        // On XTAL, slow AHB first, then CPU. Keep XTAL undivided while
+        // preparing PLL: the saved LS fields are dormant on PLL and need
+        // not form a valid XTAL pair.
         diag.milestone(0x29, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
-        p.PCR.AHB_FREQ_CONF.modify(.{ .AHB_LS_DIV_NUM = self.ahb.AHB_LS_DIV_NUM, .AHB_HS_DIV_NUM = self.ahb.AHB_HS_DIV_NUM });
+        p.PCR.AHB_FREQ_CONF.modify(.{ .AHB_LS_DIV_NUM = if (pll) 0 else self.ahb.AHB_LS_DIV_NUM, .AHB_HS_DIV_NUM = self.ahb.AHB_HS_DIV_NUM });
         diag.milestone(0x29, @intFromPtr(&p.PCR.CPU_FREQ_CONF));
-        p.PCR.CPU_FREQ_CONF.modify(.{ .CPU_LS_DIV_NUM = self.cpu.CPU_LS_DIV_NUM, .CPU_HS_DIV_NUM = self.cpu.CPU_HS_DIV_NUM, .CPU_HS_120M_FORCE = self.cpu.CPU_HS_120M_FORCE });
+        p.PCR.CPU_FREQ_CONF.modify(.{ .CPU_LS_DIV_NUM = if (pll) 0 else self.cpu.CPU_LS_DIV_NUM, .CPU_HS_DIV_NUM = self.cpu.CPU_HS_DIV_NUM, .CPU_HS_120M_FORCE = self.cpu.CPU_HS_120M_FORCE });
         diag.milestone(0x29, @intFromPtr(&p.PCR.SYSCLK_CONF));
         p.PCR.SYSCLK_CONF.modify(.{ .SOC_CLK_SEL = self.sys.SOC_CLK_SEL });
+        if (pll) {
+            diag.milestone(0x29, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
+            p.PCR.AHB_FREQ_CONF.modify(.{ .AHB_LS_DIV_NUM = self.ahb.AHB_LS_DIV_NUM });
+            diag.milestone(0x29, @intFromPtr(&p.PCR.CPU_FREQ_CONF));
+            p.PCR.CPU_FREQ_CONF.modify(.{ .CPU_LS_DIV_NUM = self.cpu.CPU_LS_DIV_NUM });
+        }
         // The caller's exact ROM value returns with its clock.
         rom.ets_update_cpu_frequency(self.rom_cpu_ticks_per_us);
+        return calibration;
     }
 };
 
