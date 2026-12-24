@@ -7,7 +7,7 @@ const codec = struct {
 };
 const Interface = @import("../base/IEEE802154_Radio.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const PayloadDigest = [Sha256.digest_length]u8;
+pub const PayloadDigest = [Sha256.digest_length]u8;
 
 pub const Key = struct {
     bytes: [16]u8 = @splat(0),
@@ -219,6 +219,19 @@ pub const TxPlan = struct {
     /// Inspect caller-owned bytes before taking the radio mask. Key binding
     /// and resend admission happen under the mask in admit().
     pub fn prepare(bytes: []const u8, security: Interface.TxSecurity) Interface.Error!TxPlan {
+        return prepare_hashed(bytes, security, struct {
+            fn sha256(input: []const u8, digest: *PayloadDigest) void {
+                Sha256.hash(input, digest, .{});
+            }
+        }.sha256);
+    }
+
+    /// `prepare` with the port's SHA-256, for a chip that has an accelerator.
+    pub fn prepare_hashed(
+        bytes: []const u8,
+        security: Interface.TxSecurity,
+        comptime sha256: fn (input: []const u8, digest: *PayloadDigest) void,
+    ) Interface.Error!TxPlan {
         if (bytes.len < 2 or bytes.len > Interface.max_frame_len) return error.InvalidFrame;
         const version_2 = bytes[1] & 0x30 == 0x20;
         if (!version_2 and bytes.len < 3) return error.InvalidFrame;
@@ -247,7 +260,7 @@ pub const TxPlan = struct {
             plan.resend_counter = if (security == .keep_counter) counter else null;
             // A collision would allow different plaintext to reuse a
             // nonce. Keep the full cryptographic digest.
-            Sha256.hash(bytes[plan.payload..plan.mic], &plan.payload_digest, .{});
+            sha256(bytes[plan.payload..plan.mic], &plan.payload_digest);
         }
 
         if (security != .none or !parsed.security_enabled) {

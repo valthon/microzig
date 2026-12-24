@@ -1976,7 +1976,9 @@ Rejected:
 Planned changes; files marked new do not exist yet.
 
 - `drivers/src/ieee802154/keys.zig` (new): key slots, counters and the return rule, seal history,
-  probing table (moved from nRF). `TxPlan.hash_header` hashes a resend's header before the mask, and
+  probing table (moved from nRF). `TxPlan.prepare_hashed` takes the port's SHA-256 for the payload
+  digest, which every secured TX needs for the resend that may follow; the software hash, `prepare`'s,
+  is most of the flash that a `transmit` from a cold cache would fetch. `TxPlan.hash_header` hashes a resend's header before the mask, and
   `admit_hashed` takes the hash if the key is still the same (proposal 17, "Room in the limits").
 - `drivers/src/base/IEEE802154_Radio.zig`: the `tx_at_lateness_us` slot, implemented by both
   drivers and required by the OpenThread adapter (ieee802154-enhanced.md decision 6 and its
@@ -2177,7 +2179,7 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | CSL period, peer, sample time | setters | Resolve | mask |
 | MAC state at successful Deinit | Resolve wipes key material and clears counters, seal history, CSL and probing after producer retirement and confirmed isolation, including zero write and read-back of all four MAC key registers. When that read-back or the `tx_security_en` clear fails, Deinit still writes the zeros and wipes the RAM keys, then faults with `producer_revocation` and returns HardwareFault | next Init | mask |
 | Probing table | `set_ack_probing` | Resolve at ACK build, using the received frame's calibrated RSSI and the chip's advertised sensitivity | mask |
-| TX seal history, sent header | Resolve at the launch command | `transmit` admission, `poll` | mask; SHA-256 digest computed in FG before the mask |
+| TX seal history, sent header | Resolve at the launch command | `transmit` admission, `poll` | mask; SHA-256 digest of the payload computed in FG before the mask, by the SHA block, or by `std.crypto` if that times out |
 | MAC security engine registers | Resolve only | MAC on air | mask; read back before the command; every `tx_security_en` clear read back, a failed clear faults. A TX clears the engine before it seals. The ACK step never clears it: it reads back the whole set at levels 5–7 and reads the engine off otherwise; the settlement clears it for a withheld ACK |
 | Outgoing ACK DMA buffer | the ACK step, in place, while the buffer is not live (proposal 17) | MAC, from the notify to the ACK's verified retirement | mask; fence before the notify; `own_ack_dma_live`, which the settlement sets first on `notified` |
 | Sampled MAC latches in EVENT_STATUS | cleared by the ACK step if it reached step 10, otherwise by the settlement (proposal 17) | every sample | mask; the outcome names who cleared |
@@ -2187,7 +2189,7 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | Outcome of the ACK step | the ACK step | `settle` of the same sample | a value on the stack; it does not outlive the settlement |
 | Prepared address words and valid bits: source match, probing and CSL peers | their setters; the source-match words with their settings generation, the peers' words in the ESP reducer after the shared state has changed; Deinit wipes the peers' words | the ACK step | mask; the pinned generation |
 | AES block | `hal.aes` (FG: OpenThread, BLE SMP); Resolve (levels 1–3 ACK and TX) | same | mask per block; each masked section loads its own key and clears it, in RAM code. Resolve does so on every path that loaded its key; the ACK step does it after the notify or the decision to withhold |
-| SHA block | `hal.sha` (FG only) | FG | mask per block, in RAM code; state lives in the caller's context |
+| SHA block | `hal.sha` (FG only): the Mbed TLS hook, and `transmit` for the seal history | FG | mask per block, in RAM code, which loads the state and reads it back; state lives in the caller's context, so the callers can alternate at any block |
 | ECC block | `hal.ecc` (FG only) | FG | owner flag; a second caller gets `Busy` and the software path; interrupts stay enabled while it computes |
 | TIMER0 | Resolve: backoff, response cutoff, or timed launch | Resolve | one role at a time; table 7 |
 | TIMER1 | Resolve: terminal watchdog, STOP | Resolve | base rules; table 7 adds the timed-launch arm point |
@@ -2452,7 +2454,7 @@ rule counts for it on the steps before the first sample, which that run prints a
 | Host unit | the receiver-side rule of GAP-launch on synthetic intervals of every width up to a symbol: a correct launch, at each lateness from 0 to the bound, each offset error from 0 to 3.9 µs and each place of the SFD in its interval, passes; an interval wholly before 0, or wholly past the bound plus 3.9 µs, fails; one wider than a symbol is unmeasured; a mode whose median is shifted out of 0 to the bound fails though each of its launches passes. The launch-command rule the same way, without the offset error: a launch at `S` whose interval crosses the bound passes. An anchor past its bound repeats the batch, up to the limit | no correct launch fails for its interval's width, and a wrong offset fails the mode |
 | Host unit | the port's source check: every `register_chipv7_phy` and `phy_wakeup_init` call after a `hold_rf`, every `phy_close_rf` before a `release_rf`, and a fixture function without the hold that it rejects | the RF holds on every PHY path |
 | Host unit | the shared key, counter-return, seal-history and probing code under both drivers' tests | one counter rule on both chips |
-| Host unit | Annex C vectors through the ESP seal paths; the `ecp.c` replacements with a fake hardware multiply, called through `ecjpake`, `ecdsa` sign and verify, `pk`, and `mbedtls_ecp_gen_key`, and each `hal.ecc` error; the AES and SHA hooks failing | crypto routing and fallback |
+| Host unit | Annex C vectors through the ESP seal paths; the `ecp.c` replacements with a fake hardware multiply, called through `ecjpake`, `ecdsa` sign and verify, `pk`, and `mbedtls_ecp_gen_key`, and each `hal.ecc` error; the AES and SHA hooks failing; the payload digest of every length, from the SHA block and with it timing out | crypto routing and fallback |
 | Hardware self-test | SHA-256 and P-256 against `std.crypto`; AES-CCM* against Annex C; the SAR entropy source on and off | the accelerators |
 | Hardware self-test | GAP-rng: the RNG in D with no source, with the SAR source, in the entropy arm, in R, and in portable Sleep (phase I), on both chips, and on the C6 with Wi-Fi and with BLE holding RF | which states have a running source (proposal 10) |
 | Hardware self-test | GAP-enhack, GAP-launch, GAP-rampstop, GAP-mic, GAP-mask, GAP-csl, GAP-ramp, GAP-filter, GAP-erase, measured against a peer with hardware SFD capture | table 5 |

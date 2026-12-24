@@ -37,7 +37,7 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
         pub inline fn stage_tx(self: *Handle, request: *const Interface.TxRequest, call: *core.Call) Interface.Error!void {
             const copied: ?u8 = Platform.state(self).copy_tx(request.bytes) catch null;
             const len = copied orelse 255;
-            const security = if (comptime core.enhanced) try enhanced_mac.codec.keys.TxPlan.prepare(request.bytes, request.security) else {};
+            const security = if (comptime core.enhanced) try keys.TxPlan.prepare_hashed(request.bytes, request.security, payload_digest) else {};
             const csma_entropy = if (copied != null and request.csma_ca and request.max_csma_backoffs != 0)
                 Platform.entropy(self)
             else
@@ -55,6 +55,13 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
                 .resend = if (core.enhanced) security.hash_header(&Platform.state(self).extension().security, request.bytes) else {},
                 .receive_after = if (core.enhanced) request.receive_after else {},
             } };
+        }
+
+        /// The digest that the seal history keeps of a secured payload. The software
+        /// hash runs from flash, and a cold cache makes it by far the longest
+        /// step of `stage_tx`.
+        fn payload_digest(payload: []const u8, digest: *keys.PayloadDigest) void {
+            Platform.sha256(payload, digest) catch std.crypto.hash.sha2.Sha256.hash(payload, digest, .{});
         }
 
         fn from(ptr: *anyopaque) *Handle {

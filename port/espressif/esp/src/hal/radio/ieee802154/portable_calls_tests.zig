@@ -181,3 +181,26 @@ test "each backoff seed follows from the words of Enable and the clock" {
         for (seen[0..i]) |earlier| try expect(word.* != earlier);
     }
 }
+
+test "a secured frame's payload digest comes from the accelerator, or from software if that times out" {
+    if (!core.enhanced) return;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const header = [_]u8{ 0x69, 0xa8, 7, 0x34, 0x12, 1, 0, 2, 0, 0x0d, 1, 0, 0, 0, 1 };
+    const mic_len = 4;
+    var bytes: [Interface.max_frame_len]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @truncate(i *% 37 +% 11);
+    @memcpy(bytes[0..header.len], &header);
+    defer host.accelerator = .{};
+    // Every payload length, among them both sides of a 64-byte block's end.
+    for (header.len + mic_len..bytes.len + 1) |len| for ([_]bool{ false, true }) |fails| {
+        host.accelerator = .{ .fails = fails };
+        const tx = try translate(&.{ .bytes = bytes[0..len], .channel = 11, .security = .assign_counter });
+        var expected: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(bytes[header.len .. len - mic_len], &expected, .{});
+        try std.testing.expectEqualSlices(u8, &expected, &tx.security.payload_digest);
+        try expect_equal(1, host.accelerator.runs);
+    };
+    host.accelerator = .{};
+    _ = try translate(&.{ .bytes = &bytes, .channel = 11 });
+    try expect_equal(0, host.accelerator.runs);
+}

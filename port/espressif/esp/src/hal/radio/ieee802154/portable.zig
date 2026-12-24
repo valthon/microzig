@@ -1644,6 +1644,10 @@ const Table = calls.Table(Radio, struct {
         return if (comptime core.enhanced) Backoffs.seed(self) else variant.entropy();
     }
 
+    pub fn sha256(input: []const u8, digest: *[32]u8) error{Timeout}!void {
+        microzig.hal.sha.hash(.sha256, input, digest) catch return error.Timeout;
+    }
+
     pub inline fn owns(self: *const Radio) bool {
         return owner == self;
     }
