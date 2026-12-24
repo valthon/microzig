@@ -77,6 +77,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
+const cdc_write = @import("pio_selftest/cdc_write.zig");
 const protocol = @import("esp_peer/protocol.zig");
 const programs = @import("esp_peer/programs.zig");
 const registers = @import("esp_peer/registers.zig");
@@ -181,11 +182,26 @@ fn uart() hal.uart.UART {
 var console_tx: [4096]u8 = undefined;
 var console_head: usize = 0;
 var console_len: usize = 0;
+/// The terminal at the last poll: one configuration and one CDC terminal session.
+var console_current: ?cdc_write.Identity = null;
+/// The terminal the queued text belongs to. Null while text waits for a first one.
+var console_owner: ?cdc_write.Identity = null;
+/// The terminal of the command being handled; everything it emits goes there.
+var command_owner: ?cdc_write.Identity = null;
+/// The terminal that issued `lp_trial`. Records the trial emits later, outside a command,
+/// go only there: a reopened terminal reads them with `lp_status`.
+var trial_owner: ?cdc_write.Identity = null;
 fn emit(comptime fmt: []const u8, args: anytype) void {
     emit_record(null, fmt, args);
 }
 
 fn emit_record(id: ?[32]u8, comptime fmt: []const u8, args: anytype) void {
+    const owner = command_owner orelse if (id != null) trial_owner else console_current;
+    // A terminal that is gone gets nothing more, and its text never reaches the next one.
+    if (!cdc_write.Identity.eql(owner, console_current)) return;
+    if (console_current) |current| {
+        if (console_owner == null) console_owner = current;
+    }
     var buffer: [512]u8 = undefined;
     const text = (if (id) |value|
         std.mem.print(&buffer, "LP_PEER id={s} " ++ fmt ++ " END\r\n", .{&value} ++ args)
@@ -205,8 +221,18 @@ fn emit_record(id: ?[32]u8, comptime fmt: []const u8, args: anytype) void {
 }
 fn service_console() void {
     usb_device.poll(&usb_controller);
+    const current = cdc_write.identity(&usb_controller);
+    if (!cdc_write.Identity.eql(console_current, current)) {
+        console_current = current;
+        if (console_owner != null) {
+            console_owner = null;
+            console_head = 0;
+            console_len = 0;
+        }
+    }
     const drivers = usb_controller.drivers() orelse return;
     if (console_len > 0) {
+        if (console_owner == null) console_owner = current;
         const count = @min(console_len, console_tx.len - console_head);
         const sent = drivers.serial.write(console_tx[console_head .. console_head + count]);
         console_head = (console_head + sent) % console_tx.len;
@@ -1096,6 +1122,7 @@ fn command(line: []const u8) !void {
                 return;
             }
             lp_trial_id = id;
+            trial_owner = command_owner;
             emit("OK lp_trial {s}", .{&id});
         },
         .lp_start => {
@@ -1174,6 +1201,7 @@ pub fn main() !void {
     var line: [96]u8 = undefined;
     var length: usize = 0;
     var overflow = false;
+    var input_owner: ?cdc_write.Identity = null;
     var next_console_us: u64 = 0;
     while (true) {
         switch (mode) {
@@ -1197,19 +1225,28 @@ pub fn main() !void {
         if (now < next_console_us) continue;
         next_console_us = now + 100;
         service_console();
-        if (usb_controller.drivers()) |drivers| {
-            var buffer: [64]u8 = undefined;
-            const n = drivers.serial.read(&buffer);
-            for (buffer[0..n]) |byte| {
-                if (byte == '\n') {
-                    if (overflow) emit("ERR line_too_long", .{}) else try command(line[0..length]);
-                    length = 0;
-                    overflow = false;
-                } else if (length < line.len) {
-                    line[length] = byte;
-                    length += 1;
-                } else overflow = true;
-            }
+        if (!cdc_write.Identity.eql(input_owner, console_current)) {
+            input_owner = console_current;
+            length = 0;
+            overflow = false;
+        }
+        const owner = console_current orelse continue;
+        var buffer: [64]u8 = undefined;
+        const n = usb_controller.drivers().?.serial.read(&buffer);
+        command_owner = owner;
+        defer command_owner = null;
+        for (buffer[0..n]) |byte| {
+            if (byte == '\n') {
+                if (overflow) emit("ERR line_too_long", .{}) else try command(line[0..length]);
+                length = 0;
+                overflow = false;
+                // A command that polled across a reopen ends the batch: the rest was typed
+                // into the old terminal.
+                if (!cdc_write.Identity.eql(console_current, owner)) break;
+            } else if (length < line.len) {
+                line[length] = byte;
+                length += 1;
+            } else overflow = true;
         }
     }
 }

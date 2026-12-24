@@ -530,5 +530,36 @@ class TrialTranscriptTests(unittest.TestCase):
         device.write.assert_called_once_with(b"\0\nmode idle c6\n")
 
 
+class StatusSessionTests(unittest.TestCase):
+    """The peer drops verdicts produced while the port is closed; status alone must judge."""
+
+    def setUp(self):
+        self.enterContext(redirect_stdout(StringIO()))
+
+    def status(self, *lines):
+        device = Mock()
+        device.__enter__ = Mock(return_value=device)
+        device.__exit__ = Mock(return_value=False)
+        device.write.side_effect = len
+        device.read.return_value = ("\r\n".join(lines) + "\r\n").encode()
+        with patch("pico_peer.open_port", return_value=device):
+            return exchange("COM8", "status", None)
+
+    def test_status_fails_a_run_whose_frame_failures_were_never_delivered(self):
+        self.assertEqual(self.status(
+            "PEER spi c6 frames=3 bytes=48 edges=0,0,0,0,0,0,0,0,0,0 errors=1 clk_hz=1000000"), 1)
+
+    def test_status_fails_on_a_repeated_verdict(self):
+        self.assertEqual(self.status(
+            "PEER rmt tx_widths_64: FAIL first_bad=3",
+            "PEER rmt c6 frames=1 bytes=256 edges=0,0,0,0,0,0,0,0,0,0 errors=0 clk_hz=0"), 1)
+
+    def test_status_passes_a_clean_run_from_its_own_reply(self):
+        self.assertEqual(self.status(
+            "PEER uart parity_rx: PASS",
+            "PEER uart clk: PASS hz=115200 expected=115200 tol=1%",
+            "PEER uart c6 frames=4 bytes=64 edges=0,0,0,0,0,0,0,0,0,0 errors=0 clk_hz=115200"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
