@@ -150,3 +150,4 @@ pub fn init() void {
 pub const gpio = @import("hal/gpio.zig");
 pub const uart = @import("hal/uart.zig");
 pub const uart_buffered = @import("hal/uart_buffered.zig");
+pub const timer = @import("hal/timer.zig");
