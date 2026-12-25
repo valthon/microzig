@@ -157,3 +157,4 @@ pub const i2c = @import("hal/i2c.zig");
 pub const watchdog = @import("hal/watchdog.zig");
 pub const flash = @import("hal/flash.zig");
 pub const se = @import("hal/se.zig");
+pub const sha256 = @import("hal/sha256.zig");
