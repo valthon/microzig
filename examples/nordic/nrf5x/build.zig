@@ -285,6 +285,7 @@ pub fn build(b: *std.Build) void {
             const crypto = files.addCopyFile(b.path(source ++ "crypto.zig"), "crypto.zig");
             _ = files.addCopyFile(b.path(source ++ "entropy.zig"), "entropy.zig");
             _ = files.addCopyFile(b.path(source ++ "p256_job.zig"), "p256_job.zig");
+            _ = files.addCopyFile(b.path(source ++ "cc310_job.zig"), "cc310_job.zig");
             fw.exe.root_module.addImport("nrf_ble_crypto", b.createModule(.{
                 .root_source_file = crypto,
                 .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},

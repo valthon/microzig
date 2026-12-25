@@ -115,7 +115,7 @@ fn scalar_bytes(value: u256) Scalar {
     return bytes;
 }
 
-fn valid_candidate(candidate: Scalar) bool {
+pub fn valid_candidate(candidate: Scalar) bool {
     const zero = std.crypto.timing_safe.eql(Scalar, candidate, zero_scalar);
     const debug = std.crypto.timing_safe.eql(Scalar, candidate, debug_private_key);
     const canonical = if (P256.scalar.rejectNonCanonical(candidate, .big)) |_| true else |_| false;

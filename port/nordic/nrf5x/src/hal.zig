@@ -73,6 +73,10 @@ pub const HAL_Options = struct {
     /// Enable BLE on a target derived with `with_ble`.
     /// Priority 0 belongs to MPSL. With both radios enabled, priority 1 belongs to TIMER3.
     ble: bool = false,
+    /// Use CryptoCell for the nRF52840 BLE provider's P-256 jobs.
+    cc310_p256: bool = false,
+    /// Override the inversion split in a CC310 calibration image.
+    cc310_invert_units: ?usize = null,
     /// Combine CryptoCell TRNG bytes with the separate RNG peripheral's bytes.
     cc310_trng: enum { off, harvest, collect } = .off,
 };

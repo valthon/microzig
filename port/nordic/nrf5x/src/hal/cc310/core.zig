@@ -30,7 +30,7 @@ pub const Options = struct {
     bench_harvest_all: bool = false,
 };
 
-pub const Kind = enum { table, add, dbl, invert, encode, double_jac, add_mixed, normalize_jac, hash, trng_collect, trng_measure };
+pub const Kind = enum { table, add, dbl, invert, encode, double_jac, add_mixed, normalize_jac, hash, trng_collect, trng_measure, blind };
 
 pub const Poll = enum { pending, ready, fault };
 pub const dma_done = 1 << 6;
