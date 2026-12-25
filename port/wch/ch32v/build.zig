@@ -135,6 +135,8 @@ boards: struct {
         suzuduino_uno_v1b: *const microzig.Target,
         lana_tny: *const microzig.Target,
         qtpy_ch32v203: *const microzig.Target,
+        /// The QT Py CH32V203 with the image behind the UF2 loader in uf2_loader/.
+        qtpy_ch32v203_uf2: *const microzig.Target,
         nano_ch32v203: *const microzig.Target,
     },
     ch32v305: struct {
@@ -261,6 +263,16 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     });
 
+    const board_qtpy_ch32v203_uf2 = board_qtpy_ch32v203.derive(.{
+        .preferred_binary_format = .{ .uf2 = .{ .family_id = .CH32V } },
+        .chip = behind_uf2_loader(b, board_qtpy_ch32v203.chip),
+        .board = .{
+            .name = "Adafruit QT Py CH32V203 (UF2 loader)",
+            .url = "https://learn.adafruit.com/adafruit-qt-py-ch32v203",
+            .root_source_file = b.path("src/boards/QTPY_CH32V203_UF2.zig"),
+        },
+    });
+
     const board_nano_ch32v203 = chip_ch32v203x8.derive(.{
         .board = .{
             .name = "nanoCH32V203",
@@ -295,6 +307,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 .suzuduino_uno_v1b = board_suzuduino_uno_v1b,
                 .lana_tny = board_lana_tny,
                 .qtpy_ch32v203 = board_qtpy_ch32v203,
+                .qtpy_ch32v203_uf2 = board_qtpy_ch32v203_uf2,
                 .nano_ch32v203 = board_nano_ch32v203,
             },
             .ch32v305 = .{
@@ -306,6 +319,19 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             },
         },
     };
+}
+
+const uf2_loader_size = 8 * kib;
+
+/// The flash behind the loader, up to the end of the non-zero-wait area
+/// (CH32V203DS0 Table 2-1). Only the first 32 KiB of flash are zero-wait.
+fn behind_uf2_loader(b: *std.Build, chip: microzig.Chip) microzig.Chip {
+    var result = chip;
+    const regions = b.allocator.dupe(microzig.MemoryRegion, chip.memory_regions) catch @panic("out of memory");
+    regions[0].offset = uf2_loader_size;
+    regions[0].length = 224 * kib - uf2_loader_size;
+    result.memory_regions = regions;
+    return result;
 }
 
 /// The UF2 loader for the CH32V203 (docs/design/ch32v203-uf2-loader.md).
@@ -422,6 +448,7 @@ pub fn build(b: *std.Build) void {
         "src/hals/dma.zig",
         "src/hals/eth/checksum.zig",
         "src/hals/peripheral_tests.zig",
+        "src/boards/uf2_loader.zig",
     }) |source| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(source),

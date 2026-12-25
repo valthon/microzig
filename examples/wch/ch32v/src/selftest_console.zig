@@ -38,6 +38,19 @@ pub fn wait_for_host() void {
     }
 }
 
+/// Takes what the host has sent, without waiting.
+pub fn read(buffer: []u8) []const u8 {
+    const drivers = controller.drivers() orelse return "";
+    return buffer[0..drivers.serial.read(buffer)];
+}
+
+/// The state of the CDC port that shows a close at 1200 baud, or null while the
+/// device is not configured.
+pub fn port() ?board.uf2_loader.Host.Port {
+    const drivers = controller.drivers() orelse return null;
+    return .{ .bit_rate = drivers.serial.line_coding.bit_rate.native(), .dtr_drops = drivers.serial.dtr_drops() };
+}
+
 /// A bounded CDC write. Wait for packet completion so reset checks can start
 /// as soon as this returns and the last line has reached the host.
 pub fn print(comptime fmt: []const u8, args: anytype) error{ Disconnected, Timeout }!void {
