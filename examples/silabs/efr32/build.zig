@@ -6,6 +6,16 @@ const MicroBuild = microzig.MicroBuild(.{ .efr32 = true });
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const selected = b.option([]const u8, "example", "only build matching examples");
+    const sleep_variant = b.option(enum {
+        standard,
+        em4_reset,
+        em2_reset,
+        watchdog_em1,
+        watchdog_em2,
+        em4_probe,
+        wake_pin,
+        em2_debug,
+    }, "sleep-variant", "Select an opt-in sleep_selftest image");
     const rail_msla = b.option(bool, "rail-msla", "Download closed libraries from Silicon Labs under their Master Software License Agreement") orelse false;
     const sdk_path = b.option([]const u8, "sdk_path", "Use an offline Simplicity SDK checkout for RAIL");
     const reset_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -80,7 +90,8 @@ pub fn build(b: *std.Build) void {
         probe.get_emitted_elf().addStepDependencies(test_step);
     }
 
-    for ([_][]const u8{ "blinky", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_engines_selftest" }) |name| {
+    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_engines_selftest" }) |name| {
+        if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
         const radio = std.mem.startsWith(u8, name, "rail_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
@@ -103,6 +114,11 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
         });
+        if (std.mem.eql(u8, name, "sleep_selftest")) {
+            const config = b.addOptions();
+            config.addOption([]const u8, "variant", if (sleep_variant) |variant| @tagName(variant) else "standard");
+            firmware.exe.root_module.addOptions("sleep_config", config);
+        }
         if (std.mem.eql(u8, name, "kv_selftest")) {
             firmware.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{
                 .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
