@@ -22,6 +22,9 @@ pub const pins = [_]Pin{
     .{ .port = .b, .index = 0 }, .{ .port = .b, .index = 1 }, .{ .port = .a, .index = 0 },
     .{ .port = .d, .index = 2 },
 };
+pub const i2c_instance: hal.i2c.Instance = .i2c0;
+pub const i2c_sda = pins[4];
+pub const i2c_scl = pins[5];
 pub const user_led: Pin = .{ .port = .a, .index = 7 };
 const console_tx = pins[12];
 const console_rx = pins[11];

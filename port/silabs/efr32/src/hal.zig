@@ -152,3 +152,4 @@ pub const uart = @import("hal/uart.zig");
 pub const uart_buffered = @import("hal/uart_buffered.zig");
 pub const timer = @import("hal/timer.zig");
 pub const adc = @import("hal/adc.zig");
+pub const i2c = @import("hal/i2c.zig");

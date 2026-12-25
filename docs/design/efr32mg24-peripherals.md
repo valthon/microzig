@@ -207,6 +207,10 @@ within the deadline. (RM §§22.3.8.1–2, 22.3.10, 22.3.13.3, 22.5 IF.)
 | Stop | Clear stale MSTOP before STOP and require fresh MSTOP and loss of local ownership. Clear the consumed flags and finish local cleanup before returning. |
 | Recovery | Cancel pending commands, then sample local state and arbitration loss again. If START won the race and the controller still owns the bus, attempt STOP within the recovery budget. If it fails, use ABORT and CORERST. After ARBLOST never send STOP into the winning transfer. |
 
+An ACK with the NACK armed behind it is one step, and so is a repeated START
+with its address. The deadline is checked before the step, not inside it, so
+recovery never meets a bus held halfway through one.
+
 On every exit without local ownership, including failed admission, ARBLOST,
 a deadline in WAIT and successful STOP, issue CLEARPC and CLEARTX, drain RX
 and clear consumed IF bits. TXBL stays set while the buffer is empty and is not

@@ -110,9 +110,24 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(hal_tests).step);
     }
 
+    const i2c_drivers = b.createModule(.{
+        .root_source_file = b.path("../../../drivers/src/root.zig"),
+        .target = b.graph.host,
+    });
+    const i2c_driver_options = b.addOptions();
+    i2c_driver_options.addOption(bool, "asserts", true);
+    i2c_drivers.addOptions("config", i2c_driver_options);
+    const i2c_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/hal/i2c_test.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "drivers", .module = i2c_drivers }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(i2c_tests).step);
+
     add_clock_rejection_tests(b, test_step);
     add_ownership_rejection_tests(b, test_step);
     add_uart_pin_rejection_tests(b, test_step);
+    add_i2c_route_rejection_tests(b, test_step);
     const fetch_tests = b.addTest(.{ .root_module = sdk_fetch_module(b) });
     test_step.dependOn(&b.addRunArtifact(fetch_tests).step);
 
@@ -160,6 +175,34 @@ fn add_uart_pin_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void 
         object.root_module.addImport("hal", hal);
         object.expect_errors = .{ .contains = case.diagnostic };
         test_step.dependOn(&object.step);
+    }
+}
+
+fn add_i2c_route_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    const sources = b.addWriteFiles();
+    const hal = b.createModule(.{ .root_source_file = b.path("src/hal.zig") });
+    for ([_][]const u8{ "Host", "resources" }) |entry_point| {
+        const extra = if (std.mem.eql(u8, entry_point, "Host")) ", false" else "";
+        for ([_][]const u8{ "a", "b" }) |port| {
+            for ([_][]const u8{ "SCL", "SDA" }, 0..) |signal, index| {
+                const name = b.fmt("i2c1-{s}-{s}-{s}", .{ entry_point, signal, port });
+                const bad = b.fmt(".{{ .port = .{s}, .index = 0 }}", .{port});
+                const ok = ".{ .port = .c, .index = 0 }";
+                const source = sources.add(b.fmt("{s}.zig", .{name}), b.fmt(
+                    \\const i2c = @import("hal").i2c;
+                    \\comptime {{ _ = i2c.{s}(.i2c1, {s}, {s}{s}); }}
+                , .{
+                    entry_point, if (index == 0) bad else ok, if (index == 1) bad else ok, extra,
+                }));
+                const object = b.addObject(.{
+                    .name = name,
+                    .root_module = b.createModule(.{ .root_source_file = source, .target = b.graph.host }),
+                });
+                object.root_module.addImport("hal", hal);
+                object.expect_errors = .{ .contains = b.fmt("I2C1 {s} requires port C or D", .{signal}) };
+                test_step.dependOn(&object.step);
+            }
+        }
     }
 }
 
