@@ -1,5 +1,6 @@
 const mz = @import("microzig");
 const hal = @import("../hal.zig");
+pub const reset_cause_bits = @import("reset_causes.zig").decode;
 const voltage_limits = @import("voltage_limits.zig");
 const p = mz.chip.peripherals;
 
@@ -32,7 +33,7 @@ pub fn read_reset_cause() u32 {
 }
 
 pub fn ensure_reset(cause: u32) void {
-    if (cause != 0) return;
+    if (reset_cause_bits(cause) != 0) return;
     p.EMU.LOCK.write(.{ .LOCKKEY = .UNLOCK });
     hal.security.secure_alias(&p.EMU.LOCK).write(.{ .LOCKKEY = .UNLOCK });
     hal.write_alias_bits(&p.EMU.RSTCTRL, .set, &.{"SYSRMODE"});

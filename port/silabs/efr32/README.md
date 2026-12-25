@@ -58,6 +58,18 @@ then stays off until the next five-second report. A panic before UART setup
 or after switching to FSRCO attempts 115200 baud from the untrimmed FSRCO,
 so the LED can report a failure even if the serial receiver cannot decode it.
 
+Each peripheral driver has a self-test image that needs no wiring:
+`uart_selftest`, `spi_selftest`, `i2c_selftest`, `timer_selftest`,
+`adc_selftest`, `watchdog_selftest`, `flash_selftest` and `kv_selftest`. They
+report like `boot_selftest`. `i2c_selftest` and `spi_selftest` expect nothing
+attached to the pins they use. The storage tests erase the last four pages of
+main flash. `kv_selftest` also asks for a power cycle with the debugger
+disconnected and reports that result on its own `kv_power_cycle` line. If a
+debugger resets the chip in the middle of its run, it can report
+`ExpectedWatchdogReset`; reset the board once more to start the run again. See
+[the peripheral design](../../../docs/design/efr32mg24-peripherals.md) for the
+drivers' contracts.
+
 See [the startup design](../../../docs/design/efr32mg24.md) for the clock
 presets, startup order, reset behavior, and register ownership. For
 peripherals with atomic alias windows, `hal.write_alias` writes a bit mask
@@ -84,6 +96,6 @@ register and fields. HFRCO0 omits the HFRCOEM23 on-demand control. See the
 instance restrictions in `patches/geometry.zig`. IADC0 offers the normal ADC
 mode supported by this ordering code (datasheet Rev. 1.2, Table 2.1).
 
-The tests cover the header converter and preprocessing probes, clock plans and compile-time
+The tests cover each peripheral driver's register sequence, the header converter and preprocessing probes, clock plans and compile-time
 diagnostics, the VSCALE1 clock and flash limits, USART divider, source tolerance and receive status,
 crystal tuning order and offset, and the TIMER1 epoch across pending compare and overflow events.

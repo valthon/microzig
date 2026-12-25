@@ -2,7 +2,7 @@
 
 Covers: port/silabs/efr32/, examples/silabs/efr32/
 
-Status: phase 1 firmware and host tests. Later phases describe the intended design.
+Status: phases 1 to 3 have firmware. Later phases describe the intended design.
 
 Sources: "DS" is the EFR32MG24 data sheet Rev 1.2, "RM" the EFR32xG24 reference manual Rev 1.1, "ER"
 the EFR32MG24 errata Rev 0.9, "SCH" Seeed's XIAO MG24 schematic v1.1, and "SDK" Silicon Labs'
@@ -30,7 +30,7 @@ is tried right after the first boot, before any peripheral work depends on it.
 | --- | --- | --- |
 | 1. Boot | chip, board, register definitions, startup, clocks, time base, GPIO, UART | the LED blinks, the serial port reports the reset cause and the measured clocks, time agrees with the 32 kHz crystal, and the self-test confirms [what a reset leaves alone](#what-a-reset-leaves-alone) |
 | 2. Radio trial | RAIL linked into an image, no driver yet | IEEE 802.15.4 frames exchanged with another chip in both directions, with hardware ACKs, on both antennas |
-| 3. Peripherals | LDMA, EUSART and USART (UART, SPI), I2C, TIMER and PWM, IADC, watchdog, flash and the [key-value store](kv-store.md) | each driver's self-test, and stored values that survive a power cut |
+| 3. [Peripherals](efr32mg24-peripherals.md) | LDMA, EUSART and USART (UART, SPI), I2C, TIMER and PWM, IADC, watchdog, flash and the [key-value store](kv-store.md) | each driver's self-test, and stored values that survive a power cut |
 | 4. Crypto | Secure Engine (AES, SHA, ECC, TRNG) and RADIOAES | published test vectors, and P-256 through the shared crypto providers |
 | 5. IEEE 802.15.4 | the driver behind `IEEE802154_Radio`, enhanced MAC included | the shared radio self-tests, then Thread and the radio co-processor examples |
 | 6. Low power | EM1P, EM2, EM3 and EM4, wake sources, voltage scaling | timed wake, pin wake, retained memory, and a debugger that still attaches |
@@ -65,7 +65,7 @@ stack in use today ships only as Espressif libraries.
 | DC-DC converter | Never enabled on this board: SCH leaves VREGSW open and ties DVDD to the 3.3 V supply, so there is no inductor to switch. It stays in bypass, its reset state. The board declares external DVDD. Phase 1 rejects an inductor-equipped board at compile time. |
 | Clock source | HFXO, 39 MHz crystal, multiplied by the DPLL to 78 MHz. |
 | Time base | TIMER1, one of the two 32-bit timers. TIMER0, the other one, is left for applications. SysTick stops in sleep and counts CPU cycles; SYSRTC ticks at 32 kHz, too slow for microseconds. |
-| Flash writes | From RAM, in 8-byte units: a 64-bit word may be written only twice between erases, and the command registers cannot be written safely from code in flash (RM 6.3.12). |
+| Flash writes | From RAM. Each 64-bit double-word admits at most two programs per erase; the [KV backend](efr32mg24-peripherals.md#msc-and-kv-region) uses its lower 32-bit half (RM §6.3.12). |
 
 ## Board
 
@@ -239,7 +239,8 @@ DS Table 4.27). USART0 includes the source tolerance in its 2% baud error budget
 
 TIMER1 counts nominal microseconds from the EM01 group A clock, through its prescaler, over all 32 bits. The
 FSRCO option runs from 17.2 to 21.2 MHz (DS Table 4.28), so one nominal microsecond takes
-0.943 to 1.163 µs. The compare channel 0 interrupt at 2^31 and the overflow interrupt each add one to `half_periods`, so
+0.943 to 1.163 µs. `sleep_us` waits for enough ticks to cover the requested time at the
+fastest rate. The compare channel 0 interrupt at 2^31 and the overflow interrupt each add one to `half_periods`, so
 the lowest bit of `half_periods` always equals the top bit of the counter once the handler has run:
 
     now = half_periods × 2^31 + (counter XOR (bit 0 of half_periods) × 2^31)
@@ -336,7 +337,8 @@ with the radio on needs that number.
 - [Interrupts](interrupts.md): vector tables and handler types.
 - [Main stack protection](cortex-m-stack-protection.md): the Cortex-M33 stack limit register.
 - [Base driver interfaces](base-interfaces.md): what the peripheral drivers implement.
-- [Key-value store](kv-store.md): the flash backend contract, with `write_size` 8 and `erase_size` 8192.
+- [Key-value store](kv-store.md): the flash backend contract, bound as
+  [packed words](efr32mg24-peripherals.md#packing-and-recovery).
 
 ## Open questions
 

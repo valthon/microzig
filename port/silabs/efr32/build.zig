@@ -90,9 +90,19 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "src/hal/clocks/plan.zig",
         "src/hal/clocks/tuning.zig",
+        "src/hal/flash_sequence.zig",
+        "src/hal/watchdog_sequence.zig",
         "src/hal/time_arithmetic.zig",
         "src/hal/uart_receive.zig",
+        "src/hal/clocks/uart_baud.zig",
+        "src/hal/uart_buffered_state.zig",
+        "src/hal/uart_stream.zig",
+        "src/hal/eusart_sequence.zig",
+        "src/hal/spi_logic.zig",
+        "src/hal/timer_sequence.zig",
+        "src/hal/adc_sequence.zig",
         "src/hal/voltage_limits.zig",
+        "src/hal/reset_causes.zig",
     }) |source| {
         const hal_tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -103,7 +113,25 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(hal_tests).step);
     }
 
+    const i2c_drivers = b.createModule(.{
+        .root_source_file = b.path("../../../drivers/src/root.zig"),
+        .target = b.graph.host,
+    });
+    const i2c_driver_options = b.addOptions();
+    i2c_driver_options.addOption(bool, "asserts", true);
+    i2c_drivers.addOptions("config", i2c_driver_options);
+    const i2c_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/hal/i2c_test.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "drivers", .module = i2c_drivers }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(i2c_tests).step);
+
+    add_spi_trace_tests(b, test_step);
     add_clock_rejection_tests(b, test_step);
+    add_ownership_rejection_tests(b, test_step);
+    add_uart_pin_rejection_tests(b, test_step);
+    add_i2c_route_rejection_tests(b, test_step);
     const fetch_tests = b.addTest(.{ .root_module = sdk_fetch_module(b) });
     test_step.dependOn(&b.addRunArtifact(fetch_tests).step);
 
@@ -120,6 +148,186 @@ pub fn build(b: *std.Build) void {
         svd.dependOn(&run.step);
     } else {
         svd.dependOn(&b.addFail("Supply -Dheaders, -Dsdk-version and -Dsvd-out").step);
+    }
+}
+
+fn add_spi_trace_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    // The model maps the MCU SRAM range and observes reset in a child process.
+    if (b.graph.host.result.os.tag != .linux) return;
+    const regz = b.lazyDependency("regz", .{ .optimize = .safe }) orelse return;
+    const generate = b.addRunArtifact(regz.artifact("regz"));
+    generate.addArgs(&.{ "--format", "svd", "--output_path" });
+    const chips = generate.addOutputDirectoryArg2("chips", .{});
+    generate.addFileArg(b.path("src/chips/EFR32MG24B220F1536IM48.svd"));
+
+    const trace = b.createModule(.{ .root_source_file = b.path("src/spi_register_tests.zig"), .target = b.graph.host });
+    const chip = b.createModule(.{ .root_source_file = chips.path(b, "EFR32MG24B220F1536IM48.zig") });
+    const model = b.createModule(.{ .root_source_file = b.path("tools/spi_test_microzig.zig") });
+    const drivers = b.createModule(.{ .root_source_file = b.path("../../../drivers/src/root.zig") });
+    const config = b.addOptions();
+    config.addOption(bool, "asserts", true);
+    drivers.addOptions("config", config);
+    model.addImport("drivers", drivers);
+    model.addImport("spi_register_tests", trace);
+    model.addImport("chip", chip);
+    chip.addImport("microzig", model);
+    trace.addImport("microzig", model);
+    const tests = b.addTest(.{ .root_module = trace });
+    const run = b.addRunArtifact(tests);
+    b.step("test-spi", "Run SPI register traces").dependOn(&run.step);
+    test_step.dependOn(&run.step);
+}
+
+fn add_uart_pin_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    const sources = b.addWriteFiles();
+    const hal = b.createModule(.{ .root_source_file = b.path("src/hal.zig") });
+    const cases = [_]struct {
+        name: []const u8,
+        expression: []const u8,
+        diagnostic: []const u8,
+    }{
+        .{ .name = "eusart0-tx-route", .expression = "hal.uart_buffered.BufferedUart(.eusart0, .{ .port = .c, .index = 0 }, a)", .diagnostic = "EUSART0 TX requires port A or B" },
+        .{ .name = "eusart0-rx-route", .expression = "hal.uart_buffered.resources(.eusart0, a, .{ .port = .d, .index = 0 })", .diagnostic = "EUSART0 RX requires port A or B" },
+        .{ .name = "polling-uart-pins", .expression = "hal.uart.Uart(a, a, 115200)", .diagnostic = "UART needs distinct TX and RX pins" },
+        .{ .name = "polling-uart-resources", .expression = "hal.uart.resources(.usart0, a, a)", .diagnostic = "UART needs distinct TX and RX pins" },
+        .{ .name = "spi-sck-route", .expression = "hal.spi.Host(.eusart0, .{ .port = .c, .index = 0 }, a, .{ .port = .b, .index = 1 })", .diagnostic = "EUSART0 SCLK requires port A or B" },
+        .{ .name = "spi-resources-sck", .expression = "hal.spi.resources(.eusart0, .{ .port = .d, .index = 0 }, a, .{ .port = .b, .index = 1 })", .diagnostic = "EUSART0 SCLK requires port A or B" },
+    };
+    for (cases) |case| {
+        const object = b.addObject(.{
+            .name = case.name,
+            .root_module = b.createModule(.{
+                .root_source_file = sources.add(b.fmt("{s}.zig", .{case.name}), b.fmt(
+                    \\const hal = @import("hal");
+                    \\const a: hal.gpio.Pin = .{{ .port = .a, .index = 0 }};
+                    \\comptime {{ _ = {s}; }}
+                , .{case.expression})),
+                .target = b.graph.host,
+            }),
+        });
+        object.root_module.addImport("hal", hal);
+        object.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&object.step);
+    }
+}
+
+fn add_i2c_route_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    const sources = b.addWriteFiles();
+    const hal = b.createModule(.{ .root_source_file = b.path("src/hal.zig") });
+    for ([_][]const u8{ "Host", "resources" }) |entry_point| {
+        const extra = if (std.mem.eql(u8, entry_point, "Host")) ", false" else "";
+        for ([_][]const u8{ "a", "b" }) |port| {
+            for ([_][]const u8{ "SCL", "SDA" }, 0..) |signal, index| {
+                const name = b.fmt("i2c1-{s}-{s}-{s}", .{ entry_point, signal, port });
+                const bad = b.fmt(".{{ .port = .{s}, .index = 0 }}", .{port});
+                const ok = ".{ .port = .c, .index = 0 }";
+                const source = sources.add(b.fmt("{s}.zig", .{name}), b.fmt(
+                    \\const i2c = @import("hal").i2c;
+                    \\comptime {{ _ = i2c.{s}(.i2c1, {s}, {s}{s}); }}
+                , .{
+                    entry_point, if (index == 0) bad else ok, if (index == 1) bad else ok, extra,
+                }));
+                const object = b.addObject(.{
+                    .name = name,
+                    .root_module = b.createModule(.{ .root_source_file = source, .target = b.graph.host }),
+                });
+                object.root_module.addImport("hal", hal);
+                object.expect_errors = .{ .contains = b.fmt("I2C1 {s} requires port C or D", .{signal}) };
+                test_step.dependOn(&object.step);
+            }
+        }
+    }
+}
+
+fn add_ownership_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    const sources = b.addWriteFiles();
+    const hal = b.createModule(.{ .root_source_file = b.path("src/hal.zig") });
+    const cases = [_]struct {
+        name: []const u8,
+        claims: []const u8,
+        diagnostic: []const u8,
+    }{
+        .{
+            .name = "console-instance",
+            .claims = "&.{claim(\"SPI\", .{ .peripheral = .USART0 })}",
+            .diagnostic = "USART0 claimed by USB console and SPI",
+        },
+        .{
+            .name = "console-pin",
+            .claims = "&.{claim(\"PWM\", pin(.a, 8))}",
+            .diagnostic = "PA8 claimed by USB console and PWM",
+        },
+        .{
+            .name = "debug-pin",
+            .claims = "&.{claim(\"UART\", pin(.a, 1))}",
+            .diagnostic = "PA1 claimed by SWD debug and UART",
+        },
+        .{
+            .name = "radio-pin",
+            .claims = "&.{claim(\"I2C\", pin(.b, 4))}",
+            .diagnostic = "PB4 claimed by radio and I2C",
+        },
+        .{
+            .name = "timer-time-base",
+            .claims = "&.{claim(\"PWM\", .{ .peripheral = .TIMER1 })}",
+            .diagnostic = "TIMER1 claimed by TIMER1 time base and PWM",
+        },
+        .{
+            .name = "serial-instance",
+            .claims = "&.{claim(\"UART\", .{ .peripheral = .EUSART1 }), claim(\"SPI\", .{ .peripheral = .EUSART1 })}",
+            .diagnostic = "EUSART1 claimed by UART and SPI",
+        },
+        .{
+            .name = "shared-analog-bus",
+            .claims = "&.{claim(\"ADC A\", abus(pin(.c, 0))), claim(\"ADC B\", abus(pin(.d, 2)))}",
+            .diagnostic = "CDEVEN0 claimed by ADC A and ADC B",
+        },
+        .{
+            .name = "dma-channel",
+            .claims = "&.{claim(\"SPI\", .{ .dma_channel = 0 }), claim(\"copy test\", .{ .dma_channel = 0 })}",
+            .diagnostic = "LDMA channel 0 claimed by SPI and copy test",
+        },
+        .{
+            .name = "prs-route",
+            .claims = "&.{claim(\"capture\", .{ .sync_prs_channel = 0 }), claim(\"compare\", .{ .sync_prs_channel = 0 })}",
+            .diagnostic = "synchronous PRS channel 0 claimed by capture and compare",
+        },
+        .{
+            .name = "duplicate-pin",
+            .claims = "&.{.{ .owner = \"UART\", .resources = &.{ pin(.c, 0), pin(.c, 0) } }}",
+            .diagnostic = "PC0 claimed by UART and UART",
+        },
+        .{
+            .name = "missing-pin",
+            .claims = "&.{claim(\"UART\", pin(.d, 6))}",
+            .diagnostic = "Pin does not exist on EFR32MG24B220F1536IM48",
+        },
+    };
+    for (cases) |case| {
+        const source = sources.add(b.fmt("{s}.zig", .{case.name}), b.fmt(
+            \\const own = @import("hal").ownership;
+            \\const Pin = @FieldType(own.Resource, "pin");
+            \\fn pin(port: @FieldType(Pin, "port"), index: u4) own.Resource {{
+            \\    return .{{ .pin = .{{ .port = port, .index = index }} }};
+            \\}}
+            \\fn abus(comptime resource: own.Resource) own.Resource {{
+            \\    return .{{ .analog_bus = resource.pin.analog_bus() }};
+            \\}}
+            \\fn claim(comptime owner: []const u8, comptime resource: own.Resource) own.Claim {{
+            \\    return .{{ .owner = owner, .resources = &.{{resource}} }};
+            \\}}
+            \\const console: own.Claim = .{{ .owner = "USB console", .resources = &.{{
+            \\    .{{ .peripheral = .USART0 }}, pin(.a, 8), pin(.a, 9),
+            \\}} }};
+            \\comptime {{ own.validate(.timer1, console, claim("radio", pin(.b, 4)), {s}); }}
+        , .{case.claims}));
+        const object = b.addObject(.{
+            .name = case.name,
+            .root_module = b.createModule(.{ .root_source_file = source, .target = b.graph.host }),
+        });
+        object.root_module.addImport("hal", hal);
+        object.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&object.step);
     }
 }
 
@@ -183,9 +391,9 @@ fn add_clock_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
         diagnostic: []const u8,
     }{
         .{ .name = "lfxo-captune", .module = "tuning", .expression = "lfxo_captune(0x50)", .diagnostic = "LFXO CAPTUNE must be at most 0x4f" },
-        .{ .name = "baud-oversampling", .module = "plan", .expression = "uart_divider(39000000, m.tolerance(.hfxo), 3000000)", .diagnostic = "USART baud exceeds its 16x sampling clock" },
-        .{ .name = "baud-divider-width", .module = "plan", .expression = "uart_divider(39000000, m.tolerance(.hfxo), 1)", .diagnostic = "USART baud divider does not fit" },
-        .{ .name = "baud-source-tolerance", .module = "plan", .expression = "uart_divider(20000000, m.tolerance(.fsrco), 115200)", .diagnostic = "USART worst-case baud error exceeds 2 percent" },
+        .{ .name = "baud-oversampling", .module = "plan", .expression = "uart_divider(39000000, m.tolerance(.hfxo), 3000000)", .diagnostic = "No USART divider meets the 2 percent baud tolerance" },
+        .{ .name = "baud-divider-width", .module = "plan", .expression = "uart_divider(39000000, m.tolerance(.hfxo), 1)", .diagnostic = "No USART divider meets the 2 percent baud tolerance" },
+        .{ .name = "baud-source-tolerance", .module = "plan", .expression = "uart_divider(20000000, m.tolerance(.fsrco), 115200)", .diagnostic = "No USART divider meets the 2 percent baud tolerance" },
     };
     for (hardware_cases) |case| {
         const object = b.addObject(.{
@@ -202,6 +410,22 @@ fn add_clock_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
             .root_source_file = b.path(b.fmt("src/hal/clocks/{s}.zig", .{case.module})),
         }));
         object.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&object.step);
+    }
+    const hal = b.createModule(.{ .root_source_file = b.path("src/hal.zig") });
+    for ([_][]const u8{ "ldma", "prs", "msc", "sysrtc", "gpio" }) |gate| {
+        const object = b.addObject(.{
+            .name = b.fmt("disable-{s}", .{gate}),
+            .root_module = b.createModule(.{
+                .root_source_file = sources.add(b.fmt("disable-{s}.zig", .{gate}), b.fmt(
+                    \\const clocks = @import("hal").clocks;
+                    \\comptime {{ clocks.disable(.{s}); }}
+                , .{gate})),
+                .target = b.graph.host,
+            }),
+        });
+        object.root_module.addImport("hal", hal);
+        object.expect_errors = .{ .contains = "EFR32 gate stays open" };
         test_step.dependOn(&object.step);
     }
 }

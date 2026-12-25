@@ -21,6 +21,8 @@ pub fn init() void {
     hal.write_alias(&timer.IF, .clear, events);
     timer.IEN.write(hal.register_value(&timer.IEN, .{ .CC0 = 1, .OF = 1 }));
     irq.clear_pending(.TIMER1);
+    // Below the radio library, above the UARTs.
+    irq.set_priority(.TIMER1, @fromBackingInt(7));
     irq.enable(.TIMER1);
     timer.CMD.write(hal.register_value(&timer.CMD, .{ .START = 1 }));
     @atomicStore(bool, &running, true, .release);
@@ -51,9 +53,9 @@ pub fn sleep_us(us: u32) void {
     var left = us;
     var previous = start;
     while (left != 0) {
-        const part = arithmetic.delay_part(left);
-        const limit = hal.clocks.deadline(part.stall_limit_us, 78);
-        const end = previous + part.us;
+        const part = arithmetic.delay_part(left, hal.clocks.timer_tolerance.high_ppm);
+        const limit = hal.clocks.cpu_deadline(part.stall_limit_us);
+        const end = previous + part.ticks;
         for (0..limit.budget) |_| {
             if (get_time_since_boot() >= end) break;
             if (limit.expired()) @panic("TIMER1 time base stalled");

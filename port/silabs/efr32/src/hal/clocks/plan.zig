@@ -51,6 +51,8 @@ pub const Tolerance = struct {
     }
 };
 
+pub const fsrco_hz = 20_000_000;
+
 pub fn tolerance(source: Source) Tolerance {
     return switch (source) {
         // DS Table 4.28, relative to the nominal 20 MHz.
@@ -109,7 +111,7 @@ fn expand(config: Config) Custom {
 }
 
 fn source_rate(source: Source, hfxo_hz: u32) Error!u32 {
-    if (source == .fsrco) return 20_000_000;
+    if (source == .fsrco) return fsrco_hz;
     // DS Table 4.25 specifies the supported HFXO crystal frequencies.
     if (hfxo_hz < 38_000_000 or hfxo_hz > 40_000_000) return error.HfxoOutOfRange;
     if (source == .hfxo) return hfxo_hz;
@@ -207,17 +209,11 @@ fn calculate(config: Config, hfxo_hz: u32, time_base: TimeBase) Error!Plan {
 }
 
 pub fn uart_divider(comptime clock: u32, comptime accuracy: Tolerance, comptime baud: u32) u20 {
-    // RM §20.3.2.3: 16x oversampling, fraction units of 1/32.
-    if (comptime baud == 0 or @as(u64, baud) * 16 > accuracy.minimum(clock))
-        @compileError("USART baud exceeds its 16x sampling clock");
-    const divisor = comptime (@as(u64, clock) * 2 + baud / 2) / baud;
-    if (divisor - 32 > 0xfffff) @compileError("USART baud divider does not fit");
     // Leave 2% error budget for the peer when receiving an 8N1 frame
-    // (RM §20.3.2.11). Allow at most 2% error at either local clock limit.
-    const target = baud * divisor;
-    if (comptime accuracy.minimum(clock) * 200 < target * 98 or accuracy.maximum(clock) * 200 > target * 102)
-        @compileError("USART worst-case baud error exceeds 2 percent");
-    return @intCast(divisor - 32);
+    // (RM §20.3.2.11).
+    const selected_baud = comptime @import("uart_baud.zig").select(clock, accuracy.low_ppm, accuracy.high_ppm, baud, 20_000) orelse
+        @compileError("No USART divider meets the 2 percent baud tolerance");
+    return selected_baud.divider;
 }
 
 test "FSRCO tolerance and XIAO USART divider" {
@@ -225,6 +221,7 @@ test "FSRCO tolerance and XIAO USART divider" {
     try std.testing.expectEqual(@as(u64, 17_200_000), rc.minimum(20_000_000));
     try std.testing.expectEqual(@as(u64, 21_200_000), rc.maximum(20_000_000));
     try std.testing.expectEqual(@as(u20, 645), uart_divider(39_000_000, tolerance(.hfxo), 115_200));
+    try std.testing.expectEqual(@as(u20, 0), uart_divider(39_000_000, tolerance(.hfxo), 2_480_000));
 }
 
 test "clock presets and VSCALE2 wait states" {

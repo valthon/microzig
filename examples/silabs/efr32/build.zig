@@ -20,7 +20,17 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/rail_events_plan.zig"),
         .target = b.graph.host,
     }) });
-    const test_step = b.step("test", "Run host tests and link a RAM image");
+    const reporter_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest_reporter.zig"),
+        .target = b.graph.host,
+    }) });
+    const power_cycle_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/kv_power_cycle.zig"),
+        .target = b.graph.host,
+    }) });
+    const test_step = b.step("test", "Run host tests and link firmware probes");
+    test_step.dependOn(&b.addRunArtifact(reporter_tests).step);
+    test_step.dependOn(&b.addRunArtifact(power_cycle_tests).step);
     test_step.dependOn(&b.addRunArtifact(reset_tests).step);
     test_step.dependOn(&b.addRunArtifact(ack_plan_tests).step);
     test_step.dependOn(&b.addRunArtifact(events_plan_tests).step);
@@ -29,7 +39,19 @@ pub fn build(b: *std.Build) void {
     measure_tests.addFileArg(b.path("tools/test_rail_measure.py"));
     test_step.dependOn(&measure_tests.step);
 
-    const mb = MicroBuild.init(b, b.dependency("microzig", .{})) orelse return;
+    const mz_dep = b.dependency("microzig", .{});
+    const mb = MicroBuild.init(b, mz_dep) orelse return;
+    const kv_trace = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/kv_flash_trace.zig"),
+        .target = b.graph.host,
+        .imports = &.{
+            .{ .name = "kv_store", .module = b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/kv_store.zig") }) },
+            .{ .name = "flash_sequence", .module = b.createModule(.{
+                .root_source_file = mb.ports.efr32.chips.efr32mg24b220f1536im48.dep.path("src/hal/flash_sequence.zig"),
+            }) },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(kv_trace).step);
     const ram_image = mb.add_firmware(.{
         .name = "ram_image",
         .target = mb.ports.efr32.boards.seeed_xiao_mg24.derive(.{ .ram_image = true }),
@@ -38,7 +60,17 @@ pub fn build(b: *std.Build) void {
     });
     ram_image.get_emitted_elf().addStepDependencies(test_step);
 
-    for ([_][]const u8{ "blinky", "boot_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
+    for ([_][]const u8{ "uart_claim", "blinky_fsrco", "spi_adapter_probe" }) |name| {
+        const probe = mb.add_firmware(.{
+            .name = name,
+            .target = mb.ports.efr32.boards.seeed_xiao_mg24,
+            .optimize = optimize,
+            .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
+        });
+        probe.get_emitted_elf().addStepDependencies(test_step);
+    }
+
+    for ([_][]const u8{ "blinky", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
         const radio = std.mem.startsWith(u8, name, "rail_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
@@ -47,7 +79,10 @@ pub fn build(b: *std.Build) void {
             continue;
         }
         const board = mb.ports.efr32.boards.seeed_xiao_mg24;
-        const target = if (std.mem.eql(u8, name, "boot_selftest")) blk: {
+        const storage = std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest");
+        const target = if (storage)
+            storage_target(b, board)
+        else if (std.mem.eql(u8, name, "boot_selftest")) blk: {
             const retained = board.derive(.{ .linker_script = .{ .file = b.path("src/boot_retained.ld") } });
             const regions = board.chip.memory_regions;
             const ram = regions[1];
@@ -65,9 +100,38 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
         });
+        if (std.mem.eql(u8, name, "kv_selftest")) {
+            firmware.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
+                .imports = &.{.{ .name = "microzig", .module = firmware.core_mod }},
+            }));
+        }
+        if (storage) {
+            firmware.exe.link_emit_relocs = true;
+            const check = b.addSystemCommand(&.{ "python3", "-B" });
+            check.addFileArg(b.path("tools/check_flash_ram.py"));
+            check.addFileArg(firmware.get_emitted_elf());
+            b.getInstallStep().dependOn(&check.step);
+        }
         if (radio) mb.ports.efr32.link_rail_msla(firmware.exe, .{
             .sdk_path = sdk_path,
         });
         mb.install_firmware(firmware, .{});
     }
+}
+
+fn storage_target(b: *std.Build, board: *const microzig.Target) *const microzig.Target {
+    // The XIAO self-tests use the last four main-flash pages. The factory
+    // tuning data is in User Data and DEVINFO (EFR32xG24 RM §6.2).
+    const storage_size = 4 * 8192;
+    const regions = b.allocator.dupe(microzig.MemoryRegion, board.chip.memory_regions) catch @panic("out of memory");
+    const end = regions[0].offset + regions[0].length;
+    regions[0].length -= storage_size;
+    const script = b.addWriteFiles().add("storage.ld", b.fmt(
+        "efr32_flash_storage_start = 0x{x};\nefr32_flash_storage_end = 0x{x};\n",
+        .{ end - storage_size, end },
+    ));
+    const target = board.derive(.{ .linker_script = .{ .file = script } });
+    target.chip.memory_regions = regions;
+    return target;
 }
