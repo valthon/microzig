@@ -2,6 +2,7 @@ const std = @import("std");
 const mz = @import("microzig");
 const rail = @import("rail");
 const hal = mz.hal;
+const p = mz.chip.peripherals;
 const time = hal.time;
 const serial = mz.board.usb_serial;
 
@@ -152,6 +153,35 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
     serial.write(line, serial.deadline_for(line.len)) catch @panic("RAIL serial write failed");
 }
 
+/// Turns a hang into a reset. RM WDOG chapter, and the access order of the SDK's
+/// sl_hal_wdog.c. The HAL has selected the clock.
+pub const Watchdog = struct {
+    const wdog = p.WDOG0;
+    const Period = @TypeOf(wdog.CFG.read().PERSEL);
+
+    /// `.SEL12` is 32769 periods of the 32.768 kHz clock, or 1 s, and `.SEL14` 4 s.
+    /// A debugger stops the count.
+    pub fn start(period: Period) bool {
+        hal.write_alias_bits(&p.CMU.CLKEN0, .set, &.{"WDOG0"});
+        wdog.EN.write(hal.register_value(&wdog.EN, .{ .EN = 0 }));
+        const limit = hal.clocks.deadline(5000, 78);
+        if (!hal.clocks.wait_bits(&wdog.EN, &.{"DISABLING"}, false, limit)) return false;
+        wdog.CFG.write(hal.register_value(&wdog.CFG, .{ .PERSEL = period }));
+        wdog.EN.write(hal.register_value(&wdog.EN, .{ .EN = 1 }));
+        return true;
+    }
+
+    pub fn feed() void {
+        // A clear during the synchronization of the previous one faults.
+        if (@backingInt(wdog.SYNCBUSY.read().CMD) == 0)
+            wdog.CMD.write(hal.register_value(&wdog.CMD, .{ .CLEAR = 1 }));
+    }
+
+    pub fn caused_reset() bool {
+        return hal.power.reset_cause & hal.field_mask(&p.EMU.RSTCAUSE, &.{"WDOG0"}) != 0;
+    }
+};
+
 pub const PreambleStart = struct { status: rail.sl_rail_status_t, time: u32 };
 
 /// The start of the last preamble that RAIL sent, an ACK's excepted. Called masked
@@ -161,4 +191,16 @@ pub fn read_preamble_start() PreambleStart {
     details.time_sent.total_packet_bytes = rail.SL_RAIL_TX_STARTED_BYTES;
     const code = rail.sl_rail_get_tx_time_preamble_start(handle, &details);
     return .{ .status = code, .time = details.time_sent.packet_time };
+}
+
+/// The MAC octets of a packet in the receive FIFO, without the PHR.
+pub fn copy_prefix(info: *const rail.sl_rail_rx_packet_info_t, out: []u8) usize {
+    var phr_and_mac: [1 + 64]u8 = undefined;
+    const len = @min(info.packet_bytes, 1 + out.len, phr_and_mac.len);
+    if (len == 0) return 0;
+    const first = @min(info.first_portion_bytes, len);
+    @memcpy(phr_and_mac[0..first], info.p_first_portion_data[0..first]);
+    if (len > first) @memcpy(phr_and_mac[first..len], info.p_last_portion_data[0 .. len - first]);
+    @memcpy(out[0 .. len - 1], phr_and_mac[1..len]);
+    return len - 1;
 }

@@ -104,8 +104,8 @@ code, after the radio trial has answered the questions below.
 | CSMA, `cca`, `energy_scan`, `rssi` | CSMA and LBT transmit, RSSI average |
 | Filtering, coordinator, promiscuous mode | `sl_rail_ieee802154_set_addresses` and the matching calls; it holds three address sets, enough for the alternate short address |
 | Immediate ACKs | sent by hardware, frame pending set through `sl_rail_ieee802154_toggle_frame_pending` in the data request event |
-| Enhanced ACKs | built by `drivers/src/ieee802154/ack.zig`, passed to `sl_rail_ieee802154_write_enh_ack` in the same event |
-| Frame security | not in RAIL: `drivers/src/ieee802154/ccm.zig` over the RADIOAES block |
+| Enhanced ACKs | built by `drivers/src/ieee802154/ack.zig`, passed to `sl_rail_ieee802154_write_enh_ack` in the same event. RAIL passes version-2 frames only with `SL_RAIL_IEEE802154_E_OPTION_GB868`, and raises the event for data frames only with data frame pending on. Early frame pending raises it before the payload |
+| Frame security | not in RAIL: `drivers/src/ieee802154/ccm.zig` over the RADIOAES block, which needs its own clock and the radio's, and a mask descriptor before the key |
 | `now_us` | RAIL's 32-bit microsecond clock, extended to 64 bits |
 | Bluetooth beside it | the multiprotocol library, selected at comptime |
 
@@ -201,6 +201,61 @@ rejects one in which the loops start again. For the reverse measurements and rec
 `xiao_nrf52840_sense_coex` on another nRF52840. A sniffer on its own is passive. Run
 `python3 tools/rail_measure.py <capture> <UART log>` from the EFR32 examples directory to print the
 crystal, RSSI and loss tables.
+
+### Acknowledgment and launch
+
+`rail_ack` runs on the MG24 and `xiao_nrf52840_sense_selftest_ieee802154_rail_peer` on an nRF52840.
+Both follow the schedule in `examples/silabs/efr32/src/rail_ack_plan.zig`, where the sequence number of
+a frame is the number of its trial. The peer paces the sweep, so the boards start in any order.
+
+| Part | Owner | Rule |
+| --- | --- | --- |
+| Trial sample, frame counter, prepared frame | RAIL callback | the foreground takes a sample, or loads a launch, with the RAIL lines masked |
+| Transmit FIFO | foreground until CSMA starts, then the callback and the radio | application memory with a fixed start offset, so the offset of each octet is known |
+| RADIOAES descriptors | callback, or the foreground with the lines masked | static, because the engine can still use them after a timeout |
+| Serial output | foreground | nothing prints from the callback |
+
+**Enhanced ACK.** The data request event is the earliest one in which RAIL allows
+`sl_rail_ieee802154_write_enh_ack`. The callback waits for the rest of the header with a bound, builds and
+secures the ACK, holds until the delay of the trial, and writes. The trials cross plain, software AES and
+RADIOAES ACKs with short and full frames. The first step of each has no delay, so its write time is the
+cost of the ACK. The others step across the end of the frame and the ACK's turnaround. The largest
+write time that sends an ACK, less the cost, is the time to spare.
+
+**Launch.** The MG24 loads a frame with zeros for counter, ciphertext and MIC. In the channel clear event it
+either rewrites the FIFO memory, or, after a CSMA run with `SL_RAIL_TX_OPTION_CCA_ONLY`, writes the FIFO
+and starts the transmitter itself. The public calls that write the transmit FIFO append, reset or replace
+it, and RAIL does not allow a reset during a transmit. Only `SL_RAIL_TX_OPTION_CCA_ONLY` is documented for a
+change of the data after the CCA. There the turnaround after the CCA depends on software. The direct
+rewrite keeps RAIL's turnaround, but rests on when the radio reads the memory, which RAIL does not
+document. The peer reports the frame as valid, all zeros or partly rewritten.
+
+The trials cover the longest frame and the two shortest secured frames that Thread sends: a data
+request command and data without a payload, both with short addresses, a key index and a four-octet MIC. They use
+version 2, which encrypts the command identifier and so costs more AES than version 1. The rewrite starts with the
+frame counter, whose offset is the same in all three. A short frame has fewer octets behind it, so more of it can
+already be in the radio. Its delays step by half an octet around the time when the counter goes on the air,
+less what the radio reads ahead.
+
+The MG24's summary gives, for each frame, when the rewrite sealed on RADIOAES started and ended. The peer's gives the
+last delay of a valid frame and the first of a bad one. Both count from the channel clear event, so the last
+valid delay less the end of the sealed rewrite is the margin. It is slightly pessimistic, because a delay
+marks the start of a rewrite.
+
+**Controls.** An unsecured ACK written at once and a frame sealed before its submission must arrive. An ACK written
+after its slot and, for each launch frame, a rewrite after its end must fail. The peer sends a trial again a few times
+if it got no usable answer, or no ACK, because one lost frame also looks like that. Whatever arrives with a good FCS is
+an answer and is not asked for again, except that the nRF52840 driver hides an immediate ACK of the wrong length or
+number. An ACK that does not verify, a launch frame of the wrong shape and a late rewrite that reaches the air in part
+break the measurement at once. A control that has failed on either board stays failed, whatever a repetition of its
+trial shows. If a control breaks or a trial has no usable answer in the end, the summary is a FAIL, whatever the other
+trials show. PASS says that the measurement is valid.
+
+On the MG24 a watchdog turns a hang into a reset, which the next start reports. The peer never waits, so
+its USB console stays up. A radio fault is printed and restarts the radio.
+
+Build `rail_ack` with `zig build -Drail-msla=true -Dexample=rail_ack -Doptimize=ReleaseSmall` in
+`examples/silabs/efr32`, and the peer with its name as `-Dexample` in `examples/nordic/nrf5x`.
 
 ## Prior art
 
