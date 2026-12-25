@@ -97,6 +97,7 @@ pub fn build(b: *std.Build) void {
         "src/hal/uart_stream.zig",
         "src/hal/eusart_sequence.zig",
         "src/hal/timer_sequence.zig",
+        "src/hal/adc_sequence.zig",
         "src/hal/voltage_limits.zig",
         "src/hal/reset_causes.zig",
     }) |source| {
