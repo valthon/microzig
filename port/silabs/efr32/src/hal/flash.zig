@@ -140,8 +140,7 @@ pub const KvFlash = struct {
 
     fn erase_with_limit(self: *const KvFlash, offset: u32, limit: ?clocks.Deadline) FlashError!void {
         const address = try self.range(offset, erase_size, erase_size);
-        if (locked_page(address)) return error.Locked;
-        try sequence.issue(Packing{}, address, .erase, limit, self.page_budget, self.page_cleanup);
+        try sequence.erase_page(Packing{}, address, limit, self.page_budget, self.page_cleanup);
         for (0..physical_page_size / 4) |index| {
             if (mapped_word(address + 4 * index) != erased) return error.VerifyFailed;
         }
@@ -173,6 +172,14 @@ fn locked_page(address: usize) bool {
     return locks & (@as(u32, 1) << @as(u5, @truncate(page))) != 0;
 }
 
+const settles = hal.ownership.claimed(hal.options.claims, .SEMAILBOX);
+
+/// A view for `crypto_selftest`.
+pub const selftest = struct {
+    /// Runs before each flash command of an image that claims the SEMAILBOX.
+    pub var before_command: ?*const fn () void = null;
+};
+
 const Packing = struct {
     pub fn cycles(_: Packing) u32 {
         return clocks.cycles();
@@ -186,7 +193,17 @@ const Packing = struct {
         return locked_page(address);
     }
 
+    /// No source says that a running mailbox command survives a stall of the
+    /// flash. A late command has no user, so its answer does not matter. With
+    /// interrupts masked, or in a handler, a running one cannot be waited for.
+    pub fn settle(_: Packing, limit: ?clocks.Deadline) error{ Timeout, Busy }!void {
+        if (comptime !settles) return;
+        const settled = if (limit) |deadline| try hal.se.settle_until(deadline) else hal.se.settle();
+        if (!settled and hal.se.command_running()) return error.Busy;
+    }
+
     pub fn mutate(_: Packing, address: usize, operation: sequence.Operation, limit: clocks.Deadline, cleanup: u32) Error!void {
+        if (comptime settles) if (selftest.before_command) |observe| observe();
         return ram_mutate(address, operation, limit, cleanup);
     }
 };
