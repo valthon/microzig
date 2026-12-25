@@ -155,3 +155,4 @@ pub const timer = @import("hal/timer.zig");
 pub const adc = @import("hal/adc.zig");
 pub const i2c = @import("hal/i2c.zig");
 pub const watchdog = @import("hal/watchdog.zig");
+pub const flash = @import("hal/flash.zig");

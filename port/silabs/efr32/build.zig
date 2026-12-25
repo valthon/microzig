@@ -90,6 +90,7 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "src/hal/clocks/plan.zig",
         "src/hal/clocks/tuning.zig",
+        "src/hal/flash_sequence.zig",
         "src/hal/watchdog_sequence.zig",
         "src/hal/time_arithmetic.zig",
         "src/hal/uart_receive.zig",
