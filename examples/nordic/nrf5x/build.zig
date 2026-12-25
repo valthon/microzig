@@ -1,6 +1,22 @@
 const std = @import("std");
 const microzig = @import("microzig");
 
+const whole_binding = @import("src/whole_multiply_binding.zig");
+const TrngMode = whole_binding.TrngMode;
+
+/// The qualification record of the CC310 whole multiplication for OpenThread
+/// (docs/design/nrf-cc310.md, Whole multiplication for OpenThread, Binding and Qualification):
+/// at most one entry per build key, each what one run of the KAT image measured under exactly
+/// that key, naming the board and self-test in a comment. Only the image binding reads it.
+const whole_multiply_record = [_]whole_binding.Entry{
+    // XIAO nRF52840 Sense, cc310_kat: both modes qualify.
+    .{ .optimize = .small, .cc310_trng = .off, .secret_max_us = 129_944, .public_max_us = 129_542 },
+    // XIAO nRF52840 Sense, cc310_kat: both modes qualify.
+    .{ .optimize = .small, .cc310_trng = .harvest, .secret_max_us = 133_252, .public_max_us = 132_804 },
+    // XIAO nRF52840 Sense, cc310_kat: both modes qualify.
+    .{ .optimize = .small, .cc310_trng = .collect, .secret_max_us = 129_510, .public_max_us = 129_106 },
+};
+
 const MicroBuild = microzig.MicroBuild(.{
     .nrf5x = true,
 });
@@ -10,6 +26,20 @@ pub fn build(b: *std.Build) void {
     const coex_154_only = b.option(bool, "coex-154-only", "Build the coexistence traffic workload with only IEEE 802.15.4") orelse false;
     const enhanced_selftest_ble = b.option(bool, "enhanced-selftest-ble", "Enable BLE in the enhanced 802.15.4 self-test") orelse false;
     const rcp_uart = b.option(bool, "rcp-uart", "Use UARTE instead of USB CDC for the OpenThread RCP") orelse false;
+    const cc310_p256 = b.option(bool, "cc310-p256", "Use the CC310 P-256 backend in the BLE bench images") orelse false;
+    const cc310_trng = b.option(TrngMode, "cc310-trng", "Use the CC310 TRNG in the BLE and Thread bench images") orelse .off;
+    const cc310_harvest_selection = b.option(bool, "cc310-harvest-selection", "Measure every candidate kind in cc310_timing with -Dcc310-trng=harvest") orelse false;
+    const cc310_invert_selection = b.option(bool, "cc310-invert-selection", "Find the least passing inversion slice count in cc310_timing and the CC310 P-256 self-test") orelse false;
+    if (cc310_harvest_selection and cc310_invert_selection)
+        @panic("cc310-harvest-selection and cc310-invert-selection require separate builds");
+    const cc310_invert_units = b.option(usize, "cc310-invert-units", "Candidate inversion slice count for CC310 timing, provider, and BLE gate images");
+    if (cc310_invert_units) |count| {
+        if (count < 1 or count > 382) @panic("cc310-invert-units must be in 1..382");
+    }
+    if (cc310_harvest_selection and cc310_trng != .harvest)
+        @panic("cc310-harvest-selection requires -Dcc310-trng=harvest");
+    const cc310_ot_p256 = b.option(bool, "cc310-ot-p256", "Use CC310 point arithmetic in the OpenThread CLI") orelse false;
+    const cc310_ot_sha256 = b.option(bool, "cc310-ot-sha256", "Use CC310 streaming SHA-256 in the OpenThread CLI") orelse false;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
 
     const radio_interface = b.createModule(.{
@@ -36,17 +66,52 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
     }) });
     test_step.dependOn(&b.addRunArtifact(rcp_uart_tests).step);
+    const cdc_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/cdc_console.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(cdc_tests).step);
+    const raw_delivery_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest/cc310_raw_delivery.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(raw_delivery_tests).step);
     const gate_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest/ble_gate_window.zig"),
         .target = b.graph.host,
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(gate_tests).step);
+    const join_gate_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/join_gate.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(join_gate_tests).step);
+    whole_binding.check_record(&whole_multiply_record);
+    for ([_][]const u8{
+        "src/whole_multiply_binding.zig",
+        "src/cc310_multiply.zig",
+        "src/selftest/whole_qualification_rules.zig",
+        "src/selftest/welch.zig",
+    }) |path| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
     const coex_checks = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest/coex_evidence.zig"),
         .target = b.graph.host,
     }) });
     test_step.dependOn(&b.addRunArtifact(coex_checks).step);
+    const coex_pass_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest/coex_pass.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(coex_pass_tests).step);
 
     // Keep the interface and its shared IMU types inside one test module root.
     const imu_test_sources = b.addWriteFiles();
@@ -179,6 +244,16 @@ pub fn build(b: *std.Build) void {
             .with_ble = enhanced_selftest_ble,
         },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_timed_peer", .file = "src/selftest/ieee802154_timed_peer.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_timing", .file = "src/selftest/cc310_timing.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_fault", .file = "src/selftest/cc310_fault.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_kat", .file = "src/openthread_cli.zig", .thread = true, .cc310_kat = true },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_thread_ble", .file = "src/openthread_cli.zig", .thread = true, .with_ble = true },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_thread_coex_qualification", .file = "src/openthread_cli.zig", .thread = true, .with_ble = true, .coex_qualification = true },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_trng", .file = "src/selftest/cc310_trng.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_trng_ble", .file = "src/selftest/cc310_trng.zig", .with_ble = true },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_trng_raw", .file = "src/selftest/cc310_trng.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_trng_fail_collect", .file = "src/selftest/cc310_trng.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_cc310_trng_fail_harvest", .file = "src/selftest/cc310_trng.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_coex", .file = "src/coex.zig", .with_ble = true },
@@ -191,10 +266,22 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble_gate", .file = "src/selftest/ble_gate.zig", .with_ble = true },
     };
 
+    const crypto_size = b.step("crypto-size", "Print Thread and control image flash, RAM and private ECP sizes");
+    var collect_only_match: ?[]const u8 = null;
+    var has_buildable_match = false;
     for (available_examples) |example| {
         const is_rcp = std.mem.endsWith(u8, example.name, "openthread_rcp");
         if (is_rcp and maybe_example == null and !rcp_uart) continue;
         const selected = if (maybe_example) |pattern| std.mem.containsAtLeast(u8, example.name, 1, pattern) else true;
+        // These two board runs exercise the production .collect configuration.
+        // The no-radio calibration image is available before costs are known.
+        if (cc310_trng != .collect and (std.mem.endsWith(u8, example.name, "_cc310_trng_ble") or
+            std.mem.endsWith(u8, example.name, "_cc310_trng_fail_collect")))
+        {
+            if (selected) collect_only_match = example.name;
+            continue;
+        }
+        has_buildable_match = has_buildable_match or selected;
         const check_link = example.with_ble and configure_link;
         if (!selected and !check_link) continue;
 
@@ -230,12 +317,45 @@ pub fn build(b: *std.Build) void {
             fw.exe.root_module.addImport("fusion", fusion_module);
         }
         if (example.thread) {
+            const point_steps = example.with_ble or example.cc310_kat or cc310_ot_p256;
+            const cli_join_gate = example.with_ble and !example.coex_qualification;
+            const hardware_sha = example.cc310_kat or cc310_ot_sha256;
+            const binding = whole_binding.bind(&whole_multiply_record, .{
+                .point_steps = point_steps,
+                .kat = example.cc310_kat,
+                .key = .{ .optimize = fw_optimize, .cc310_trng = cc310_trng },
+            });
+            const options = b.addOptions();
+            options.addOption(bool, "kat", example.cc310_kat);
+            options.addOption(bool, "ble", example.with_ble);
+            options.addOption(bool, "cli_join_gate", cli_join_gate);
+            options.addOption(bool, "coex_qualification", example.coex_qualification);
+            options.addOption(bool, "point_steps", point_steps);
+            options.addOption(bool, "hardware_sha", hardware_sha);
+            options.addOption(TrngMode, "cc310_trng", cc310_trng);
+            options.addOption(?u32, "secret_max_us", binding.secret_max_us);
+            options.addOption(?u32, "public_max_us", binding.public_max_us);
+            fw.exe.root_module.addOptions("thread_crypto_options", options);
+            // The whole multiplication's job, without the HAL's BLE module around it.
+            const job_source = "../../../port/nordic/nrf5x/src/hal/radio/ble/";
+            const job_files = b.addWriteFiles();
+            _ = job_files.addCopyFile(b.path(job_source ++ "p256_job.zig"), "p256_job.zig");
+            fw.exe.root_module.addImport("cc310_job", b.createModule(.{
+                .root_source_file = job_files.addCopyFile(b.path(job_source ++ "cc310_job.zig"), "cc310_job.zig"),
+            }));
             const openthread = b.dependencyLazy("openthread", .{
                 .target = fw.exe.root_module.resolved_target.?,
                 .optimize = fw_optimize,
                 .role = .ftd,
                 .commissioner = true,
                 .cli = true,
+                .crypto_steps = point_steps,
+                .crypto_multiply = binding.holds_mode(),
+                .crypto_sha_hardware = hardware_sha,
+                .cli_join_gate = cli_join_gate,
+                .bench_drbg = example.coex_qualification,
+                .crypto_self_test = example.cc310_kat,
+                .crypto_reference = example.cc310_kat,
             }) catch return;
             fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
         }
@@ -276,7 +396,20 @@ pub fn build(b: *std.Build) void {
                 },
             }));
         }
-        if (std.mem.eql(u8, example.file, "src/selftest/p256.zig")) {
+        const p256_selftest = std.mem.eql(u8, example.file, "src/selftest/p256.zig");
+        const cc310_timing = std.mem.eql(u8, example.file, "src/selftest/cc310_timing.zig");
+        if (p256_selftest or cc310_timing or std.mem.eql(u8, example.file, "src/selftest/ble_gate.zig")) {
+            const options = b.addOptions();
+            options.addOption(bool, "cc310_p256", cc310_p256 or cc310_invert_units != null or (p256_selftest and cc310_invert_selection));
+            options.addOption(?usize, "invert_units", cc310_invert_units);
+            options.addOption(TrngMode, "cc310_trng", cc310_trng);
+            if (cc310_timing or p256_selftest) {
+                options.addOption(bool, "invert_selection", cc310_invert_selection);
+                options.addOption(bool, "harvest_selection", cc310_harvest_selection);
+            }
+            fw.exe.root_module.addOptions("cc310_options", options);
+        }
+        if (p256_selftest or cc310_timing) {
             // Keep MPSL off for the timing image. Zig assigns the originals to
             // the HAL module even with BLE disabled, so give their standalone
             // module its own paths without maintaining a second implementation.
@@ -285,12 +418,22 @@ pub fn build(b: *std.Build) void {
             const crypto = files.addCopyFile(b.path(source ++ "crypto.zig"), "crypto.zig");
             _ = files.addCopyFile(b.path(source ++ "entropy.zig"), "entropy.zig");
             _ = files.addCopyFile(b.path(source ++ "p256_job.zig"), "p256_job.zig");
+            _ = files.addCopyFile(b.path(source ++ "cc310_job.zig"), "cc310_job.zig");
             fw.exe.root_module.addImport("nrf_ble_crypto", b.createModule(.{
                 .root_source_file = crypto,
                 .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
             }));
         }
 
+        if (std.mem.eql(u8, example.file, "src/selftest/cc310_trng.zig")) {
+            const options = b.addOptions();
+            options.addOption(bool, "ble", example.with_ble);
+            options.addOption(bool, "raw", std.mem.endsWith(u8, example.name, "_raw"));
+            const harvest_failure = std.mem.endsWith(u8, example.name, "_fail_harvest");
+            options.addOption(bool, "failure", harvest_failure or std.mem.endsWith(u8, example.name, "_fail_collect"));
+            options.addOption(bool, "harvest_failure", harvest_failure);
+            fw.exe.root_module.addOptions("trng_bench_options", options);
+        }
         if (check_link) {
             const elf = fw.exe.getEmittedBin();
             const defined = b.addSystemCommand(&.{ "llvm-nm", "--defined-only", "--extern-only", "--format=bsd" });
@@ -305,6 +448,13 @@ pub fn build(b: *std.Build) void {
             link_test.dependOn(&undefined_symbols.step);
         }
         if (!selected) continue;
+        if (example.thread or is_rcp or std.mem.eql(u8, example.name, "xiao_nrf52840_sense_blinky")) {
+            const sizes = b.addSystemCommand(&.{"python3"});
+            sizes.addFileArg(b.path("crypto_size.py"));
+            sizes.addArg(example.name);
+            sizes.addFileArg(fw.exe.getEmittedBin());
+            crypto_size.dependOn(&sizes.step);
+        }
 
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
@@ -315,6 +465,12 @@ pub fn build(b: *std.Build) void {
         // For debugging, we also always install the firmware as an ELF file
         mb.install_firmware(fw, .{ .format = .elf });
     }
+    if (!has_buildable_match) {
+        if (collect_only_match) |name| {
+            const failure = b.addFail(b.fmt("{s} requires -Dcc310-trng=collect", .{name}));
+            b.getInstallStep().dependOn(&failure.step);
+        }
+    }
 }
 
 const Example = struct {
@@ -323,6 +479,8 @@ const Example = struct {
     file: []const u8,
     with_ble: bool = false,
     thread: bool = false,
+    cc310_kat: bool = false,
+    coex_qualification: bool = false,
 };
 
 const OwnershipCase = enum {

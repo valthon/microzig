@@ -167,6 +167,9 @@ pub const USBD = struct {
     power: PowerState = .detached,
     detach_hold: DetachHold = .waiting_for_disable,
     configuration_generation: u32 = 0,
+    cdc_dtr: if (microzig.options.hal.usb_track_dtr) std.StaticBitSet(256) else void =
+        if (microzig.options.hal.usb_track_dtr) .empty else {},
+    terminal_generation: if (microzig.options.hal.usb_track_dtr) u32 else void = if (microzig.options.hal.usb_track_dtr) 0 else {},
     /// A timed-out DMA still owns its buffer and anomaly 199 workaround. Only a system
     /// reset may recover this instance; no further peripheral tasks or buffer reuse.
     dma: DMA = .{},
@@ -289,6 +292,17 @@ pub const USBD = struct {
     /// Check the controller separately for an active configuration.
     pub fn is_connected(self: *const Self) bool {
         return self.power == .connected and !self.dma.faulted;
+    }
+
+    /// At least one CDC interface has DTR asserted on a connected bus.
+    pub fn terminal_open(self: *const Self) bool {
+        if (!microzig.options.hal.usb_track_dtr) @compileError("terminal_open requires usb_track_dtr");
+        return self.is_connected() and self.cdc_dtr.findFirstSet() != null;
+    }
+
+    /// Counts DTR rising edges across all CDC interfaces.
+    pub fn get_terminal_generation(self: *const Self) u32 {
+        return self.terminal_generation;
     }
 
     /// Identifies the current endpoint lifetime. It changes on bus reset,
@@ -430,6 +444,7 @@ pub const USBD = struct {
 
                     self.reset();
                     self.configuration_generation +%= 1;
+                    if (microzig.options.hal.usb_track_dtr) self.cdc_dtr = .empty;
                     peripherals.USBD.EVENTS_USBEVENT.write_raw(0);
                     peripherals.USBD.EVENTCAUSE.write_raw(suspend_causes); // W1C
                     reset_dispatched = true;
@@ -482,7 +497,20 @@ pub const USBD = struct {
                         controller.on_setup_req(&self.interface, &setup);
                         // Leave the event for the reset path and skip the old reply and completions.
                         if (self.dma.faulted or peripherals.USBD.EVENTS_USBRESET.raw != 0) return;
-                        // The controller answers a request before it returns, or not at all.
+                        // USB 2.0 §9.2.7 stalls unsupported requests. Track DTE present
+                        // (CDC PSTN 1.2 §6.3.12, bit 0) only after the controller accepts.
+                        if (microzig.options.hal.usb_track_dtr and
+                            self.control.answered and !self.control.stalled and
+                            @as(u8, @bitCast(setup.request_type)) == 0x21 and
+                            setup.request == 0x22 and setup.length.native() == 0)
+                        {
+                            // The low byte of wIndex selects the interface (USB 2.0 §9.3.4).
+                            if (std.math.cast(u8, setup.index.native())) |interface_number| {
+                                const open = setup.value.native() & 1 != 0;
+                                if (open and !self.cdc_dtr.isSet(interface_number)) self.terminal_generation +%= 1;
+                                self.cdc_dtr.setValue(interface_number, open);
+                            }
+                        }
                         self.ep0_trigger(self.control.setup_handled());
                     }
 
@@ -779,6 +807,7 @@ pub const USBD = struct {
             self.interface.opened = .{};
             self.interface.isochronous = .{};
             self.configuration_generation +%= 1;
+            if (microzig.options.hal.usb_track_dtr) self.cdc_dtr = .empty;
             // DeviceInterface calls from this notification are inert while detached
             // (nRF52840 PS v1.8, §6.35.12).
             controller.on_bus_reset(&self.interface);
@@ -1673,6 +1702,7 @@ pub const USBD = struct {
         // The controller is discarding its active runtime, even if EP0 did
         // not recognize the request or the hardware can no longer be used.
         self.configuration_generation +%= 1;
+        if (microzig.options.hal.usb_track_dtr) self.cdc_dtr = .empty;
         const was_enabled = cpu.interrupt.is_enabled(.USBD);
         defer if (was_enabled and !self.dma.faulted) cpu.interrupt.enable(.USBD);
         usbd_interrupt_off();
@@ -2101,7 +2131,7 @@ pub const testing = if (builtin.is_test) struct {
         .device_capabilities = USBD.device_capabilities,
     }, &.{usb.Configuration(
         .{ .attributes = .{ .self_powered = false }, .max_current_ma = 50 },
-        .{ .serial = usb.drivers.CDC{} },
+        .{ .serial = usb.drivers.CDC{}, .second = usb.drivers.CDC{} },
     )});
 
     pub fn configuration_reselection() !void {
@@ -2142,6 +2172,87 @@ pub const testing = if (builtin.is_test) struct {
         dev.poll(&ctl);
         try std.testing.expect(ctl.drivers() == null);
         try std.testing.expect(dev.get_configuration_generation() != before_reset);
+    }
+
+    pub fn accepted_line_state() !void {
+        const io = microzig.testing_io;
+        io.reset();
+        defer io.reset();
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        var ctl: ConfigurationController = .init;
+        const regs = peripherals.USBD;
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.set_configuration);
+        regs.WVALUEL.raw = 1;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+        const serial = &(ctl.drivers() orelse return error.ExpectedConfiguration).serial;
+
+        regs.BMREQUESTTYPE.raw = 0x21;
+        regs.BREQUEST.raw = @backingInt(usb.drivers.CDC.ManagementRequestType.SetControlLineState);
+        const Case = struct { index: u8, value: u8, stalls: usize, open: bool, generation: u32 };
+        for ([_]Case{
+            .{ .index = 0xff, .value = 1, .stalls = 1, .open = false, .generation = 0 },
+            .{ .index = 0, .value = 1, .stalls = 0, .open = true, .generation = 1 },
+            .{ .index = 0xff, .value = 0, .stalls = 1, .open = true, .generation = 1 },
+            .{ .index = 0, .value = 0, .stalls = 0, .open = false, .generation = 1 },
+            .{ .index = 0, .value = 1, .stalls = 0, .open = true, .generation = 2 },
+        }) |case| {
+            const stalls_before = io.ep0_stall_writes;
+            regs.WINDEXL.raw = case.index;
+            regs.WVALUEL.raw = case.value;
+            regs.EVENTS_EP0SETUP.raw = 1;
+            dev.poll(&ctl);
+            try std.testing.expectEqual(case.stalls, io.ep0_stall_writes - stalls_before);
+            try std.testing.expectEqual(case.open, serial.dtr);
+            try std.testing.expectEqual(case.open, dev.terminal_open());
+            try std.testing.expectEqual(case.generation, dev.get_terminal_generation());
+        }
+    }
+
+    pub fn dtr_across_interfaces() !void {
+        const io = microzig.testing_io;
+        io.reset();
+        defer io.reset();
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        var ctl: ConfigurationController = .init;
+        const regs = peripherals.USBD;
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.set_configuration);
+        regs.WVALUEL.raw = 1;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+        const drivers = ctl.drivers() orelse return error.ExpectedConfiguration;
+
+        regs.BMREQUESTTYPE.raw = 0x21;
+        regs.BREQUEST.raw = @backingInt(usb.drivers.CDC.ManagementRequestType.SetControlLineState);
+        const Case = struct { index: u8, value: u8, first: bool, second: bool, generation: u32 };
+        for ([_]Case{
+            .{ .index = 0, .value = 1, .first = true, .second = false, .generation = 1 },
+            .{ .index = 2, .value = 1, .first = true, .second = true, .generation = 2 },
+            .{ .index = 2, .value = 3, .first = true, .second = true, .generation = 2 },
+            .{ .index = 2, .value = 2, .first = true, .second = false, .generation = 2 },
+            .{ .index = 0, .value = 0, .first = false, .second = false, .generation = 2 },
+            .{ .index = 2, .value = 1, .first = false, .second = true, .generation = 3 },
+            .{ .index = 0, .value = 1, .first = true, .second = true, .generation = 4 },
+            .{ .index = 0, .value = 0, .first = false, .second = true, .generation = 4 },
+        }) |case| {
+            regs.WINDEXL.raw = case.index;
+            regs.WVALUEL.raw = case.value;
+            regs.EVENTS_EP0SETUP.raw = 1;
+            dev.poll(&ctl);
+            try std.testing.expectEqual(case.first, drivers.serial.dtr);
+            try std.testing.expectEqual(case.second, drivers.second.dtr);
+            try std.testing.expectEqual(case.first or case.second, dev.terminal_open());
+            try std.testing.expectEqual(case.generation, dev.get_terminal_generation());
+        }
+
+        // Reselecting clears the old configuration's lines, without resetting the count.
+        regs.BMREQUESTTYPE.raw = 0;
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.set_configuration);
+        regs.WVALUEL.raw = 1;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+        try std.testing.expect(!dev.terminal_open());
+        try std.testing.expectEqual(4, dev.get_terminal_generation());
     }
 
     pub fn dtr_across_detach() !void {

@@ -1,10 +1,21 @@
 //! Foreground SMP crypto for the nRF52840.
 const std = @import("std");
-const SMP_Crypto = @import("microzig").drivers.base.SMP_Crypto;
+const microzig = @import("microzig");
+const SMP_Crypto = microzig.drivers.base.SMP_Crypto;
 const entropy = @import("entropy.zig");
-const p256 = @import("p256_job.zig");
+const software_p256 = @import("p256_job.zig");
+pub const cc310_job = @import("cc310_job.zig");
+const p256 = if (!@import("builtin").is_test and microzig.options.hal.cc310_p256)
+    cc310_job.BackendWithInvertCount(microzig.hal.cc310.p256, microzig.options.hal.cc310_invert_units orelse cc310_job.invert_units)
+else
+    software_p256;
+
+const trng_mode = if (@import("builtin").is_test) .off else microzig.options.hal.cc310_trng;
 
 pub const Unit = p256.Unit;
+pub fn BenchProvider(comptime count: usize) type {
+    return ProviderFor(entropy.Pool, null, cc310_job.BackendWithInvertCount(microzig.hal.cc310.p256, count));
+}
 /// The standalone P-256 self-test runs with MPSL off.
 pub const P256_Provider = ProviderWith(entropy.Pool, null);
 
@@ -21,20 +32,25 @@ pub fn MpslProvider(comptime bindings: type) type {
 }
 
 fn ProviderWith(comptime Pool: type, comptime encrypt_block: ?*const EncryptBlock) type {
+    return ProviderFor(Pool, encrypt_block, p256);
+}
+
+fn ProviderFor(comptime Pool: type, comptime encrypt_block: ?*const EncryptBlock, comptime Backend: type) type {
     return struct {
+        const JobUnit = Backend.Unit;
         const Self = @This();
         const Job = struct {
             kind: std.meta.Tag(SMP_Crypto.Job),
-            work: p256.Job,
+            work: Backend.Job,
             draw_deadline: ?u64 = null,
         };
 
         /// The BLE owner makes the pool available after successful init (step 8).
-        /// A null pool marks MPSL unavailable. DH can still run in software.
+        /// A null pool marks MPSL unavailable. DH can still run without the pool.
         pool: ?*Pool = null,
         job: Job = undefined,
         active: bool = false,
-        unit: ?Unit = null,
+        unit: ?JobUnit = null,
 
         pub fn interface(self: *Self) SMP_Crypto {
             return .{ .ptr = self, .vtable = &.{
@@ -47,14 +63,16 @@ fn ProviderWith(comptime Pool: type, comptime encrypt_block: ?*const EncryptBloc
         }
 
         /// Reports the last step, including a draw that was short or timed out.
-        pub fn last_unit(self: *const Self) ?Unit {
+        pub fn last_unit(self: *const Self) ?JobUnit {
             return self.unit;
         }
 
         fn random(ctx: *anyopaque, out: []u8) SMP_Crypto.Error!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const pool = self.pool orelse return error.CryptoFailed;
+            if (comptime trng_mode == .collect) try check_trng();
             pool.take(out) catch return error.CryptoFailed;
+            if (comptime trng_mode != .off) _ = microzig.hal.cc310.trng.mix(out);
         }
 
         fn encrypt(ctx: *anyopaque, key: *const Block, block: *const Block) SMP_Crypto.Error!Block {
@@ -77,13 +95,13 @@ fn ProviderWith(comptime Pool: type, comptime encrypt_block: ?*const EncryptBloc
             switch (request) {
                 .key_pair => {
                     if (self.pool == null) return error.CryptoFailed;
-                    self.job = .{ .kind = .key_pair, .work = p256.Job.start_key_pair() };
+                    self.job = .{ .kind = .key_pair, .work = Backend.Job.start_key_pair() };
                 },
                 .dh => |args| {
-                    const peer: p256.Coordinates = .{ .x = args.peer.x, .y = args.peer.y };
+                    const peer: Backend.Coordinates = .{ .x = args.peer.x, .y = args.peer.y };
                     self.job = .{
                         .kind = .dh,
-                        .work = p256.Job.start_dh(args.private, peer) catch return error.CryptoFailed,
+                        .work = Backend.Job.start_dh(args.private, peer) catch return error.CryptoFailed,
                     };
                 },
             }
@@ -99,10 +117,12 @@ fn ProviderWith(comptime Pool: type, comptime encrypt_block: ?*const EncryptBloc
             self.unit = unit;
             const point = (if (unit == .draw) draw: {
                 const pool = self.pool orelse return error.CryptoFailed;
-                var candidate: p256.Scalar = undefined;
+                if (comptime trng_mode == .collect) try check_trng();
+                var candidate: Backend.Scalar = undefined;
                 const ready = pool.take_whole(&candidate, &self.job.draw_deadline) catch return error.CryptoFailed;
                 if (!ready) return null;
                 defer std.crypto.secureZero(u8, &candidate);
+                if (comptime trng_mode != .off) _ = microzig.hal.cc310.trng.mix(&candidate);
                 break :draw self.job.work.step(.{ .context = &candidate, .take = read_candidate });
             } else self.job.work.step(null)) catch return error.CryptoFailed;
             const coordinates = point orelse return null;
@@ -117,8 +137,25 @@ fn ProviderWith(comptime Pool: type, comptime encrypt_block: ?*const EncryptBloc
             return result;
         }
 
-        fn read_candidate(ctx: ?*anyopaque) ?p256.Scalar {
-            const candidate: *const p256.Scalar = @ptrCast(@alignCast(ctx.?));
+        /// Use a preselected scalar for the benchmark draw. Every later unit
+        /// runs through the production provider step.
+        pub fn bench_step_with_candidate(self: *Self, candidate: *const Backend.Scalar) SMP_Crypto.Error!?SMP_Crypto.Result {
+            std.debug.assert(self.active);
+            if (self.job.work.next_unit != .draw) return step(self);
+            errdefer self.clear_job();
+            self.unit = .draw;
+            const point = self.job.work.step(.{ .context = @constCast(candidate), .take = read_candidate }) catch
+                return error.CryptoFailed;
+            std.debug.assert(point == null);
+            return null;
+        }
+
+        fn check_trng() SMP_Crypto.Error!void {
+            if (microzig.hal.cc310.trng.health().failure != null) return error.CryptoFailed;
+        }
+
+        fn read_candidate(ctx: ?*anyopaque) ?Backend.Scalar {
+            const candidate: *const Backend.Scalar = @ptrCast(@alignCast(ctx.?));
             return candidate.*;
         }
 
@@ -371,4 +408,19 @@ test "crypto: last_unit names each unit kind in sequence" {
         }
         try expect_wiped(&provider);
     }
+}
+
+test "crypto: benchmark draw uses the supplied scalar with an empty entropy pool" {
+    var pool: entropy.TestPool = .{};
+    pool.start();
+    var provider: TestProvider = .{ .pool = &pool };
+    const iface = provider.interface();
+    try iface.start(.key_pair);
+    var candidate: p256.Scalar = @splat(0);
+    candidate[31] = 1;
+    try std.testing.expectEqual(null, try provider.bench_step_with_candidate(&candidate));
+    try std.testing.expectEqual(.draw, provider.last_unit());
+    try std.testing.expectEqual(.add, provider.job.work.next_unit);
+    try std.testing.expectEqual(candidate, provider.job.work.scalar);
+    try std.testing.expectEqual(@as(u32, 0), pool.tail);
 }

@@ -16,13 +16,21 @@ const Unit = @typeInfo(@TypeOf(@as(ble.Ble, undefined).provider.last_unit())).op
 
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{});
-pub const microzig_options: microzig.Options = .{ .hal = .{ .ble = true } };
+const cc310 = @import("cc310_options");
+
+pub const microzig_options: microzig.Options = .{ .hal = .{
+    .ble = true,
+    .cc310_p256 = cc310.cc310_p256,
+    .cc310_invert_units = cc310.invert_units,
+    .usb_track_dtr = true,
+    .cc310_trng = @fromBackingInt(@backingInt(cc310.cc310_trng)),
+} };
 
 comptime {
-    microzig.export_startup();
+    if (!@import("builtin").is_test) microzig.export_startup();
 }
 
-const Role = enum { central, peripheral };
+pub const Role = enum { central, peripheral };
 const JobKind = std.meta.Tag(Crypto.Job);
 const samples_per_run = 10;
 const host_limit_ms = 35_000;
@@ -46,12 +54,18 @@ var usb_controller: usb.DeviceController(.{
     .{ .attributes = .{ .self_powered = false }, .max_current_ma = 100 },
     .{ .serial = usb.drivers.CDC{ .itf_notifi_str = "BLE Gate CDC", .itf_data_str = "BLE Gate CDC Data" } },
 )}) = .init;
-var lines: console.Lines = .{};
-// Keep both runs available for replay, including their void attempts.
-var report: [32 * 1024]u8 = undefined;
+const ConsoleState = struct {
+    lines: console.Lines = .{},
+    report_offset: usize = 0,
+    replay_at: u64 = 0,
+    terminal_generation: ?u32 = null,
+};
+var terminal: ConsoleState = .{};
+// CDC acceptance is not host receipt. Keep both roles for replay on reopen.
+const role_report_bytes = 32 * 1024;
+var report: [if (cc310.cc310_p256) 2 * role_report_bytes + 256 else role_report_bytes]u8 = undefined;
+var report_limit: usize = report.len;
 var report_len: usize = 0;
-var report_offset: usize = 0;
-var replay_at: u64 = 0;
 const FailureRtt = microzig.cpu.rtt.RTT(.{
     .up_channels = &.{.{ .name = "Terminal", .buffer_size = 1024, .mode = .no_block_skip }},
     .exclusive_access = null,
@@ -72,15 +86,29 @@ const Source = struct {
     pub fn low_priority_stats(_: Source) ble.LowPriorityStats {
         return radio.low_priority_stats();
     }
+
+    pub fn usb_activity(_: Source) bool {
+        const regs = microzig.chip.peripherals.USBD;
+        // nRF52840 PS v1.11 §6.35.8, §6.35.9 and §6.35.13:
+        // EP0SETUP latches SETUP, EP0DATADONE latches EP0 data and EPDATA
+        // latches acknowledged bulk/interrupt traffic. Also reject a bus reset.
+        // USBD.init masks the IRQ and this bench never enables it. The trial
+        // guard defers polling, so nobody clears these events in the window.
+        return regs.EVENTS_EP0SETUP.raw != 0 or regs.EVENTS_EP0DATADONE.raw != 0 or
+            regs.EVENTS_EPDATA.raw != 0 or regs.EVENTS_USBRESET.raw != 0;
+    }
 };
 const source: Source = .{};
 
 const UnitTimes = std.EnumArray(Unit, u64);
+const track_yield = cc310.cc310_p256 and cc310.cc310_trng != .off;
+const HarvestCount = struct { brackets: u32 = 0, started: u32 = 0, harvested: u32 = 0, not_ready: u32 = 0, full: u32 = 0 };
 const Job = struct {
     start_us: u64,
     finished_us: ?u64 = null,
     units: u32 = 0,
     worst_unit_us: UnitTimes = .initFill(0),
+    yield: if (track_yield) std.EnumArray(Unit, HarvestCount) else void = if (track_yield) .initFill(.{}) else {},
     outcome: enum { running, completed, failed, cancelled } = .running,
 };
 const Repetition = struct {
@@ -124,26 +152,45 @@ pub fn main() void {
     append("BLE_GATE send central, peripheral, or uf2\r\n", .{});
 
     var ran: std.EnumSet(Role) = .{};
+    var roles: if (cc310.cc310_p256) [2]Role else void = undefined;
+    var dispatched: if (cc310.cc310_p256) usize else void = if (cc310.cc310_p256) 0 else {};
     while (true) {
         radio.service();
-        pump_console();
+        pump_console(io, &terminal, report[0..report_len]);
         const cdc = console.serial(&usb_device, &usb_controller) orelse continue;
+        if (!usb_device.terminal_open()) continue;
         // Publish the boot line before accepting the first run command.
-        if (report_offset < report_len) continue;
+        if (terminal.report_offset < report_len) continue;
+        if (comptime cc310.cc310_p256) {
+            if (!gate.cdc_in_idle(cdc)) continue;
+            if (dispatched < ran.count()) {
+                report_limit = @min(report_len + role_report_bytes, report.len);
+                const role = roles[dispatched];
+                dispatched += 1;
+                var results: Run = .{};
+                run(role, io, &results);
+                continue;
+            }
+        }
         var rx: [64]u8 = undefined;
         for (rx[0..cdc.read(&rx)]) |byte| {
-            const command = lines.push(byte) orelse continue;
+            const command = terminal.lines.push(byte) orelse continue;
             if (std.mem.eql(u8, command, "uf2")) board.reboot_to_bootloader();
             const role = std.meta.stringToEnum(Role, command) orelse continue;
             if (ran.contains(role)) continue;
+            if (comptime cc310.cc310_p256) roles[ran.count()] = role;
             ran.insert(role);
-            run(role);
+            if (comptime !cc310.cc310_p256) {
+                var results: Run = .{};
+                run(role, io, &results);
+            }
         }
     }
 }
 
 fn append(comptime format: []const u8, args: anytype) void {
-    const line = std.fmt.bufPrint(report[report_len..], format, args) catch @panic("BLE gate report overflow");
+    const bytes = if (comptime cc310.cc310_p256) report[report_len..report_limit] else report[report_len..];
+    const line = std.fmt.bufPrint(bytes, format, args) catch @panic("BLE gate report overflow");
     report_len += line.len;
 }
 
@@ -158,32 +205,94 @@ fn usb_failure(stage: []const u8, err: anyerror) noreturn {
     append("BLE_GATE {s}={t}\r\n", .{ stage, err });
     while (true) {
         radio.service();
-        pump_console();
+        pump_console(io, &terminal, report[0..report_len]);
     }
 }
 
-fn pump_console() void {
-    console.poll(&usb_device, &usb_controller);
-    const generation = usb_device.get_configuration_generation();
-    if (generation != lines.configuration_generation) {
-        lines.sync_configuration(generation);
-        report_offset = 0;
-        replay_at = 0;
+const Firmware_IO = struct {
+    pub fn trial_active(_: Firmware_IO) bool {
+        return measuring;
     }
-    const cdc = console.serial(&usb_device, &usb_controller) orelse return;
-    board.feed_bootloader_fallback();
-    // Send outside the measured window. USB still gets polled on every pass.
-    if (measuring and repetition.window.before != null and repetition.window.after == null) return;
-    const now = clock_us();
-    if (report_offset == report_len and replay_at != 0 and now >= replay_at) {
-        report_offset = 0;
-        replay_at = 0;
+
+    pub fn set_trial_active(_: Firmware_IO, active: bool) void {
+        measuring = active;
     }
-    if (report_offset < report_len) {
-        replay_at = 0;
-        report_offset += cdc.write(report[report_offset..report_len]);
+
+    pub fn poll_usb(_: Firmware_IO) void {
+        console.poll(&usb_device, &usb_controller);
     }
-    if (report_offset == report_len and replay_at == 0 and cdc.flush()) replay_at = now + 2_000_000;
+
+    pub fn cdc(_: Firmware_IO) ?*usb.drivers.CDC.Runtime {
+        return console.serial(&usb_device, &usb_controller);
+    }
+
+    pub fn configuration_generation(_: Firmware_IO) u32 {
+        return usb_device.get_configuration_generation();
+    }
+
+    pub fn terminal_generation(_: Firmware_IO) ?u32 {
+        return if (usb_device.terminal_open()) usb_device.get_terminal_generation() else null;
+    }
+
+    pub fn now_us(_: Firmware_IO) u64 {
+        return clock_us();
+    }
+
+    pub fn feed(_: Firmware_IO) void {
+        board.feed_bootloader_fallback();
+    }
+
+    pub fn service_radio(_: Firmware_IO) void {
+        radio.service();
+    }
+};
+const io: Firmware_IO = .{};
+
+pub fn pump_console(transport: anytype, state: anytype, bytes: []const u8) void {
+    // An IN completion can submit a terminating ZLP in the CDC callback.
+    // Suspend USB service for the whole trial, including window entry.
+    if (!gate.usb_poll_allowed(transport.trial_active())) return;
+    transport.poll_usb();
+    const generation = transport.configuration_generation();
+    if (generation != state.lines.configuration_generation) {
+        state.lines.sync_configuration(generation);
+        state.report_offset = 0;
+        state.replay_at = 0;
+    }
+    if (state.terminal_generation != null) transport.feed();
+    const cdc = transport.cdc() orelse return;
+    transport.feed();
+    const terminal_generation = transport.terminal_generation() orelse return;
+    if (state.terminal_generation != terminal_generation) {
+        state.lines.clear();
+        state.terminal_generation = terminal_generation;
+        state.report_offset = 0;
+        state.replay_at = 0;
+    }
+    const now = transport.now_us();
+    if (state.report_offset == bytes.len and state.replay_at != 0 and now >= state.replay_at) {
+        state.report_offset = 0;
+        state.replay_at = 0;
+    }
+    if (state.report_offset < bytes.len) {
+        state.replay_at = 0;
+        state.report_offset += cdc.write(bytes[state.report_offset..]);
+    }
+    if (state.report_offset == bytes.len and state.replay_at == 0 and cdc.flush()) state.replay_at = now + 2_000_000;
+}
+
+/// Complete previously queued CDC output without queuing another report.
+fn wait_for_cdc_in_idle(transport: anytype) bool {
+    const deadline = transport.now_us() + host_limit_ms * 1000;
+    while (true) {
+        transport.poll_usb();
+        const cdc = transport.cdc() orelse return true;
+        if (gate.cdc_in_idle(cdc)) return true;
+        _ = cdc.flush();
+        if (transport.now_us() >= deadline) return false;
+        transport.service_radio();
+        transport.feed();
+    }
 }
 
 fn clock_us() u64 {
@@ -196,24 +305,54 @@ fn configure_host() host.Error!void {
     try dut.configure_security(.{ .crypto = measured_crypto(), .io = .no_input_output });
 }
 
-fn run(role: Role) void {
-    append("BLE_GATE run={t} start single_boot=required gap_limit_us={d} step_limit_us={d} control_gap_min_us={d}\r\n", .{
-        role, gate.max_gap_us, gate.max_step_us, gate.min_control_gap_us,
-    });
-    configure_host() catch |err| {
-        append("BLE_GATE run={t} result=FAIL hci_init={t} attempted=0 void=0\r\n", .{ role, err });
-        return;
+pub fn run(role: Role, transport: anytype, results: anytype) void {
+    if (!results.begin(role)) return;
+    while (results.attempts.repetitions <= samples_per_run) {
+        if (!wait_for_cdc_in_idle(transport)) {
+            results.cdc_timeout(role);
+            return;
+        }
+        transport.set_trial_active(true);
+        const measurement = results.measure(role);
+        transport.set_trial_active(false);
+        if (!results.attempt(role, measurement)) break;
+    }
+    results.finish(role);
+}
+
+const Run = struct {
+    worst: UnitTimes = .initFill(0),
+    sliced_passed: u8 = 0,
+    control_passed: bool = false,
+    attempts: gate.RunAttempts = .{},
+
+    fn begin(_: *Run, role: Role) bool {
+        append("BLE_GATE run={t} start single_boot=required gap_limit_us={d} step_limit_us={d} control_gap_min_us={d}\r\n", .{
+            role, gate.max_gap_us, gate.max_step_us, gate.min_control_gap_us,
+        });
+        configure_host() catch |err| {
+            append("BLE_GATE run={t} result=FAIL hci_init={t} attempted=0 void=0\r\n", .{ role, err });
+            return false;
+        };
+        return true;
+    }
+
+    fn cdc_timeout(self: *Run, role: Role) void {
+        append("BLE_GATE run={t} result=FAIL cdc_in=timeout attempted={d} void={d} usb_void={d}\r\n", .{
+            role, self.attempts.attempted, self.attempts.voids, self.attempts.usb_voids,
+        });
+    }
+
+    const Measurement = struct {
+        result: ?host.Error,
+        cleanup_error: ?host.Error,
+        reset_serial: @FieldType(host.Host, "reset_serial"),
     };
 
-    var worst: UnitTimes = .initFill(0);
-    var sliced_passed: u8 = 0;
-    var control_passed = false;
-    var attempts: gate.RunAttempts = .{};
-    while (attempts.repetitions <= samples_per_run) {
-        const control = attempts.repetitions == samples_per_run;
+    fn measure(self: *Run, role: Role) Measurement {
+        const control = self.attempts.repetitions == samples_per_run;
         repetition = .{ .role = role, .control = control };
         const reset_serial = dut.reset_serial;
-        measuring = true;
         const result = exercise(role);
         observe();
         // If a procedure failed on a live link, still close at our Disconnect.
@@ -222,53 +361,71 @@ fn run(role: Role) void {
                 disconnect() catch |err| break :cleanup err;
             break :cleanup null;
         };
-        measuring = false;
+        // Every exit from an opened window takes its end sample here, while USB service is
+        // still suspended, so the USB activity check covers the whole trial.
+        repetition.window.settle(source, repetition.disconnect_checkpoint);
+        if (repetition.window.after) |end| repetition.traffic.freeze(end.at_us);
 
+        return .{ .result = result, .cleanup_error = cleanup_error, .reset_serial = reset_serial };
+    }
+
+    fn attempt(self: *Run, role: Role, measurement: Measurement) bool {
+        const result = measurement.result;
+        const cleanup_error = measurement.cleanup_error;
+        const reset_serial = measurement.reset_serial;
+        const control = self.attempts.repetitions == samples_per_run;
         const termination: gate.Trial.Termination = if (result) |err|
             if (err == error.Disconnected) .disconnected else .local_error
         else
             .completed;
-        const outcome: gate.Trial.Outcome = if (dut.reset_serial != reset_serial or
+        const link_outcome: gate.Trial.Outcome = if (dut.reset_serial != reset_serial or
             repetition.unexpected_role or cleanup_error != null)
             .failed
         else
             repetition.trial.classify(termination, repetition.encrypted);
-        const is_void = outcome == .establishment_void;
+        const outcome = repetition.window.classify(link_outcome);
+        const is_void = outcome.is_void();
         const passed = outcome == .completed and repetition.traffic.passes() and repetition.window.passes(control) and
             (if (control) completed_control_key_pair() else repetition.worst_step_us <= gate.max_step_us);
 
-        const within_budget = attempts.record(is_void);
-        report_repetition(role, attempts.attempted, if (is_void) "VOID" else verdict(passed), outcome, result);
+        const within_budget = self.attempts.record(outcome);
+        report_repetition(role, self.attempts.attempted, if (is_void) "VOID" else verdict(passed), outcome, result);
         if (cleanup_error) |err| append("BLE_GATE cleanup_disconnect={t}\r\n", .{err});
         if (!within_budget) {
-            append("BLE_GATE run={t} void_limit={d} cause=ConnectionFailedToBeEstablished\r\n", .{ role, gate.RunAttempts.max_voids });
-            break;
+            append("BLE_GATE run={t} void_limit={d} cause={s}\r\n", .{
+                role, gate.RunAttempts.max_voids, if (outcome == .usb_void) "USBActivity" else "ConnectionFailedToBeEstablished",
+            });
+            return false;
         }
         if (!is_void and control) {
-            control_passed = passed;
+            self.control_passed = passed;
         } else if (!is_void) {
-            sliced_passed += @intFromBool(passed);
+            self.sliced_passed += @intFromBool(passed);
             for (repetition.jobs.values) |maybe_job| {
                 const job = maybe_job orelse continue;
-                for (&worst.values, job.worst_unit_us.values) |*total, sample| total.* = @max(total.*, sample);
+                for (&self.worst.values, job.worst_unit_us.values) |*total, sample| total.* = @max(total.*, sample);
             }
         }
         radio.service();
-        pump_console();
+        pump_console(io, &terminal, report[0..report_len]);
 
         // A failed attempt can leave an initiation, scan, or link in flight.
         // Reset HCI before retrying on the same boot.
         if (is_void or (!control and !passed)) configure_host() catch |err| {
             append("BLE_GATE run={t} recovery={t}\r\n", .{ role, err });
-            break;
+            return false;
         };
+        return true;
     }
-    append("BLE_GATE run={t} worst_sliced_step_us", .{role});
-    for (std.enums.values(Unit)) |unit| append(" {t}={d}", .{ unit, worst.get(unit) });
-    append("\r\nBLE_GATE run={t} result={s} sliced_passed={d}/{d} control_passed={} attempted={d} void={d}\r\n", .{
-        role, verdict(sliced_passed == samples_per_run and control_passed), sliced_passed, samples_per_run, control_passed, attempts.attempted, attempts.voids,
-    });
-}
+
+    fn finish(self: *Run, role: Role) void {
+        append("BLE_GATE run={t} worst_sliced_step_us", .{role});
+        for (std.enums.values(Unit)) |unit| append(" {t}={d}", .{ unit, self.worst.get(unit) });
+        append("\r\nBLE_GATE run={t} result={s} sliced_passed={d}/{d} control_passed={} attempted={d} void={d} usb_void={d}\r\n", .{
+            role, verdict(self.sliced_passed == samples_per_run and self.control_passed), self.sliced_passed, samples_per_run, self.control_passed, self.attempts.attempted, self.attempts.voids, self.attempts.usb_voids,
+        });
+    }
+};
 
 fn completed_control_key_pair() bool {
     const end = repetition.window.after orelse return false;
@@ -493,7 +650,7 @@ const BoundedTransport = struct {
         observe();
         radio.service();
         board.feed_bootloader_fallback();
-        pump_console();
+        pump_console(io, &terminal, report[0..report_len]);
         const remaining = self.cutoff -| self.inner.now_ms();
         if (remaining == 0) return error.TransportFailed;
         // Bound individual USB/foreground service intervals even inside secure().
@@ -562,8 +719,18 @@ const TimedProvider = struct {
     pub fn unit(self: TimedProvider) Crypto.Error!?Crypto.Result {
         const job = self.job orelse return radio.security_crypto().step();
         const began = if (repetition.control) clock_us() else 0;
+        const before = if (comptime track_yield) nrf.cc310.trng.health() else {};
         const result = radio.security_crypto().step();
         if (radio.provider.last_unit()) |kind| {
+            if (comptime track_yield) {
+                const after = nrf.cc310.trng.health();
+                const counts = job.yield.getPtr(kind);
+                counts.brackets += @intFromBool(kind != .draw);
+                counts.started += after.started - before.started;
+                counts.harvested += after.harvested - before.harvested;
+                counts.not_ready += after.not_ready - before.not_ready;
+                counts.full += after.skipped_full - before.skipped_full;
+            }
             job.units += 1;
             if (repetition.control) {
                 const worst = job.worst_unit_us.getPtr(kind);
@@ -661,6 +828,15 @@ fn report_repetition(role: Role, number: usize, verdict_text: []const u8, outcom
         const job = repetition.jobs.get(kind) orelse continue;
         append("BLE_GATE job={t} outcome={t} units={d} wall_us={?d} worst_unit_us", .{ kind, job.outcome, job.units, if (job.finished_us) |finished| finished - job.start_us else null });
         for (std.enums.values(Unit)) |unit| append(" {t}={d}", .{ unit, job.worst_unit_us.get(unit) });
+        if (comptime track_yield) {
+            append("\r\nBLE_GATE harvest job={t} brackets/started/harvested/not_ready/full", .{kind});
+            for (std.enums.values(Unit)) |unit| {
+                const counts = job.yield.get(unit);
+                append(" {t}={d}/{d}/{d}/{d}/{d}", .{
+                    unit, counts.brackets, counts.started, counts.harvested, counts.not_ready, counts.full,
+                });
+            }
+        }
         append("\r\n", .{});
     }
 }

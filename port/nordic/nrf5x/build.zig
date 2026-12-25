@@ -416,6 +416,17 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    const cc310_tests = b.addRunArtifact(b.addTest(.{
+        .name = "cc310",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/cc310_tests.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    }));
+    cc310_tests.stdio = .inherit;
+    test_step.dependOn(&cc310_tests.step);
+
     const p256_job_tests = b.addTest(.{ .name = "p256_job", .root_module = b.createModule(.{
         .root_source_file = b.path("src/hal/radio/ble/p256_job.zig"),
         .target = b.graph.host,

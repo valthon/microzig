@@ -6,6 +6,7 @@ const Absolute = (if (serial_fixture) serial_test else microzig).drivers.time.Ab
 
 pub const ble = if (microzig.options.hal.ble) @import("hal/radio/ble.zig") else struct {};
 
+pub const cc310 = if (compatibility.chip == .nrf52840) @import("hal/cc310.zig") else struct {};
 pub const clocks = @import("hal/clocks.zig");
 pub const compatibility = @import("hal/compatibility.zig");
 pub const ecb = @import("hal/ecb.zig");
@@ -72,6 +73,14 @@ pub const HAL_Options = struct {
     /// Enable BLE on a target derived with `with_ble`.
     /// Priority 0 belongs to MPSL. With both radios enabled, priority 1 belongs to TIMER3.
     ble: bool = false,
+    /// Use CryptoCell for the nRF52840 BLE provider's P-256 jobs.
+    cc310_p256: bool = false,
+    /// Override the inversion split in a CC310 calibration image.
+    cc310_invert_units: ?usize = null,
+    /// Combine CryptoCell TRNG bytes with the separate RNG peripheral's bytes.
+    cc310_trng: enum { off, harvest, collect } = .off,
+    /// Track the CDC host's terminal-ready line for the bench serial reports.
+    usb_track_dtr: bool = false,
 };
 
 pub const default_interrupts: microzig.cpu.InterruptOptions = interrupts: {

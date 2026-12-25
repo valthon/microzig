@@ -67,22 +67,327 @@ node ship without them, but also without CSL and link metrics.
 Every `ot*` call, and every `otPlat*` call back, runs in one foreground context. The radio's
 `notify` hook sets a flag and nothing else. An RTOS application gives the node one task.
 
-### 5. Hardware crypto where the chip has it
+### 5. One hardware-crypto provider
 
-Mbed TLS is the fallback for every operation. Two routes put hardware under it. OpenThread declares
-its crypto functions weak, so the module replaces the four AES ones as a set, over a block cipher
-the application passes in. Mbed TLS's own replacement hooks (`MBEDTLS_*_ALT`) cover what OpenThread
-gives no useful hook for: EC-JPAKE's curve arithmetic, and SHA-256 inside HMAC and DTLS.
+Hardware references used below are the ESP32-C6/H2 Technical Reference Manuals v1.2, cited by
+section in the consumer trace; the RP2350 Datasheet, build 2026-11-19, §§12.13.2 and 12.13.5;
+and the nRF52840 Product Specification v1.11,
+[CRYPTOCELL](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/cryptocell.html), Usage, Power
+gating, HASH engine, PKA engine and Direct memory access (DMA). Register-level implementation
+sources beyond those manuals remain cited in the individual port designs.
 
-| Operation | Use | nRF52840 | ESP32-H2, C6 |
-| --- | --- | --- | --- |
-| AES-128 block | MAC and MLE security on every frame | ECB (`hal.ecb`; `mpsl_ecb` with BLE) | `hal.aes` |
-| SHA-256 | key derivation | Mbed TLS | `hal.sha`, extended from one-shot to streaming |
-| P-256 multiply | joining (EC-JPAKE), SRP keys | Mbed TLS | `hal.ecc` |
+The image supplies one immutable `openthread_crypto` descriptor in its root, defaulting to the
+module's software provider when absent. It binds an associated streaming `Sha256` type, optional
+P-256 capabilities, and a fault policy. Every Mbed TLS context in the image uses this provider.
+There is no per-node crypto hook, alternate root hook family, or build-time choice between
+them. The build derives the ALT definitions from this one configuration. Its
+provider metadata (capabilities and hash storage layout) is checked against the image descriptor
+at compile time; mismatches fail compilation rather than selecting a second route. Multiple
+capabilities may coexist; they do not define competing C symbols. The module imports no HAL:
+the image wires port functions into adapters with the structural contracts below.
 
-On nRF52840 the CryptoCell would also do SHA-256 and P-256, but its only driver is Nordic's closed
-library (Nordic 5-Clause, the licence of the SoftDevice Controller this port already links). Both
-operations are rare in Thread, so the CryptoCell is an [open question](#open-questions).
+AES remains the existing per-node `aes` block callback behind `otPlatCryptoAes*`; radio security
+and entropy remain their existing interfaces. They have different ownership and are not a third
+route for SHA or ECP. In particular the provider does not replace `otPlatEntropyGet` or acquire
+entropy from inside a powered CC310 bracket.
+
+#### Operation levels and Mbed TLS boundary
+
+Keep OpenThread v2026.12.0's Mbed TLS 3.6.8 dependency for this design, rather than migrating to
+Mbed TLS 4/PSA at the same time: the configured DTLS EC-JPAKE and legacy ECP call graph are the
+consumers being served. Sources of the following software contracts are Mbed TLS 3.6.8
+[`ecp.c`](https://github.com/Mbed-TLS/mbedtls/blob/v3.6.8/library/ecp.c),
+[`ecp_internal_alt.h`](https://github.com/Mbed-TLS/mbedtls/blob/v3.6.8/library/ecp_internal_alt.h),
+[`sha256.h`](https://github.com/Mbed-TLS/mbedtls/blob/v3.6.8/include/mbedtls/sha256.h),
+[`check_config.h`](https://github.com/Mbed-TLS/mbedtls/blob/v3.6.8/include/mbedtls/check_config.h)
+and this tree's `include/mbedtls-microzig-config.h`. The implementation rechecks the dependency
+pin and these boundaries before changing code; no dependency bump is part of this round.
+
+| Boundary | Decision and reason |
+| --- | --- |
+| `MBEDTLS_SHA256_ALT` | Use a full streaming context replacement, including init, starts, update, finish, clone and free. Mbed TLS retains HMAC/HKDF/DRBG/DTLS composition. ESP and CC310 can implement it over their block functions. RP2350 cannot load a chaining state: `SUM0`–`SUM7` are read-only (RP2350 Datasheet §12.13.5, register list), so a mandatory compression hook would exclude it. |
+| `SHA256_PROCESS_ALT` | Delete this module-level route. It is adequate for ESP and CC310, but cannot represent a hash that leases a non-restorable engine between updates. A block helper remains an adapter implementation detail. |
+| `mbedtls_ecp_mul[_restartable]` overrides | Keep one module dispatcher at all four public multiply/muladd names, using the ESP force-include/rename technique. A validated whole multiply is preferred when the provider supports the request's secrecy mode and takes the term: every term, or every term but those by the group's generator object, as the descriptor says. The dispatcher reads no coordinate to decide, since the point of a secret request may be secret. This uses ESP's scalar engine and the CC310 job without constructing a new scalar algorithm in the module. |
+| `MBEDTLS_ECP_INTERNAL_ALT` | Use double, add-mixed, normalize and normalize-many behind the same dispatcher when steps exist. This preserves Mbed TLS's comb, scalar handling and randomization for CC310. No hardware `RANDOMIZE_JAC`; RNG runs outside brackets. No `ECP_NO_FALLBACK`: missing capabilities are ordinary software work. |
+| Multiply-add | A module composition, not a required hardware method. Validate both terms first. Through the public verification entry, with both scalars above one: two terms the provider takes use two whole multiplies and the software addition; one such term uses one whole multiply, then the private software copy computes the other term and the sum on a freshly loaded group, with the whole result as a term of scalar one; no such term, and every request through the default entry, uses Mbed TLS's point-step path. ECDSA verification and EC-JPAKE both reach it; a multiply-only hook alone is insufficient. Do not add a native muladd slot before there is a consumer that benefits. |
+| `MBEDTLS_ECP_ALT` | Reject whole-module replacement: it would duplicate group/MPI/key management and software support merely to change arithmetic. |
+| PSA drivers | Reuse capability and multipart-context concepts, not the PSA ABI. This configuration has no PSA core; moving to it would also require tracing the configured legacy EC-JPAKE path. A future PSA migration must prove that coverage, not assume that an ECDH/sign driver accelerates EC-JPAKE point operations. |
+
+Both ECP adapter levels are implemented once in the module. The public dispatch overrides and
+`ECP_INTERNAL_ALT` may be enabled together. The `sha256_block` and
+`p256_multiply` build options, and the separate routes they selected, are deleted. Mbed TLS 3.6.8
+`check_config.h` forbids `ECP_INTERNAL_ALT` with `ECP_RESTARTABLE`; this module keeps restartable
+ECP disabled for the combined provider. A non-null restart context never silently loses its
+semantics: reject it as unsupported in this configuration. This is not a cooperative ECP API.
+
+A software retry must be hardware-free. Compile a private, fully namespaced software copy of
+upstream `ecp.c` with internal ALT disabled for the fallback and reference tests; namespace every
+external ECP symbol, not just the four dispatch names. The normal ECP copy retains internal ALT.
+Reuse the existing forced-include mechanism without editing the cached dependency. Link-time
+binding tests must prove key generation and internal callers reach the public dispatcher and
+that private software retries cannot re-enter point hooks. The normal scalar bodies are renamed
+separately from the private software namespace, so the dispatcher can call the step-enabled
+scalar path without recursing. Four public names still have exactly one strong definition.
+Dead-code elimination drops unused
+private functions; measure the flash cost rather than claim it is free. This avoids a mutable
+module-global "disable acceleration" flag, which would misroute nested calls and host instances.
+
+#### Provider contract
+
+This is a structural contract, not a new general-purpose crypto framework in `drivers/base`.
+`Scalar` is 32-byte unsigned big-endian; `Affine` is two such coordinates; `Jacobian` is three,
+with x = X/Z², y = Y/Z³. Coordinates are canonical field elements below p. Infinity is explicit
+at the module boundary (Z = 0 for Jacobian), never an all-zero affine sentinel. Outputs are
+staged before assignment, so Mbed TLS output/input aliasing works. Staging, the commit on
+success only and the tracking of the caller's RNG status belong to an image with either P-256
+capability, and do not depend on which requests the whole multiply takes: an image whose whole
+multiply serves no mode keeps them through its steps. An image with neither capability runs
+upstream Mbed TLS on the caller's output.
+
+| Member | Arguments and result | Obligation |
+| --- | --- | --- |
+| `Sha256` (associated context type) | `init`, `starts`, `update(bytes)`, `finish(out[32])`, `clone_into(dst)`, `free` | Starts at the SHA-256 IV; owns count, partial block and any lease. No allocation. Clone is an independent continuation, not a copied lease. Free is idempotent and wipes state. The adapter implements the complete Mbed TLS SHA API, including one-shot calls; SHA-224 is rejected since this image does not enable it. |
+| `p256.multiply` (optional) | `run(scalar, affine, secrecy, rng) -> Affine`; `generator: bool`, true unless the descriptor says otherwise | Scalar 1 ≤ k < n, finite valid point. `secrecy` is `secret` or `public`; secret service requires constant-time control flow and blinding, and treats the point as secret like the scalar: EC-JPAKE multiplies by a point derived from its shared secret (Mbed TLS `ecjpake.c:749-750`). The RNG is the exact Mbed TLS callback/context, with its errors preserved. `generator` false leaves terms by the group's generator to steps/software. The dispatcher recognises such a term by the address the caller passed (`point == &group->G`), never by comparing coordinates, and the provider gets no callback that sees a point before `run`, so no route decision reads a value that may be secret. Absence, an unbound mode or a term not taken routes to steps/software before hardware starts. |
+| `p256.steps` (optional complete set) | `double_jac(out, in)`, `add_mixed(out, jac, affine)`, `normalize_jac(inout)` | Same meanings as the existing CC310 steps. Double accepts infinity; mixed add handles equal/opposite operands. Glue handles input infinity by copying, rejects mixed Q.Z other than 0/1, and canonicalizes result infinity to Mbed TLS (1,1,0). Normalize requires nonzero Z. `normalize_jac_many` validates the entire table before calling normalize per entry. |
+| `fault_policy` | `{ sha256, p256 }`, each `fail` or `retry_software`; both default `fail` | Immutable per image, selected by the image author, not by a node or an untrusted request. Applies to all methods of that operation family. No caller-by-caller weakening during DTLS or signing. |
+
+All fallible adapter methods report one common tagged failure: `Unavailable` (before
+acceptance only), `InvalidInput`, `RngFailed` carrying the original C RNG status, `HardwareFault`
+(including bounded timeout), or `CleanupFailed`. MPI allocation errors remain in the C glue;
+providers allocate nothing. HAL-specific errors map once in the image adapter, without discarding
+the acceptance distinction. A late Busy is a hardware failure, never a reason to resume halfway
+through an operation in software. The descriptor supplies an image `fatal` callback for cleanup
+failure; hardware bindings must provide it even if no Node is active. Software-only defaults do
+not need hardware cleanup. There is no module-global error slot for RNG failures.
+
+The descriptor also declares which whole-multiply secrecy modes meet the contract and measured
+maximum foreground costs for those modes. These are admission facts, not runtime promises that
+interrupts cannot delay a call. A provider cannot declare secret support solely because its HAL
+function is named constant latency. An absent SHA accelerator uses the module software `Sha256`;
+an absent P-256 capability uses upstream software. No nullable required hash callback.
+
+Acceptance is the first hardware mutation after a successful engine claim. Buffering input in
+RAM does not accept hardware work; a later claim can still select software. Unsupported mode or
+revision is checked before that point. Once a hash owns a lease, losing that ownership or finding
+its clock gated is a fault, not initial unavailability. Policy handling lives in the common
+adapters/dispatcher; the HAL reports facts and completes cleanup, without choosing recovery.
+
+The Mbed TLS `sha256_alt.h` context contains inline storage for the selected associated type,
+with no heap allocation or hidden singleton hash state. Build metadata supplies storage size and
+alignment to the C header; Zig compile-time size/alignment assertions and C static assertions
+check the same values for the target, including cross builds. The wrapper handles the C API's
+void clone/free: cloning first releases any destination lease (self-clone is a no-op), then a
+healthy snapshot produces an independent continuation, while snapshot failure or cloning a
+failed context records a sticky error in the destination. A cleanup failure that cannot end
+hardware access invokes the application's fatal handler before freeing storage. It must not
+return a dangling hardware borrow.
+
+SHA clone never steals a lease. RP2350 takes a stable `to_software` snapshot for the destination,
+leaving the original owner unchanged (RP2350 Datasheet §12.13.2, intermediate digest after each
+block; §12.13.5, `SUM` registers; [RP2350 design](rp2350-sha256.md), ownership and snapshot tests).
+A context that cannot acquire hardware starts in software. If exporting a healthy snapshot can
+itself fault, record the error in the destination, so later update/finish fails even though
+Mbed TLS clone returns void. Do not copy a peripheral owner token with a C structure assignment.
+
+#### Faults, validation and side channels
+
+| Situation | Required result |
+| --- | --- |
+| No capability, unsupported revision/secrecy, a generator term the provider does not take, or engine busy before acceptance | Select steps/software. This is capability selection, not recovery after a hardware fault; it is permitted under `fail`. Never wait for another hash context's lease. |
+| Invalid scalar, noncanonical/off-curve public point, forbidden infinity, malformed mixed point | Return the Mbed TLS input/key error before dispatch. Do not retry invalid input or reduce a scalar/coordinate to make it valid. Preserve muladd's upstream special scalar rules (0 and ±1), identity results and aliasing through software shortcuts. |
+| RNG failure, allocation failure in Mbed TLS conversion | Propagate the corresponding error, never retry as a hardware fault. A private software retry obtains any new blinding randomness through the original RNG; it does not reuse a failed draw. |
+| Accepted hardware operation times out, faults, or reports an impossible result | Clean up; default `fail` maps to `MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED`. Under explicit `retry_software`, recompute from intact original inputs only after cleanup. A bad hardware output is a fault, not a bad peer key. |
+| Cleanup cannot prove DMA/access ended | Fatal before releasing borrowed storage. Software retry cannot make continuing hardware access safe. |
+
+CC310 images select `fail` for both families, preserving [CC310 decision 5](nrf-cc310.md#open-questions).
+ESP images explicitly select `retry_software` for both, preserving their valid-operation recovery
+behaviour while ceasing to hide input/RNG errors. Policy lives in the image descriptor, not in
+port glue. The hardware image supplies diagnostics storage in its descriptor. The common
+adapters count hardware faults (including rejected hardware output and fatal cleanup failures)
+and attempted software recovery separately for SHA-256 and P-256. Initial unavailability,
+input errors and RNG errors are outside these counts. The counters contain no secrets and
+can be sampled independently, including by the CC310 KAT.
+
+ECP retry also isolates Mbed TLS's mutable group precomputation. Preserve original operands
+before dispatch, compute into temporary output, and discard any group cache produced by a failed
+accelerated call. Retry with a fresh software group loaded for the same supported curve, not
+with a possibly partial precomputation table. Reinitialize the affected cache before later use.
+Allocation or group-load failure still returns its own error; it is not success with stale output.
+
+SHA retry needs more than a software digest of the last block. A retry-enabled context retains
+a valid pre-call checkpoint (chaining words, total bytes, tail) before any hardware mutation;
+update retries that checkpoint with the same complete input slice. Finish retries from its
+pre-padding checkpoint, exactly once. No partially advanced digest is committed. RP2350's
+non-restorable engine can export such a checkpoint while healthy; after a fault, reconstructing
+the *lost* prefix from `SUM` is forbidden. If no safe pre-call checkpoint exists, fail, regardless
+of policy. In `fail` mode an error poisons that hash through finish; only free/starts can reset
+it. Free/starts first end any lease. Mbed TLS owns protocol-level retry or handshake failure.
+
+Secret scalar multiplication must retain constant-time software control flow, memory access
+and register selection, and Mbed TLS's blinding guarantee. For RNG-bearing scalar calls, step
+providers receive randomized projective points from Mbed TLS, without `f_rng` inside a bracket. Whole providers must use the
+passed RNG for an established blinding implementation of their own; ignoring it is ineligible
+for secret service, even on a constant-latency engine. The present ESP whole hook drops this
+RNG, so migration must either implement that contract or route secret requests to software.
+C6's mode is variable latency; H2 revision ≥1.2 has a security mode (C6 TRM v1.2 §20.7; H2 TRM
+v1.2 §20.4.3). Those are hardware features, not a proof of the provider's side-channel safety.
+The initial migration advertises no ESP secret capability until the RNG/blinding contract is
+implemented and reviewed; this changes acceleration, not results. Public ECDSA verify can use
+the whole engine. Treat every EC-JPAKE multiplication and muladd as secret-capable data,
+including calls lacking `f_rng`; API shape does not prove secrecy. The default public ECP
+symbols classify every request as secret. To retain public verification acceleration without
+misclassifying EC-JPAKE, a force-included header on `ecdsa.c` alone redirects its
+`mbedtls_ecp_muladd_restartable` call in `ecdsa_verify_restartable` to a module-private public
+verification entry. That entry calls the same dispatcher with `public` classification. Binding
+tests prove signing and `ecjpake.c` never use this entry; dependency updates recheck the call
+sites. No global current-operation flag or guess based on RNG presence is used.
+
+Mbed TLS retains its upstream software/step composition for unclassified muladd. Its muladd API
+does not offer the constant-time guarantee of RNG-bearing `ecp_mul`; retaining that legacy
+EC-JPAKE path is not a new claim that the whole protocol is constant-time. The provider must
+not add secret-dependent branches or remove existing randomization. No new scalar algorithm
+is designed here.
+
+Validate external points with the upstream P-256 public-key checks (SEC 1 v2 §3.2.2), and
+scalars with the matching upstream operation contract. Check successful hardware outputs for
+canonical coordinates and curve membership before committing them; infinity from muladd is a
+legal group result where the upstream caller permits it. Wipe temporary scalar, point and hash
+buffers on every path. Functional vectors and timing measurements are implementation evidence,
+not claims of physical side-channel or fault-injection resistance.
+
+#### Scope, lifetime and timing tables
+
+Image scope follows Mbed TLS's context-free C entry points and singleton engines, rather than
+`owner.current()`. Hash contexts own their state; Mbed TLS callers need not be inside a node
+callback. A host test root supplies the same descriptor explicitly; no `builtin.is_test` import
+of a particular test file. Multiple host nodes share it and have separate hash contexts. Before
+HAL init and after HAL deinit, adapters report unavailable before touching registers. HAL
+teardown is allowed only after all contexts have freed their leases. Calls are synchronous and
+foreground-only: inputs are borrowed through return, no pointers escape, there are no completion
+queues, notifications or ambiguous completions. ISRs never call the provider. Port singleton
+lease/lock state stays in the HAL under ARCHITECTURE.md's hardware-owner exception.
+
+| Phase | Enter / exit | Owner |
+| --- | --- | --- |
+| Unavailable | boot or HAL deinit / HAL init | application; calls select software without MMIO |
+| Ready | init, successful terminal or cleanup / accepted call | foreground |
+| Running | validated call / success or fault cleanup | foreground holds buffers; HAL arbitrates engine |
+| Hash retained | starts, clone or successful update / next update, clone, finish, free | hash context; RP2350 may retain engine; ESP/CC310 retain only RAM state |
+| Failed hash | accepted hash fault under fail policy / starts or free after cleanup | context, with sticky error |
+
+| Mutable resource | Writer / reader | Guard and lifetime |
+| --- | --- | --- |
+| Descriptor and policy | image configuration / all calls | immutable for image lifetime |
+| Hash state, checkpoint, sticky error | caller / same context's calls | one foreground caller per context; from init to free |
+| Result candidate and scalar bytes | dispatcher / conversion | stack, wiped before return; commit on success only |
+| Engine state and hash lease | HAL / adapter | HAL lock/generation rules; no module-global routing flags |
+
+| Event | Ready | Running | Hash retained | Failed hash |
+| --- | --- | --- | --- | --- |
+| Engine done | no pending request | observe status, validate, commit | observed before retaining snapshot | ignored after cleanup |
+| Error or timeout | no pending request | bounded cleanup then policy | snapshot failure poisons clone destination; also source if its state is lost | sticky error, cleanup still required |
+| Completion latched during critical section/preemption | no pending request | reconcile error and completion before timeout result or reuse | no unread DMA permitted across return | cleanup drains/clears before reuse |
+| Concurrent engine claim | HAL may grant | Busy to contender, never spin | Busy to contender, software selection | grant only after cleanup |
+
+Each HAL retains its clear-before-start and completion-before-release rules; the common module
+does not invent a new interrupt handler. Detailed event/reset sequences remain in the port designs.
+Availability is an HAL condition overlaid on the hash lifecycle: Ready is initialized but not
+started; Hash retained includes a started hash with no bytes and no engine lease yet. Finish
+returns to Ready; update/finish require starts first even when hardware is unavailable.
+
+| Entry | Unavailable | Ready | Running on same context | Hash retained | Failed hash |
+| --- | --- | --- | --- | --- | --- |
+| init on fresh storage | initialize without MMIO | initialize → Ready | forbidden reentry | forbidden double-init; use starts | forbidden double-init; use starts/free |
+| starts | software → Hash retained | IV → Hash retained | forbidden reentry | release old lease, reset | cleanup then reset → Hash retained |
+| hash update/finish | software | starts required | forbidden reentry | run; finish releases | sticky error |
+| hash clone | software snapshot | copy initialized state | forbidden reentry | independent snapshot | copy sticky error |
+| hash free | wipe | wipe | forbidden reentry | release and wipe | cleanup and wipe |
+| ECP mul/muladd/steps | software | run | forbidden reentry | independent hash may coexist; HAL Busy selects software before acceptance | independent ECP may run after cleanup |
+| HAL deinit | no-op | run with no live leases | Busy | Busy while lease held | Busy until cleanup complete |
+
+Forbidden reentry is a caller-contract error detected in debug builds, never a second user of
+the buffers. HAL contention between independent clients remains a normal Busy result.
+
+| Timing quantity | Requirement / source | Consequence |
+| --- | --- | --- |
+| CC310 power bracket | Bounded opcode waits; hook target 1 ms except whole inversion, whose measured cost is included in the outer call ([CC310 Timing model and budget](nrf-cc310.md#timing-model)). nRF52840 PS v1.11, CRYPTOCELL Usage/Power gating/Interrupt handling governs entry/exit; it gives no operation latency guarantee. | Keep current point brackets, with no entropy callback or foreground service inside them. |
+| Whole multiplication and muladd | One synchronous foreground hold, including validation, RNG/reseed, all point calls, the software term and addition of a muladd, conversion, cleanup and any software retry. Measure on each supported chip/revision and optimize mode. | A short hardware poll or CC310 bracket does not bound this enclosing hold. A measurement enables only the build it was taken in: a build whose inputs (optimize mode and whatever else the timing depends on) were not measured binds no whole multiplication and admits nothing on that measurement ([CC310 Binding](nrf-cc310.md#whole-multiplication-for-openthread)). |
+| BLE coexistence | Below 200 ms for any admitted foreground hold: project limit from `mpsl.h` "a few hundred ms" ([CC310 Timing budget](nrf-cc310.md#timing-and-size-budget)). | In the CC310 coexistence image, the completed EC-JPAKE join windows reached 1 926 727 µs on the commissioner and 2 857 421 µs on the joiner. The first SRP registration with a reseed also exceeded the hold threshold. The BLE and Thread image shares one gate across a join, the whole period its commissioner is enabled, and the whole period its SRP client has a host name ([CC310 BLE admission](nrf-cc310.md#whole-multiplication-for-openthread)). |
+| BLE SMP work | Existing 1 ms slices and gate thresholds ([CC310 BLE P-256](nrf-cc310.md#ble-p-256-on-the-pka)). | SMP retains its sliced job; this synchronous provider does not replace that API. |
+| Long hash update | Cost grows with supplied bytes. RP2350 CPU path: at least 64 cycles feeding + 57 digest cycles per block, RP2350 Datasheet §12.13.2. | Measure whole DTLS/HMAC calls and input bounds, not only compression. The OpenThread adapter uses no asynchronous DMA borrow. |
+
+For whole-multiply providers, admission must include the worst allowed retry path: a fast ESP
+hardware call followed by slow software is still one hold. Denied admission is deferred at the
+application operation boundary, before entering OpenThread, rather than reported halfway through
+EC-JPAKE as Busy. Do not add yields that re-enter `Node.process`, Mbed TLS or BLE service inside
+an active crypto operation. Connected SRP/ECDSA and other admitted workloads must independently
+meet the hold limit; gating joins alone does not excuse a slow software secret multiplication.
+Support beside an open BLE connection requires measured evidence.
+The [CC310 bench-only qualification image](nrf-cc310.md#test-plan-seeed-xiao-nrf52840) allows the CLI join
+and SRP updates with BLE connected so the foreground holds can be measured.
+
+#### Consumer trace and required verification
+
+| Consumer | Implements through this provider | Changes and proof obligation |
+| --- | --- | --- |
+| ESP32-C6 SHA | Streaming `Sha256` adapter over `hal.sha` compression, RAM state between blocks; SHA state restore: C6 TRM v1.2 §23.4.2.1, interleaved hashing | Delete root compression slot, keep block HAL; test clone/interleaved contexts, every padding boundary, HMAC RFC 4231 and HKDF RFC 5869, transactional retry on each failing block. |
+| ESP32-H2 SHA | Same adapter; H2 TRM v1.2 §23.4.2.1 | Same tests on H2; explicit SHA retry policy. HMAC's eFuse-only keys (both TRMs ch.21, functional description) do not serve dynamic DTLS keys, so keep Mbed TLS HMAC over SHA. |
+| ESP32-C6 ECC | Optional whole public multiply over `hal.ecc`; software addition for muladd. C6 TRM v1.2 §20.4.2 lists operations without standalone add | Keep hardware verify/multiply, reject secret capability initially; test ECDSA verify route and software secret ECDSA/keygen/EC-JPAKE, all HAL errors and output validation. |
+| ESP32-H2 ECC | Same whole capability; H2 can add (§20.4.2.5) but this adapter does not need another slot; revision security mode §20.4.3 | Initially public only, as above. Earlier revisions/unsupported modes select software; enabling secret hardware later requires RNG/blinding review and evidence. Both ESP images explicitly choose P-256 retry. |
+| RP2350 SHA-256 | Streaming CPU adapter over lease-bearing `Context`, with independent software clone; SUM read-only, RP2350 Datasheet §12.13.5 | Replace the deferred private OT hash proposal with this provider. Busy at initial claim selects software. Default fail on engine fault, not std-shaped panic. Test DTLS transcript cloned while HMAC/DRBG hash another message, original/clone lifetime, lease generations, failed cleanup, no state load. No RP2350 OT image exists yet: integration is planned, not hardware evidence. |
+| nRF52840 CC310 | `steps`, streaming SHA over `hash.block`, and `multiply` over the BLE job's units in the modes the image binds (the bench-qualified ones; both in the known-answer image), with `generator` false ([CC310 whole multiplication](nrf-cc310.md#whole-multiplication-for-openthread)). PS v1.11 CRYPTOCELL, PKA engine, HASH engine and Direct memory access (DMA); register sequencing sources are in [CC310 Spec rules](nrf-cc310.md#spec-rules) | Move bindings out of Node into image descriptor. The whole multiply is bound only with the steps, and the module feature and the descriptor come from one per-image binding; an image with no mode bound, which includes every build whose optimize mode or TRNG mode has no qualification entry, takes the routes of the steps image, with staged output and RNG status unchanged; its bytes are not promised. SHA only enabled after comparison shows gain. Both policies fail: injected hardware faults reach Mbed TLS with zero software retries. Preserve power-off, aliasing, complete-point and trace tests, RNG outside bracket, join admission tests; cover the commissioner's enabled period and the SRP client's named period with the shared admission gate. |
+| Software-only image | Module software hash and ECP; no port imports | Descriptor can be omitted. Same known answers, no HAL symbols, no ALT hook-family options. Software is a complete implementation, not an error callback. |
+| OpenThread RCP | No Mbed TLS provider consumption | Role build never instantiates/validates the descriptor or compiles these shims; no fake Owner fields. MAC security remains the radio's API, not this provider. Check RCP link/map for absence of ECP/SHA TLS symbols. |
+| Host tests | Explicit fake or software descriptor per test image; multiple capabilities in one image | Merge hook suites; test whole+steps enabled simultaneously, whole routing per term (none, one, both taken; the generator by address, never by value) and step routing, steps without whole, true hardware-free retry, fail policy, invalid input and RNG error, independent hashes, aliasing, public key derivation inside ecp.c, EC-JPAKE self-test, ECDSA sign/verify, SRP key generation. No import of `crypto_test.zig` in library selection. |
+
+OpenThread's current ECDH-like secret multiplication/key generation and SRP ECDSA keys use the
+scalar path; this build does not enable `MBEDTLS_ECDH_C`. If that module is enabled later, its
+calls must pass the same dispatch tests. EC-JPAKE joining exercises mul and muladd through the
+legacy API. HMAC, HKDF, deterministic ECDSA's HMAC-DRBG, entropy accumulation and DTLS transcripts
+all use the one SHA context implementation; no parallel `otPlatCryptoSha256*`/HMAC implementation
+is added. Their existing Mbed TLS platform functions remain the entry points.
+
+| Contract / source | Verification required in implementation |
+| --- | --- |
+| FIPS 180-4 §§5.1.1, 5.3.3, 6.2.2 | Hash IV, length bound (<2⁶⁴ bits), padding, endian conversion, multi-update and clone match software; reject length overflow before hardware mutation. |
+| SEC 1 v2 §3.2.2 and Mbed TLS 3.6.8 ECP contracts | Off-curve/noncanonical/identity input, scalar boundaries, muladd 0/±1, equal/opposite points, normalize-many zero entry with earlier entries unchanged; compare documented contracts as well as results. |
+| CC310 decisions 5 and 7 | No fault retry under fail; bracket exit on every path; measured whole-call hold; join rejected/deferred with open BLE, BLE admission blocked throughout a gated join, while the commissioner is enabled, and while the SRP host name is set. |
+| Mbed TLS `sha256_clone`, `free`, internal public-key derivation | Healthy clone independence and sticky errors, cleanup before storage dies, all public ECP callers reach dispatcher; software fallback never invokes any hardware fake. |
+
+#### Prior art
+
+| Source | Reuse | Difference and reason |
+| --- | --- | --- |
+| Former ESP image hooks, superseded by `provider.zig`, `ecp_provider.c` and `sha256_stream.c`; [ESP design](esp-openthread.md#9-crypto-on-the-accelerators) | Image-wide selection, whole-multiply dispatch, candidate results before commit, explicit software path | Replace compression-only hash, pass RNG, validate before dispatch, classify errors. Error recovery becomes image policy rather than an unconditional catch. |
+| Former CC310 node hooks, superseded by `provider.zig`, `ecp_steps.c` and `ecp_bridge.zig`; [CC310 design](nrf-cc310.md#interfaces-openthread-hooks) | Point marshalling, bounded HAL brackets, fail on hardware fault | Remove per-node hook fields; retain point steps as a capability in the same provider, not a mutually exclusive interface. |
+| Mbed TLS [ALT guidelines](https://mbed-tls.readthedocs.io/en/latest/kb/development/hw_acc_guidelines/), sections on function/module replacement; 3.6.8 headers cited above | Full hash ALT and internal ECP ALT | Scalar override is a narrow version-bound integration, with binding tests, because upstream 3.6.8 has no `ECP_MUL_ALT`. |
+| Mbed TLS [PSA driver interface](https://github.com/Mbed-TLS/mbedtls/blob/v3.6.8/docs/proposed/psa-driver-interface.md), transparent drivers / multipart operations | Capability selection, explicit state ownership | Do not introduce key handles, a PSA core, or assume PSA agreement/sign operations cover the legacy EC-JPAKE point path. |
+| Nordic [nRF Security drivers](https://nrfconnectdocs.nordicsemi.com/ncs/latest/nrf/security/crypto/drivers.html), nrf_cc3xx driver; [configuration](https://nrfconnectdocs.nordicsemi.com/ncs/latest/nrf/security/crypto/driver_config.html), CC3XX initialization | Platform initialization separated from cryptographic operations; hardware selected alongside software | Current nRF Connect SDK routes `nrf_cc3xx_platform`/`nrf_cc3xx_mbedcrypto` through its supported PSA core and nRF Security configuration. This module uses upstream legacy Mbed TLS; the archive ABI is not a portable point hook. Keep the register-level CC310 implementation and its slicing, per CC310 route decision 1. |
+| Zephyr [crypto API](https://docs.zephyrproject.org/latest/doxygen/html/group__crypto.html), capabilities; [hash API](https://docs.zephyrproject.org/latest/doxygen/html/group__crypto__hash.html), sessions | Explicit capabilities and caller-owned operation state | No device model, dynamic session allocation, asynchronous completion or generic cipher API: this boundary serves the actual OpenThread SHA/P-256 consumers and requires cloning. |
+| ESP-IDF v6.1.1 `components/mbedtls/port/ecc/{esp_ecc.c,ecc_alt.c}`, `sha/esp_sha.c`, `psa_driver/esp_sha/` | Scalar engine, revision checks and per-engine ownership; hash state handling in the SHA driver | IDF's fork has custom ECP hooks and its v6.1.1 `esp_sha` entry uses PSA. Reuse HAL knowledge, not its configuration macros or ABI in upstream 3.6.8. |
+
+#### Implementation
+
+The Zig provider and SHA context bridge are in `modules/openthread/src/provider.zig` and
+`sha256_bridge.zig`. The C ECP dispatcher and point glue are in `ecp_provider.c` and
+`ecp_steps.c`. The builds supply capability and storage metadata alongside the root
+descriptor and check the values for the target. The private ECP copy is compiled from the
+same upstream source and is used to retry from intact operands after cleanup. A streaming
+adapter that can export a software continuation exposes `checkpoint`. A provider that can
+return `Unavailable` from update or finish must expose it so the bridge can continue in
+software under either policy. The bridge captures it before update or padding begins because
+the call can change the RAM tail or count before trying to claim hardware. This selection
+leaves the fault and retry counters alone.
+
+The implemented hardware binding is Nordic CC310: point steps, SHA and the whole
+multiplication ([CC310 whole multiplication](nrf-cc310.md#whole-multiplication-for-openthread)),
+which leaves generator terms to the steps (`generator` false) and is bound in an image only
+for a mode its build key has board evidence for; the KAT image binds both modes to measure
+them. The image enables its SHA provider with
+`-Dcc310-ot-sha256`, off by default, and the CC310 KAT always enables it for paired comparisons
+against the software stream. The Nordic examples' `crypto-size` build step prints linked
+flash and RAM sizes and the retained private ECP symbols. ESP and RP2350 adapters are planned with their corresponding
+OpenThread images. Board timing and coexistence qualification require the hardware runs below.
 
 ## Code map
 
@@ -92,7 +397,7 @@ Files in `modules/openthread/`:
 - `src/radio.zig:Adapter`: `otPlatRadio*` over `IEEE802154_Radio`. Shared with the RCP.
 - `src/alarm.zig`: millisecond and microsecond alarms over `ClockDevice`. Shared with the RCP.
 - `src/settings.zig`: `otPlatSettings*` over a key-value store.
-- `src/crypto.zig`, `src/platform.zig`: crypto hooks; entropy, logging, reset.
+- `src/provider.zig`, `src/aes.zig`, `src/platform.zig`: image SHA and ECP provider, node AES, entropy, logging and reset.
 - `src/cli.zig`, `src/cli.cpp`: OpenThread's command line, behind the `cli` build option.
   `examples/nordic/nrf5x/src/openthread_cli.zig` is a node that uses it.
 - `src/shim.cpp`: the calls into OpenThread's core that its C API lacks ("Stored before spent").
@@ -475,6 +780,4 @@ Versions read: OpenThread v2026.12.0, ESP-IDF v6.1.1, Zephyr main, nrfxlib v3.4.
 
 - `hal.nvmc` erase is refused in a BLE image, so a BLE and Thread image needs QSPI settings until it
   is not.
-- Use the CryptoCell library on nRF52840 for SHA-256 and P-256? It would shorten the EC-JPAKE gap in
-  table 5.
 - Mbed TLS 3.6 LTS ends in 2027. Follow OpenThread when it moves.
