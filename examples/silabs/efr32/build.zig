@@ -16,9 +16,14 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/rail_ack_plan.zig"),
         .target = b.graph.host,
     }) });
+    const events_plan_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/rail_events_plan.zig"),
+        .target = b.graph.host,
+    }) });
     const test_step = b.step("test", "Run host tests and link a RAM image");
     test_step.dependOn(&b.addRunArtifact(reset_tests).step);
     test_step.dependOn(&b.addRunArtifact(ack_plan_tests).step);
+    test_step.dependOn(&b.addRunArtifact(events_plan_tests).step);
 
     const measure_tests = b.addSystemCommand(&.{ "python3", "-B" });
     measure_tests.addFileArg(b.path("tools/test_rail_measure.py"));
@@ -33,7 +38,7 @@ pub fn build(b: *std.Build) void {
     });
     ram_image.get_emitted_elf().addStepDependencies(test_step);
 
-    for ([_][]const u8{ "blinky", "boot_selftest", "rail_link", "rail_measure", "rail_ack" }) |name| {
+    for ([_][]const u8{ "blinky", "boot_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
         const radio = std.mem.startsWith(u8, name, "rail_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {

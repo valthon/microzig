@@ -180,6 +180,7 @@ pub fn build(b: *std.Build) void {
         },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_timed_peer", .file = "src/selftest/ieee802154_timed_peer.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_rail_peer", .file = "src/selftest/ieee802154_rail_peer.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_events_peer", .file = "src/selftest/ieee802154_events_peer.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_coex", .file = "src/coex.zig", .with_ble = true },
@@ -259,6 +260,11 @@ pub fn build(b: *std.Build) void {
         if (std.mem.endsWith(u8, example.name, "ieee802154_rail_peer")) {
             fw.exe.root_module.addImport("rail_ack_plan", b.createModule(.{
                 .root_source_file = b.path("../../silabs/efr32/src/rail_ack_plan.zig"),
+            }));
+        }
+        if (std.mem.endsWith(u8, example.name, "ieee802154_events_peer")) {
+            fw.exe.root_module.addImport("rail_events_plan", b.createModule(.{
+                .root_source_file = b.path("../../silabs/efr32/src/rail_events_plan.zig"),
             }));
         }
         if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {

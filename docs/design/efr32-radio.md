@@ -142,6 +142,7 @@ The trial images answer these on a board, before the driver is designed in detai
 | Is there time to build a secured enhanced ACK? | time from the data request event to the last moment `write_enh_ack` succeeds, against the cost of the ACK and its CCM on RADIOAES |
 | Can a frame be secured at launch? | rewrite the transmit buffer in the channel clear event, as [decision 3](ieee802154-enhanced.md#3-counter-and-encryption-at-launch-not-at-submission) asks, and check it at the receiver |
 | How exact are timed operations? | requested against captured start times |
+| Which events come, and what does a call do while a frame arrives? | every callback recorded, with the call stepped across the frame |
 | What does it cost? | flash, RAM and interrupt load of the trial image |
 
 If a frame cannot be secured at launch, the driver takes the counter at submission and holds back ACKs that would use a
@@ -255,6 +256,79 @@ On the MG24 a watchdog turns a hang into a reset, which the next start reports. 
 its USB console stays up. A radio fault is printed and restarts the radio.
 
 Build `rail_ack` with `zig build -Drail-msla=true -Dexample=rail_ack -Doptimize=ReleaseSmall` in
+`examples/silabs/efr32`, and the peer with its name as `-Dexample` in `examples/nordic/nrf5x`.
+
+### Events and calls in flight
+
+`rail_events` runs on the MG24 and `xiao_nrf52840_sense_selftest_ieee802154_events_peer` on an nRF52840.
+Both follow the schedule in `examples/silabs/efr32/src/rail_events_plan.zig`. The MG24 starts each trial with a
+task frame, whose SFD is the time base for both boards. The peer sends its probe at a fixed time after it, or
+listens for a frame of the MG24, and reports by radio what it sent and heard. The boards start in any order.
+No frame is encrypted: a secured one has only the header fields.
+
+| Phase | Trials |
+| --- | --- |
+| `classes` | Each class of frame, with and without an ACK request |
+| `take_back` | Cancel the ACK in the filter event or in the data request event, or pause automatic ACKs before and during a frame |
+| `in_flight` | One call at a delay that steps from before the preamble to the end of the ACK: receive or CSMA on the same or the other channel, both idle modes, an address change, frame detection off, a closed frame filter. A second frame shows whether the call shut the receiver |
+| `cca_alone` | CCA without a transmit at steps around the start of a frame, with a scheduled transmit behind it, and stopped in each mode |
+| `stop` | Stop and then idle at steps across the MG24's own transmit and across its automatic ACK. In the `held` trials the events already wait when the call comes, which shows whether it deletes them |
+| `underflow` | A transmit with too few octets in the FIFO |
+| `calibration` | Each calibration for temperature, then two frames |
+| `lag` | RAIL's count of received octets against the air |
+| `power` | Output power set in the filter event, against the ACK's strength at the peer |
+
+| Part | Owner | Rule |
+| --- | --- | --- |
+| Trial record with the ring of events | RAIL callback while the trial is live | the foreground sets it up and copies it with the RAIL lines masked |
+| Call under test | foreground | made at its time with the RAIL lines masked. The line has its true start |
+| Progress | foreground | in the backup RAM, during a trial, between two trials and until the first trial after a reset, so that a reset costs one case at most |
+| Serial output | foreground | nothing prints from the callback |
+
+A `t` line has one trial: the calls with status, start, duration and the radio state after them, what the peer
+saw, and each callback with its events, time, octets received and radio state. `held_rx` and `held_tx` say whether a
+reception and a transmit ended while a `held` trial kept the interrupts masked. Times are in microseconds from the
+end of the probe's SFD, or from the start of the MG24's own operation. An `s` line summarizes the repetitions
+of a case for each distinct sequence of events. Events that RAIL reports in one callback are joined, because their order is unknown.
+
+**Controls.** Each phase has undisturbed exchanges that must succeed, or a check of its own. A trial counts only with
+its own evidence:
+
+- The task, the probe and the report arrived, and the FIFO took exactly the octets of the case.
+- RAIL accepted the operation that the call is to meet, and every call was made. An error status of the call under test
+  is a result.
+- The call came at its step, within less than half the distance to the next one. It counts from the zero of the line:
+  the probe's SFD as RAIL received it, or else as the peer sent it. The steps start after the call that submits the
+  operation has returned, because no other call can come before that.
+- In the trials that stop the MG24's own transmit, its frame started where the sweep expects it. RAIL puts the frame off
+  if the CCA finds the channel busy. The start comes from the event of the transmit. If the call deleted that, it comes
+  from the event of the clear channel, which precedes the preamble by a fixed time. The line also has the start that the
+  foreground reads after its calls, but RAIL documents that only for the event, so it admits no trial. The stop that
+  clears events has no step just after the CCA, where it would delete both.
+- In the `held` trials the events were pending when the call came. The foreground polls RAIL's radio state during the
+  hold and must see the transmit or the reception end there. No earlier callback may have had the event, and the first
+  completions after the hold must be the expected ones. If the call deleted it, the peer must have seen the exchange
+  undamaged, and the trial without a call at the same step shows that the event waits there.
+
+The radio state does not tell a good FCS from a bad one, and the peer does not see how its ACK arrived. So a damaged ACK
+goes unnoticed if the call deletes its event. The trials that hold the reception of a probe do not have this gap.
+
+A trial that lacks some of this is repeated a few times, and is lost if that does not help. The same holds for a control in
+which a frame or its ACK was not heard. A control that went wrong is lost at once: RAIL sent an ACK that nobody asked for
+or none for a frame that it received, the peer heard an ACK that is of the wrong kind or that RAIL did not report, or the
+MG24's own transmit broke off or came twice. A lost trial, a cut trace or a failed call around the trials makes the phase a
+FAIL. PASS says that the measurement is valid, whatever it shows.
+
+The nRF52840 driver refuses frames that its MAC would not send, and hides an ACK of the wrong format. The peer
+sends such probes through the RADIO registers while the driver is disabled. It listens until the ACK or the end of its
+window. If another frame or a damaged one came instead, it reports the probe as disturbed, and the trial is repeated.
+The sweeps need the driver's exact start time and use only frames that it takes.
+
+A trial that hangs ends in a watchdog reset, and one in which RAIL asserts in a software reset. The next start
+goes on behind it, and the phase is a FAIL. The same holds for a watchdog reset between two trials, as while a summary
+prints, and for another one before the next trial starts.
+
+Build `rail_events` with `zig build -Drail-msla=true -Dexample=rail_events -Doptimize=ReleaseSmall` in
 `examples/silabs/efr32`, and the peer with its name as `-Dexample` in `examples/nordic/nrf5x`.
 
 ## Prior art
