@@ -1240,7 +1240,13 @@ pub fn Stream(comptime decode_frames: u16, comptime with_mag: bool) type {
             // DS-000189 Rev 1.6 §8.65: REG_BANK_SEL exists in every bank.
             try self.write(0x7f, @as(u8, value) << 4);
         }
+        fn take_deferred_error(self: *Self) IMU.Error!void {
+            const err = self.deferred_error orelse return;
+            self.deferred_error = null;
+            return err;
+        }
         fn require_idle(self: *Self) IMU.Error!void {
+            try self.take_deferred_error();
             switch (self.phase) {
                 .off => return error.NotInitialized,
                 .faulted => return error.Faulted,
@@ -1249,6 +1255,7 @@ pub fn Stream(comptime decode_frames: u16, comptime with_mag: bool) type {
             }
         }
         fn active(self: *Self) IMU.Error!void {
+            try self.take_deferred_error();
             switch (self.phase) {
                 .off => return error.NotInitialized,
                 .faulted => return error.Faulted,
@@ -1268,6 +1275,7 @@ pub fn Stream(comptime decode_frames: u16, comptime with_mag: bool) type {
         }
 
         pub fn init(self: *Self) IMU.Error!void {
+            try self.take_deferred_error();
             if (self.phase != .off and self.phase != .faulted) return error.Busy;
             self.applied = null;
             self.deinit_error = null;
@@ -1577,6 +1585,7 @@ pub fn Stream(comptime decode_frames: u16, comptime with_mag: bool) type {
             return self.irq.load(.acquire);
         }
         pub fn stop(self: *Self) IMU.Error!void {
+            try self.take_deferred_error();
             if (self.phase == .off) return error.NotInitialized;
             if (self.phase == .faulted) return error.Faulted;
             if (self.phase == .idle) return;
@@ -1847,14 +1856,13 @@ pub fn Stream(comptime decode_frames: u16, comptime with_mag: bool) type {
             self.last = .{ .index = index, .time = frame.timestamp_us };
         }
         pub fn service(self: *Self, out: []IMU.Frame) IMU.Error!IMU.Serviced {
-            if (self.deferred_error) |err| {
-                self.deferred_error = null;
-                return err;
-            }
+            try self.take_deferred_error();
             if (self.phase == .off or self.phase == .faulted) {
                 if (self.pending_loss or self.dropped_events != 0 or self.retained_progress) return self.summary(0, false);
                 return if (self.phase == .off) error.NotInitialized else error.Faulted;
             }
+            // Reject the argument before any work, so it is never a deferred error.
+            if (self.phase == .streaming and out.len < self.applied.?.batch_frames) return error.InvalidConfig;
             _ = self.irq.swap(false, .acq_rel);
             if (self.phase == .idle) return self.summary(0, false);
             const revision = self.event_revision;
@@ -1869,7 +1877,7 @@ pub fn Stream(comptime decode_frames: u16, comptime with_mag: bool) type {
             var frames: usize = 0;
             const more = self.service_pass(out, &frames) catch |err| {
                 // Report irreversible progress before its later error. Lifecycle
-                // calls retain these counters and the deferred error until service.
+                // calls retain these counters; the next fallible call gets the error.
                 if (frames == 0 and !self.fifo_read_progress and !self.pending_loss and !self.retained_progress and self.dropped_events == 0 and self.event_revision == revision) return err;
                 self.deferred_error = err;
                 return self.summary(frames, true);
@@ -1889,8 +1897,6 @@ pub fn Stream(comptime decode_frames: u16, comptime with_mag: bool) type {
                 self.mag_nack_seen = self.mag_nack_seen or master_bits & 1 != 0;
             }
             if (self.phase == .sampling) return false;
-            const applied = self.applied.?;
-            if (out.len < applied.batch_frames) return error.InvalidConfig;
             return self.service_fifo(out, frames);
         }
         fn service_fifo(self: *Self, out: []IMU.Frame, frames: *usize) IMU.Error!bool {
@@ -2188,6 +2194,15 @@ test "ICM Stream initialization, configuration and sampling register fixture" {
     var dev = Stream(21, false).create(bus.device(), @fromBackingInt(0x68), bus.clock.clock_device(), null, 400_000, 252);
     const imu = dev.imu();
     try imu.init();
+    for ([_]bool{ false, true }) |accel_only| {
+        _ = try imu.configure(.{
+            .rate_mhz = 1_125_000,
+            .accel_range_g = if (accel_only) 2 else null,
+            .gyro_range_dps = if (accel_only) null else 250,
+            .batch_frames = 21,
+        });
+        try std.testing.expectError(error.InvalidConfig, imu.start(.{ .stream = true }));
+    }
     const applied = try imu.configure(.{ .rate_mhz = 1_125_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 21 });
     try std.testing.expectEqual(@as(u8, 0), dev.divider);
     try std.testing.expectEqual(@as(u8, 0x39), bus.regs[2][0x14]);
@@ -3174,7 +3189,7 @@ test "ICM Stream acknowledged wake precedes master-status or count errors even w
     }
 }
 
-test "ICM Stream retained loss and deferred error survive deinit init configure and start" {
+test "ICM Stream retained loss survives deinit init configure and start" {
     var bus = StreamTestBus.init();
     var dev = try fixture_stream(false, &bus, 2);
     var out: [2]IMU.Frame = undefined;
@@ -3189,20 +3204,41 @@ test "ICM Stream retained loss and deferred error survive deinit init configure 
     try std.testing.expect(retained.lost_since_last and retained.lost_frames == null and retained.dropped_events == 2);
     const cleared = try dev.service(&out);
     try std.testing.expect(!cleared.lost_since_last and cleared.dropped_events == 0);
-    bus.fill(1, false);
-    dev.startup_remaining = 0;
-    bus.fail_at = bus.transferred + 3;
-    const failed = try dev.service(&out);
-    try std.testing.expect(failed.lost_since_last and failed.more);
-    bus.fail_at = null;
-    dev.deinit();
-    try dev.init();
-    _ = try dev.configure(.{ .rate_mhz = 112_500, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 2 });
-    try dev.start(.{ .stream = true });
-    const after = bus.transferred;
-    try std.testing.expectError(error.BusError, dev.service(&out));
-    try std.testing.expectEqual(after, bus.transferred);
-    try std.testing.expect(!(try dev.service(&out)).lost_since_last);
+}
+
+test "ICM Stream next fallible call receives a deferred error once without extra I/O" {
+    const Call = enum { init, configure, configure_events, start, stop, service, read_frame, read_temperature, mag_self_test };
+    inline for (.{ false, true }) |mag| for ([_]bool{ false, true }) |reprobe| for (std.enums.values(Call)) |call| {
+        var bus = StreamTestBus.init();
+        var dev = try fixture_stream(mag, &bus, 2);
+        const config: IMU.Config = .{ .rate_mhz = 112_500, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 2, .mag_rate_mhz = if (mag) 100_000 else null };
+        var out: [2]IMU.Frame = undefined;
+        bus.fill(1, mag);
+        dev.startup_remaining = 0;
+        bus.fail_at = bus.transferred + @as(usize, if (mag) 4 else 3);
+        const failed = try dev.service(&out);
+        try std.testing.expect(failed.lost_since_last and failed.more);
+        bus.fail_at = null;
+        if (reprobe) dev.deinit();
+        const after = bus.transferred;
+        try std.testing.expectError(error.BusError, switch (call) {
+            .init => dev.init(),
+            .configure => if (dev.configure(config)) |_| {} else |err| err,
+            .configure_events => dev.configure_events(.{ .enabled = .{} }),
+            .start => dev.start(.{ .stream = true }),
+            .stop => dev.stop(),
+            .service => if (dev.service(&out)) |_| {} else |err| err,
+            .read_frame => if (dev.read_frame()) |_| {} else |err| err,
+            .read_temperature => if (dev.read_temperature()) |_| {} else |err| err,
+            .mag_self_test => if (dev.mag_self_test()) |_| {} else |err| err,
+        });
+        try std.testing.expectEqual(after, bus.transferred);
+
+        try dev.init();
+        _ = try dev.configure(config);
+        try dev.start(.{ .stream = true });
+        try std.testing.expect(!(try dev.service(&out)).lost_since_last);
+    };
 }
 
 test "ICM Stream previously acknowledged WOM survives earliest power-check error" {
@@ -3221,19 +3257,19 @@ test "ICM Stream previously acknowledged WOM survives earliest power-check error
     try std.testing.expectError(error.BusError, dev.service(&out));
 }
 
-test "ICM Stream invalid output reports known overflow once before successful recovery" {
+test "ICM Stream invalid output latches nothing and leaves a known overflow to the next service" {
     inline for (.{ false, true }) |mag| {
         var bus = StreamTestBus.init();
         var dev = try fixture_stream(mag, &bus, 2);
         bus.fill(4, mag);
         bus.regs[0][0x1b] = 1;
         var empty: [0]IMU.Frame = .{};
-        const invalid = try dev.service(&empty);
-        try std.testing.expect(invalid.frames == 0 and invalid.lost_since_last and invalid.lost_frames == null and invalid.more and !invalid.drained);
         const before = bus.transferred;
-        try std.testing.expectError(error.InvalidConfig, dev.service(&empty));
+        for (0..2) |_| try std.testing.expectError(error.InvalidConfig, dev.service(&empty));
         try std.testing.expectEqual(before, bus.transferred);
         var out: [2]IMU.Frame = undefined;
+        const overflow = try dev.service(&out);
+        try std.testing.expect(overflow.frames == 0 and overflow.lost_since_last and overflow.lost_frames == null);
         const recovered = try dev.service(&out);
         try std.testing.expect(recovered.frames == 0 and !recovered.lost_since_last and recovered.lost_frames.? == 0 and recovered.drained);
         // Reset opens a new epoch without consuming service-owned accounting.
@@ -3241,6 +3277,11 @@ test "ICM Stream invalid output reports known overflow once before successful re
         bus.fill(if (mag) 24 else 42, mag);
         const next_epoch = try dev.service(&out);
         try std.testing.expect(next_epoch.lost_since_last and next_epoch.lost_frames == null);
+        dev.dropped_events = 1;
+        try std.testing.expectError(error.InvalidConfig, dev.service(&empty));
+        try dev.stop();
+        try std.testing.expectEqual(.idle, dev.phase);
+        try std.testing.expectEqual(1, (try dev.service(&empty)).dropped_events);
     }
 }
 

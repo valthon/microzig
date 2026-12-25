@@ -16,8 +16,12 @@ pub const Capabilities = struct {
     interrupt: bool, // wired pin notifies at least once per batch and for enabled events
     events: EventSet, // embedded motion functions offered
     bandwidth_select: bool = false,
+    temperature: Temperature = .absolute,
     mag: ?MagCapabilities = null,
 };
+
+/// Relative readings preserve temperature differences, with an unspecified offset.
+pub const Temperature = enum { none, relative, absolute };
 
 pub const MagCapabilities = struct {
     rates_mhz: []const u32,
@@ -42,7 +46,7 @@ pub const Config = struct {
     accel_range_g: ?u16, // null = accelerometer off
     gyro_range_dps: ?u16, // null = gyroscope off
     batch_frames: u16, // watermark: 1 ..= max_batch_frames; 0 = no streaming
-    bandwidth_mhz: ?u32 = null, // requested filter ceiling; null = chip policy
+    bandwidth_mhz: ?u32 = null, // requested filter ceiling; null = chip's rule for the rate
     mag_rate_mhz: ?u32 = null, // null = magnetometer off
 };
 
@@ -65,6 +69,8 @@ pub const EventConfig = struct { // physical units; the driver encodes per range
     tap_threshold_mg: u16 = 0,
     tap_quiet_ms: u16 = 0,
     tap_shock_ms: u16 = 0,
+    /// Length of the second-tap window, which starts after tap_quiet_ms
+    /// (LSM6DS3TR-C: AN5130 §5.5.3; LIS3DH: AN3308 §8.3.6).
     double_tap_gap_ms: u16 = 0,
     free_fall_threshold_mg: u16 = 0,
     free_fall_ms: u16 = 0,
@@ -134,7 +140,8 @@ pub const Error = error{ // bus-independent; drivers map their bus errors
     NotReady,
     BusError, // a transfer failed (NACK, arbitration, bus stuck), or
     // the bus adapter refused it (its `Unsupported`)
-    Timeout, // a transfer did not finish in the adapter's timeout
+    Timeout, // a transfer did not finish in the adapter's timeout, or
+    // the chip gave no data within the driver's bound for a wait
 };
 
 pub const Start = struct { stream: bool };
@@ -199,10 +206,13 @@ pub fn next_event(dev: IMU) ?MotionEvent {
     return dev.vtable.next_event_fn(dev.ptr);
 }
 
+/// Returns `NotReady` when no new sample has arrived. A driver whose FIFO filled since the
+/// last call may sleep for a few sample periods, with a bound, to get a current one.
 pub fn read_frame(dev: IMU) Error!Frame {
     return dev.vtable.read_frame_fn(dev.ptr);
 }
 
+/// In milli-degrees Celsius. Returns InvalidConfig if temperature is unsupported.
 pub fn read_temperature(dev: IMU) Error!i32 {
     return dev.vtable.read_temperature_fn(dev.ptr);
 }
@@ -304,6 +314,7 @@ fn scale(raw: [3]i32, nano_per_lsb: u32, unit: f32) [3]f32 {
 /// A scriptable foreground device for consumer tests. Samples and events are borrowed.
 pub const TestDevice = struct {
     mag_capabilities: ?MagCapabilities = null,
+    gyro_ranges: []const u16 = &.{250},
     frames: []const Frame = &.{},
     events: []const MotionEvent = &.{},
     temperature: i32 = 25_000,
@@ -320,7 +331,7 @@ pub const TestDevice = struct {
         return .{
             .mag = self.mag_capabilities,
             .accel_ranges_g = &.{2},
-            .gyro_ranges_dps = &.{250},
+            .gyro_ranges_dps = self.gyro_ranges,
             .rates_mhz = &.{104_000},
             .fifo_frames = 32,
             .max_batch_frames = 16,
@@ -344,9 +355,13 @@ pub const TestDevice = struct {
     pub fn configure(self: *TestDevice, cfg: Config) Error!Applied {
         if (!self.initialized) return error.NotInitialized;
         if (self.running != null) return error.Busy;
+        const valid_gyro = if (cfg.gyro_range_dps) |range|
+            @import("std").mem.indexOfScalar(u16, self.gyro_ranges, range) != null
+        else
+            true;
         if (cfg.rate_mhz > 104_000 or cfg.batch_frames > 16 or
             (cfg.accel_range_g == null and cfg.gyro_range_dps == null) or
-            (cfg.accel_range_g orelse 2) != 2 or (cfg.gyro_range_dps orelse 250) != 250)
+            (cfg.accel_range_g orelse 2) != 2 or !valid_gyro)
             return error.InvalidConfig;
         if (cfg.bandwidth_mhz != null) return error.InvalidConfig;
         const mag_rate: ?u32 = if (cfg.mag_rate_mhz) |requested| blk: {
@@ -380,7 +395,8 @@ pub const TestDevice = struct {
         if (!self.initialized) return error.NotInitialized;
         if (self.running != null) return error.Busy;
         const applied = self.applied orelse return error.NotConfigured;
-        if (options.stream and (applied.batch_frames == 0 or applied.accel_range_g == null or applied.gyro_range_dps == null))
+        if (options.stream and (applied.batch_frames == 0 or applied.accel_range_g == null or
+            (self.gyro_ranges.len != 0 and applied.gyro_range_dps == null)))
             return error.InvalidConfig;
         self.running = options;
     }
@@ -408,7 +424,7 @@ pub const TestDevice = struct {
         if (streaming) {
             if (out.len < self.applied.?.batch_frames) return error.InvalidConfig;
             count = @min(self.applied.?.batch_frames, self.frames.len);
-            @memcpy(out[0..count], self.frames[0..count]);
+            for (out[0..count], self.frames[0..count]) |*dst, src| dst.* = self.with_available_sensors(src);
             self.frames = self.frames[count..];
         }
         _ = self.irq.swap(false, .acq_rel);
@@ -428,8 +444,17 @@ pub const TestDevice = struct {
         const mode = self.running orelse return error.Busy;
         if (mode.stream) return error.Busy;
         if (self.frames.len == 0) return error.NotReady;
-        const frame = self.frames[0];
+        const frame = self.with_available_sensors(self.frames[0]);
         self.frames = self.frames[1..];
+        return frame;
+    }
+
+    fn with_available_sensors(self: *TestDevice, sample: Frame) Frame {
+        var frame = sample;
+        if (self.gyro_ranges.len == 0) {
+            frame.gyro = @splat(0);
+            frame.flags.gyro = false;
+        }
         return frame;
     }
 
@@ -569,4 +594,26 @@ test "magnetometer capability admission, scripted frames and physical scaling" {
     try testing.expectEqual(@as(usize, 1), (try handle.service(&out)).frames);
     try testing.expectEqualDeep(frame, out[0]);
     try testing.expectEqual(@as(usize, 48), @sizeOf(Frame));
+}
+
+test "accelerometer-only TestDevice rejects gyro ranges and streams without gyro data" {
+    const testing = @import("std").testing;
+    var device: TestDevice = .{ .gyro_ranges = &.{}, .frames = &.{.{
+        .timestamp_us = 0,
+        .accel = .{ 1, 2, 3 },
+        .gyro = .{ 4, 5, 6 },
+        .flags = .{ .accel = true, .gyro = true, .gap_before = false },
+    }} };
+    const handle = device.imu();
+    try handle.init();
+    var cfg: Config = .{ .rate_mhz = 104_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 1 };
+    try testing.expectError(error.InvalidConfig, handle.configure(cfg));
+    cfg.gyro_range_dps = null;
+    try testing.expectEqual(null, (try handle.configure(cfg)).gyro_range_dps);
+    try handle.start(.{ .stream = true });
+    var out: [1]Frame = undefined;
+    try testing.expectEqual(1, (try handle.service(&out)).frames);
+    try testing.expectEqual([3]i32{ 1, 2, 3 }, out[0].accel);
+    try testing.expectEqual([3]i32{ 0, 0, 0 }, out[0].gyro);
+    try testing.expect(!out[0].flags.gyro);
 }

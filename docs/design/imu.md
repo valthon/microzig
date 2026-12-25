@@ -79,9 +79,17 @@ pub const Capabilities = struct {
                                       // time comes from the frame count (timing rules)
     interrupt: bool,                  // a pin is wired that sets `pending` at least once per
                                       // batch while streaming and for every enabled event
-    events: EventSet,                 // embedded motion functions offered
+    events: EventSet,                 // embedded motion functions offered; a chip that
+                                      // needs the pin to find them offers none without it
     bandwidth_select: bool = false,   // `Config.bandwidth_mhz` accepted (phase 3)
+    temperature: Temperature = .absolute,
     mag: ?MagCapabilities = null,     // a magnetometer on the IMU's sample clock (phase 3)
+};
+
+pub const Temperature = enum {
+    none,                             // `read_temperature` returns `InvalidConfig`
+    relative,                         // only differences are meaningful, the offset is unspecified
+    absolute,
 };
 
 pub const MagCapabilities = struct {  // phase 3
@@ -121,7 +129,9 @@ pub const Applied = struct {          // what the chip is actually doing
 
 pub const EventConfig = struct {      // physical units; the driver encodes per range and rate
     enabled: EventSet,
-    tap_threshold_mg: u16, tap_quiet_ms: u16, tap_shock_ms: u16, double_tap_gap_ms: u16,
+    tap_threshold_mg: u16, tap_quiet_ms: u16, tap_shock_ms: u16,
+    double_tap_gap_ms: u16,           // second-tap window length, starting after tap_quiet_ms
+                                      // (LSM6DS3TR-C: AN5130 §5.5.3; LIS3DH: AN3308 §8.3.6)
     free_fall_threshold_mg: u16, free_fall_ms: u16,
     wake_up_threshold_mg: u16, wake_up_ms: u16,
     orientation_threshold_deg: u8,    // 50, 60, 70 or 80 on the LSM6DS3TR-C
@@ -170,7 +180,8 @@ pub const Error = error{             // bus-independent; drivers map their bus e
     NotInitialized, NotConfigured, Busy, Faulted, InvalidConfig, NotFound, NotReady,
     BusError,                         // a transfer failed (NACK, arbitration, bus stuck), or
                                       // the bus adapter refused it (its `Unsupported`)
-    Timeout,                          // a transfer did not finish in the adapter's timeout
+    Timeout,                          // a transfer did not finish in the adapter's timeout, or
+                                      // the chip gave no data within the driver's bound
 };
 
 // VTable (one row per call in "Entry points × phases"):
@@ -270,17 +281,19 @@ Helpers convert to `f32` gauss and microtesla.
 - `configure` rejects: `batch_frames` above `max_batch_frames`; a rate the bus cannot drain
   within half its bandwidth; a range not in `Capabilities`; a `rate_mhz` above every
   supported rate (any other value is rounded up to the lowest supported rate at or above it,
-  which `Applied` reports); and both sensors off.
-- `start` rejects with `InvalidConfig`: `.stream = true` with `batch_frames` 0 or with either
-  sensor off. FIFO writes follow the accelerometer and gyroscope data-ready, with a FIFO rate
+  which `Applied` reports); and all accelerometers and gyroscopes off.
+- `start` rejects with `InvalidConfig` when `.stream = true` and `batch_frames` is 0 or a
+  supported accelerometer or gyroscope is configured off. A chip with no gyroscope
+  streams with `gyro_range_dps` null. For the LSM6DS3TR-C, FIFO writes follow the
+  accelerometer and gyroscope data-ready, with a FIFO rate
   no higher than both sensors' rates (DS §5.5), and ST's timestamp batching sequence runs
   with the accelerometer on (AN5130 §8.8); the NuttX driver reports a stalled FIFO on this
   part with either sensor powered down. On the MPU-6050 and ICM-20948 the frame layout holds
   both sensors, and with the gyroscope off the sample clock falls back to the internal
   oscillator (RM-MPU-6000A-00 §4.29; DS-000189 §14.6), whose tolerance is several times the
   PLL's (PS-MPU-6000A-00 §6.6; DS-000189 §3.4 Table 5). A consumer that wants the
-  accelerometer alone polls it in `sampling`. Also rejected: any enabled
-  event with the accelerometer off (every embedded function runs on accelerometer data);
+  accelerometer alone on one of these three chips polls it in `sampling`. The driver also
+  rejects any enabled event with the accelerometer off (every embedded function runs on accelerometer data);
   tilt, step or significant motion below 26 Hz (AN5130 §6, §6.1). `configure_events`
   rejects single and double tap enabled together: the chip then latches only the double tap
   and pulses the single tap (AN5130 §5.5.3), which a slow wake would miss.
@@ -323,11 +336,12 @@ Helpers convert to `f32` gauss and microtesla.
   `read_frame` fills the same fields, judged against the sample the previous `read_frame`
   returned: samples taken between two calls and never returned are not gaps, as IMU samples
   between two calls are not.
-- Filter bandwidth (phase 3). `bandwidth_mhz` null selects each chip's documented rule for
-  the rate. A value selects, per sensor, the widest setting whose 3 dB bandwidth is at or
-  below it, independent of the rule (a consumer can trade aliasing for delay);
-  `InvalidConfig` when no setting is that narrow or `Capabilities.bandwidth_select` is false.
-  `Applied` reports the bandwidths the datasheet states for the chosen settings.
+- Filter bandwidth (phase 3). `bandwidth_mhz` null selects each chip's documented rule for the rate.
+  On the MPU-6050, ICM-20948 and LIS3DH that is the widest setting whose 3 dB bandwidth is at most
+  half the rate. A value selects, per sensor, the widest setting whose 3 dB bandwidth is at or below
+  it, independent of the rule (a consumer can trade aliasing for delay); `InvalidConfig` when no
+  setting is that narrow or `Capabilities.bandwidth_select` is false. `Applied` reports the
+  bandwidths the datasheet states for the chosen settings.
 
 ## Design tables
 
@@ -402,7 +416,7 @@ whose GPIO offers level detection (nRF `DETECT`) may use that instead.
 | `pending` | reads the flag | reads the flag | reads the flag | reads the flag | reads the flag |
 | `service` | retained counters or `NotInitialized` | clears the flag and reports any retained counters | run: events | run: frames, then events; `InvalidConfig` for a slice shorter than `batch_frames` | deferred error, retained counters, or `Faulted` |
 | `next_event` | drains retained events | run (drains what was queued) | run | run | run |
-| `read_frame` | `NotInitialized` | `Busy` (sensors off) | run, never waits: `NotReady` until the settle time after `start` has passed (timing budget) and whenever `STATUS_REG` shows no new data; the first read after settling also flushes any output held by BDU and returns `NotReady`. Otherwise one burst of the output registers, stamped with the host clock read after it | `Busy` (the FIFO owns the data) | `Faulted` |
+| `read_frame` | `NotInitialized` | `Busy` (sensors off) | run, never waits (the [LIS3DH](lis3dh.md) does, with a bound, after a long gap between calls): `NotReady` until the settle time after `start` has passed (timing budget) and whenever `STATUS_REG` shows no new data; the first read after settling also flushes any output held by BDU and returns `NotReady`. Otherwise one burst of the output registers, stamped with the host clock read after it | `Busy` (the FIFO owns the data) | `Faulted` |
 | `read_temperature` | `NotInitialized` | `Busy` (sensors off) | run | run | `Faulted` |
 
 `stop` discards the frames still in the FIFO and does not count them: the chip gives no
@@ -1442,6 +1456,9 @@ compiles unchanged.
 | Helpers `mag_gauss(frame, applied) [3]f32` and `mag_ut(frame, applied) [3]f32` | `IMU.zig` | Fusion 9-axis consumers | additive |
 | `TimeSync` estimator moves into `ChipClock(comptime Count: type)`: `init(nominal_q16, window_us)`, `Pair { chip: Count, midpoint: u64, width: u32 }`, `unwrap` as a method (it needs the nominal rate), `rebase()`, and `frame_pair(index, t_a, t_b, slow_period_us, limit_us) ?Pair` for the frame-count pair. Nominal rate and window are fields set by `init`. `TimeSync` stays the 25 µs, 1 s instance and keeps every declaration and field its readers use: `tick_us`, `max_pair_us`, `anchor_limit_us`, `Pair`, `validate`, the static `unwrap(from, to, elapsed)`, `observe`, `usable`, `host_time`, `rate`, `rejected_pairs`, `latest` and `.{}` initialization; whether it wraps or aliases `ChipClock(u24)` is the implementer's choice within that list | `time_sync.zig` and its tests | `LSM6DS3TR_C.zig` (`TimeSync`, `.Pair`, `validate`, `unwrap`, `tick_us`, `max_pair_us`, the `publish` argument), `examples/nordic/nrf5x/src/selftest/sense.zig` (`validate`, `tick_us`), `drivers/src/root.zig` (export; gains `imu.ChipClock`) | `Pair.width` widens from `u16` to `u32` because a frame-count pair is a sample period wide (over 100 ms at 10 Hz); no reader names the field type, so the readers compile unchanged and the `TimeSync` tests stay as they are |
 
+The changes for a chip with no gyroscope are recorded in the
+[LIS3DH design](lis3dh.md#interface-changes).
+
 The magnetometer is an extension of `drivers.base.IMU`, not a companion interface. On the
 ICM-20948 its samples arrive in the same FIFO records, on the same sample clock, through the
 same `service` call and loss accounting, so a separate handle would split one stream in two
@@ -1651,9 +1668,10 @@ with given bytes and records every write and read, plus a fake `ClockDevice`.
 
 All three implementations have regressions for zero-frame accounting before a later service
 error: loss and acknowledged events are reported first, with `more` set and `drained` clear;
-the next service returns the deferred error without I/O. Retained accounting survives lifecycle
-transitions until returned in `Serviced`, and a known overflow is reported only once per FIFO
-epoch even when an argument error delays recovery.
+the next fallible call, whichever it is, returns the deferred error once and without I/O.
+Retained accounting survives lifecycle transitions until returned in `Serviced`, and a known
+overflow is reported only once per FIFO epoch. An output slice that is too short is refused
+before any I/O, so an argument error is never deferred.
 
 | Row | Host test |
 | --- | --- |
