@@ -3,14 +3,19 @@ const microzig = @import("microzig");
 const cdc = @import("cdc_console");
 const nrf = microzig.hal;
 const usb = microzig.core.usb;
+const bootloader_request = @import("bootloader_request.zig");
 const Terminal = @import("terminal.zig").Terminal;
 
 pub const Console = struct {
     device: nrf.usbd.USBD,
     controller: Controller = .init,
+    bootloader_watch: bootloader_request.Watch = .{},
     terminal: Terminal = .{},
     /// The configuration that `terminal` belongs to.
     terminal_generation: u32 = 0,
+    offered: [240]u8 = undefined,
+    /// What `poll` still has to send of `offered`.
+    unsent: struct { start: usize = 0, end: usize = 0, generation: u32 = 0 } = .{},
 
     const Controller = usb.DeviceController(.{
         .device_triple = .unspecified,
@@ -27,11 +32,16 @@ pub const Console = struct {
         return .{ .device = .init() };
     }
 
-    /// Serve USB. Also services a watchdog that an earlier image left running, so call
-    /// it at least every few seconds.
+    /// Serve USB. Restarts into the bootloader when the host asks for it by
+    /// closing the port at 1200 baud. Also services a watchdog that an earlier image
+    /// left running, so call it at least every few seconds.
     pub fn poll(self: *Console) void {
         microzig.board.feed_bootloader_fallback();
         cdc.poll(&self.device, &self.controller);
+        self.send_offered();
+        const port = self.serial() orelse return;
+        if (self.bootloader_watch.update(port.line_coding.bit_rate.native(), port.dtr_drops()))
+            microzig.board.reboot_to_bootloader();
     }
 
     pub fn serial(self: *Console) ?*usb.drivers.CDC.Runtime {
@@ -48,6 +58,28 @@ pub const Console = struct {
         return self.terminal.has_opened(port.dtr, port.dtr_drops(), nrf.time.get_time_since_boot().to_us());
     }
 
+    /// Hand over one line, which `poll` sends without waiting for the host. Returns
+    /// false while the host has not taken the line before. Without a host the line
+    /// is dropped.
+    pub fn offer(self: *Console, comptime fmt: []const u8, args: anytype) bool {
+        if (self.unsent.end != 0) return false;
+        const line = std.fmt.bufPrint(&self.offered, fmt ++ "\r\n", args) catch
+            std.fmt.bufPrint(&self.offered, "Console line too long\r\n", .{}) catch unreachable;
+        self.unsent = .{ .end = line.len, .generation = self.device.get_configuration_generation() };
+        return true;
+    }
+
+    fn send_offered(self: *Console) void {
+        if (self.unsent.end == 0) return;
+        const port = self.serial();
+        if (port == null or self.unsent.generation != self.device.get_configuration_generation()) {
+            self.unsent = .{};
+            return;
+        }
+        self.unsent.start += port.?.write(self.offered[self.unsent.start..self.unsent.end]);
+        if (port.?.flush() and self.unsent.start == self.unsent.end) self.unsent = .{};
+    }
+
     /// Write one line, polling USB while the host is slow. This can block for
     /// 100 ms without progress. `error.Disconnected` means that the connection
     /// or configuration changed, so input read before the call is stale.
@@ -62,7 +94,8 @@ pub const Console = struct {
         var next: u64 = 0;
         while (true) {
             self.poll();
-            if (self.serial() == null) continue;
+            // Let an offered line end first.
+            if (self.serial() == null or self.unsent.end != 0) continue;
             const now = nrf.time.get_time_since_boot().to_us();
             if (now < next) continue;
             next = now + 500_000;

@@ -370,7 +370,8 @@ covers the capability contract. `MPU stream interface instantiation`,
 "The board" in this document is an Adafruit Circuit Playground Bluefruit with the chip on a 400 kHz
 bus and INT1 wired.
 
-Through the driver, with the board lying still:
+Through the driver, with the board lying still, by the `accel_` checks of
+`examples/nordic/nrf5x/src/selftest/circuit_playground.zig`:
 
 - identity, the self-test within the limits of DS Table 4, and one g at rest;
 - streams without a loss at 100 Hz in batches of one, at 400 Hz in batches of 16 and at 1.344 kHz;
@@ -394,7 +395,8 @@ threshold of 400 mg and a shock time of 20 ms:
   longest gave an event. In a replay of the samples, 450 mg for 20 ms finds every drop, and nothing in
   the taps and the handling between them.
 
-On the chip's registers, with the driver idle:
+On the chip's registers, with the driver idle. The `hardware_probe` example in
+`examples/nordic/nrf5x` repeats all of these but the last two:
 
 - Rate: data ready timed against the crystal at every rate of the table, within 2% of nominal.
 - FIFO resolution: in high-resolution mode no FIFO sample had a bit below the tenth set, while the
