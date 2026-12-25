@@ -96,6 +96,7 @@ pub fn build(b: *std.Build) void {
         "src/hal/uart_buffered_state.zig",
         "src/hal/uart_stream.zig",
         "src/hal/eusart_sequence.zig",
+        "src/hal/spi_logic.zig",
         "src/hal/timer_sequence.zig",
         "src/hal/adc_sequence.zig",
         "src/hal/voltage_limits.zig",
@@ -124,6 +125,7 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(i2c_tests).step);
 
+    add_spi_trace_tests(b, test_step);
     add_clock_rejection_tests(b, test_step);
     add_ownership_rejection_tests(b, test_step);
     add_uart_pin_rejection_tests(b, test_step);
@@ -147,6 +149,33 @@ pub fn build(b: *std.Build) void {
     }
 }
 
+fn add_spi_trace_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    // The model maps the MCU SRAM range and observes reset in a child process.
+    if (b.graph.host.result.os.tag != .linux) return;
+    const regz = b.lazyDependency("regz", .{ .optimize = .safe }) orelse return;
+    const generate = b.addRunArtifact(regz.artifact("regz"));
+    generate.addArgs(&.{ "--format", "svd", "--output_path" });
+    const chips = generate.addOutputDirectoryArg2("chips", .{});
+    generate.addFileArg(b.path("src/chips/EFR32MG24B220F1536IM48.svd"));
+
+    const trace = b.createModule(.{ .root_source_file = b.path("src/spi_register_tests.zig"), .target = b.graph.host });
+    const chip = b.createModule(.{ .root_source_file = chips.path(b, "EFR32MG24B220F1536IM48.zig") });
+    const model = b.createModule(.{ .root_source_file = b.path("tools/spi_test_microzig.zig") });
+    const drivers = b.createModule(.{ .root_source_file = b.path("../../../drivers/src/root.zig") });
+    const config = b.addOptions();
+    config.addOption(bool, "asserts", true);
+    drivers.addOptions("config", config);
+    model.addImport("drivers", drivers);
+    model.addImport("spi_register_tests", trace);
+    model.addImport("chip", chip);
+    chip.addImport("microzig", model);
+    trace.addImport("microzig", model);
+    const tests = b.addTest(.{ .root_module = trace });
+    const run = b.addRunArtifact(tests);
+    b.step("test-spi", "Run SPI register traces").dependOn(&run.step);
+    test_step.dependOn(&run.step);
+}
+
 fn add_uart_pin_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
     const sources = b.addWriteFiles();
     const hal = b.createModule(.{ .root_source_file = b.path("src/hal.zig") });
@@ -159,6 +188,8 @@ fn add_uart_pin_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void 
         .{ .name = "eusart0-rx-route", .expression = "hal.uart_buffered.resources(.eusart0, a, .{ .port = .d, .index = 0 })", .diagnostic = "EUSART0 RX requires port A or B" },
         .{ .name = "polling-uart-pins", .expression = "hal.uart.Uart(a, a, 115200)", .diagnostic = "UART needs distinct TX and RX pins" },
         .{ .name = "polling-uart-resources", .expression = "hal.uart.resources(.usart0, a, a)", .diagnostic = "UART needs distinct TX and RX pins" },
+        .{ .name = "spi-sck-route", .expression = "hal.spi.Host(.eusart0, .{ .port = .c, .index = 0 }, a, .{ .port = .b, .index = 1 })", .diagnostic = "EUSART0 SCLK requires port A or B" },
+        .{ .name = "spi-resources-sck", .expression = "hal.spi.resources(.eusart0, .{ .port = .d, .index = 0 }, a, .{ .port = .b, .index = 1 })", .diagnostic = "EUSART0 SCLK requires port A or B" },
     };
     for (cases) |case| {
         const object = b.addObject(.{

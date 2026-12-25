@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     });
     ram_image.get_emitted_elf().addStepDependencies(test_step);
 
-    for ([_][]const u8{ "uart_claim", "blinky_fsrco" }) |name| {
+    for ([_][]const u8{ "uart_claim", "blinky_fsrco", "spi_adapter_probe" }) |name| {
         const probe = mb.add_firmware(.{
             .name = name,
             .target = mb.ports.efr32.boards.seeed_xiao_mg24,
@@ -53,7 +53,7 @@ pub fn build(b: *std.Build) void {
         probe.get_emitted_elf().addStepDependencies(test_step);
     }
 
-    for ([_][]const u8{ "blinky", "boot_selftest", "uart_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
+    for ([_][]const u8{ "blinky", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
         const radio = std.mem.startsWith(u8, name, "rail_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
