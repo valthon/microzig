@@ -329,19 +329,19 @@ image binds, and whether the caller passed the address of the group's own genera
 about the caller's code and not about a value (Whole multiplication for OpenThread, Routes). The
 number of rejected factor draws depends on the RNG only, and a rejected draw is discarded.
 Validation is not a route decision: `check_term` validates the point and the scalar on every
-route (`ecp_provider.c`), as upstream's own multiplication does (`ecp.c:2632-2633`). Both
+route (`ecp_provider.c:161-172`), as upstream's own multiplication does (`ecp.c:2632-2633`). Both
 checks are this tree's constant-time functions, `read_point` for the point and `read_scalar` for
 the scalar, described below; `public` mode shares them, so one path serves both modes.
 
 The spec rule above is the adapter's. The call a consumer makes is `mbedtls_ecp_mul`, and in
-this tree that symbol is the dispatcher's own (`ecp_provider.c`): the build deletes
+this tree that symbol is the dispatcher's own (`ecp_provider.c:374-379`): the build deletes
 upstream's definition from `ecp.c` (`modules/openthread/build.zig`) and renames
 upstream's `mbedtls_ecp_mul_restartable` in that file to `microzig_step_mul`
-(`include/ecp-microzig-renames.h`), so the call enters this tree's code at once. Around the
+(`include/ecp-microzig-renames.h:3`), so the call enters this tree's code at once. Around the
 adapter's `run` the dispatcher and the bridge handle the same values:
 
 - The scalar's check and its conversion to bytes are one function, `read_scalar`
-  (`ecp_provider.c`), which `check_term` calls. It gives the verdicts
+  (`ecp_provider.c:34-103`), which `check_term` (`:161-172`) calls at `:169`. It gives the verdicts
   and the error code of upstream's `mbedtls_ecp_check_privkey`: 1 ≤ d ≤ n − 1, otherwise
   `MBEDTLS_ERR_ECP_INVALID_KEY` (`ecp.c:3043-3050`). For a multiply-add term it also accepts the
   0 and −1 that `mbedtls_ecp_mul_shortcuts` takes (`ecp.c:2746-2752`). Upstream's check is not
@@ -363,7 +363,7 @@ adapter's `run` the dispatcher and the bridge handle the same values:
   (`bignum.c:1215-1233`). That scan runs in the consumer before the call, and `read_scalar`
   adds no dependence on a value to it.
 - The point's check and its conversion to bytes are one function too, `read_point`
-  (`ecp_provider.c`), which `check_term` calls first. In `secret` mode the
+  (`ecp_provider.c:105-159`), which `check_term` calls first (`:168`). In `secret` mode the
   point is treated as secret: in EC-JPAKE's last multiplication it is derived from the shared
   secret (`ecjpake.c:749-750`). It gives the verdicts and the error code of upstream's
   `mbedtls_ecp_check_pubkey` for P-256: Z = 1 (`ecp.c:3001-3004`), 0 ≤ X, Y < p
@@ -374,18 +374,18 @@ adapter's `run` the dispatcher and the bridge handle the same values:
   `mbedtls_mpi_write_binary` stops at the first nonzero byte above 32 bytes; none of them runs
   on the point now. `read_point` reads X, Y and Z at the fixed width of `read_scalar`, ORs the
   limbs above it, reads each sign as a mask and compares each coordinate with p by
-  `mbedtls_mpi_core_lt_ct` (`ecp_provider.c`). A coordinate out of range is replaced
+  `mbedtls_mpi_core_lt_ct` (`ecp_provider.c:105-118`). A coordinate out of range is replaced
   by zero with `mbedtls_ct_mpi_uint_if_else_0`, so the bytes handed on are always canonical. The curve
-  equation is std's constant-time P-256 field arithmetic in the bridge (`ecp_bridge.zig`),
-  through `valid_jacobian`, which the result check uses too; `Fe.fromBytes` compares with p by
+  equation is std's constant-time P-256 field arithmetic in the bridge (`ecp_bridge.zig:89-96`),
+  through `valid_jacobian` (`:98-109`), which the result check uses too; `Fe.fromBytes` compares with p by
   `timing_safe.compare` and, on canonical bytes, never rejects. Only the final verdict is
   branched on. The adapter's affine bytes are the ones `read_point` wrote, so the time of the
   point's check and conversion follows the three limb counts and no limb's value. Upstream's
   one other outcome, an allocation failure inside its arithmetic, has no counterpart, since
   `read_point` allocates nothing. A rejected point leaves no bytes behind
-  (`ecp_provider.c`).
+  (`ecp_provider.c:157`, `:170`).
 - Past the check, the whole route reads the point only as those bytes. The route decision
-  compares one address (`ecp_provider.c`). The adapter's `blind` bracket loads the
+  compares one address (`ecp_provider.c:221-228`). The adapter's `blind` bracket loads the
   bytes and multiplies them by the factor in a fixed opcode sequence, and the `public` start decodes
   them into words with no branch
   (`port/nordic/nrf5x/src/hal/cc310/p256.zig:51-54`, `:125-142`). The step route and the software
@@ -393,11 +393,11 @@ adapter's `run` the dispatcher and the bridge handle the same values:
   multiplication on the caller's MPI point, which runs upstream's `mbedtls_ecp_check_pubkey`
   again (`ecp.c:2633`); that is the step route's existing behavior, not the whole route's.
 - The result is checked on the curve in the bridge, by std's constant-time P-256 field
-  arithmetic (`ecp_bridge.zig`), and a point off the curve is the same fault as before.
+  arithmetic (`ecp_bridge.zig:83-86`), and a point off the curve is the same fault as before.
   The dispatcher then reads it back from 32 bytes per coordinate
-  (`ecp_provider.c`). `mbedtls_mpi_read_binary` sizes the MPI by the buffer length, not by the value
+  (`ecp_provider.c:183`, `:16-22`). `mbedtls_mpi_read_binary` sizes the MPI by the buffer length, not by the value
   (`bignum.c:825-843`). The commit is a swap of two structures
-  (`ecp_provider.c`). In EC-JPAKE's last multiplication the result is the shared point.
+  (`ecp_provider.c:272`, `:9-14`). In EC-JPAKE's last multiplication the result is the shared point.
 - The adapter draws the factor and checks its range in constant time, independently of the
   scalar (`cc310_multiply.zig`). It copies the 32 scalar bytes into the job
   (`cc310_multiply.zig`), whose trace is fixed (the spec rule above).
@@ -521,7 +521,7 @@ request may itself be secret (Constant time).
 Why beside the steps and not in place of them: every image that can bind the CC310 to OpenThread
 already selects the steps (`point_steps`, `examples/nordic/nrf5x/build.zig`), the dispatcher
 stages its output and tracks the RNG status only while a P-256 capability is compiled in
-(`ecp_provider.c`), and the TRNG harvest set and its failure check
+(`ecp_provider.c:24-32`, `:234-235`, `:280-281`), and the TRNG harvest set and its failure check
 are built on the point-hook brackets (`trng.zig:259-265`, `selftest/cc310_trng.zig`).
 With the steps kept, an image whose binding holds no mode behaves as it does today in each of
 those respects. That is a statement about its P-256 routes, not about its bytes (Same bytes).
@@ -534,10 +534,10 @@ Binding:
 | Build key | The build inputs a whole multiplication's time, and the times it is compared with, depend on: the image's optimize mode after the Thread rule (`fw_optimize`, `build.zig`), which is also the module's (`build.zig`) and decides how Mbed TLS's arithmetic is compiled (`modules/openthread/build.zig`), and `-Dcc310-trng` (`build.zig`), which decides what a step-path bracket collects and what the image's entropy function adds. Not in the key, because they do not reach these measurements: `-Dcc310-ot-sha256` (no SHA-256 inside a multiplication or a verification of a given hash; the stack's CTR_DRBG, which the qualification draws from, hashes only when it reseeds, Mbed TLS `entropy.c:270`, `:331`, and a timed call that a reseed fell in is not a sample, Test plan), and `-Dcc310-invert-units`, which reaches no Thread image (`build.zig`). The board is the one board of this design |
 | Qualification record | A constant beside the selector in `examples/nordic/nrf5x/build.zig`: a list of entries, `{ optimize, cc310_trng, secret_max_us: ?u32, public_max_us: ?u32 }`, at most one per build key, and empty until the bench fills it (Qualification, below). An entry holds what one run of the KAT image measured under exactly its key; a recorded cost is a measured maximum, so never zero. Only the image binding reads the record |
 | Image binding | One value per Thread image, `{ secret_max_us: ?u32, public_max_us: ?u32 }`, computed in one place beside `point_steps` (`build.zig`): empty (both null) in an image without `point_steps`; both modes in the KAT image, each at the largest `u32`, a cost no admission could accept; in every other image the two costs of the record's entry for the image's own build key, and empty when the record has no such entry. So a build in a mode nobody measured, whatever another mode's entry holds, binds no whole multiplication and is the steps image. Whatever binds the whole multiplication reads this value and nothing else: the module feature `crypto_multiply` (`modules/openthread/build.zig`), passed beside `crypto_steps` (`build.zig`), is true exactly when the binding holds a mode, and the binding's two costs reach the image through `thread_crypto_options` as `point_steps` does (`build.zig`) |
-| Descriptor | `.p256 = .{ .steps = …, .multiply = … }` in `openthread_cli.zig`: `multiply` is null when the binding is empty; otherwise `run`, the binding's two costs and `generator = false`. `ecp_bridge.zig` rejects a descriptor that disagrees with the build's capability flags, a multiply with no mode, and a zero cost. The feature and the descriptor come from the one binding, so they agree in every image, and a binding with one mode passes the mode and cost checks as the host fake with only a public cost does (`modules/openthread/src/crypto_fakes.zig`) |
-| Empty binding with `point_steps` | `MICROZIG_ECP_STEPS` is defined and `MICROZIG_ECP_MULTIPLY` is not, as at every `point_steps` image today. `supports_p256` stays true (`ecp_provider.c`), so a multiplication still computes into a candidate, tracks the RNG status and commits on success only, and a multiply-add does the same. The binding never removes the steps |
-| Image without `point_steps` | Not a consumer of this design, whatever the record holds: its binding is empty, so it has neither capability and runs upstream Mbed TLS with the caller's output (`ecp_provider.c`), as today. The rule that a failed call leaves the caller's output unchanged is a rule of images with a P-256 capability |
-| `generator` | A new member of `provider.Multiply` (`provider.zig`): `generator: bool = true`, a constant of the image. True means the provider also takes multiplications by the group's generator, which is what the ESP whole multiplication needs and what a descriptor that does not name the member gets (`modules/openthread/src/crypto_fakes.zig`). The CC310 descriptor sets it false. The provider has no callback that sees a point before `run`: nothing outside the dispatcher's validation and `run` itself is handed a coordinate |
+| Descriptor | `.p256 = .{ .steps = …, .multiply = … }` in `openthread_cli.zig`: `multiply` is null when the binding is empty; otherwise `run`, the binding's two costs and `generator = false`. `ecp_bridge.zig:7-18` rejects a descriptor that disagrees with the build's capability flags, a multiply with no mode, and a zero cost. The feature and the descriptor come from the one binding, so they agree in every image, and a binding with one mode passes the mode and cost checks as the host fake with only a public cost does (`modules/openthread/src/crypto_fakes.zig:32`) |
+| Empty binding with `point_steps` | `MICROZIG_ECP_STEPS` is defined and `MICROZIG_ECP_MULTIPLY` is not, as at every `point_steps` image today. `supports_p256` stays true (`ecp_provider.c:24-32`), so a multiplication still computes into a candidate, tracks the RNG status and commits on success only (`:239-272`), and a multiply-add does the same (`:286-359`). The binding never removes the steps |
+| Image without `point_steps` | Not a consumer of this design, whatever the record holds: its binding is empty, so it has neither capability and runs upstream Mbed TLS with the caller's output (`ecp_provider.c:234-235`, `:280-281`), as today. The rule that a failed call leaves the caller's output unchanged is a rule of images with a P-256 capability |
+| `generator` | A new member of `provider.Multiply` (`provider.zig:29-37`): `generator: bool = true`, a constant of the image. True means the provider also takes multiplications by the group's generator, which is what the ESP whole multiplication needs and what a descriptor that does not name the member gets (`modules/openthread/src/crypto_fakes.zig:32`). The CC310 descriptor sets it false. The provider has no callback that sees a point before `run`: nothing outside the dispatcher's validation and `run` itself is handed a coordinate |
 | Generator recognition | In the dispatcher, for either mode: a term is a generator term exactly when its point argument is the address of the generator inside the group argument (`point == &group->G`). Upstream passes that address wherever it multiplies by the generator: key generation (`ecp.c:3154`), the public key from a private key (`ecp.c:3399`, `pk_ecc.c:140`), ECDSA signing (`ecdsa.c:426`), the generator term of a verification (`ecdsa.c:658`) and EC-JPAKE's first round (`ecjpake.c:521`, `:535`, down to `ecp.c:3140`). A point at any other address is not compared with the generator by this design, whatever its value. `mbedtls_ecp_check_pub_priv` multiplies a copied group by the original's generator (`ecp.c:3375-3379`), so with `secret` bound it gets a correct whole multiplication without the comb's advantage; nothing in the OpenThread sources calls it or `mbedtls_pk_check_pair`, and in Mbed TLS only the pk layer does |
 
 The binding of each Thread image (`build.zig`), for every state of the record:
@@ -550,44 +550,44 @@ The binding of each Thread image (`build.zig`), for every state of the record:
 
 The first binding column covers an empty record and a record whose entries are all for other
 build keys. A bound mode implies `point_steps` in every row, so the diagnostics storage the
-bridge requires of a hardware provider (`ecp_bridge.zig`) is there
+bridge requires of a hardware provider (`ecp_bridge.zig:17-18`) is there
 (`openthread_cli.zig`). The KAT image does not depend on the record, so it measures a mode
 the same way under every build key, before and after the record holds an entry for it
 (Qualification, below).
 
 Routes. After `check_term` and before any hardware, the dispatcher decides whether the provider
-takes a term: the term's mode is bound (`microzig_ecp_has_multiply`, `ecp_bridge.zig`),
+takes a term: the term's mode is bound (`microzig_ecp_has_multiply`, `ecp_bridge.zig:53-59`),
 and the term is not a generator term or the descriptor's `generator` is true. The bridge hands
 the dispatcher that constant with the mode. The inputs of the decision are the entry the caller
 used, the image's constants and one pointer comparison; in `secret` mode the dispatcher reads
 neither the scalar nor a coordinate for it, and in `public` mode it reads only what it reads
-today, the two scalars against one (`ecp_provider.c`).
+today, the two scalars against one (`ecp_provider.c:298-300`).
 
 | Request | Route with the mode bound | Route otherwise |
 | --- | --- | --- |
-| `mbedtls_ecp_mul` whose point argument is the group's generator object (key generation, public key from private, ECDSA signing, EC-JPAKE's first-round terms) | step path, unchanged (`ecp_provider.c`) | same |
-| `mbedtls_ecp_mul` with any other point argument: an ECDH-style shared secret, EC-JPAKE's second-round multiplications by a sum of public keys (`ecjpake.c:340`, `:680`) and its last one by a point derived from the shared secret (`ecjpake.c:749-750`); classified `secret` (`ecp_provider.c`) | one `secret` whole multiplication, chosen without reading the point | step path. Upstream's comb then compares the point's coordinates with the generator's to pick its table (`ecp.c:2288-2289`), as it does in every image today; this design neither adds nor removes that comparison on the step path |
-| ECDSA verification, u1·G + u2·Q through the public entry (`ecp_provider.c`), both scalars above one | one `public` whole multiplication for u2·Q; then the hardware-free private copy computes u1·G and the sum in one multiply-add with the whole result as a term of scalar one, on a freshly loaded group as the retry path uses, so the step-enabled group's cache is not touched. A fresh group has the generator's comb table from flash (`ecp_curves.c:748`, with `MBEDTLS_ECP_FIXED_POINT_OPTIM`, `mbedtls-microzig-config.h`) | step path (`ecp_provider.c`) |
+| `mbedtls_ecp_mul` whose point argument is the group's generator object (key generation, public key from private, ECDSA signing, EC-JPAKE's first-round terms) | step path, unchanged (`ecp_provider.c:249-259`) | same |
+| `mbedtls_ecp_mul` with any other point argument: an ECDH-style shared secret, EC-JPAKE's second-round multiplications by a sum of public keys (`ecjpake.c:340`, `:680`) and its last one by a point derived from the shared secret (`ecjpake.c:749-750`); classified `secret` (`ecp_provider.c:245-246`) | one `secret` whole multiplication, chosen without reading the point | step path. Upstream's comb then compares the point's coordinates with the generator's to pick its table (`ecp.c:2288-2289`), as it does in every image today; this design neither adds nor removes that comparison on the step path |
+| ECDSA verification, u1·G + u2·Q through the public entry (`ecp_provider.c:369-372`), both scalars above one (`:298-300`) | one `public` whole multiplication for u2·Q; then the hardware-free private copy computes u1·G and the sum in one multiply-add with the whole result as a term of scalar one, on a freshly loaded group as the retry path uses (`:260-266`, `:315-332`), so the step-enabled group's cache is not touched. A fresh group has the generator's comb table from flash (`ecp_curves.c:748`, with `MBEDTLS_ECP_FIXED_POINT_OPTIM`, `mbedtls-microzig-config.h:64`) | step path (`ecp_provider.c:341-346`) |
 | ECDSA verification with a scalar of zero or ±1 | step path: the upstream shortcuts apply | same |
 | ECDSA verification whose key equals the generator by value | the row for u1·G + u2·Q: the key is a point of the caller's (`ecdsa.c:658`), not the group's generator object, so it is one `public` whole multiplication, correct and without the comb's advantage | same |
-| Multiply-add through the default entry (EC-JPAKE; `ecp_provider.c`) | step path: classified secret, and the whole multiplication is never used inside it, as today | same |
+| Multiply-add through the default entry (EC-JPAKE; `ecp_provider.c:364-367`) | step path: classified secret, and the whole multiplication is never used inside it, as today | same |
 | BLE SMP key pair and DH | the SMP provider's sliced job (BLE P-256 on the PKA), not this interface | same |
 
 With both terms taken, which needs `generator` true or a caller that passes no generator object,
 the dispatcher keeps its two whole multiplications and software addition
-(`ecp_provider.c`); that is the ESP route and its host test
-(`modules/openthread/test/crypto.c`). With neither taken it is the step path.
+(`ecp_provider.c:307-314`); that is the ESP route and its host test
+(`modules/openthread/test/crypto.c:67-71`). With neither taken it is the step path.
 
 Route setting in the KAT image. The KAT image binds both modes and has to time the step route
 too, as the dispatcher of an image with no mode bound runs it. Under the module's
 `crypto_reference` feature, which only the KAT image sets (`build.zig`;
 `modules/openthread/build.zig`), the bridge's answer to the mode query
-(`ecp_bridge.zig`) also depends on a route setting, `whole` or `steps`, which only the
+(`ecp_bridge.zig:53-59`) also depends on a route setting, `whole` or `steps`, which only the
 test writes, between calls. At `steps` the answer is that neither mode is bound, and the
 dispatcher runs the lines it runs in an image whose binding is empty
-(`ecp_provider.c`): it does not enter `whole` and reaches no adapter `run`. The
+(`ecp_provider.c:245`, `:249-259`; `:298`, `:341-346`): it does not enter `whole` and reaches no adapter `run`. The
 point's and the scalar's checks and conversions, `read_point` and `read_scalar`, run at both
-settings, before the route is chosen. The setting is one load and one test inside the query.
+settings, before the route is chosen (`:239`, `:286-287`). The setting is one load and one test inside the query.
 The query is made once per `mbedtls_ecp_mul` and once per verification at either setting, so
 the setting adds the same instructions to both hardware routes; it is the only test work
 inside a timed call of the qualification (Test plan, Deployed work).
@@ -596,7 +596,7 @@ The call (`run`, in `cc310_provider.zig`):
 
 1. Before any hardware: return `unavailable` when the adapter is not initialized
    (`cc310_provider.zig`), as the step adapters do; the dispatcher
-   then takes the step path (`ecp_provider.c`), with no draw and no
+   then takes the step path (`ecp_provider.c:249-252`, `:341-343`), with no draw and no
    hardware from this call. In `secret` mode, draw the factor (Secret mode).
 2. Start a job of its own, of the type `cc310_timing` already builds outside the SMP provider
    (`selftest/cc310_timing.zig`), from the scalar and the point, through its start from a
@@ -644,7 +644,7 @@ accumulator (`ecp.c:1679-1720`, called at `:2078`):
   again, four draws at most; a draw is rejected with probability below 2⁻³¹. All draws happen
   before the first bracket, so no RNG callback runs while the CC310 is on (Invariants).
 - An RNG callback error returns `rng_failed` with the callback's own status, which the dispatcher
-  hands back unchanged (`ecp_provider.c`). Four rejected draws return `rng_failed` with
+  hands back unchanged (`ecp_provider.c:269-270`). Four rejected draws return `rng_failed` with
   `MBEDTLS_ERR_ECP_RANDOM_FAILED`, the status Mbed TLS gives for the same case (`ecp.c:1715-1717`).
   Neither starts hardware; neither falls back to another route.
 - One bracket of a new `core.Kind`, `blind`, computes (λx, λy, λ) with two `MODMUL` and `AND`
@@ -652,7 +652,7 @@ accumulator (`ecp.c:1679-1720`, called at `:2078`):
   this is the point the job starts from, and every table entry and the accumulator carry the
   factor until the encoding divides it out.
 - `public` mode draws nothing, runs no `blind` bracket and ignores the RNG, which the dispatcher
-  passes as null (`ecp_provider.c`).
+  passes as null (`ecp_provider.c:308-310`, `:322`).
 
 Failures:
 
@@ -660,10 +660,10 @@ Failures:
 | --- | --- |
 | Not initialized; mode not bound, which in the KAT image includes its route setting at `steps` (Routes); a generator term | Before hardware. The dispatcher takes the route of the last column above; not a fault, and allowed under `fail` |
 | `error.Busy` from the first bracket | `unavailable`: `call` returns it before it writes `ENABLE` (`core.zig:119`, `:129`), so nothing was accepted. Acceptance is that first `ENABLE = 1` write |
-| `error.Busy` from a later bracket, `error.HardwareFault` from any, or a zero Z before the inversion | `hardware_fault`. The dispatcher returns `MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED` (`ecp_provider.c`) with no software retry, under the image's `fail` policy (decision 5) |
-| Result not canonical or not on the curve | the bridge's constant-time curve check of every whole result turns it into the same fault (`ecp_bridge.zig`) |
+| `error.Busy` from a later bracket, `error.HardwareFault` from any, or a zero Z before the inversion | `hardware_fault`. The dispatcher returns `MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED` (`ecp_provider.c:267-268`) with no software retry, under the image's `fail` policy (decision 5) |
+| Result not canonical or not on the curve | the bridge's constant-time curve check of every whole result turns it into the same fault (`ecp_bridge.zig:83-86`) |
 | The software part of a verification fails (allocation, group load) | its own Mbed TLS error |
-| Any failure | The caller's output is unchanged: the result is committed from the candidate on success only (`ecp_provider.c`) |
+| Any failure | The caller's output is unchanged: the result is committed from the candidate on success only (`ecp_provider.c:272`, `:359`) |
 
 Qualification. A mode enters the record only on board evidence from one run of the KAT image,
 which binds both modes whatever the record holds and times every operation on three routes
@@ -701,7 +701,7 @@ and self-test in a comment:
 - Every verdict is taken through the call a consumer makes, on the driver and with the RNG a
   deployed image has (Test plan, Whole multiplication qualification, Configuration). The two
   costs are the time of the adapter's `run`, the interval the descriptor's cost members
-  describe (`provider.zig`). The KAT's wrapper of `run` stamps it in the counted passes,
+  describe (`provider.zig:29-37`). The KAT's wrapper of `run` stamps it in the counted passes,
   around steps 1 to 4 and with its own counting outside the stamps, so no stamp is inside a
   timed entry call (Adapter states). A cost is rounded up to a whole microsecond. The
   stamped interval leaves out the adapter's flag test, a load and a branch, and nothing in
@@ -738,7 +738,7 @@ OpenThread, and what covers it:
 | --- | --- | --- |
 | Joiner (`otJoinerStart`, called only by the CLI's `joiner start`, `cli_joiner.cpp:159`) | the DTLS client handshake, inside `node.process`, from the start until the joiner is idle | the redirected start calls `JoinGate.begin`; the gate refuses a join while any holder has it |
 | Commissioner (`otCommissionerStart`, called only by the CLI's `commissioner start`, `cli_commissioner.cpp:552`) | the DTLS server handshake of each joiner, inside `node.process`. Handshake frames are accepted only in the active state (`commissioner.cpp:813`), and the secure agent is open only from the start to the stop (`:268`, `:299`) | the commissioner's enabled period holds the same gate as a join (below) |
-| ECDSA verification | no caller in the image: OpenThread verifies signatures only in the SRP server (`srp_server.cpp:1507`), which the configuration leaves off (upstream default, `config/srp_server.h:52`; not set in `openthread-core-microzig-config.h`), and DTLS has no certificate to verify, since the one key exchange is EC-JPAKE (`mbedtls-microzig-config.h`) | nothing to cover; the `public` mode has no consumer in this image |
+| ECDSA verification | no caller in the image: OpenThread verifies signatures only in the SRP server (`srp_server.cpp:1507`), which the configuration leaves off (upstream default, `config/srp_server.h:52`; not set in `openthread-core-microzig-config.h`), and DTLS has no certificate to verify, since the one key exchange is EC-JPAKE (`mbedtls-microzig-config.h:50`) | nothing to cover; the `public` mode has no consumer in this image |
 | SRP client (`OPENTHREAD_CONFIG_SRP_CLIENT_ENABLE`, `openthread-core-microzig-config.h:9`) | every update message, in one pass of `node.process`: the pass reads the key and parses it, or generates and stores it when there is none (`srp_client.cpp:1199`, `:1295`, `:1301`), parses it again for the key record (`:1690`) and signs (`:1837`). So a first registration generates a key and signs in the same pass, and every later update (a refresh, a retry, a removal) signs. All are generator terms: the step path, which this design does not change. The first registration with a reseed exceeded the hold threshold beside a connection (Evidence) | the client holds the gate while it has a host name (below) |
 | Border agent, secure CoAP API, TCAT | not compiled: upstream defaults off (`config/border_agent.h:52`, `config/coap.h:99`, `config/misc.h:587`), not set in the module's configuration | nothing to cover |
 | BLE SMP | the sliced job, not this interface | BLE P-256 on the PKA |
@@ -1329,14 +1329,14 @@ is open.
 | `normalize_jac` never sees Z = 0; `normalize_jac_many` never sees T_size < 2 and rejects a zero point | `ecp.c:1313`, `:1361-1362`; `ecp_internal_alt.h` contract | glue | host: a zero point after other entries is rejected with `BAD_INPUT_DATA`, and every entry, the earlier ones given with Z ∉ {0, 1} so that a normalization would change them, is byte-identical to its input; the Mbed TLS software result is checked separately |
 | `free` after a faulted hook is safe | `ecp.c:2650-2653`, `:2858-2861`; the ALT contract (`ecp.c:34-58`) | `ecp_free` touches no hardware | host: fault injected in a hook, then `mbedtls_ecp_mul` returns `HW_ACCEL_FAILED` and the next call succeeds |
 | Constant time: fixed unit and opcode trace, no flag reads, no `MODINV`/`DIV` | this design (Constant time) | `cc310_job`, `cc310/p256.zig` | host: `cc310_job: every scalar runs the same unit and opcode trace`, `cc310 p256: hook traces are input-independent`; board: `cc310_timing` |
-| Whole multiplication: 1 ≤ k < n and a valid finite point, checked before dispatch; the result checked on the curve before it is committed | SEC 1 v2 §3.2.2; the common contract ([OpenThread §5](openthread.md#5-one-hardware-crypto-provider)) | `read_scalar`, `read_point`, `check_term` and `whole` in `ecp_provider.c` (with their helpers), both constant time in the scalar and the point; the point's curve equation and the result check in `ecp_bridge.zig` | host: the boundary scalars 0, 1, n − 1, n, n + 1, 2^256 − 1, 2^256, negative and wide ones get upstream's verdict and error code in a multiplication and in both multiply-add entries, with the software result when accepted and the output unchanged when rejected (`test/ecp_routes.c`, `microzig_test_ecp_scalar_bounds`); the boundary points (the generator's value, a peer point, wide limbs, X = 0 and a negative zero, an empty X, X = p, Y = p, X + p, X + 2^256, Y + 2^256, off the curve, Z = 0, 2, −1 and a Z with a limb past the width, negative X and Y) get `mbedtls_ecp_check_pubkey`'s verdict and error code in a `secret` multiplication and a `public` multiply-add term, one whole call of that mode with the software result when accepted, none and the output unchanged when rejected (`microzig_test_ecp_point_bounds`); a fake result off the curve returns `HW_ACCEL_FAILED` with the output unchanged; board: the KAT's `scalar_bounds` and `point_bounds` cases on 32-bit limbs |
+| Whole multiplication: 1 ≤ k < n and a valid finite point, checked before dispatch; the result checked on the curve before it is committed | SEC 1 v2 §3.2.2; the common contract ([OpenThread §5](openthread.md#5-one-hardware-crypto-provider)) | `read_scalar`, `read_point`, `check_term` and `whole` in `ecp_provider.c` (`:34-186`, with their helpers), both constant time in the scalar and the point; the point's curve equation and the result check in `ecp_bridge.zig` (`:83-109`) | host: the boundary scalars 0, 1, n − 1, n, n + 1, 2^256 − 1, 2^256, negative and wide ones get upstream's verdict and error code in a multiplication and in both multiply-add entries, with the software result when accepted and the output unchanged when rejected (`test/ecp_routes.c`, `microzig_test_ecp_scalar_bounds`); the boundary points (the generator's value, a peer point, wide limbs, X = 0 and a negative zero, an empty X, X = p, Y = p, X + p, X + 2^256, Y + 2^256, off the curve, Z = 0, 2, −1 and a Z with a limb past the width, negative X and Y) get `mbedtls_ecp_check_pubkey`'s verdict and error code in a `secret` multiplication and a `public` multiply-add term, one whole call of that mode with the software result when accepted, none and the output unchanged when rejected (`microzig_test_ecp_point_bounds`); a fake result off the curve returns `HW_ACCEL_FAILED` with the output unchanged; board: the KAT's `scalar_bounds` and `point_bounds` cases on 32-bit limbs |
 | Secret whole multiplication uses the caller's RNG for projective randomization, drawn before the first bracket; an RNG error keeps its status | the common contract; Coron 1999; Mbed TLS `ecp.c:1679-1720` | `cc310_provider.zig` `run`, `cc310/p256.zig` `blind` | host: two calls with one scalar and point and different factors give the same result over different PKA operands; a failing RNG returns its status with no register write; four rejected draws return `MBEDTLS_ERR_ECP_RANDOM_FAILED` |
 | No route decision reads a coordinate of the point, or the scalar of a `secret` request; a generator term is one whose point argument is the group's generator object | this design (Constant time; Whole multiplication for OpenThread, Routes) | the dispatcher in `ecp_provider.c`; `generator = false` in the descriptor | host: the route tests of the Test plan, the generator's value at another address among them |
 | In the BLE and Thread image, P-256 work of a join runs only with no BLE connection open and advertising off, on the joiner's side and on the commissioner's | decision 7; this design (Whole multiplication for OpenThread, BLE admission) | `join_gate.zig`, the redirected image functions and `poll_ble` in `openthread_cli.zig` | host: the `join_gate.zig` tests, extended to the commissioner's state; board: the admission tests of the Test plan |
 | A gate holder's redirect and its term in the resume predicate are compiled under one condition, `cli_join_gate`, for every holder | this design (BLE admission, One condition for every holder) | the module's renames in `modules/openthread/build.zig`, the exports and `poll_ble` in `openthread_cli.zig` | link: a rename without its image function; board: each holder's admission test requires the refusal, advertising off while the holder runs, and the resumption |
 | The SRP client holds BLE admission while it has a host name, covering key generation and every signed update | Connected SRP reached Gate (Evidence); [OpenThread §5](openthread.md#5-one-hardware-crypto-provider), Timing | the redirected `srp client host name` function and the host-name term | host: `join_gate.zig`; board: the SRP admission procedure (Test plan) |
 | A whole-multiplication mode is bound only under the build key of the run that measured it | this design (Whole multiplication for OpenThread, Binding, Qualification) | the record and the image binding in `examples/nordic/nrf5x/build.zig` | host: the binding function's tests (Test plan): with an entry under one key, an image under another key gets the empty binding |
-| Public key validation before use | SEC 1 v2 §3.2.2; Bluetooth Core Vol 3 Part H §2.3.5.6.1 | BLE `start_dh` (`P256.fromSerializedAffineCoordinates`); Mbed TLS `ecp_check_pubkey`, and on the OpenThread dispatcher its constant-time counterpart `read_point` (`ecp_provider.c`) | host: off-curve and zero peer keys rejected on both backends |
+| Public key validation before use | SEC 1 v2 §3.2.2; Bluetooth Core Vol 3 Part H §2.3.5.6.1 | BLE `start_dh` (`P256.fromSerializedAffineCoordinates`); Mbed TLS `ecp_check_pubkey`, and on the OpenThread dispatcher its constant-time counterpart `read_point` (`ecp_provider.c:105-159`) | host: off-curve and zero peer keys rejected on both backends |
 | Deterministic ECDSA | RFC 6979 | unchanged, Mbed TLS | board: RFC 6979 A.2.5 |
 | HMAC, HKDF | RFC 2104, RFC 5869 | unchanged, over SHA-256 | board: through Mbed TLS self-tests |
 | CCM, CMAC | NIST SP 800-38C, SP 800-38B | unchanged | — |
@@ -1370,12 +1370,12 @@ The opt-ins are comptime and separate per consumer, the `with_ble` pattern in
 - OpenThread whole multiplication: no byte identity is promised for a Thread image, with the
   record empty or not. The guarantee of an empty binding is about routes: the descriptor's
   `multiply` is null at comptime, `microzig_ecp_has_multiply` answers no for both modes
-  (`ecp_bridge.zig`), nothing references the adapter's `run`, the `blind` bracket or the
+  (`ecp_bridge.zig:53-59`), nothing references the adapter's `run`, the `blind` bracket or the
   job's projective start, and every request takes the route it takes today (Routes, last
   column), which the host build with steps and no whole multiplication tests (Test plan). The
   bytes can still move, for three reasons that do not depend on the record. The dispatcher is
   compiled into every Thread image and asks for the mode at run time
-  (`ecp_provider.c`), so its new route code is in the image whether or not
+  (`ecp_provider.c:245-246`, `:298-300`), so its new route code is in the image whether or not
   a mode is bound. `cc310_thread_ble` has admission redirects for the commissioner and SRP
   client regardless of the record.
   The KAT image binds both modes and gains the qualification. Their flash and RAM are compared
@@ -1458,14 +1458,14 @@ Rules every bench self-test below follows, so that a figure means what its row s
     just before and just after the call and does nothing else in between.
 
   What is checked for a timed call itself is read before and after its interval, from state
-  the deployed code keeps: its result, the provider's fault counts (`provider.zig`), and
+  the deployed code keeps: its result, the provider's fault counts (`provider.zig:59-66`), and
   with the TRNG on the driver's harvest counters, as `hold_sample` reads them (`selftest/cc310_kat.zig`).
   The plan has two places where a compared interval is not the deployed one, and each is named
   with its direction, which is never in favour of what the figure qualifies: the route setting
   of the qualification, which adds the same load and test to both hardware routes and nothing
   to the software reference (Whole multiplication for OpenThread, Routes); and the software
   reference, which enters the private software copy directly and so leaves out the entry test
-  an image with neither capability makes first (`ecp_provider.c`), which shortens the
+  an image with neither capability makes first (`ecp_provider.c:232-235`), which shortens the
   software figure.
   A figure that is only compared with a limit from below (a hold with the hold threshold, a unit or a
   `top_up` reading with the step threshold, a step constant with its reservation) may hold
@@ -1538,7 +1538,7 @@ Rules every bench self-test below follows, so that a figure means what its row s
   in `selftest/coex.zig`. The KAT image does this
   (`openthread_cli.zig`) and the KAT prints the cause at its start and in its summary. In the coexistence
   image `stats` prints it beside the connection epoch, the delivered reply number since
-  boot, the timing window number and the provider's fault counts (`provider.zig`) and the TRNG failure latch when enabled.
+  boot, the timing window number and the provider's fault counts (`provider.zig:59-66`) and the TRNG failure latch when enabled.
   A gap in the window numbers makes the read inconclusive even if the delivered reply
   numbers are consecutive. An undelivered report can close a timing window without
   advancing the delivered reply count.
@@ -1575,14 +1575,14 @@ The tests:
   init/update/clone/finish/free, sticky error and clone of a failed context, and CC310+whole fake
   capabilities in one image to prove there are no duplicate symbols or hook-family exclusions.
 - Host, whole-multiplication routes, with a fake provider that counts whole and step calls as
-  `modules/openthread/test/crypto.c` does: with `generator` false and both modes bound, a
+  `modules/openthread/test/crypto.c:18-19` does: with `generator` false and both modes bound, a
   multiplication by the group's generator object makes no whole call, a peer-point
   multiplication makes one `secret` call and no step call, a multiplication by a copy of the
   generator at another address makes one `secret` call (the route does not follow the point's
   value), a verification makes one `public` call and no step call and equals the software
   reference, a verification whose key is a copy of the generator makes one, and the default
   multiply-add entry makes none; with `generator` left at its default the verification still
-  makes two whole calls (`crypto.c`). A complete EC-JPAKE exchange between two contexts
+  makes two whole calls (`crypto.c:67-71`). A complete EC-JPAKE exchange between two contexts
   agrees on its secret with every multiplication by a point other than the generator object
   counted as a `secret` whole call, the last one of the key derivation among them.
   `unavailable` from the one whole call of a verification takes the step path; an accepted
@@ -1653,7 +1653,7 @@ The tests:
   step route of an image with no mode bound: the route setting, `whole` or `steps`, which only
   the test writes, between calls, is read by the bridge's mode query (Whole multiplication for
   OpenThread, Routes). At `steps` the query answers as it does with no mode bound, so the
-  dispatcher takes the step path at once (`ecp_provider.c`): it
+  dispatcher takes the step path at once (`ecp_provider.c:245-259`, `:298`, `:341-346`): it
   does not enter `whole()` and reaches no adapter `run`, and the step
   adapters it calls are in their deployed state during a timed pass (Deployed work). What a
   timed step call holds beyond the deployed step call is the load and test of the setting in
@@ -1694,7 +1694,7 @@ The tests:
     `otPlatCryptoRandomGet` (`crypto_platform_mbedtls.cpp:576-580`), which a handshake's
     multiplications draw from (`secure_transport.cpp:205`, `mbedtls.cpp:198-203`,
     `random.hpp:83`) and which is seeded when the node is initialized, before the KAT runs
-    (`random.cpp:58`, from the instance `modules/openthread/src/root.zig` creates;
+    (`random.cpp:58`, from the instance `modules/openthread/src/root.zig:97-99` creates;
     `openthread_cli.zig`). The KAT image counts the calls of its
     entropy function (`openthread_cli.zig`) and the test reads the count before and
     after each timed call. The increment runs only inside a reseed, so a timed call that is
@@ -1719,12 +1719,12 @@ The tests:
     | `ecp_muladd` through the default entry | no whole multiplication, at least one point hook | same | none of either |
 
   - Whole-call t-tests, the `secret` check of Constant time, in the same run at setting `whole`:
-    calls of `mbedtls_ecp_mul`, the entry a consumer calls (`ecp_provider.c`), with a
+    calls of `mbedtls_ecp_mul`, the entry a consumer calls (`ecp_provider.c:374-379`), with a
     peer point, in DWT cycles around the whole entry call, in timed passes (Deployed work).
     The timed interval therefore holds what the deployed call holds and nothing of the test's
     but the route setting's load and test: the dispatcher's validation of the term, its
     conversions, the adapter's `run` with its factor draws, the check of the result and the
-    commit (`ecp_provider.c`). This interval is the provider interval of
+    commit (`ecp_provider.c:239-272`, `:178-186`). This interval is the provider interval of
     Constant time: `mbedtls_ecp_mul` is the dispatcher's own entry, so the two counter reads
     are its edges, and it is read in the timed pass, which holds the deployed work only. It
     needs no pass of its own and no stamp inside the dispatcher: a stamp there is a call the

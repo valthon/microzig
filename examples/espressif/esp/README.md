@@ -54,8 +54,9 @@ esptool --chip esp32h2 erase-region 0x110000 0x5000
 Open the USB Serial/JTAG port in a terminal and type `help`. To form a network, enter
 `dataset init new`, `dataset commit active`, `ifconfig up` and `thread start`; `dataset active -x`
 prints the dataset that another node joins with. `stats` prints the radio's faults and the longest
-passes of the main loop, and `memory` the unused stack and heap. On the XIAO ESP32C6,
-`-Dantenna=external` selects the U.FL connector.
+passes of the main loop, `memory` the unused stack and heap, and `crypto` how many P-256
+multiplications the ECC accelerator finished, declined or faulted on, for public and for secret
+requests. On the XIAO ESP32C6, `-Dantenna=external` selects the U.FL connector.
 
 The node has the radio to itself: the images contain neither Wi-Fi nor Bluetooth, so `scan` and
 `scan energy` measure for the whole time they are given. In an application that also connects to
@@ -74,7 +75,7 @@ zig build -Dexample=thread_ble_commissioning
 
 It is always built as ReleaseSmall. The settings partition is the one described under
 [Thread node](#thread-node), and the build writes `thread_ble_commissioning_partitions.bin` with it.
-OpenThread's command line is on USB Serial/JTAG as it is there, `memory` included. `factoryreset`
+OpenThread's command line is on USB Serial/JTAG as it is there, `memory` and `crypto` included. `factoryreset`
 forgets the network. The node does not offer CSL, because the ESP32-H2's radio cannot promise
 to listen at a set time beside Bluetooth LE; a sleepy end device attaches to it and polls instead.
 

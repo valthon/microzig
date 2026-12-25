@@ -3,8 +3,8 @@
 //! The node advertises as `MZ-THREAD`. A central connects, pairs, and writes an active dataset to
 //! characteristic FFF1 in the chunks of `thread_commissioning_protocol.zig`. The node joins that
 //! network while the connection stays open, and characteristic FFF2 reads and notifies its state.
-//! OpenThread's command line is on USB Serial/JTAG, as in `openthread_cli.zig`, with a status line
-//! every few seconds.
+//! OpenThread's command line is on USB Serial/JTAG, as in `openthread_cli.zig`, `crypto` included,
+//! with a status line every few seconds.
 //!
 //! The settings are in the data partition `openthread`. The README describes it, the GATT service, and
 //! what the pairing protects.
@@ -14,7 +14,10 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const openthread = @import("openthread");
+const crypto_provider = openthread.crypto_provider;
 const cli = @import("openthread_console").CommandLine(openthread, Board);
+const crypto_options = @import("thread_crypto_options");
+const ecc_provider = @import("ecc_provider.zig");
 const ble_time = @import("ble_time.zig");
 const protocol = @import("thread_commissioning_protocol.zig");
 const stack_usage = @import("stack_usage.zig");
@@ -58,10 +61,18 @@ pub const microzig_options: microzig.Options = .{
         .radio = .{ .radios = .{ .wifi = false, .ble = true, .ieee802154 = true } },
     },
 };
-pub const openthread_crypto: openthread.Crypto = .{
-    .sha256_block = hal.sha.sha256_block,
-    .p256_multiply = multiply_p256,
+/// The crypto of `openthread_cli.zig`: SHA-256 on the SHA accelerator, with a block the
+/// accelerator does not finish repeated in software, and P-256 on the ECC accelerator by the
+/// image's binding (`ecc_provider.zig`), with Mbed TLS software for what that path does not serve.
+/// The multiplication runs above the Bluetooth host (`multiply_p256`).
+pub const openthread_crypto: crypto_provider.Provider = .{
+    .Sha256 = crypto_provider.BlockSha256(sha256_block),
+    .p256 = .{ .multiply = multiply_p256 },
+    .fault_policy = .{ .sha256 = .retry_software, .p256 = .retry_software },
+    .diagnostics = &crypto_diagnostics,
+    .fatal = crypto_fatal,
 };
+var crypto_diagnostics: crypto_provider.Diagnostics = .{};
 
 const clock_config: hal.clocks.Config = .init_comptime(if (is_h2) 96_000_000 else 160_000_000);
 
@@ -152,6 +163,10 @@ const Board = struct {
     }
 
     pub fn run_command(command: []const u8) bool {
+        if (std.mem.eql(u8, command, "crypto")) {
+            print_crypto();
+            return true;
+        }
         if (!std.mem.eql(u8, command, "memory")) return false;
         const usage = heap.heap.usage();
         cli.out.print(
@@ -168,6 +183,20 @@ const Board = struct {
             },
         );
         return true;
+    }
+
+    /// As `openthread_cli.zig` prints it.
+    fn print_crypto() void {
+        var buffer: [ecc_provider.whole.Tally.report_max]u8 = undefined;
+        cli.out.write(ecc_provider.tally.report(&buffer));
+        const p256 = crypto_provider.counts(.p256);
+        const sha256 = crypto_provider.counts(.sha256);
+        cli.out.print("P-256 provider: faults={d} retries={d}\r\nSHA-256 provider: faults={d} retries={d}\r\n", .{
+            p256.faults, p256.retries, sha256.faults, sha256.retries,
+        });
+        cli.out.print("P-256 binding: public_max_us={?d} secret_max_us={?d} revision={?d} chip_revision={d}\r\nDone\r\n> ", .{
+            crypto_options.public_max_us, crypto_options.secret_max_us, crypto_options.revision, ecc_provider.chip_revision(),
+        });
     }
 
     pub const now_us = ble_time.now_us;
@@ -454,14 +483,32 @@ fn encrypt_block(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) !voi
     try hal.aes.crypt(key, .ecb, .encrypt, &iv, input, output);
 }
 
-/// The accelerator refuses a task that interrupts another's multiplication, and a refused one fails
-/// the pairing. So the Bluetooth host waits while OpenThread multiplies.
-fn multiply_p256(scalar: [32]u8, point: openthread.Crypto.Point) openthread.Crypto.MultiplyError!openthread.Crypto.Point {
+fn sha256_block(state: *[8]u32, block: *const [64]u8) ?crypto_provider.Failure {
+    hal.sha.sha256_block(state, block) catch |err| switch (err) {
+        error.Timeout => return .hardware_fault,
+    };
+    return null;
+}
+
+/// `ecc_provider.zig`'s multiplication, with its binding, run above the Bluetooth host: the
+/// accelerator refuses a task that interrupts another's multiplication, and a refused one fails the
+/// pairing. So the Bluetooth host waits while OpenThread multiplies.
+const multiply_p256: ?crypto_provider.Multiply = if (ecc_provider.multiply) |deployed| blk: {
+    var raised = deployed;
+    raised.run = run_p256;
+    break :blk raised;
+} else null;
+
+fn run_p256(out: *crypto_provider.Affine, scalar: *const crypto_provider.Scalar, point: *const crypto_provider.Affine, secrecy: crypto_provider.Secrecy, rng: crypto_provider.Rng) ?crypto_provider.Failure {
     const task = rtos.get_current_task();
     rtos.change_priority(task, p256_priority);
     defer rtos.change_priority(task, .lowest);
-    const product = try hal.ecc.multiply_constant_latency(.p256, scalar, .{ .x = point.x, .y = point.y });
-    return .{ .x = product.x, .y = product.y };
+    return ecc_provider.multiply.?.run(out, scalar, point, secrecy, rng);
+}
+
+/// `hal.sha` has no cleanup that can fail, so nothing calls this.
+fn crypto_fatal() noreturn {
+    stop("OpenThread crypto cleanup failed");
 }
 
 /// OpenThread logs beside a live radio, so its text must not wait for the host as the USB logger does.

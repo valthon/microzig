@@ -8,11 +8,15 @@
 //! - `load <ms> <bytes>`: one echo request of that many bytes every so many ms. `load 0 0` ends it.
 //! - `counters wifi`: what happened since the last `counters wifi reset`.
 //! - `stats`, `memory`: as in `openthread_cli.zig`; `memory` includes the radio heap.
+//! - `crypto`: as in `openthread_cli.zig`.
 const std = @import("std");
 const microzig = @import("microzig");
 const openthread = @import("openthread");
+const crypto = openthread.crypto_provider;
 const cli = @import("openthread_console").CommandLine(openthread, Board);
 const MainStack = @import("stack_usage.zig").Main;
+const crypto_options = @import("thread_crypto_options");
+const ecc_provider = @import("ecc_provider.zig");
 const lwip = @import("lwip/include.zig");
 const lwip_exports = @import("lwip/exports.zig");
 const TxGate = @import("lwip/tx_gate.zig");
@@ -57,10 +61,17 @@ pub const microzig_options: microzig.Options = .{
         },
     },
 };
-pub const openthread_crypto: openthread.Crypto = .{
-    .sha256_block = hal.sha.sha256_block,
-    .p256_multiply = multiply_p256,
+/// The crypto of `openthread_cli.zig`: SHA-256 on the SHA accelerator, with a block the
+/// accelerator does not finish repeated in software, and P-256 on the ECC accelerator by the
+/// image's binding (`ecc_provider.zig`), with Mbed TLS software for what that path does not serve.
+pub const openthread_crypto: crypto.Provider = .{
+    .Sha256 = crypto.BlockSha256(sha256_block),
+    .p256 = .{ .multiply = ecc_provider.multiply },
+    .fault_policy = .{ .sha256 = .retry_software, .p256 = .retry_software },
+    .diagnostics = &crypto_diagnostics,
+    .fatal = crypto_fatal,
 };
+var crypto_diagnostics: crypto.Diagnostics = .{};
 
 comptime {
     _ = microzig.export_startup();
@@ -459,6 +470,10 @@ const Board = struct {
     }
 
     pub fn run_command(command: []const u8) bool {
+        if (std.mem.eql(u8, command, "crypto")) {
+            print_crypto();
+            return true;
+        }
         var words = std.mem.tokenizeScalar(u8, command, ' ');
         const first = words.next() orelse return false;
         if (std.mem.eql(u8, first, "memory")) {
@@ -497,6 +512,20 @@ const Board = struct {
         } else return false;
         cli.out.write("Done\r\n> ");
         return true;
+    }
+
+    /// As `openthread_cli.zig` prints it.
+    fn print_crypto() void {
+        var buffer: [ecc_provider.whole.Tally.report_max]u8 = undefined;
+        cli.out.write(ecc_provider.tally.report(&buffer));
+        const p256 = crypto.counts(.p256);
+        const sha256 = crypto.counts(.sha256);
+        cli.out.print("P-256 provider: faults={d} retries={d}\r\nSHA-256 provider: faults={d} retries={d}\r\n", .{
+            p256.faults, p256.retries, sha256.faults, sha256.retries,
+        });
+        cli.out.print("P-256 binding: public_max_us={?d} secret_max_us={?d} revision={?d} chip_revision={d}\r\nDone\r\n> ", .{
+            crypto_options.public_max_us, crypto_options.secret_max_us, crypto_options.revision, ecc_provider.chip_revision(),
+        });
     }
 
     pub fn now_us() u64 {
@@ -565,9 +594,16 @@ fn encrypt_block(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) !voi
     try hal.aes.crypt(key, .ecb, .encrypt, &iv, input, output);
 }
 
-fn multiply_p256(scalar: [32]u8, point: openthread.Crypto.Point) openthread.Crypto.MultiplyError!openthread.Crypto.Point {
-    const product = try hal.ecc.multiply_constant_latency(.p256, scalar, .{ .x = point.x, .y = point.y });
-    return .{ .x = product.x, .y = product.y };
+fn sha256_block(state: *[8]u32, block: *const [64]u8) ?crypto.Failure {
+    hal.sha.sha256_block(state, block) catch |err| switch (err) {
+        error.Timeout => return .hardware_fault,
+    };
+    return null;
+}
+
+/// `hal.sha` has no cleanup that can fail, so nothing calls this.
+fn crypto_fatal() noreturn {
+    stop("OpenThread crypto", "cleanup failed");
 }
 
 /// OpenThread logs beside a live radio, so its text must not wait for the host as the USB logger does.

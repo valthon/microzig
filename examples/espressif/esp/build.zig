@@ -4,6 +4,16 @@ const microzig = @import("microzig");
 const SmpRole = @import("src/selftest_ble_smp_connection.zig").Role;
 const SmpMethod = @import("src/selftest_ble_smp_connection.zig").Method;
 const thread_commissioning = @import("src/thread_commissioning_protocol.zig");
+const ecc_binding = @import("src/ecc_binding.zig");
+
+/// The qualification record of the ECC whole multiplication for OpenThread
+/// (docs/design/esp-openthread.md §9): at most one entry per build key, each the `public` cost
+/// one run measured under exactly that key and the chip revision
+/// it names, naming the board in a comment. Only the image binding reads it; an image whose key
+/// has no entry binds nothing from it.
+const esp_whole_multiply_record = [_]ecc_binding.Entry{
+    // One entry for each qualifying run, after a comment that names its board.
+};
 
 const MicroBuild = microzig.MicroBuild(.{
     .esp = true,
@@ -194,6 +204,8 @@ pub fn build(b: *std.Build) void {
         "src/timed_pair_verdict.zig",
         "src/timed_rxafter_verdict.zig",
         "src/usj_hold_loss.zig",
+        "src/ecc_multiply.zig",
+        "src/ecc_binding.zig",
     }) |path| {
         const oracle_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
@@ -2471,11 +2483,19 @@ fn add_openthread_examples(
 ) void {
     const optimize: std.builtin.OptimizeMode = .small;
     const table = b.addWriteFiles().add("openthread_cli_partitions.bin", &partition_table_with("openthread", 0x5000, 0x100000));
-    for ([_]enum { ftd, mtd }{ .ftd, .mtd }) |role| {
-        const name = b.fmt("openthread_cli_{t}", .{role});
+    ecc_binding.check_record(&esp_whole_multiply_record);
+    const Role = enum { ftd, mtd };
+    const OpenThreadExample = struct { name: []const u8, role: Role, targets: []const TargetEnum };
+    const all_targets: []const TargetEnum = &.{ .esp32_h2, .esp32_c6, .xiao_esp32_c6 };
+    for ([_]OpenThreadExample{
+        .{ .name = "openthread_cli_ftd", .role = .ftd, .targets = all_targets },
+        .{ .name = "openthread_cli_mtd", .role = .mtd, .targets = all_targets },
+    }) |example| {
+        const name = example.name;
+        const role = example.role;
         if (selected) |pattern| if (std.mem.indexOf(u8, name, pattern) == null) continue;
         b.getInstallStep().dependOn(&b.addInstallFile(table, "firmware/openthread_cli_partitions.bin").step);
-        for ([_]TargetEnum{ .esp32_h2, .esp32_c6, .xiao_esp32_c6 }) |target_enum| {
+        for (example.targets) |target_enum| {
             const desc = target_enum.get_target_desc(mb);
             const fw = mb.add_firmware(.{
                 .name = b.fmt("{s}_{s}", .{ desc.prefix, name }),
@@ -2483,14 +2503,15 @@ fn add_openthread_examples(
                 .optimize = optimize,
                 .root_source_file = b.path("src/openthread_cli.zig"),
             });
+            const binding = add_thread_crypto_options(b, fw, target_enum, optimize);
             const openthread = b.dependencyLazy("openthread", .{
                 .target = fw.exe.root_module.resolved_target.?,
                 .optimize = optimize,
                 .role = role,
                 .commissioner = role == .ftd,
                 .cli = true,
-                .sha256_block = true,
-                .p256_multiply = true,
+                .crypto_sha_hardware = true,
+                .crypto_multiply = binding.holds_mode(),
                 // The radio archives bring their own.
                 .platform_printf = true,
                 .image = desc.prefix,
@@ -2511,6 +2532,31 @@ fn add_openthread_examples(
             mb.install_firmware(fw, .{ .format = .elf });
         }
     }
+}
+
+/// Binds an OpenThread image's ECC whole multiplication from the record
+/// (docs/design/esp-openthread.md §9) and gives `ecc_provider.zig` the binding as the module
+/// `thread_crypto_options`. Every ESP OpenThread image calls it, so all are bound by one rule.
+fn add_thread_crypto_options(
+    b: *std.Build,
+    fw: *MicroBuild.Firmware,
+    target_enum: TargetEnum,
+    optimize: std.builtin.OptimizeMode,
+) ecc_binding.Binding {
+    const binding = ecc_binding.bind(&esp_whole_multiply_record, .{
+        .chip = switch (target_enum.chip()) {
+            .esp32_c6 => .esp32_c6,
+            .esp32_h2 => .esp32_h2,
+            else => unreachable,
+        },
+        .optimize = optimize,
+    });
+    const options = b.addOptions();
+    options.addOption(?u32, "secret_max_us", binding.secret_max_us);
+    options.addOption(?u32, "public_max_us", binding.public_max_us);
+    options.addOption(?u16, "revision", binding.revision);
+    fw.exe.root_module.addOptions("thread_crypto_options", options);
+    return binding;
 }
 
 /// OpenThread beside a Wi-Fi station on the ESP32-C6, to measure what the shared radio costs.
@@ -2546,14 +2592,15 @@ fn add_openthread_wifi_bench(
             .root_source_file = b.path("src/bench_openthread_wifi.zig"),
         });
         const target = fw.exe.root_module.resolved_target.?;
+        const binding = add_thread_crypto_options(b, fw, target_enum, optimize);
         const openthread = b.dependencyLazy("openthread", .{
             .target = target,
             .optimize = optimize,
             .role = .ftd,
             .commissioner = true,
             .cli = true,
-            .sha256_block = true,
-            .p256_multiply = true,
+            .crypto_sha_hardware = true,
+            .crypto_multiply = binding.holds_mode(),
             .platform_printf = true,
             .image = b.fmt("{s}_{s}", .{ desc.prefix, name }),
         }) catch return;
@@ -2622,14 +2669,15 @@ fn add_thread_ble_commissioning(
             .optimize = optimize,
             .root_source_file = b.path("src/" ++ name ++ ".zig"),
         });
+        const binding = add_thread_crypto_options(b, fw, target_enum, optimize);
         const openthread = b.dependencyLazy("openthread", .{
             .target = fw.exe.root_module.resolved_target.?,
             .optimize = optimize,
             .role = .ftd,
             .cli = true,
             .csl = false,
-            .sha256_block = true,
-            .p256_multiply = true,
+            .crypto_sha_hardware = true,
+            .crypto_multiply = binding.holds_mode(),
             // The radio archives bring their own.
             .platform_printf = true,
             .image = b.fmt("{s}_ble", .{desc.prefix}),

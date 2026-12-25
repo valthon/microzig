@@ -670,58 +670,107 @@ service that finds its terminal does it (proposal 17, "The radio deadline in A")
 
 ### 9. Crypto on the accelerators
 
-Mbed TLS or Zig's `std.crypto` stays the fallback for every operation (openthread.md decision 5).
+The common contract is [OpenThread §5](openthread.md#5-one-hardware-crypto-provider).
+That design replaces the former image `Crypto.sha256_block`/`p256_multiply` interface and the
+separate CC310 Node hooks. The common module and Nordic binding implement that provider.
+Each ESP OpenThread image (`examples/espressif/esp/src/openthread_cli.zig`,
+`bench_openthread_wifi.zig` beside Wi-Fi, and `thread_ble_commissioning.zig` beside Bluetooth LE)
+supplies one `openthread_crypto` descriptor, the same in all three, with the module's streaming SHA
+adapter over `hal.sha.sha256_block` and explicit `{ sha256 = retry_software, p256 = retry_software }`.
+`thread_ble_commissioning.zig` runs the multiplication above its Bluetooth host's task: the
+accelerator refuses a task that interrupts another's multiplication, and a refused one fails the
+pairing. Its `p256.multiply` is `ecc_provider.multiply` with `run` wrapped to raise the calling
+task's priority for the call, every other field the same.
+Per-image policy preserves recovery for valid operations; invalid input and RNG failures are
+returned as their own errors rather than hidden by a catch-all. Entropy still has no fallback.
 
-| Operation | OpenThread or Mbed TLS entry | Hardware | Route | Fallback |
-| --- | --- | --- | --- | --- |
-| AES-128 block | `otPlatCryptoAes*` (MAC and MLE frames, CCM*) | AES, C6 TRM v1.2 ch. 19, H2 TRM v1.2 ch. 19 | `Node.init` `.aes` hook over `hal.aes.crypt` in ECB, one block per call | the hook now returns an error (`hal.aes` has `Timeout`); the module then encrypts that block with `std.crypto.core.aes.Aes128` |
-| SHA-256 | `MBEDTLS_SHA256_PROCESS_ALT`: the module defines `mbedtls_internal_sha256_process` (one 64-byte block over the context's state) | SHA, C6 TRM v1.2 ch. 23, H2 TRM v1.2 ch. 23; resume by restoring `SHA_H_n_REG` (§23.4.2.1, "interleaved") | new streaming `hal.sha` block function: restore state, one block, read state back, under the mask per block | the macro removes Mbed TLS's software block function, so on a hook error the module runs `std.crypto.hash.sha2.Sha256` over the same block with its state field set to the context's state, and copies the state back |
-| HMAC-SHA-256, HKDF | Mbed TLS over SHA-256 | the HMAC peripheral takes keys from eFuse only (ch. 21 on both), so it cannot key OpenThread's HMAC | software HMAC over the hardware SHA-256 | as SHA-256 |
-| P-256 multiply | `mbedtls_ecp_mul`, `mbedtls_ecp_mul_restartable` (EC-JPAKE, ECDSA sign, key generation, `pk` public-key derivation) | ECC, C6 TRM v1.2 ch. 20, H2 TRM v1.2 ch. 20 | module replacements, see below | every `hal.ecc` error (`Busy`, `Timeout`, `InvalidScalar`, `InvalidPoint`, `UnsupportedRevision`), any other curve, or a restart context: the renamed software function |
-| P-256 linear combination | `mbedtls_ecp_muladd`, `mbedtls_ecp_muladd_restartable` (EC-JPAKE, ECDSA verify) | ECC multiply, once for each term whose scalar is not 0, 1 or -1 | the hardware multiplies, then the software function with those scalars 1, which only copies, negates and adds (`ecp.c:mbedtls_ecp_mul_shortcuts`); a term whose scalar is 0, 1 or -1 goes to it unchanged, as EC-JPAKE's sums of public keys do | as P-256 multiply, for the whole call |
-| Random | `otPlatEntropyGet`, Mbed TLS entropy | RNG, C6 TRM v1.2 ch. 26, H2 TRM v1.2 ch. 27 | proposal 10 | none: no source means `fatal` (openthread.md) |
+**Whole multiplication binding.** The descriptor's `p256.multiply` is `ecc_provider.multiply`,
+an adapter over `hal.ecc.multiply` (verify-then-multiply) that serves `public` requests only, with
+`generator = true` because the accelerator takes the generator like any other point. A whole
+capability needs a measured cost for each mode it serves (OpenThread §5, timing table), so the
+image binds it through the nRF image's qualification-record rule
+([nRF CC310](nrf-cc310.md), Binding),
+reimplemented in `examples/espressif/esp/src/ecc_binding.zig` with an ESP key:
 
-The C6 has no point addition (C6 TRM v1.2 §20.4.2); the H2 has one (H2 TRM v1.2 §20.4.2.5), but
-one software add on both chips keeps one source, and the add costs little beside the multiplies.
+| Image | Binding | Record entry |
+| --- | --- | --- |
+| `openthread_cli_ftd`, `openthread_cli_mtd`, `bench_openthread_wifi`, `thread_ble_commissioning` | The entry for the image's chip (C6 or H2) and optimize mode binds `public_max_us`; no entry binds nothing, and the module is built without whole dispatch. The adapter reads the chip revision at run time and declines a request on any revision but the entry's, so software takes it | `{ chip, optimize, revision, public_max_us }`: what one run measured under exactly that key, on the chip revision of that run, naming the board in a comment. `public_max_us` is the largest hold of a `public` request with its software retry. An entry has no secret cost, so no record can bind `secret` requests. At most one entry per key and no zero cost, checked when `build.zig` runs. |
 
-**ECC hook.** Mbed TLS 3.6, the version the module pins, has no `MBEDTLS_ECP_MUL_ALT`; that macro is
-ESP-IDF's own (`components/mbedtls/port/include/mbedtls/esp_config.h`, over Espressif's Mbed TLS
-fork). Its real hooks are coarser: `MBEDTLS_ECP_ALT` replaces the whole module,
-`MBEDTLS_ECP_INTERNAL_ALT` replaces Jacobian double and add (the ESP ECC block offers neither alone
-on the C6). The public multiply entry points are four functions in `ecp.c`, and two of them are
-wrappers that call the other two inside the same file. A plain rename would leave the wrappers'
-callers, EC-JPAKE above all, on software. Proposal, with a header the module force-includes into
-`ecp.c` alone:
+In a CLI image whose key has no entry in the record (`esp_whole_multiply_record` in
+`examples/espressif/esp/build.zig`), every P-256 operation runs in Mbed
+TLS software. The nRF binding and qualification rules stay in the nRF tree: they key on its TRNG
+mode and harvest states, which the ESP image does not have, so the ESP tree restates the rule
+rather than importing it.
 
-- `mbedtls_ecp_mul_restartable` and `mbedtls_ecp_muladd_restartable` are renamed to `*_sw` by
-  macro, so `ecp.c` keeps both software bodies under those names, and every call inside `ecp.c`
-  that reaches them is software calling software.
-- `mbedtls_ecp_mul` and `mbedtls_ecp_muladd` are declared weak (`#pragma weak`). The module
-  defines all four public names; its strong `mbedtls_ecp_mul` and `mbedtls_ecp_muladd` replace the
-  weak wrappers at link time. A call to a weak definition is not bound inside its own translation
-  unit, so `ecp.c`'s own callers of `mbedtls_ecp_mul` (`mbedtls_ecp_gen_keypair_base`,
-  `mbedtls_ecp_check_pub_priv`, `mbedtls_ecp_keypair_calc_public`) reach the replacement too. The
-  host test proves this binding for each caller rather than trusting it.
-- Callers outside `ecp.c` reach the replacements by name: `ecjpake.c` (`mbedtls_ecp_mul`,
-  `mbedtls_ecp_muladd`), `ecdsa.c` (both restartable forms), `pk_ecc.c` (`mbedtls_ecp_mul`). The
-  module's configuration has no `MBEDTLS_ECDH_C` and no `MBEDTLS_ECP_RESTARTABLE`.
+The adapter (`examples/espressif/esp/src/ecc_multiply.zig`, host-tested against a fake engine)
+answers each request as follows. The dispatcher has already checked in constant time that the
+scalar is in [1, n) and that the point is canonical and on the curve, so the HAL's refusals
+can only mean what the table says:
 
-No Mbed TLS source file changes, and the header and replacements exist only when the image
-declares an ECC hook, so other images keep the stock functions.
+| Request or HAL result | Provider answer | Why |
+| --- | --- | --- |
+| `secret` request | `unavailable`, the accelerator untouched | No blinding (Secret scalars and RNG, below); Mbed TLS software takes it |
+| Product | `done`; the bridge checks it is on the curve | |
+| `error.Busy` | `unavailable` | Another caller owns the accelerator; nothing was written |
+| `error.Timeout` | `hardware_fault` | Retried in software under `retry_software` |
+| `error.InvalidPoint` | `hardware_fault` | The accelerator's verification refused a point the dispatcher accepted. `invalid_input` would reject a valid peer; a fault recomputes it in software. |
+| `error.InvalidScalar` | `invalid_input` | Only a caller other than the dispatcher can pass a scalar outside [1, n) |
 
-**Hook declaration.** The SHA and ECC replacements export C symbols, which are global, so they are
-declared once per image, not per `Node`: a `Crypto` declaration in the module's build options
-(`sha256_block`, `p256_multiply`, both optional), next to the existing per-node run-time `.aes`. A
-`multiple_instances` image shares one declaration, so two nodes cannot ask for different hooks. The
-module never imports port code (ARCHITECTURE.md); the example passes HAL functions in, as the nRF
-example passes `ecb.encrypt_block`.
+The image counts each answer of the adapter by mode (`Tally` in `ecc_multiply.zig`), in the
+foreground, where the provider and the command line both run. The command line's `crypto` command
+prints those counts with the provider's fault and retry counts and the image's binding, so a
+bench run reads whether the accelerator served the `public` requests or software took them.
 
-**H2 constant latency.** `hal.ecc` gains `multiply_constant_latency`, which on H2 wafer revision
-1.2 and later sets `ECC_MULT_SECURITY_MODE` for that call (H2 TRM v1.2 §20.4.3, ESP-IDF v6.1.1
-`components/esp_hal_security/esp32h2/include/hal/ecc_ll.h`). Earlier H2 revisions return
-`UnsupportedRevision`, so Mbed TLS uses its software multiply. The existing `multiply`, and the BLE SMP code that calls
-it (`hal/radio/ble/smp_hardware.zig`), are unchanged, so their images are too. The C6 has no such
-mode; whether secret scalars go to it is an [open question](#open-questions).
+| Operation | Entry and provider capability | Hardware and document | Recovery |
+| --- | --- | --- | --- |
+| AES-128 block | Existing `otPlatCryptoAes*`, per-node `.aes` over `hal.aes.crypt` | AES, C6/H2 TRM v1.2 ch.19 | Existing software AES after a foreground hook error; radio Resolve retains its separate budget and failure rules. |
+| SHA-256 | Full `MBEDTLS_SHA256_ALT` context → common streaming adapter → `hal.sha` block function | State restored/read back per block, C6/H2 TRM v1.2 §23.4.2.1, interleaved hashing | Retain pre-call checkpoint; retry the same update bytes or finish padding in software after cleanup, with no partial state committed. |
+| HMAC-SHA-256, HKDF, DRBG, DTLS | Existing Mbed TLS composition over the same SHA context | HMAC eFuse-only keys, both TRMs ch.21 functional description, cannot key general Thread/DTLS HMAC | SHA policy applies; no second OpenThread hash/HMAC route. |
+| P-256 multiply | Common public `ecp_mul`/restartable dispatcher → `public` requests to the whole capability where the record binds one, otherwise Mbed TLS software | ECC scalar operation in verify-then-multiply mode, C6/H2 TRM v1.2 §20.4.2 | Valid accepted hardware faults retry in private hardware-free Mbed TLS, after cleanup. A capability no record entry binds, or a chip revision other than the entry's, chooses software before acceptance; `hal.ecc.multiply` itself serves every revision. |
+| P-256 muladd | Common dispatcher, two eligible multiplies and one software add; otherwise upstream composition | C6 has no standalone add (§20.4.2); H2 has it (§20.4.2.5), but this adapter does not require it | Retry the complete request from original inputs; preserve zero/±1 shortcuts and legal infinity results. |
+| Random | Existing `otPlatEntropyGet` → proposal 10 | RNG, C6 TRM v1.2 ch.26, H2 ch.27 | No source means `fatal`. |
+
+`MBEDTLS_SHA256_PROCESS_ALT` disappears from module configuration. The block operation remains
+inside the streaming adapter, with RAM count/tail/chaining state and clone support. This permits
+RP2350's non-restorable engine to use the same public interface. ESP's mask per block and
+bounded HAL polls remain; no peripheral lease is retained in ESP hash contexts between calls.
+
+Mbed TLS 3.6.8 has no upstream `MBEDTLS_ECP_MUL_ALT`; ESP-IDF's macro belongs to its fork. Keep
+the existing `ecp.c` force-include/rename integration under the one dispatcher, with binding tests
+for `ecjpake`, `ecdsa`, `pk`, key generation and public derivation inside `ecp.c`. Internal point
+ALT exports for CC310 coexist with whole dispatch in the same build. A fully namespaced private
+software ECP copy, with internal ALT disabled, ensures software retry cannot re-enter hardware.
+The common configuration keeps restartable ECP disabled; a non-null restart context is rejected,
+not silently converted into a blocking hardware call. No per-node SHA/P-256 fields remain.
+
+**Secret scalars and RNG.** The former whole hook discarded Mbed TLS's RNG and sent secret C6
+scalars to a variable-latency engine. The unified contract requires constant-time secret service
+and blinding using the passed RNG. An ESP whole capability therefore serves only public requests.
+Secret key generation, ECDSA signing and all EC-JPAKE arithmetic use Mbed TLS software until a
+reviewed provider meets that contract. ECDSA verify's public linear combination reaches a bound
+capability through the explicitly public verification entry (a force-include binding on
+`ecdsa.c`'s verification muladd call, tested separately from EC-JPAKE and signing). Generic ECP
+calls default to secret classification; a null RNG is never evidence of public data. This
+intentionally changes acceleration eligibility while retaining software results and explicit
+retry for accepted hardware faults.
+
+H2 revision ≥1.2 offers `ECC_MULT_SECURITY_MODE` (H2 TRM v1.2 §20.4.3; ESP-IDF v6.1.1
+`components/esp_hal_security/esp32h2/include/hal/ecc_ll.h`), and `hal.ecc.multiply_constant_latency`
+declines on earlier revisions. On v0.0 and v0.1 point multiplication does not run in constant
+time (ESP32-H2 Series SoC Errata, ECC-11400, "Timing Attack-Related Security Vulnerability"). Both
+concern secret scalars, which the adapter declines; its `public` requests use plain
+`hal.ecc.multiply` on every revision.
+C6 has no equivalent mode (C6 TRM v1.2 §20.7). A constant-latency mode alone does not satisfy the
+blinding contract. Enabling secret hardware later requires both RNG/blinding integration and
+side-channel review; do not infer eligibility from a function name. BLE's existing HAL/SMP API
+is outside this migration.
+
+The provider is image-wide because Mbed TLS entry points lack a Node identity. Multiple nodes
+and host tests share its immutable capabilities/policy, with independent hash contexts; host
+roots supply explicit fake providers. HAL ownership arbitrates against other chip users.
+Whole calls include validation, randomness, cleanup and possible software retry in their hold
+budget. BLE coexistence admission follows OpenThread §5; enabling interrupts during ECC polling
+does not by itself allow foreground BLE service during the enclosing Mbed TLS call.
 
 ### 10. Entropy
 
@@ -2069,19 +2118,20 @@ Rejected:
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_entropy.zig`: `entropy_fill` and
   the entropy arm (proposal 10, table 4).
 - `port/espressif/esp/src/hal/sha.zig:sha256_block`: one SHA-256 block over a caller's state.
-- `port/espressif/esp/src/hal/ecc.zig:multiply_constant_latency`: the P-256 multiply behind
-  the `Crypto` hook.
+- `port/espressif/esp/src/hal/ecc.zig:multiply`, `multiply_constant_latency`: the P-256
+  multiply that a whole capability of the image's provider would run.
 - `port/espressif/esp/src/hal/rng.zig`: `sar_entropy`, `hold_rf`, `release_rf` and
   `random_u32_checked`, behind `rng_sar_entropy`. The PHY bring-up and close
   functions of proposal 10's table call `hold_rf` and `release_rf`, behind the same option:
   `radio/osi.zig`, `radio/ble/esp32_c6.zig`, `radio/ieee802154/portable_variant.zig` and
   `radio/esp32_h2_bluetooth.zig`. The source check of proposal 10 is a host test in the port.
 - `port/espressif/esp/src/hal/efuse.zig`: `MAC_EXT`, EUI-64.
-- `modules/openthread/src/crypto.zig`, `owner.zig`, `root.zig`, `build.zig`: fallible `.aes` hook,
+- `modules/openthread/src/aes.zig`, `owner.zig`, `root.zig`, `build.zig`: fallible `.aes` hook,
   the `SarEntropy` hook type in `owner.zig` and the optional `Node.Init.sar_entropy` that
-  `Node.init` calls around `otInstanceInit`, image-wide `Crypto` hooks, `ecp.c` force-include
-  header and replacements, SHA-256 block.
-- `examples/espressif/esp/src/openthread_cli.zig`: passes `entropy_fill` as `.entropy` and
+  `Node.init` calls around `otInstanceInit`, the unified image provider, the one ECP dispatcher
+  and private software namespace, and the full SHA context bridge (OpenThread §5 migration).
+- `examples/espressif/esp/src/openthread_cli.zig`: the image's `openthread_crypto` descriptor,
+  passes `entropy_fill` as `.entropy` and
   `hal.rng.sar_entropy` as `.sar_entropy`; `examples/nordic/nrf5x/src/openthread_cli.zig` returns
   an error from its AES hook instead of panicking.
 - `examples/shared/openthread_console.zig`: the command line that both examples put on their serial
@@ -2144,10 +2194,12 @@ ESP forms:
   SYSTIMER unit 0.
 - **One radio interrupt.** The radio deadline shares slot 29 and the Resolve executor; teardown
   isolates it with the other sources.
-- **Crypto falls back.** Every foreground hardware crypto call that fails, for any reason the HAL
-  can return, gives the software result, never an error, to OpenThread or Mbed TLS. Resolve's CPU
-  AES path for levels 1–3 has no software fallback within its budget: a failure there withholds the
-  ACK or fails the TX before any command (table 3).
+- **Explicit crypto recovery.** ESP images select `retry_software` in the common provider for
+  accepted SHA/P-256 hardware faults on valid inputs, with intact checkpoints/inputs and completed
+  cleanup. Invalid input and RNG failures propagate; ineligible capabilities select software
+  before acceptance. Secret whole multiply is ineligible until it meets the common contract.
+  Resolve's CPU AES path for levels 1–3 has no software fallback within its budget: a failure
+  there withholds the ACK or fails the TX before any command (table 3).
 - **Entropy only from a running source.** The entropy hook counts an RNG word only if checks run
   in that word's masked read section, before and after the read, show a running source at the
   read: the SAR source on, RF not held and the settle time passed; or an entropy arm still in M,
@@ -2200,7 +2252,7 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | Outcome of the ACK step | the ACK step | `settle` of the same sample | a value on the stack; it does not outlive the settlement |
 | Prepared address words and valid bits: source match, probing and CSL peers | their setters; the source-match words with their settings generation, the peers' words in the ESP reducer after the shared state has changed; Deinit wipes the peers' words | the ACK step | mask; the pinned generation |
 | AES block | `hal.aes` (FG: OpenThread, BLE SMP); Resolve (levels 1–3 ACK and TX) | same | mask per block; each masked section loads its own key and clears it, in RAM code. Resolve does so on every path that loaded its key; the ACK step does it after the notify or the decision to withhold |
-| SHA block | `hal.sha` (FG only): the Mbed TLS hook, and `transmit` for the seal history | FG | mask per block, in RAM code, which loads the state and reads it back; state lives in the caller's context, so the callers can alternate at any block |
+| SHA block | `hal.sha` (FG only): the OpenThread provider's SHA adapter, and `transmit` for the seal history | FG | mask per block, in RAM code, which loads the state and reads it back; state lives in the caller's context, so the callers can alternate at any block |
 | ECC block | `hal.ecc` (FG only) | FG | owner flag; a second caller gets `Busy` and the software path; interrupts stay enabled while it computes |
 | TIMER0 | Resolve: backoff, response cutoff, or timed launch | Resolve | one role at a time; table 7 |
 | TIMER1 | Resolve: terminal watchdog, STOP | Resolve | base rules; table 7 adds the timed-launch arm point |
@@ -2210,7 +2262,7 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | SAR ADC entropy source | `hal.rng.sar_entropy`: `Node.init` on (only with RF not held) and off; `entropy_fill` on and off around one draw in D; `hal.rng.hold_rf` off | `entropy_fill` | mask: the on switch shares a masked section with the RF-held check; each word's read shares one with its checks (source on, RF not held, settle time passed); with `rng_sar_entropy`, `hal.adc` refuses the SAR ADC while the source is on |
 | RF holds (one per PHY user) | `hal.rng.hold_rf` first in every PHY bring-up function, `hal.rng.release_rf` after the paired close (proposal 10) | `sar_entropy(true)`, the SAR read check | mask: a hold is set in the same masked section that switches the SAR source off, before the user's first regi2c or PHY-blob access, and never gates a clock a PHY or `hal.adc` holds; the port's source check enforces the call sites |
 | Entropy arm, its start time | `entropy_fill` admits it and records the start at the ED command; Resolve services its terminal | `entropy_fill`'s per-read check | as `energy_scan` (base); one foreground context, with the association pause permitted to STOP an arm from an interrupt; the check reads the phase, the clock and EVENT_STATUS in the word's masked read section |
-| Crypto hooks | build options, once per image | Mbed TLS, the module | comptime |
+| Crypto provider | image root, one immutable descriptor | every Mbed TLS context in image | comptime capabilities/policy; hash contexts own runtime state |
 
 ### 3. Events × phases
 
@@ -2467,7 +2519,7 @@ rule counts for it on the steps before the first sample, which that run prints a
 | Host unit | the receiver-side rule of GAP-launch on synthetic intervals of every width up to a symbol: a correct launch, at each lateness from 0 to the bound, each offset error from 0 to 3.9 µs and each place of the SFD in its interval, passes; an interval wholly before 0, or wholly past the bound plus 3.9 µs, fails; one wider than a symbol is unmeasured; a mode whose median is shifted out of 0 to the bound fails though each of its launches passes. The launch-command rule the same way, without the offset error: a launch at `S` whose interval crosses the bound passes. In standalone images an anchor past its bound repeats the batch, up to the limit | no correct launch fails for its interval's width, and a wrong offset fails the mode |
 | Host unit | the port's source check: every `register_chipv7_phy` and `phy_wakeup_init` call after a `hold_rf`, every `phy_close_rf` before a `release_rf`, and a fixture function without the hold that it rejects | the RF holds on every PHY path |
 | Host unit | the shared key, counter-return, seal-history and probing code under both drivers' tests | one counter rule on both chips |
-| Host unit | Annex C vectors through the ESP seal paths; the `ecp.c` replacements with a fake hardware multiply, called through `ecjpake`, `ecdsa` sign and verify, `pk`, and `mbedtls_ecp_gen_key`, and each `hal.ecc` error; the AES and SHA hooks failing; the payload digest of every length, from the SHA block and with it timing out | crypto routing and fallback |
+| Host unit | Annex C seal vectors; unified provider with whole+step fakes; `ecjpake`, ECDSA sign/verify, `pk` and keygen routing; secret requests stay software initially; accepted faults retry hardware-free, invalid input/RNG errors do not; SHA clone/interleaving/padding and pre-call checkpoint retry; the payload digest of every length, from the SHA block and with it timing out; AES failure | one interface, eligibility and transactional recovery |
 | Hardware self-test | SHA-256 and P-256 against `std.crypto`; AES-CCM* against Annex C; the SAR entropy source on and off | the accelerators |
 | Host unit | the rank of bursts from a model shift register, without outside bits and with them, and the verdicts of `rng_rank.zig` for every kind of control | the method of GAP-rng: a control that shows no missing noise decides nothing |
 | Hardware self-test | GAP-rng: the RNG in D with no source, with the SAR source, in the entropy arm, in R, and in portable Sleep (phase I), on both chips, in `selftest_ieee802154_rng`; and on the C6 with Wi-Fi and with BLE holding RF | which states have a running source (proposal 10) |
@@ -2493,7 +2545,7 @@ Each is one PR, after this design's review.
    constant-latency multiply, `hal.rng.sar_entropy`, `random_u32_checked` and the RF holds on
    every PHY bring-up and close behind `rng_sar_entropy`, with the port's source check (proposal
    10, "Holds and #169", says which PR moves a hold), EUI-64, the module's fallible `.aes` hook,
-   `.sar_entropy` hook and image-wide `Crypto` hooks with the `ecp.c` replacements, with their
+   `.sar_entropy` hook and unified image provider/ECP dispatcher/full SHA context bridge, with their
    host and hardware tests. Gate: `image_compare.sh` requires byte identity for non-radio examples
    apart from the Thread examples and the SHA, ECC and RNG accelerator self-tests. The portable
    radio images that copy the whole HAL tree into a content-addressed DWARF path are excluded.
@@ -2591,10 +2643,10 @@ Versions read: ESP-IDF v6.1.1, OpenThread v2026.12.0, Mbed TLS 3.6.8, ESPHome 20
 
 David's decisions:
 
-- **C6 ECC timing.** The C6 ECC block has no constant-latency mode, so a secret scalar (EC-JPAKE,
-  ECDSA signing) on it leaks timing. Use it anyway, as ESP-IDF does, or send secret scalars on the
-  C6 to software and use the hardware only for public ones? Recommendation: hardware, as ESP-IDF,
-  since commissioning is rare and over the air; this is a security trade-off, not a lookup.
+- **Secret ECC eligibility (settled by this interface design).** Use software for C6 and H2
+  secret operations until the provider meets OpenThread §5's constant-time and RNG/blinding
+  contract. This supersedes the former recommendation to accelerate C6 secret scalars anyway.
+  No claim of side-channel resistance is made for the current HAL; H2's mode alone is insufficient.
 - **Flash transaction threshold.** Let slot 29 and every other interrupt at its priority run during
   flash erase (proposal 11, with the RAM placement and opt-in it lists), or keep masking and accept
   missed polls during settings writes? Recommendation: the threshold.
