@@ -6,7 +6,10 @@ const routing = @import("owner.zig");
 const alarm = @import("alarm.zig");
 const Adapter = @import("radio.zig").Adapter;
 
-pub const Crypto = @import("crypto_hooks.zig").Crypto;
+pub const crypto_provider = @import("provider.zig");
+/// The known-answer image's P-256 route setting; needs `crypto_reference`.
+pub const EcpRoute = @import("ecp_bridge.zig").Route;
+pub const set_ecp_route = @import("ecp_bridge.zig").set_route;
 
 pub const c = @import("c");
 pub const abi = @import("abi.zig");
@@ -23,9 +26,10 @@ comptime {
         _ = Rcp;
     } else {
         _ = @import("platform.zig");
+        _ = @import("ecp_bridge.zig");
+        _ = @import("sha256_bridge.zig");
     }
-    _ = @import("crypto.zig");
-    _ = @import("crypto_hooks.zig");
+    _ = @import("aes.zig");
     _ = @import("radio.zig");
 }
 

@@ -3,13 +3,19 @@ const std = @import("std");
 pub const Role = enum { ftd, mtd, rcp };
 
 const Features = struct {
-    sha256_block: bool = false,
-    p256_multiply: bool = false,
+    sha_size: u16 = 104,
+    sha_align: u16 = 4,
     role: Role = .ftd,
     multiple: bool = false,
     commissioner: bool = false,
     cli: bool = false,
     max_children: u16 = 10,
+    test_ecp: bool = false,
+    crypto_sha_hardware: bool = false,
+    crypto_steps: bool = false,
+    crypto_multiply: bool = false,
+    crypto_self_test: bool = false,
+    crypto_reference: bool = false,
 };
 
 pub fn build(b: *std.Build) void {
@@ -17,12 +23,17 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const features: Features = .{
-        .sha256_block = b.option(bool, "sha256_block", "Use the image's Crypto SHA-256 block hook") orelse false,
-        .p256_multiply = b.option(bool, "p256_multiply", "Use the image's Crypto P-256 multiplication hook") orelse false,
+        .sha_size = b.option(u16, "crypto_sha_size", "Image provider SHA-256 context size") orelse 104,
+        .sha_align = b.option(u16, "crypto_sha_align", "Image provider SHA-256 context alignment") orelse 4,
         .role = b.option(Role, "role", "Thread device role") orelse .ftd,
         .multiple = b.option(bool, "multiple_instances", "Enable multiple instances on the host") orelse false,
         .commissioner = b.option(bool, "commissioner", "Let the device admit joiners") orelse false,
         .cli = b.option(bool, "cli", "Include OpenThread's command line") orelse false,
+        .crypto_sha_hardware = b.option(bool, "crypto_sha_hardware", "Image provider uses hardware SHA-256") orelse false,
+        .crypto_steps = b.option(bool, "crypto_steps", "Image provider has P-256 steps") orelse false,
+        .crypto_multiply = b.option(bool, "crypto_multiply", "Image provider has P-256 whole multiplication") orelse false,
+        .crypto_reference = b.option(bool, "crypto_reference", "Build the software reference for the CC310 KAT") orelse false,
+        .crypto_self_test = b.option(bool, "crypto_self_test", "Include the Mbed TLS crypto self-tests") orelse false,
         .max_children = b.option(u16, "max_children", "Children a router can hold (default: 10)") orelse 10,
     };
 
@@ -51,14 +62,24 @@ pub fn build(b: *std.Build) void {
     configure(b, module, sources, target, optimize, features);
     if (!b.isRoot()) return;
 
+    const standard_runner = b.createModule(.{
+        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig"),
+    });
+    const crypto_runner: std.Build.Step.Compile.TestRunner = .{
+        .path = b.path("test/crypto_runner.zig"),
+        .mode = .server,
+    };
     const tests = b.addTest(.{
+        .test_runner = crypto_runner,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tests.zig"),
             .target = b.graph.host,
             .optimize = optimize,
         }),
     });
-    configure(b, tests.root_module, sources, b.graph.host, optimize, .{ .multiple = true, .commissioner = true, .cli = true, .sha256_block = true, .p256_multiply = true });
+    tests.root_module.addImport("test_image", tests.root_module);
+    tests.root_module.addImport("standard_runner", standard_runner);
+    configure(b, tests.root_module, sources, b.graph.host, optimize, .{ .multiple = true, .commissioner = true, .cli = true, .crypto_sha_hardware = true, .crypto_steps = true, .crypto_multiply = true, .crypto_self_test = true, .test_ecp = true });
     _ = add_test_microzig(b, tests.root_module, b.graph.host, optimize);
     tests.root_module.addCMacro("OPENTHREAD_CONFIG_LOG_LEVEL_INIT", "OT_LOG_LEVEL_CRIT");
     tests.root_module.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", if (optimize == .debug) "1" else "0");
@@ -68,6 +89,7 @@ pub fn build(b: *std.Build) void {
     }));
     tests.root_module.addCMacro("MBEDTLS_ECP_DP_SECP192R1_ENABLED", "1");
     tests.root_module.addCSourceFile(.{ .file = b.path("test/crypto.c"), .flags = tls_flags });
+    tests.root_module.addCSourceFile(.{ .file = b.path("test/ecp_output.c"), .flags = tls_flags });
     tests.root_module.addCSourceFile(.{ .file = b.path("test/fatal.c") });
     tests.root_module.addCSourceFile(.{ .file = b.path("test/core.cpp"), .flags = cxx_flags });
     tests.root_module.addCSourceFile(.{ .file = b.path("test/network.cpp"), .flags = cxx_flags });
@@ -102,10 +124,84 @@ pub fn build(b: *std.Build) void {
     });
     _ = add_test_microzig(b, sim_tests.root_module, b.graph.host, optimize);
 
+    // Exercise fail policy separately from the combined retry-policy image.
+    const ecp_tests = b.addTest(.{
+        .test_runner = crypto_runner,
+        .name = "crypto-fail-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/crypto_fail_tests.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    ecp_tests.root_module.addImport("test_image", ecp_tests.root_module);
+    ecp_tests.root_module.addImport("standard_runner", standard_runner);
+    configure(b, ecp_tests.root_module, sources, b.graph.host, optimize, .{ .crypto_steps = true, .test_ecp = true, .crypto_sha_hardware = true, .sha_size = 108 });
+    _ = add_test_microzig(b, ecp_tests.root_module, b.graph.host, optimize);
+    ecp_tests.root_module.addCMacro("OPENTHREAD_CONFIG_LOG_LEVEL_INIT", "OT_LOG_LEVEL_CRIT");
+    ecp_tests.root_module.addCSourceFile(.{ .file = b.path("test/fatal.c") });
+    ecp_tests.root_module.addCSourceFile(.{ .file = b.path("test/ecp_hooks.c"), .flags = tls_flags });
+    ecp_tests.root_module.addCSourceFile(.{ .file = b.path("test/ecp_output.c"), .flags = tls_flags });
+
+    // Both whole-multiplication modes with `generator` false, the CC310 binding.
+    const whole_tests = b.addTest(.{
+        .test_runner = crypto_runner,
+        .name = "crypto-whole-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/crypto_whole_tests.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    whole_tests.root_module.addImport("test_image", whole_tests.root_module);
+    whole_tests.root_module.addImport("standard_runner", standard_runner);
+    configure(b, whole_tests.root_module, sources, b.graph.host, optimize, .{ .crypto_steps = true, .crypto_multiply = true, .test_ecp = true });
+    _ = add_test_microzig(b, whole_tests.root_module, b.graph.host, optimize);
+    whole_tests.root_module.addCMacro("OPENTHREAD_CONFIG_LOG_LEVEL_INIT", "OT_LOG_LEVEL_CRIT");
+    whole_tests.root_module.addCSourceFile(.{ .file = b.path("test/fatal.c") });
+    whole_tests.root_module.addCSourceFile(.{ .file = b.path("test/ecp_routes.c"), .flags = tls_flags });
+
+    const software_crypto_tests = b.addTest(.{
+        .name = "crypto-software-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/crypto_software_tests.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    configure(b, software_crypto_tests.root_module, sources, b.graph.host, optimize, .{ .crypto_self_test = true });
+    _ = add_test_microzig(b, software_crypto_tests.root_module, b.graph.host, optimize);
+    software_crypto_tests.root_module.addCSourceFile(.{ .file = b.path("test/crypto.c"), .flags = tls_flags });
+
     const test_step = b.step("test", "Run host tests");
+    test_step.dependOn(&b.addRunArtifact(software_crypto_tests).step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(radio_tests).step);
     test_step.dependOn(&b.addRunArtifact(sim_tests).step);
+    test_step.dependOn(&b.addRunArtifact(ecp_tests).step);
+    test_step.dependOn(&b.addRunArtifact(whole_tests).step);
+
+    for ([_]bool{ false, true }) |retry| {
+        const options = b.addOptions();
+        options.addOption(u16, "sha_size", 104);
+        options.addOption(u16, "sha_align", 4);
+        options.addOption(bool, "crypto_sha_hardware", true);
+        options.addOption(bool, "crypto_reference", false);
+        options.addOption(bool, "retry", retry);
+        const sha_tests = b.addTest(.{
+            .test_runner = crypto_runner,
+            .name = if (retry) "sha-unavailable-retry" else "sha-unavailable-fail",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/sha_unavailable_tests.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+            }),
+        });
+        sha_tests.root_module.addImport("test_image", sha_tests.root_module);
+        sha_tests.root_module.addImport("standard_runner", standard_runner);
+        sha_tests.root_module.addOptions("openthread_options", options);
+        test_step.dependOn(&b.addRunArtifact(sha_tests).step);
+    }
 
     const rcp_tests = b.addTest(.{
         .name = "openthread-rcp-tests",
@@ -130,7 +226,16 @@ pub fn build(b: *std.Build) void {
     rcp_tests.root_module.addImport("microzig", host_microzig);
     test_step.dependOn(&b.addRunArtifact(rcp_tests).step);
 
-    if (b.graph.host.result.os.tag == .linux) add_rcp_host_test(b, sources, rcp, host_microzig);
+    if (b.graph.host.result.os.tag == .linux) {
+        add_rcp_host_test(b, sources, rcp, host_microzig);
+        for ([_]*std.Build.Step.Compile{ tests, software_crypto_tests, rcp_tests }, [_][]const u8{ "node", "software", "rcp" }) |artifact, kind| {
+            const symbols = b.addSystemCommand(&.{"python3"});
+            symbols.addFileArg(b.path("test/crypto_symbols.py"));
+            symbols.addArg(kind);
+            symbols.addArtifactArg(artifact);
+            test_step.dependOn(&symbols.step);
+        }
+    }
 
     const check = b.step("check", "Link Thread nodes and the RCP on Thumb and RV32");
     for ([_]std.Target.Query{
@@ -219,10 +324,15 @@ fn configure(
     const freestanding = target.result.os.tag == .freestanding;
     if (features.multiple and freestanding) @panic("OpenThread multiple instances are supported on the host");
 
-    configure_platform(b, module, sources.upstream, target, optimize, features);
+    configure_platform(b, module, sources.upstream, sources.tls, target, optimize, features);
     module.addIncludePath(sources.tls.path("include"));
 
     module.addCMacro("OPENTHREAD_CONFIG_FILE", "\"openthread-core-microzig-config.h\"");
+    if (features.crypto_self_test) module.addCMacro("MICROZIG_CRYPTO_SELF_TEST", "1");
+    if (features.crypto_steps) module.addCMacro("MICROZIG_ECP_STEPS", "1");
+    if (features.crypto_multiply) module.addCMacro("MICROZIG_ECP_MULTIPLY", "1");
+    add_sha_macros(b, module, features);
+    if (optimize == .debug) module.addCMacro("MICROZIG_SHA_DEBUG", "1");
     module.addCMacro("MBEDTLS_CONFIG_FILE", "\"mbedtls-microzig-config.h\"");
     module.addCMacro("OPENTHREAD_FTD", if (features.role == .ftd) "1" else "0");
     module.addCMacro("OPENTHREAD_MTD", if (features.role == .mtd) "1" else "0");
@@ -246,31 +356,91 @@ fn configure(
         module.addCSourceFile(.{ .file = b.path("src/cli.cpp"), .flags = cxx_flags });
     }
     add_abi(b, module);
-    if (features.sha256_block) {
-        module.addCMacro("MBEDTLS_SHA256_PROCESS_ALT", "1");
-        module.addCSourceFile(.{ .file = b.path("src/sha256_alt.c"), .flags = tls_flags });
+    module.addIncludePath(sources.tls.path("library"));
+    module.addCSourceFile(.{ .file = b.path("src/sha256_stream.c"), .flags = tls_flags });
+    module.addCSourceFile(.{ .file = b.path("src/ecp_provider.c"), .flags = tls_flags });
+    if (features.crypto_steps)
+        module.addCSourceFile(.{ .file = b.path("src/ecp_steps.c"), .flags = tls_flags });
+    if (features.crypto_reference) {
+        const ref_flags = force_include(b, "include/crypto-reference-renames.h");
+        const flags = std.mem.concat(b.allocator, []const u8, &.{ tls_flags, ref_flags }) catch @panic("out of memory");
+        module.addCSourceFile(.{ .file = b.path("src/sha256_reference.c"), .flags = flags });
+        module.addCSourceFile(.{ .file = b.path("src/sha256_block_reference.c"), .flags = tls_flags });
+        for ([_][]const u8{ "sha256.c", "md.c", "hkdf.c", "hmac_drbg.c", "ecdsa.c" }) |file|
+            module.addCSourceFile(.{ .file = sources.tls.path("library").path(b, file), .flags = flags });
     }
-    if (features.p256_multiply)
-        module.addCSourceFile(.{ .file = b.path("src/ecp_alt.c"), .flags = tls_flags });
+    const private_flags = force_include(b, "include/ecp-microzig-renames.h");
+    const software_flags = if (optimize == .small) tls_flags ++ .{"-O2"} else tls_flags;
+    module.addCSourceFile(.{
+        .file = b.path("src/ecp_software.c"),
+        .flags = std.mem.concat(b.allocator, []const u8, &.{ software_flags, private_flags, &.{"-DMICROZIG_ECP_SOFTWARE_COPY=1"} }) catch @panic("out of memory"),
+    });
+    if (features.test_ecp) module.addCMacro("MICROZIG_ECP_FIXTURE", "1");
     for ([_][]const []const u8{ sources.crypto, sources.dtls }) |files| for (files) |file| {
         // A node runs nothing else while it computes EC-JPAKE, so its arithmetic is built for speed.
         const hot = optimize == .small and (std.mem.startsWith(u8, file, "bignum") or std.mem.startsWith(u8, file, "ecp"));
         const flags = if (hot) tls_flags ++ .{"-O2"} else tls_flags;
-        const ecp_flags: []const []const u8 = if (features.p256_multiply and std.mem.eql(u8, file, "ecp.c"))
-            &.{ "-include", b.root.joinString(b.allocator, "include/ecp-microzig-renames.h") catch @panic("out of memory") }
+        const ecp_flags: []const []const u8 = if (std.mem.eql(u8, file, "ecdsa.c"))
+            force_include(b, "include/ecdsa_verify_name.h")
+        else if (std.mem.eql(u8, file, "ecp.c"))
+            force_include(b, "include/ecp-microzig-renames.h")
         else
             &.{};
+        const source = if (std.mem.eql(u8, file, "ecp.c"))
+            provider_ecp_source(b, sources.tls)
+        else
+            sources.tls.path("library").path(b, file);
         module.addCSourceFile(.{
-            .file = sources.tls.path("library").path(b, file),
+            .file = source,
             .flags = std.mem.concat(b.allocator, []const u8, &.{ flags, ecp_flags }) catch @panic("out of memory"),
         });
     };
+}
+
+fn add_sha_macros(b: *std.Build, module: *std.Build.Module, features: Features) void {
+    module.addCMacro("MBEDTLS_SHA256_ALT", "1");
+    module.addCMacro("MICROZIG_SHA_SIZE", b.fmt("{d}", .{features.sha_size}));
+    module.addCMacro("MICROZIG_SHA_ALIGN", b.fmt("{d}", .{features.sha_align}));
+}
+
+fn force_include(b: *std.Build, file: []const u8) []const []const u8 {
+    return b.graph.dupeStrings(&.{ "-include", b.root.joinString(b.allocator, file) catch @panic("out of memory") });
+}
+
+fn provider_ecp_source(b: *std.Build, tls: *std.Build.Dependency) std.Build.LazyPath {
+    // Leave upstream callers of the two public wrappers bound to the
+    // dispatcher. The source-local header renames the two scalar bodies.
+    return edit_source(b, tls, "library/ecp.c", &.{
+        .{
+            .old =
+            \\int mbedtls_ecp_mul(mbedtls_ecp_group *grp, mbedtls_ecp_point *R,
+            \\                    const mbedtls_mpi *m, const mbedtls_ecp_point *P,
+            \\                    int (*f_rng)(void *, unsigned char *, size_t), void *p_rng)
+            \\{
+            \\    return mbedtls_ecp_mul_restartable(grp, R, m, P, f_rng, p_rng, NULL);
+            \\}
+            ,
+            .new = "",
+        },
+        .{
+            .old =
+            \\int mbedtls_ecp_muladd(mbedtls_ecp_group *grp, mbedtls_ecp_point *R,
+            \\                       const mbedtls_mpi *m, const mbedtls_ecp_point *P,
+            \\                       const mbedtls_mpi *n, const mbedtls_ecp_point *Q)
+            \\{
+            \\    return mbedtls_ecp_muladd_restartable(grp, R, m, P, n, Q, NULL);
+            \\}
+            ,
+            .new = "",
+        },
+    });
 }
 
 fn configure_platform(
     b: *std.Build,
     module: *std.Build.Module,
     upstream: *std.Build.Dependency,
+    tls: ?*std.Build.Dependency,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     features: Features,
@@ -281,17 +451,35 @@ fn configure_platform(
     options.addOption(Role, "role", features.role);
     options.addOption(u16, "max_children", features.max_children);
     options.addOption(bool, "cli", features.cli);
-    options.addOption(bool, "sha256_block", features.sha256_block);
-    options.addOption(bool, "p256_multiply", features.p256_multiply);
+    options.addOption(u16, "sha_size", features.sha_size);
+    options.addOption(u16, "sha_align", features.sha_align);
+    options.addOption(bool, "crypto_sha_hardware", features.crypto_sha_hardware);
+    options.addOption(bool, "crypto_steps", features.crypto_steps);
+    options.addOption(bool, "crypto_multiply", features.crypto_multiply);
+    options.addOption(bool, "crypto_reference", features.crypto_reference);
     module.addOptions("openthread_options", options);
 
+    const tls_headers = features.crypto_steps or features.crypto_self_test or features.test_ecp;
     const translate = b.addTranslateC(.{
         .root_source_file = b.path(if (features.role == .rcp) "include/microzig-openthread-rcp.h" else "include/microzig-openthread.h"),
         .target = target,
         .optimize = optimize,
-        .link_libc = false,
+        .link_libc = !freestanding and tls_headers,
     });
     translate.addIncludePath(upstream.path("include"));
+    if (tls_headers) {
+        translate.addIncludePath(b.path("include"));
+        translate.addIncludePath(tls.?.path("include"));
+        translate.defineCMacro("MBEDTLS_CONFIG_FILE", "\"mbedtls-microzig-config.h\"");
+        translate.defineCMacro("MBEDTLS_ALLOW_PRIVATE_ACCESS", "1");
+    }
+    if (features.crypto_self_test) translate.defineCMacro("MICROZIG_CRYPTO_SELF_TEST", "1");
+    if (features.crypto_steps) translate.defineCMacro("MICROZIG_ECP_STEPS", "1");
+    if (tls_headers) {
+        translate.defineCMacro("MBEDTLS_SHA256_ALT", "1");
+        translate.defineCMacro("MICROZIG_SHA_SIZE", b.fmt("{d}", .{features.sha_size}));
+        translate.defineCMacro("MICROZIG_SHA_ALIGN", b.fmt("{d}", .{features.sha_align}));
+    }
     module.addImport("c", translate.createModule());
 
     module.link_libc = !freestanding;
@@ -313,7 +501,7 @@ fn configure_rcp(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
 ) void {
-    configure_platform(b, module, upstream, target, optimize, .{ .role = .rcp });
+    configure_platform(b, module, upstream, null, target, optimize, .{ .role = .rcp });
     add_abi(b, module);
     module.addCMacro("OPENTHREAD_CONFIG_FILE", "\"openthread-core-microzig-rcp-config.h\"");
     module.addCMacro("OPENTHREAD_FTD", "0");
@@ -327,7 +515,7 @@ fn configure_rcp(
         // This inactive provider includes the TLS and PSA headers before testing CRYPTO_LIB.
         if (std.mem.eql(u8, file, "crypto/crypto_platform_psa.cpp")) continue;
         const source = if (std.mem.eql(u8, file, "mac/sub_mac.cpp"))
-            edit_rcp_source(b, upstream, "src/core/mac/sub_mac.cpp", &.{
+            edit_source(b, upstream, "src/core/mac/sub_mac.cpp", &.{
                 .{ .old = "#include \"sub_mac.hpp\"", .new = "#include \"mac/sub_mac.hpp\"\nextern \"C\" bool microzig_ot_rcp_radio_available(otInstance *);" },
                 .{
                     .old = "exit:\n    SuccessOrAssert(error);\n    return error;\n}\n\nError SubMac::Disable",
@@ -357,7 +545,7 @@ fn configure_rcp(
         const source = if (std.mem.eql(u8, file, "ncp_base.cpp"))
             rcp_ncp_base(b, upstream)
         else if (std.mem.eql(u8, file, "ncp_base_radio.cpp"))
-            edit_rcp_source(b, upstream, "src/ncp/ncp_base_radio.cpp", &.{
+            edit_source(b, upstream, "src/ncp/ncp_base_radio.cpp", &.{
                 .{ .old = "#include \"ncp_base.hpp\"", .new = "#include \"ncp/ncp_base.hpp\"\nextern \"C\" bool microzig_ot_rcp_radio_available(otInstance *);" },
                 .{ .old = "    frame = otLinkRawGetTransmitBuffer(mInstance);", .new = "    VerifyOrExit(microzig_ot_rcp_radio_available(mInstance), error = OT_ERROR_FAILED);\n    frame = otLinkRawGetTransmitBuffer(mInstance);" },
             })
@@ -380,7 +568,7 @@ fn configure_rcp(
 const SourceEdit = struct { old: []const u8, new: []const u8 };
 
 fn rcp_changed_props(b: *std.Build, upstream: *std.Build.Dependency) std.Build.LazyPath {
-    return edit_rcp_source(b, upstream, "src/ncp/changed_props_set.cpp", &.{
+    return edit_source(b, upstream, "src/ncp/changed_props_set.cpp", &.{
         .{ .old = "#include \"changed_props_set.hpp\"", .new = "#include \"ncp/changed_props_set.hpp\"" },
         .{
             // A reset with TID zero reports its error through this set.
@@ -392,7 +580,7 @@ fn rcp_changed_props(b: *std.Build, upstream: *std.Build.Dependency) std.Build.L
 }
 
 fn rcp_ncp_base(b: *std.Build, upstream: *std.Build.Dependency) std.Build.LazyPath {
-    return edit_rcp_source(b, upstream, "src/ncp/ncp_base.cpp", &.{
+    return edit_source(b, upstream, "src/ncp/ncp_base.cpp", &.{
         .{
             .old = "#include \"ncp_base.hpp\"",
             .new = "#include \"ncp/ncp_base.hpp\"\n" ++
@@ -463,14 +651,14 @@ fn rcp_ncp_base(b: *std.Build, upstream: *std.Build.Dependency) std.Build.LazyPa
     });
 }
 
-fn edit_rcp_source(b: *std.Build, upstream: *std.Build.Dependency, file: []const u8, edits: []const SourceEdit) std.Build.LazyPath {
+fn edit_source(b: *std.Build, upstream: *std.Build.Dependency, file: []const u8, edits: []const SourceEdit) std.Build.LazyPath {
     const path = upstream.builder.root.joinString(b.graph.arena, file) catch @panic("out of memory");
     var source = std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.graph.arena, .limited(128 * 1024)) catch |err|
-        std.debug.panic("reading RCP source: {t}", .{err});
+        std.debug.panic("reading dependency source: {t}", .{err});
     // A dependency upgrade must preserve each edited command or status.
     for (edits) |edit| {
-        const index = std.mem.indexOf(u8, source, edit.old) orelse @panic("RCP source changed");
-        if (std.mem.indexOf(u8, source[index + edit.old.len ..], edit.old) != null) @panic("ambiguous RCP source edit");
+        const index = std.mem.indexOf(u8, source, edit.old) orelse @panic("dependency source changed");
+        if (std.mem.indexOf(u8, source[index + edit.old.len ..], edit.old) != null) @panic("ambiguous dependency source edit");
         source = b.fmt("{s}{s}{s}", .{ source[0..index], edit.new, source[index + edit.old.len ..] });
     }
     return b.addWriteFiles().add(std.fs.path.basename(file), source);

@@ -24,3 +24,17 @@
 #include <openthread/platform/radio.h>
 #include <openthread/platform/settings.h>
 #include "abi-layout.h"
+
+#if defined(MICROZIG_ECP_STEPS)
+#include <mbedtls/ecp.h>
+#include <mbedtls/error.h>
+#endif
+#if defined(MBEDTLS_SHA256_ALT)
+#include <mbedtls/sha256.h>
+#endif
+
+#if defined(MICROZIG_CRYPTO_SELF_TEST)
+#include <mbedtls/ecdsa.h>
+#include <mbedtls/ecjpake.h>
+#include <mbedtls/hkdf.h>
+#endif

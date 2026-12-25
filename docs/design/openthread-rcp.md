@@ -39,14 +39,14 @@ four AES functions; HMAC, SHA-256, HKDF and the DRBG sit under `OPENTHREAD_FTD |
 the DRBG (`common/random.cpp`). The other `otPlatCrypto*` callers (`key_manager.cpp`,
 `hkdf_sha256.cpp`) are not in `RADIO_COMMON_SOURCES`. So the RCP sets
 `OPENTHREAD_CONFIG_CRYPTO_LIB` to `OPENTHREAD_CONFIG_CRYPTO_LIB_PLATFORM`, which compiles that file
-out, and `crypto.zig` supplies `otPlatCryptoAesInit`, `SetKey`, `Encrypt` and `Free` over the
+out, and `aes.zig` supplies `otPlatCryptoAesInit`, `SetKey`, `Encrypt` and `Free` over the
 application's block cipher. `aes` is therefore required in the `rcp` role; in the node roles it
 stays optional with Mbed TLS behind it. The CCM one-shot hook stays off (its default).
 
 `CRYPTO_LIB_PLATFORM` has its own requirement: the four context sizes
 `OPENTHREAD_CONFIG_AES_CONTEXT_SIZE`, `_HMAC_SHA256_CONTEXT_SIZE`, `_HKDF_CONTEXT_SIZE` and
 `_SHA256_CONTEXT_SIZE` must be defined, or `config/crypto.h` stops the build with `#error`. The AES
-context holds the 16-byte key that `crypto.zig`'s `key_storage` keeps (it refuses a smaller
+context holds the 16-byte key that `aes.zig`'s `key_storage` keeps (it refuses a smaller
 context), so its size is 16. The other three size the contexts of `Sha256`, `HmacSha256` and
 `HkdfSha256` (`crypto/context_size.hpp`); no source in the radio build instantiates those
 classes, so each gets the same 16 bytes as a placeholder.
@@ -59,7 +59,7 @@ have, and the `rcp` role compiles each of these out:
 | `microzig_ot_store` | `owner.zig` `store`, called by the adapter's counter hold | `Mle::Store` (`shim.cpp`) | not referenced: the counter floor (decision 3) replaces the hold |
 | `microzig_ot_frame_counter` | `owner.zig` `frame_counter`, called by `Adapter.process` when a counter was reported | `KeyManager::GetMaximumMacFrameCounter` (`shim.cpp`) | not referenced: the host sets counters through `SetMacFrameCounter`, and the floor raises them |
 | `microzig_ot_counters_wrapped` | `platform.zig` `otPlatSettingsSet` | `Settings::NetworkInfo` (`shim.cpp`) | the settings functions are not compiled |
-| `microzig_ot_aes_*` | `crypto.zig`, the branch taken when no `aes` is given | Mbed TLS (`shim.cpp`) | the branch is removed at compile time, since `aes` is required |
+| `microzig_ot_aes_*` | `aes.zig`, the branch taken when no `aes` is given | Mbed TLS (`shim.cpp`) | the branch is removed at compile time, since `aes` is required |
 | `otPlatLogOutput` | `platform.zig` | nothing, but `ncp_base.cpp` defines it too | not compiled (decision 7) |
 
 `shim.cpp` includes `mbedtls/aes.h`, `thread/mle.hpp` and `thread/key_manager.hpp`, so it is not
@@ -349,7 +349,7 @@ In `modules/openthread/`:
   run the Linux PTY integration.
 - `src/radio.zig:Adapter`: shared; the `rcp` role swaps the hold and the counter-report raise for
   the counter floor, and adds the forced `reset` the pseudo reset uses.
-- `src/alarm.zig` and `src/crypto.zig` are shared. The RCP uses platform AES without the
+- `src/alarm.zig` and `src/aes.zig` are shared. The RCP uses platform AES without the
   Mbed TLS branch. Node settings and logging exports stay in `src/platform.zig`.
 - `include/microzig-openthread-rcp.h` exposes the additional LinkRaw and NCP entry points only
   to the RCP role.
@@ -689,7 +689,7 @@ there is no figure here because none has been measured.
 | `ot-br-posix` `otbr-agent` | Spinel over HDLC over `/dev/ttyACM*` or a UART | capabilities, versions, reset reply, counters, timestamps, probing, logs |
 | `ot-daemon` | same | same |
 | OpenThread POSIX `ot-cli` | Spinel over a pseudo-terminal | the host integration test |
-| node roles | none | `radio.zig`, `alarm.zig`, `crypto.zig` shared, behaviour unchanged |
+| node roles | none | `radio.zig`, `alarm.zig`, `aes.zig` shared, behaviour unchanged |
 
 ## Test plan
 
@@ -892,7 +892,7 @@ v6.1.1, Linux v7.4-rc6 (`drivers/usb/class/cdc-acm.c`, `drivers/tty/tty_port.c`)
 | Counter hold calls `Mle::Store`; the counter-report raise calls `KeyManager` | `radio.zig`, `owner.zig`, `shim.cpp` | the `rcp` role's counter floor (decision 3); `shim.cpp` not compiled |
 | Settings check calls `Settings::NetworkInfo` | `platform.zig`, `shim.cpp` | settings not compiled in the `rcp` role |
 | `otPlatLogOutput` defined twice | `platform.zig`, `ncp_base.cpp` | compiled out in the `rcp` role |
-| `aes` optional with Mbed TLS behind it | `crypto.zig`, `abi.c` | required in the `rcp` role; the Mbed TLS branch removed at compile time |
+| `aes` optional with Mbed TLS behind it | `aes.zig`, `abi.c` | required in the `rcp` role; the Mbed TLS branch removed at compile time |
 | Node config sets the CSL transmitter to `OPENTHREAD_FTD` | `openthread-core-microzig-config.h` | the `rcp` role's own header (decision 1) |
 | No `otPlatTimeGet`; the weak default returns `UINT64_MAX` | `radio_platform.cpp` | `Rcp` defines it on the radio's `now_us` |
 | `SubMac::Disable` stops on a busy sleep and LinkRaw ignores the error | `radio.zig`, `sub_mac.cpp`, `link_raw.cpp` | defer RCP sleep through operation completion and retry backoff. Disable seals publication and cancels work from every phase |
