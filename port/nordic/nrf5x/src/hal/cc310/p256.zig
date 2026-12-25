@@ -48,6 +48,11 @@ pub fn Engine(comptime Driver: type) type {
             return .{ decode(&p.x.toBytes(.big)), decode(&p.y.toBytes(.big)), decode(&p.z.toBytes(.big)) };
         }
 
+        /// The affine point (x, y) as (x, y, 1). The caller has validated it.
+        pub fn projective(point: *const Affine) Point {
+            return .{ decode(&point[0]), decode(&point[1]), pka.one };
+        }
+
         const Pka = pka.Engine(Driver);
         const Context = Driver.CallContext;
         const Error = core.Error;
@@ -115,6 +120,25 @@ pub fn Engine(comptime Driver: type) type {
             try hw.mul(z3, t4, z3);
             try hw.mul(t1, t3, t0);
             try hw.add(z3, z3, t1);
+        }
+
+        /// Randomized projective coordinates (Coron 1999): the validated affine point (x, y)
+        /// as (λx, λy, λ), for a factor 2 ≤ λ < p the caller drew. One bracket, the same
+        /// opcodes for every input.
+        pub fn blind(out: *Point, point: *const Affine, factor: *const [32]u8) Error!void {
+            try Driver.call(.blind, blind_inner, .{ out, point, factor });
+        }
+
+        fn blind_inner(ctx: Context, out: *Point, point: *const Affine, factor: *const [32]u8) Error!void {
+            const hw = try Pka.init(ctx);
+            var lambda = decode(factor);
+            defer std.crypto.secureZero(u32, &lambda);
+            try hw.load(x, &decode(&point[0]));
+            try hw.load(y, &decode(&point[1]));
+            try hw.load(z, &lambda);
+            try hw.mul(x3, x, z);
+            try hw.mul(y3, y, z);
+            out.* = .{ try hw.read(x3), try hw.read(y3), lambda };
         }
 
         pub fn double(comptime kind: core.Kind, out: *Point, p: *const Point) Error!void {

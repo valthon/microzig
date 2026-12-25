@@ -388,7 +388,7 @@ adapter's `run` the dispatcher and the bridge handle the same values:
   compares one address (`ecp_provider.c`). The adapter's `blind` bracket loads the
   bytes and multiplies them by the factor in a fixed opcode sequence, and the `public` start decodes
   them into words with no branch
-  (`port/nordic/nrf5x/src/hal/cc310/p256.zig`). The step route and the software
+  (`port/nordic/nrf5x/src/hal/cc310/p256.zig:51-54`, `:125-142`). The step route and the software
   fallback, taken when no whole call ran or a recoverable fault came back, are upstream's own
   multiplication on the caller's MPI point, which runs upstream's `mbedtls_ecp_check_pubkey`
   again (`ecp.c:2633`); that is the step route's existing behavior, not the whole route's.
@@ -600,13 +600,13 @@ The call (`run`, in `cc310_provider.zig`):
    hardware from this call. In `secret` mode, draw the factor (Secret mode).
 2. Start a job of its own, of the type `cc310_timing` already builds outside the SMP provider
    (`selftest/cc310_timing.zig`), from the scalar and the point, through its start from a
-   projective point (`start_projective`, `cc310_job.zig`); `start_dh` is that
+   projective point (`start_projective`, `cc310_job.zig:59-64`); `start_dh` (`:52-55`) is that
    start with Z = 1.
-3. Step the job to its end with no entropy source (`cc310_job.zig`): the table, window,
+3. Step the job to its end with no entropy source (`cc310_job.zig:66`): the table, window,
    doubling, inversion and encoding units of BLE P-256 on the PKA, each in its own power bracket
    with the production wait bounds. Nothing but the job's units runs between them.
 4. Wipe the job, the scalar copy and the factor on every exit, as `clear_job` does for the SMP
-   job (`ble/crypto.zig`), and return the affine result.
+   job (`ble/crypto.zig:167-170`), and return the affine result.
 
 The PKA keeps nothing across brackets (Invariants), and the call's table and accumulator are its
 own, so an SMP job that is between two slices is neither read nor disturbed; it resumes when the
