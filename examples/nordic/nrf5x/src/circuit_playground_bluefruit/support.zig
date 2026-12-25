@@ -1,0 +1,24 @@
+const microzig = @import("microzig");
+const hal = microzig.hal;
+
+pub const adc_full_scale = 4096;
+
+// The HAL retains the DMA loan if STOP times out.
+var adc_result: i16 align(4) = undefined;
+
+pub fn deadline(us: u64) microzig.drivers.time.Absolute {
+    return microzig.drivers.time.make_timeout_us(hal.time.get_time_since_boot(), us);
+}
+
+pub fn analog_count(input: hal.saadc.Input) !u32 {
+    // nRF52840 PS v1.11 §6.23.3. Gain and reference cancel VDD, so
+    // the conversion is proportional to the sensed fraction of the rail.
+    const sample = try hal.saadc.sample(.{
+        .positive = input,
+        .gain = .Gain1_4,
+        .reference = .VDD1_4,
+    }, &adc_result, deadline(20_000));
+    // A 12-bit single-ended converter clips the top endpoint to 4095.
+    if (sample >= adc_full_scale - 1) return adc_full_scale;
+    return @intCast(@max(0, sample));
+}

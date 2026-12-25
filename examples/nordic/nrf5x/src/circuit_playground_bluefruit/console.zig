@@ -1,0 +1,74 @@
+const std = @import("std");
+const microzig = @import("microzig");
+const cdc = @import("cdc_console");
+const nrf = microzig.hal;
+const usb = microzig.core.usb;
+const Terminal = @import("terminal.zig").Terminal;
+
+pub const Console = struct {
+    device: nrf.usbd.USBD,
+    controller: Controller = .init,
+    terminal: Terminal = .{},
+    /// The configuration that `terminal` belongs to.
+    terminal_generation: u32 = 0,
+
+    const Controller = usb.DeviceController(.{
+        .device_triple = .unspecified,
+        .bcd_device = .v1_00,
+        .serial = "cpb-example",
+        .device_capabilities = nrf.usbd.USBD.device_capabilities,
+    }, &.{usb.Configuration(
+        .{ .attributes = .{ .self_powered = false }, .max_current_ma = 100 },
+        .{ .serial = usb.drivers.CDC{} },
+    )});
+
+    pub fn init() Console {
+        nrf.clocks.hfxo.start();
+        return .{ .device = .init() };
+    }
+
+    /// Serve USB. Also services a watchdog that an earlier image left running, so call
+    /// it at least every few seconds.
+    pub fn poll(self: *Console) void {
+        microzig.board.feed_bootloader_fallback();
+        cdc.poll(&self.device, &self.controller);
+    }
+
+    pub fn serial(self: *Console) ?*usb.drivers.CDC.Runtime {
+        return cdc.serial(&self.device, &self.controller);
+    }
+
+    /// True once for each terminal that opens the port, as soon as it shows what
+    /// is printed. Call regularly.
+    pub fn terminal_opened(self: *Console) bool {
+        const generation = self.device.get_configuration_generation();
+        if (generation != self.terminal_generation) self.terminal = .{};
+        self.terminal_generation = generation;
+        const port = self.serial() orelse return false;
+        return self.terminal.has_opened(port.dtr, port.dtr_drops(), nrf.time.get_time_since_boot().to_us());
+    }
+
+    /// Write one line, polling USB while the host is slow. This can block for
+    /// 100 ms without progress. `error.Disconnected` means that the connection
+    /// or configuration changed, so input read before the call is stale.
+    pub fn print(self: *Console, comptime fmt: []const u8, args: anytype) error{Disconnected}!void {
+        var buffer: [240]u8 = undefined;
+        const bytes = std.fmt.bufPrint(&buffer, fmt ++ "\r\n", args) catch "Console line too long\r\n";
+        if (!cdc.write_all(&self.device, &self.controller, bytes)) return error.Disconnected;
+    }
+
+    /// Repeat a failure so that a terminal opened later still shows it.
+    pub fn fail(self: *Console, comptime fmt: []const u8, args: anytype) noreturn {
+        var next: u64 = 0;
+        while (true) {
+            self.poll();
+            if (self.serial() == null) continue;
+            const now = nrf.time.get_time_since_boot().to_us();
+            if (now < next) continue;
+            next = now + 500_000;
+            self.print(fmt, args) catch |err| switch (err) {
+                error.Disconnected => continue, // Repeat it to the next connection.
+            };
+        }
+    }
+};

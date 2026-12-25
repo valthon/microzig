@@ -1,6 +1,6 @@
 # nRF52840 peripheral drivers
 
-Covers: port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/clocks.zig, port/nordic/nrf5x/src/hal/ecb.zig, port/nordic/nrf5x/src/hal/gpiote.zig, port/nordic/nrf5x/src/hal/nvmc.zig, port/nordic/nrf5x/src/hal/pdm.zig, port/nordic/nrf5x/src/hal/power.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/pwm.zig, port/nordic/nrf5x/src/hal/qspi.zig, port/nordic/nrf5x/src/hal/rng.zig, port/nordic/nrf5x/src/hal/rtc.zig, port/nordic/nrf5x/src/hal/saadc.zig, port/nordic/nrf5x/src/hal/temp.zig, port/nordic/nrf5x/src/hal/time.zig, port/nordic/nrf5x/src/hal/timer.zig, port/nordic/nrf5x/src/hal/wdt.zig, port/nordic/nrf5x/src/hal/drivers.zig, examples/nordic/nrf5x/src/selftest/timing.zig, examples/nordic/nrf5x/src/selftest/storage.zig, examples/nordic/nrf5x/src/selftest/analog.zig, examples/nordic/nrf5x/src/selftest/sense.zig
+Covers: port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/clocks.zig, port/nordic/nrf5x/src/hal/ecb.zig, port/nordic/nrf5x/src/hal/gpiote.zig, port/nordic/nrf5x/src/hal/nvmc.zig, port/nordic/nrf5x/src/hal/pdm.zig, port/nordic/nrf5x/src/hal/power.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/pwm.zig, port/nordic/nrf5x/src/hal/qspi.zig, port/nordic/nrf5x/src/hal/rng.zig, port/nordic/nrf5x/src/hal/rtc.zig, port/nordic/nrf5x/src/hal/saadc.zig, port/nordic/nrf5x/src/hal/temp.zig, port/nordic/nrf5x/src/hal/time.zig, port/nordic/nrf5x/src/hal/timer.zig, port/nordic/nrf5x/src/hal/wdt.zig, port/nordic/nrf5x/src/hal/drivers.zig, examples/nordic/nrf5x/src/selftest/timing.zig, examples/nordic/nrf5x/src/selftest/storage.zig, examples/nordic/nrf5x/src/selftest/analog.zig, examples/nordic/nrf5x/src/selftest/sense.zig, examples/nordic/nrf5x/src/selftest/circuit_playground.zig
 
 ## Purpose
 
@@ -159,6 +159,8 @@ mode. An error before the comparator is turned off changes nothing.
   GPIOTE, PPI with fork and group), `selftest/storage.zig` (NVMC, QSPI), `selftest/analog.zig`
   (SAADC, TEMP, RNG, reset reason, watchdog status) and `selftest/sense.zig` (PWM timing and end
   levels, PDM microphone).
+- Hardware, on an Adafruit Circuit Playground Bluefruit: `selftest/circuit_playground.zig` (SAADC with
+  two sensors, PDM reusing buffers in one long recording, QSPI).
 
 ## Open questions
 

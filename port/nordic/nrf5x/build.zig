@@ -32,6 +32,9 @@ boards: struct {
     nicekeyboards: struct {
         nice_nano: *const microzig.Target,
     },
+    adafruit: struct {
+        circuit_playground_bluefruit: *const microzig.Target,
+    },
     seeed: struct {
         xiao_nrf52840_sense: *const microzig.Target,
     },
@@ -251,6 +254,32 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                         .name = "XIAO nRF52840 Sense",
                         .url = "https://wiki.seeedstudio.com/XIAO_BLE",
                         .root_source_file = b.path("src/boards/xiao_nrf52840_sense.zig"),
+                    },
+                }),
+            },
+            .adafruit = .{
+                // S140 v6 applications start at 0x26000. The bootloader that the
+                // board ships with silently skips UF2 blocks from 0xAD000 on (README.md),
+                // so the linker refuses an image that reaches that far. Reserve MBR and
+                // breadcrumb RAM as on XIAO.
+                .circuit_playground_bluefruit = chip_nrf52840.derive(.{
+                    .preferred_binary_format = .{ .uf2 = .{ .family_id = .NRF52840 } },
+                    .chip = .{
+                        .name = "nrf52840",
+                        .url = "https://www.nordicsemi.com/products/nrf52840",
+                        .register_definition = .{
+                            .svd = nrfx.path("bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd"),
+                        },
+                        .memory_regions = &.{
+                            .{ .tag = .flash, .offset = 0x00026000, .length = 0xAD000 - 0x26000, .access = .rx },
+                            .{ .tag = .ram, .offset = 0x20000010, .length = 0x40000 - 0x10, .access = .rwx },
+                        },
+                        .patch_files = nrf52840_patches,
+                    },
+                    .board = .{
+                        .name = "Adafruit Circuit Playground Bluefruit",
+                        .url = "https://www.adafruit.com/product/4333",
+                        .root_source_file = b.path("src/boards/circuit_playground_bluefruit.zig"),
                     },
                 }),
             },

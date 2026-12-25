@@ -723,3 +723,46 @@ pub fn I2C_DMA_Device(comptime tx_bytes: usize, comptime rx_bytes: usize) type {
         }
     };
 }
+
+/// Adapts a GPIO pin to Digital_IO. Keep this handle alive while it is borrowed.
+pub const GPIO_Device = struct {
+    pin: hal.gpio.Pin,
+
+    pub fn digital_io(self: *GPIO_Device) Digital_IO {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: Digital_IO.VTable = .{
+        .set_direction_fn = set_direction,
+        .set_bias_fn = set_bias,
+        .write_fn = write,
+        .read_fn = read,
+    };
+
+    fn get_pin(ctx: *anyopaque) hal.gpio.Pin {
+        const self: *GPIO_Device = @ptrCast(@alignCast(ctx));
+        return self.pin;
+    }
+
+    fn set_direction(ctx: *anyopaque, direction: Digital_IO.Direction) Digital_IO.SetDirError!void {
+        const pin = get_pin(ctx);
+        pin.set_direction(if (direction == .input) .in else .out);
+        // Keep read() meaningful when the pin is driving an output.
+        pin.set_input_buffer(.connect);
+    }
+
+    fn set_bias(ctx: *anyopaque, bias: ?Digital_IO.State) Digital_IO.SetBiasError!void {
+        get_pin(ctx).set_pull(if (bias) |side| switch (side) {
+            .low => .down,
+            .high => .up,
+        } else .disabled);
+    }
+
+    fn write(ctx: *anyopaque, state: Digital_IO.State) Digital_IO.WriteError!void {
+        get_pin(ctx).put(state.value());
+    }
+
+    fn read(ctx: *anyopaque) Digital_IO.ReadError!Digital_IO.State {
+        return @fromBackingInt(@intCast(get_pin(ctx).read()));
+    }
+};
