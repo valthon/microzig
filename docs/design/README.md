@@ -148,3 +148,4 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Thread on the EFR32MG24](efr32-openthread.md) | Thread node and radio co-processor: receive rules of the RCP hooks, DMA serial port, bindings (design) |
 | [EFR32MG24 Bluetooth LE controller](efr32-ble.md) | the vendor link layer behind `HCI_Transport`: its interrupt, memory, random numbers and packet encryption |
 | [CI selection and image comparison](ci.md) | when jobs run, port selection from the build files, package cache, firmware image comparison |
+| [nRF52840 CryptoCell CC310](nrf-cc310.md) | register-level P-256 and SHA-256 for BLE SMP and OpenThread, comptime opt-in |
