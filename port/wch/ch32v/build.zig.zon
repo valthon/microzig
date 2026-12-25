@@ -14,5 +14,6 @@
         "src",
         "patches",
         "test",
+        "uf2_loader",
     },
 }
