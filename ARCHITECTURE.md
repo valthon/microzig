@@ -71,8 +71,8 @@ _build-internals/_.
 
 Current ports: ESP32 (_espressif/esp_), GD32 (_gigadevice/gd32_), ATmega/ATtiny/SAMD51
 (_microchip/_), nRF5x (_nordic/nrf5x_), LPC/MCX (_nxp/_), RP2040/RP2350 (_raspberrypi/rp2xxx_),
-STM32 (_stmicro/stm32_), MSP430/MSPM0/TM4C (_texasinstruments/_), CH32V (_wch/ch32v_), CH32H
-(_wch/ch32h_).
+EFR32 (_silabs/efr32_), STM32 (_stmicro/stm32_), MSP430/MSPM0/TM4C (_texasinstruments/_), CH32V
+(_wch/ch32v_), CH32H (_wch/ch32h_).
 
 ### _drivers/_
 

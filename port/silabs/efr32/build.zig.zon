@@ -1,0 +1,10 @@
+.{
+    .name = .mz_port_silabs_efr32,
+    .fingerprint = 0x3fb84b18f9070025,
+    .version = "0.0.0",
+    .dependencies = .{
+        .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
+        .regz = .{ .path = "../../../tools/regz", .lazy = true },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "README.md", "src", "tools", "patches" },
+}

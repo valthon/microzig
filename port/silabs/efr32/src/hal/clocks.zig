@@ -1,0 +1,330 @@
+const mz = @import("microzig");
+const hal = @import("../hal.zig");
+const p = mz.chip.peripherals;
+const cmu = p.CMU;
+const plan = @import("clocks/plan.zig");
+const tuning = @import("clocks/tuning.zig");
+const arithmetic = @import("time_arithmetic.zig");
+pub const Config = plan.Config;
+pub const LfSource = plan.LfSource;
+pub const TimeBase = plan.TimeBase;
+pub const selected = plan.resolve(hal.options.clock orelse hal.board_options.clock, hal.board_options.hfxo_hz, hal.options.time_base);
+pub const rates = selected.rates;
+pub const pclk_tolerance = plan.tolerance(selected.config.sysclk);
+pub const timer_tolerance = plan.tolerance(selected.config.em01a);
+
+pub const dpll_limit_us = 50_000;
+// DS Tables 4.25–4.26 give typical starts of 188 us and 52 ms.
+// Qualification and the board's 12.5 pF crystal warrant additional margin.
+const hfxo_amplitude_us = 188 * 16;
+pub var hfxo_limit_us: u32 = 0;
+
+fn hfxo_budget_us(xtalcfg: @TypeOf(p.HFXO0.XTALCFG.read())) u32 {
+    // RM §9.2.5.2, in encoding order. The written minima, rather than
+    // the names of the encodings, define the delay.
+    const steady_us = [_]u32{ 16, 41, 83, 125, 166, 208, 250, 333, 416, 500, 666, 833, 1666, 2500, 4166, 7500 };
+    const bias_us = [_]u32{ 8, 20, 41, 62, 83, 104, 125, 166, 208, 250, 333, 416, 833, 1250, 2083, 3750 };
+    const steady_index: u4 = @backingInt(xtalcfg.TIMEOUTSTEADY);
+    const bias_index: u4 = @backingInt(xtalcfg.TIMEOUTCBLSB);
+    // The bias algorithm has no specified step count. Budget a settling
+    // interval for every code in the 8-bit COREBIASANA range and one final
+    // interval after restoring the selected code. Both delays can run 40% long.
+    const settling_us = steady_us[steady_index] + 257 * bias_us[bias_index];
+    return hfxo_amplitude_us + (settling_us * 14 + 9) / 10;
+}
+// Add the reset configuration's 32768-cycle qualification (RM §9.5.5.3).
+pub const lfxo_limit_us = 1_000_000 + 52_000 * 16;
+// DS Table 4.29: 11.7 ms typical in precision mode. Add four low-frequency
+// synchronization cycles (RM §4.2.4.4.4) and use a fourfold margin.
+const lfrco_sync_us = 4 * (11_700 + 4 * 32);
+pub var hfxo_cycles: u32 = 0;
+pub var dpll_cycles: u32 = 0;
+
+/// DWT CYCCNT. ARM Cortex-M33 DWT registers use the PPB and need no CMU gate.
+const core = mz.cpu.peripherals;
+
+pub fn start_cycle_counter() void {
+    core.dcb.DEMCR.modify(.{ .TRCENA = 1 });
+    core.dwt.CYCCNT = 0;
+    core.dwt.CTRL.modify(.{ .CYCCNTENA = 1 });
+}
+
+pub fn cycles() u32 {
+    return core.dwt.CYCCNT;
+}
+
+pub const Deadline = struct {
+    start: u32,
+    budget: u32,
+
+    pub fn expired(self: Deadline) bool {
+        return cycles() -% self.start >= self.budget;
+    }
+};
+
+/// Panics if the time is longer than half the range of the 32-bit cycle
+/// counter, about 27 s at 78 MHz. Poll `expired` at least that often.
+pub fn deadline(us: u32, max_mhz: u32) Deadline {
+    const budget = arithmetic.cycle_budget(us, max_mhz) orelse @panic("Deadline is too long for the cycle counter");
+    return .{ .start = cycles(), .budget = budget };
+}
+
+/// A ready event wins if it is already visible when the deadline is checked.
+pub fn wait(register: anytype, mask: u32, wanted: u32, limit: Deadline) bool {
+    // At most one observation per cycle even if CYCCNT gets stopped.
+    for (0..@max(limit.budget, 1)) |_| {
+        if (register.raw & mask == wanted) return true;
+        if (limit.expired()) return false;
+    }
+    return false;
+}
+
+pub fn wait_or_panic(register: anytype, mask: u32, wanted: u32, limit: Deadline, comptime message: []const u8) void {
+    if (!wait(register, mask, wanted, limit)) @panic(message);
+}
+
+pub const Gate = enum {
+    ldma,
+    prs,
+    timer1,
+    usart0,
+    eusart0,
+    sysrtc,
+    gpio,
+    buram,
+    burtc,
+};
+
+pub fn enable(comptime gate: Gate) void {
+    gate_write(gate, .set);
+}
+
+pub fn disable(comptime gate: Gate) void {
+    switch (gate) {
+        .ldma, .prs, .sysrtc, .gpio => @compileError("This EFR32 gate stays open"),
+        .timer1 => if (hal.options.time_base == .timer1) @compileError("TIMER1 belongs to the time base"),
+        else => {},
+    }
+    gate_write(gate, .clear);
+}
+
+/// Poll a single snapshot of the named bits per iteration.
+pub inline fn wait_bits(register: anytype, comptime names: []const []const u8, comptime set: bool, limit: Deadline) bool {
+    const mask = hal.field_mask(register, names);
+    return wait(register, mask, if (set) mask else 0, limit);
+}
+
+fn wait_bits_or_panic(register: anytype, comptime names: []const []const u8, comptime set: bool, limit: Deadline, comptime message: []const u8) void {
+    if (!wait_bits(register, names, set, limit)) @panic(message);
+}
+
+fn gate_write(comptime gate: Gate, action: hal.RegisterAlias) void {
+    if (gate == .eusart0) {
+        hal.write_alias_bits(&cmu.CLKEN1, action, &.{"EUSART0"});
+    } else {
+        const field = switch (gate) {
+            .ldma => "LDMA",
+            .timer1 => "TIMER1",
+            .usart0 => "USART0",
+            .gpio => "GPIO",
+            .prs => "PRS",
+            .buram => "BURAM",
+            .burtc => "BURTC",
+            .sysrtc => "SYSRTC0",
+            .eusart0 => unreachable,
+        };
+        hal.write_alias_bits(&cmu.CLKEN0, action, &.{field});
+    }
+}
+
+pub fn open_startup_gates() void {
+    const startup_fields = [_][]const u8{
+        "SYSCFG", "DPLL0", "HFRCO0", "HFXO0", "FSRCO", "LFRCO", "LFXO", "GPIO", "SYSRTC0",
+    };
+    const fields: []const []const u8 = if (hal.options.time_base == .timer1)
+        &(startup_fields ++ .{"TIMER1"})
+    else
+        &startup_fields;
+    hal.write_alias_bits(&cmu.CLKEN0, .set, fields);
+    hal.write_alias_bits(&cmu.CLKEN1, .set, &.{"MSC"});
+}
+
+/// Used by the self-test's panic path once peripheral attribution is set.
+pub fn select_fsrco_for_panic() void {
+    const wait_states = p.MSC.READCTRL.read().MODE;
+    if (wait_states == .WS0) p.MSC.READCTRL.write(.{ .MODE = .WS1 });
+    cmu.SYSCLKCTRL.write(hal.register_value(&cmu.SYSCLKCTRL, .{ .CLKSEL = .FSRCO }));
+    asm volatile ("dsb\nisb" ::: .{ .memory = true });
+}
+
+pub fn select_fsrco() void {
+    cmu.SYSCLKCTRL.modify(.{ .CLKSEL = .FSRCO });
+    asm volatile ("dsb\nisb" ::: .{ .memory = true });
+}
+
+fn start_hfxo() void {
+    const hfxo = p.HFXO0;
+    hfxo.LOCK.write(.{ .LOCKKEY = .UNLOCK });
+    hfxo_limit_us = hfxo_budget_us(hfxo.XTALCFG.read());
+    hal.write_alias_bits(&hfxo.CTRL, .set, &.{"DISONDEMAND"});
+    hal.write_alias_bits(&hfxo.CTRL, .clear, &.{"FORCEEN"});
+    wait_bits_or_panic(&hfxo.STATUS, &.{ "SYNCBUSY", "ENS" }, false, deadline(hfxo_limit_us, 22), "HFXO disable timed out");
+    const token: *const volatile u16 = @ptrFromInt(0x0fe00100);
+    const device: ?u8 = if (p.DEVINFO.MODULEINFO.read().HFXOCALVAL == .VALID)
+        @backingInt(p.DEVINFO.MODXOCAL.read().HFXOCTUNEXIANA)
+    else
+        null;
+    const trim = tuning.hfxo(device, token.*, hal.board_options.hfxo_tuning);
+    var xtal = hfxo.XTALCTRL.read();
+    xtal.CTUNEXIANA = @fromBackingInt(@intCast(trim.xi));
+    xtal.CTUNEXOANA = @fromBackingInt(@intCast(trim.xo));
+    hfxo.XTALCTRL.write(xtal);
+    const target = deadline(hfxo_limit_us, 22);
+    hal.write_alias_bits(&hfxo.CTRL, .set, &.{"FORCEEN"});
+    wait_bits_or_panic(&hfxo.STATUS, &.{ "RDY", "COREBIASOPTRDY" }, true, target, "HFXO start timed out");
+    hfxo_cycles = cycles() -% target.start;
+    hal.write_alias_bits(&hfxo.CTRL, .clear, &.{"DISONDEMAND"});
+}
+
+fn start_dpll(comptime ratio: plan.Dpll) void {
+    const dpll = p.DPLL0;
+    dpll.LOCK.write(.{ .LOCKKEY = .UNLOCK });
+    dpll.EN.write(hal.register_value(&dpll.EN, .{ .EN = .DEFAULT }));
+    // Software lock limit. RM §9.4.3 gives no maximum.
+    const stopped = deadline(dpll_limit_us, 22);
+    wait_bits_or_panic(&dpll.EN, &.{"DISABLING"}, false, stopped, "DPLL disable timed out");
+    wait_bits_or_panic(&dpll.STATUS, &.{"ENS"}, false, stopped, "DPLL still enabled");
+    const index = selected.hfrco_cal_index.?;
+    // RM §9.3.3.3 requires the factory CAL word for the selected band.
+    const factory = &p.DEVINFO.HFRCODPLLCAL[index].HFRCODPLLCAL;
+    wait_bits_or_panic(&p.HFRCO0.STATUS, &.{ "FREQBSY", "SYNCBUSY" }, false, deadline(20, 22), "HFRCO tuning busy");
+    // Preserve the factory word other than the two unnamed bits 7 and 14.
+    p.HFRCO0.CAL.write_raw(factory.raw & 0xffff_bf7f);
+    wait_bits_or_panic(&p.HFRCO0.STATUS, &.{ "FREQBSY", "SYNCBUSY" }, false, deadline(20, 22), "HFRCO tuning timed out");
+    cmu.DPLLREFCLKCTRL.write(.{ .CLKSEL = .HFXO });
+    dpll.CFG1.write(.{ .N = @fromBackingInt(ratio.n), .M = @fromBackingInt(ratio.m) });
+    dpll.CFG.write(hal.register_value(&dpll.CFG, .{
+        .MODE = .PLL,
+        .EDGESEL = 1, // Falling edge.
+        .AUTORECOVER = 1,
+    }));
+    hal.write_alias_bits(&dpll.IF, .clear, &.{ "LOCK", "LOCKFAILLOW", "LOCKFAILHIGH" });
+    const target = deadline(dpll_limit_us, 22);
+    dpll.EN.write(hal.register_value(&dpll.EN, .{ .EN = 1 }));
+    for (0..target.budget) |_| {
+        const flags = dpll.IF.raw;
+        if (flags & hal.field_mask(&dpll.IF, &.{ "LOCKFAILLOW", "LOCKFAILHIGH" }) != 0) @panic("DPLL lock failed");
+        if (flags & hal.field_mask(&dpll.IF, &.{"LOCK"}) != 0) {
+            dpll_cycles = cycles() -% target.start;
+            return;
+        }
+        if (target.expired()) break;
+    }
+    @panic("DPLL lock timed out");
+}
+
+fn group_mux(comptime source: plan.Source) @TypeOf(.enum_literal) {
+    return switch (source) {
+        .dpll => .HFRCODPLL,
+        .hfxo => .HFXO,
+        .fsrco => .FSRCO,
+    };
+}
+
+pub fn init_high_frequency() void {
+    const needs_hfxo = selected.dpll != null or selected.config.sysclk == .hfxo or
+        selected.config.em01a == .hfxo or selected.config.em01c == .hfxo;
+    if (needs_hfxo) start_hfxo();
+
+    var sysclk = hal.register_value(&cmu.SYSCLKCTRL, .{
+        .CLKSEL = .FSRCO,
+        .PCLKPRESC = if (selected.config.pclk_div == .div2) .DIV2 else .DIV1,
+        .RHCLKPRESC = if (selected.config.rhclk_div == .div2) .DIV2 else .DIV1,
+    });
+    p.MSC.READCTRL.write(.{ .MODE = @fromBackingInt(selected.flash_wait_states) });
+    cmu.SYSCLKCTRL.write(sysclk);
+    if (selected.dpll) |ratio| {
+        cmu.EM01GRPACLKCTRL.write(.{ .CLKSEL = .FSRCO });
+        cmu.EM01GRPCCLKCTRL.write(.{ .CLKSEL = .FSRCO });
+        start_dpll(ratio);
+    }
+
+    cmu.EM01GRPACLKCTRL.write(.{ .CLKSEL = group_mux(selected.config.em01a) });
+    cmu.EM01GRPCCLKCTRL.write(.{ .CLKSEL = group_mux(selected.config.em01c) });
+    sysclk.CLKSEL = switch (selected.config.sysclk) {
+        .fsrco => .FSRCO,
+        .dpll => .HFRCODPLL,
+        .hfxo => .HFXO,
+    };
+    cmu.SYSCLKCTRL.write(sysclk);
+    asm volatile ("dsb\nisb" ::: .{ .memory = true });
+
+    if (needs_hfxo)
+        hal.write_alias_bits(&p.HFXO0.CTRL, .clear, &.{"FORCEEN"});
+}
+
+pub fn init_low_frequency() void {
+    const lf = hal.options.low_frequency orelse hal.board_options.low_frequency;
+    const rtc = p.SYSRTC0;
+    const lfxo = p.LFXO;
+    const lfrco = p.LFRCO;
+    lfrco.LOCK.write(.{ .LOCKKEY = .UNLOCK });
+    if (rtc.EN.raw & hal.field_mask(&rtc.EN, &.{ "EN", "DISABLING" }) != 0) {
+        // SYSRTC defaults to LFRCO after reset. Keep its request serviceable
+        // even if the previous firmware left the oscillator forced off.
+        hal.write_alias_bits(&lfrco.CTRL, .clear, &.{"DISONDEMAND"});
+        rtc.LOCK.write(.{ .LOCKKEY = .UNLOCK });
+        rtc.SWRST.write(hal.register_value(&rtc.SWRST, .{ .SWRST = 1 }));
+        const reset_limit = deadline(lfrco_sync_us, 78);
+        wait_bits_or_panic(&rtc.SWRST, &.{"RESETTING"}, false, reset_limit, "SYSRTC reset timed out");
+        wait_bits_or_panic(&rtc.EN, &.{ "EN", "DISABLING" }, false, reset_limit, "SYSRTC still enabled");
+    }
+    lfxo.LOCK.write(.{ .LOCKKEY = .UNLOCK });
+    if (lf == .lfxo) {
+        const cal = hal.register_value(&lfxo.CAL, .{
+            .GAIN = hal.board_options.lfxo_gain,
+            .CAPTUNE = tuning.lfxo_captune(hal.board_options.lfxo_tuning),
+        });
+        const cfg = hal.register_value(&lfxo.CFG, .{
+            .AGC = 1,
+            .MODE = .XTAL,
+            .TIMEOUT = .CYCLES32K,
+        });
+        const running = hal.register_value(&lfxo.CTRL, .{ .FORCEEN = 1 });
+        // Compare the entire retained configuration, including unnamed bits.
+        if (@backingInt(lfxo.STATUS.read().ENS) == 0 or lfxo.CTRL.raw != @as(u32, @bitCast(running)) or
+            lfxo.CAL.raw != @as(u32, @bitCast(cal)) or lfxo.CFG.raw != @as(u32, @bitCast(cfg)))
+        {
+            lfxo.CTRL.write(hal.register_value(&lfxo.CTRL, .{ .DISONDEMAND = 1 }));
+            const stopped = deadline(lfxo_limit_us, 78);
+            wait_bits_or_panic(&lfxo.STATUS, &.{"ENS"}, false, stopped, "LFXO disable timed out");
+            wait_bits_or_panic(&lfxo.SYNCBUSY, &.{"CAL"}, false, stopped, "LFXO calibration still busy");
+            lfxo.CFG.write(cfg);
+            lfxo.CAL.write(cal);
+            lfxo.CTRL.write(running);
+        }
+    } else if (lf == .lfrco) {
+        const running = hal.register_value(&lfrco.CTRL, .{ .FORCEEN = 1 });
+        const cfg = hal.register_value(&lfrco.CFG, .{ .HIGHPRECEN = 0 });
+        if (lfrco.CTRL.raw != @as(u32, @bitCast(running)) or lfrco.CFG.raw != @as(u32, @bitCast(cfg)) or
+            @backingInt(lfrco.STATUS.read().ENS) == 0)
+        {
+            // Move the live EM4 clock away while changing LFRCO configuration.
+            cmu.EM4GRPACLKCTRL.write(.{ .CLKSEL = .ULFRCO });
+            lfrco.CTRL.write(hal.register_value(&lfrco.CTRL, .{ .DISONDEMAND = 1 }));
+            wait_bits_or_panic(&lfrco.STATUS, &.{"ENS"}, false, deadline(lfrco_sync_us, 78), "LFRCO disable timed out");
+            lfrco.CFG.write(cfg);
+            lfrco.CTRL.write(running);
+        }
+    }
+    if (lf != .none) {
+        const mux = if (lf == .lfxo) .LFXO else .LFRCO;
+        cmu.SYSRTC0CLKCTRL.write(.{ .CLKSEL = mux });
+        cmu.WDOG0CLKCTRL.write(.{ .CLKSEL = mux });
+        cmu.WDOG1CLKCTRL.write(.{ .CLKSEL = mux });
+        cmu.EM23GRPACLKCTRL.write(.{ .CLKSEL = mux });
+        cmu.EM4GRPACLKCTRL.write(.{ .CLKSEL = mux });
+    }
+    if (lf != .lfxo) hal.write_alias_bits(&lfxo.CTRL, .clear, &.{"FORCEEN"});
+    if (lf != .lfrco) hal.write_alias_bits(&lfrco.CTRL, .clear, &.{"FORCEEN"});
+}

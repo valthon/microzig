@@ -51,12 +51,13 @@ that no other example contains. `zig build --help` in an examples directory show
 the option; the ones without it are small enough to build whole.
 
 Once, before you call the change done, run the Ports workflow's steps that the change reaches:
-`zig build test` in every `port/<vendor>/<family>` you changed, and in `examples/espressif/esp` or
-`examples/raspberrypi/rp2xxx` if you changed a source their host tests use (their `build.zig` lists
-them; the RP2xxx tests also cover sources in `examples/wch/ch32v` and `examples/nordic/nrf5x`), and
-`zig build -Doptimize=ReleaseSmall` in every examples directory that uses what you changed. A
-change to `core/`, `drivers/`, `tools/`, `modules/`, `build-internals/`, the root `build.zig`, a
-`build.zig.zon` or `.tool-versions` reaches every port, so run every step the Ports workflow runs.
+`zig build test` in every `port/<vendor>/<family>` you changed, and in `examples/espressif/esp`,
+`examples/raspberrypi/rp2xxx` or `examples/silabs/efr32` if you changed a source their host tests
+use (their `build.zig` lists them; the RP2xxx tests also cover sources in `examples/wch/ch32v` and
+`examples/nordic/nrf5x`), and `zig build -Doptimize=ReleaseSmall` in every examples directory that
+uses what you changed. A change to `core/`, `drivers/`, `tools/`, `modules/`, `build-internals/`,
+the root `build.zig`, a `build.zig.zon` or `.tool-versions` reaches every port, so run every step
+the Ports workflow runs.
 
 These local runs are the only builds a draft PR gets: CI lints drafts, and builds and tests a PR on
 Linux once it is ready for review. The Windows jobs run weekly

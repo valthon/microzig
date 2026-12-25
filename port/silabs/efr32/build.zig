@@ -1,0 +1,219 @@
+const std = @import("std");
+const microzig = @import("microzig/build-internals");
+
+const Self = @This();
+
+chips: struct {
+    efr32mg24b220f1536im48: *const microzig.Target,
+},
+
+boards: struct { seeed_xiao_mg24: *const microzig.Target },
+
+pub fn init(dep: *std.Build.Dependency) ?Self {
+    const b = dep.builder;
+    const chip = b.allocator.create(microzig.Target) catch @panic("out of memory");
+    chip.* = .{
+        .dep = dep,
+        .preferred_binary_format = .elf,
+        .zig_target = .{
+            .cpu_arch = .thumb,
+            .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m33 },
+            .cpu_features_add = std.Target.arm.featureSet(&.{.fp_armv8d16sp}),
+            .os_tag = .freestanding,
+            .abi = .eabihf,
+        },
+        .chip = .{
+            .name = "EFR32MG24B220F1536IM48",
+            .url = "https://www.silabs.com/wireless/zigbee/efr32mg24-series-2-socs",
+            .register_definition = .{ .svd = b.path("src/chips/EFR32MG24B220F1536IM48.svd") },
+            .memory_regions = &.{
+                .{ .tag = .flash, .offset = 0x08000000, .length = 1536 * 1024, .access = .rx },
+                .{ .tag = .ram, .offset = 0x20000000, .length = 256 * 1024, .access = .rwx },
+            },
+        },
+        .hal = .{ .root_source_file = b.path("src/hal.zig") },
+    };
+    return .{
+        .chips = .{ .efr32mg24b220f1536im48 = chip },
+        .boards = .{ .seeed_xiao_mg24 = chip.derive(.{ .board = .{
+            .name = "Seeed Studio XIAO MG24",
+            .url = "https://wiki.seeedstudio.com/xiao_mg24_getting_started/",
+            .root_source_file = b.path("src/boards/seeed_xiao_mg24.zig"),
+        } }) },
+    };
+}
+
+pub fn build(b: *std.Build) void {
+    const headers = b.option([]const u8, "headers", "Simplicity SDK EFR32MG24 Include directory");
+    const sdk_version = b.option([]const u8, "sdk-version", "Simplicity SDK version of the headers, recorded in the SVD");
+    const output = b.option([]const u8, "svd-out", "Destination SVD file");
+    const converter = b.createModule(.{
+        .root_source_file = b.path("tools/headers_to_svd.zig"),
+        .target = b.graph.host,
+    });
+
+    converter.addAnonymousImport("access", .{ .root_source_file = b.path("patches/access.zig") });
+
+    converter.addAnonymousImport("geometry", .{ .root_source_file = b.path("patches/geometry.zig") });
+
+    const tests = b.addTest(.{ .root_module = converter });
+    const test_step = b.step("test", "Run the port's host tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    const executable = b.addExecutable(.{ .name = "headers_to_svd", .root_module = converter });
+    const stubs = b.addWriteFiles();
+    // The converter needs device declarations only. Stub the CMSIS core
+    // include and exclude the SDK startup declarations to avoid a CMSIS dependency.
+    const stub = stubs.add("core_cm33.h", "");
+
+    const fixture = b.path("tools/fixtures/efr32mg24b220f1536im48.h");
+    for ([_][]const u8{ "CONTROL", "GUARD", "COMMENT", "PHYSICAL_ALIAS", "NESTED", "OWNER", "PART_FIELD" }, 0..) |probe, index| {
+        const input = preprocess(b, fixture, stubs.getDirectory(), b.fmt("-DPROBE_{s}", .{probe}));
+        const run = b.addRunArtifact(executable);
+        run.addFileArg(input);
+        run.addFileArg(fixture);
+        run.addFileArg(stub);
+        run.addArgs(&.{ "/dev/stdout", "0.0.0" });
+        run.expectExitCode(@intFromBool(index != 0 and index != 4));
+        switch (index) {
+            0 => run.expectStdOutMatch("<resetValue>0x8</resetValue>"),
+            1 => run.expectStdErrMatch("Unsupported SDK declaration: #define DEMO_NS"),
+            2 => run.expectStdErrMatch("efr32mg24_demo.h:14: invalid SDK input"),
+            3 => run.expectStdErrMatch("Unsupported SDK declaration: PEER_NS_BASE"),
+            4 => run.expectStdOutMatch("<enumeratedValue><name>NESTED</name><value>0x2</value>"),
+            5 => run.expectStdErrMatch("Unsupported SDK declaration: ABSENT_RX"),
+            6 => run.expectStdErrMatch("Unsupported SDK declaration: _DEMO_CTRL_VAL_LOST"),
+            else => unreachable,
+        }
+        test_step.dependOn(&run.step);
+    }
+
+    for ([_][]const u8{
+        "src/hal/clocks/plan.zig",
+        "src/hal/clocks/tuning.zig",
+        "src/hal/time_arithmetic.zig",
+        "src/hal/uart_receive.zig",
+        "src/hal/voltage_limits.zig",
+    }) |source| {
+        const hal_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(source),
+                .target = b.graph.host,
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(hal_tests).step);
+    }
+
+    add_clock_rejection_tests(b, test_step);
+
+    const svd = b.step("svd", "Generate the EFR32MG24 register definitions");
+    if (headers != null and sdk_version != null and output != null) {
+        const header: std.Build.LazyPath = .{ .cwd_relative = b.pathResolve(&.{ headers.?, "efr32mg24b220f1536im48.h" }) };
+        const input = preprocess(b, header, stubs.getDirectory(), null);
+        const run = b.addRunArtifact(executable);
+        run.addFileArg(input);
+        run.addFileArg(header);
+        run.addFileArg(stub);
+        run.addArgs(&.{ output.?, sdk_version.? });
+        run.has_side_effects = true;
+        svd.dependOn(&run.step);
+    } else {
+        svd.dependOn(&b.addFail("Supply -Dheaders, -Dsdk-version and -Dsvd-out").step);
+    }
+}
+
+fn preprocess(b: *std.Build, header: std.Build.LazyPath, stubs: std.Build.LazyPath, flag: ?[]const u8) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{
+        b.graph.zig_exe, "cc",                        "-E",               "-dD",                  "-Werror",                                 "-nostdinc",
+        "-target",       "thumb-freestanding-eabihf", "-mcpu=cortex_m33", "-DSYSTEM_EFR32MG24_H", "-DSL_TRUSTZONE_PERIPHERAL_SMU_CFGNS_S=1",
+    });
+    if (flag) |value| run.addArg(value);
+    run.addDirectoryArg2(stubs, .{ .prefix = "-I" });
+    run.addFileArg(header);
+    run.addArgs(&.{ "-MD", "-MF" });
+    _ = run.addDepFileOutputArg2("device.d", .{});
+    run.addArg("-o");
+    return run.addOutputFileArg("device.i");
+}
+
+fn add_clock_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    const sources = b.addWriteFiles();
+    const plan = b.createModule(.{ .root_source_file = b.path("src/hal/clocks/plan.zig") });
+    // Each clock plan must fail at comptime with its named diagnostic.
+    const cases = [_]struct {
+        name: []const u8,
+        config: []const u8,
+        hfxo: u32,
+        time_base: []const u8,
+    }{
+        .{ .name = "PresetRequires39MHz", .config = ".hfxo_39mhz", .hfxo = 40_000_000, .time_base = ".none" },
+        .{ .name = "HfxoOutOfRange", .config = custom_hfxo, .hfxo = 40_000_001, .time_base = ".none" },
+        .{ .name = "FractionalTimerPrescale", .config = custom_hfxo, .hfxo = 39_500_000, .time_base = ".timer1" },
+        .{ .name = "SysclkTooFast", .config = custom_dpll, .hfxo = 39_000_001, .time_base = ".none" },
+        .{ .name = "PclkTooFast", .config = custom_dpll, .hfxo = 39_000_000, .time_base = ".none" },
+        .{ .name = "RhclkTooFast", .config = custom_dpll_pclk_divided, .hfxo = 39_000_000, .time_base = ".none" },
+        .{ .name = "FractionalBusRate", .config = custom_hfxo_pclk_divided, .hfxo = 39_000_001, .time_base = ".none" },
+        .{ .name = "PeripheralGroupTooFast", .config = custom_em01_dpll, .hfxo = 39_000_000, .time_base = ".none" },
+        .{ .name = "ConflictingDpllRatios", .config = custom_two_dplls, .hfxo = 39_000_000, .time_base = ".none" },
+        .{ .name = "FractionalDpllRate", .config = custom_fractional_dpll, .hfxo = 39_000_001, .time_base = ".none" },
+        .{ .name = "DpllNTooSmall", .config = clock_config(".{ .dpll = .{ .n = 300, .m = 300 } }", ".hfxo", ".div1"), .hfxo = 39_000_000, .time_base = ".none" },
+        .{ .name = "DpllOutsideHfrcoBands", .config = clock_config(".{ .dpll = .{ .n = 319, .m = 3999 } }", ".hfxo", ".div1"), .hfxo = 39_000_000, .time_base = ".none" },
+        .{ .name = "DpllRateTooLarge", .config = custom_large_dpll, .hfxo = 39_000_000, .time_base = ".none" },
+    };
+    for (cases) |case| {
+        const object = b.addObject(.{
+            .name = case.name,
+            .root_module = b.createModule(.{
+                .root_source_file = sources.add(b.fmt("{s}.zig", .{case.name}), b.fmt(
+                    \\comptime {{ _ = @import("plan").resolve({s}, {d}, {s}); }}
+                , .{ case.config, case.hfxo, case.time_base })),
+                .target = b.graph.host,
+            }),
+        });
+        object.root_module.addImport("plan", plan);
+        object.expect_errors = .{ .contains = b.fmt("Invalid EFR32MG24 clock plan: {s}", .{case.name}) };
+        test_step.dependOn(&object.step);
+    }
+    // These expressions exceed oscillator tuning or USART baud limits.
+    const hardware_cases = [_]struct {
+        name: []const u8,
+        module: []const u8,
+        expression: []const u8,
+        diagnostic: []const u8,
+    }{
+        .{ .name = "lfxo-captune", .module = "tuning", .expression = "lfxo_captune(0x50)", .diagnostic = "LFXO CAPTUNE must be at most 0x4f" },
+        .{ .name = "baud-oversampling", .module = "plan", .expression = "uart_divider(39000000, m.tolerance(.hfxo), 3000000)", .diagnostic = "USART baud exceeds its 16x sampling clock" },
+        .{ .name = "baud-divider-width", .module = "plan", .expression = "uart_divider(39000000, m.tolerance(.hfxo), 1)", .diagnostic = "USART baud divider does not fit" },
+        .{ .name = "baud-source-tolerance", .module = "plan", .expression = "uart_divider(20000000, m.tolerance(.fsrco), 115200)", .diagnostic = "USART worst-case baud error exceeds 2 percent" },
+    };
+    for (hardware_cases) |case| {
+        const object = b.addObject(.{
+            .name = case.name,
+            .root_module = b.createModule(.{
+                .root_source_file = sources.add(b.fmt("invalid-{s}.zig", .{case.name}), b.fmt(
+                    \\const m = @import("{s}");
+                    \\comptime {{ _ = m.{s}; }}
+                , .{ case.module, case.expression })),
+                .target = b.graph.host,
+            }),
+        });
+        object.root_module.addImport(case.module, b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/hal/clocks/{s}.zig", .{case.module})),
+        }));
+        object.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&object.step);
+    }
+}
+
+const custom_hfxo = clock_config(".hfxo", ".hfxo", ".div1");
+const custom_dpll = clock_config(".{ .dpll = .{ .n = 3839, .m = 1919 } }", ".hfxo", ".div1");
+const custom_dpll_pclk_divided = clock_config(".{ .dpll = .{ .n = 3839, .m = 1919 } }", ".hfxo", ".div2");
+const custom_hfxo_pclk_divided = clock_config(".hfxo", ".hfxo", ".div2");
+const custom_em01_dpll = clock_config(".hfxo", ".{ .dpll = .{ .n = 3839, .m = 1279 } }", ".div1");
+const custom_two_dplls = clock_config(".{ .dpll = .{ .n = 3839, .m = 1919 } }", ".{ .dpll = .{ .n = 3839, .m = 1279 } }", ".div2");
+const custom_fractional_dpll = clock_config(".hfxo", ".{ .dpll = .{ .n = 3839, .m = 1022 } }", ".div1");
+const custom_large_dpll = clock_config(".hfxo", ".{ .dpll = .{ .n = 4095, .m = 0 } }", ".div1");
+
+fn clock_config(comptime sysclk: []const u8, comptime em01a: []const u8, comptime pclk_div: []const u8) []const u8 {
+    return ".{ .custom = .{ .sysclk = " ++ sysclk ++ ", .em01a = " ++ em01a ++
+        ", .em01c = .fsrco, .pclk_div = " ++ pclk_div ++ ", .rhclk_div = .div1 } }";
+}

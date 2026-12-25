@@ -1,0 +1,125 @@
+const microzig = @import("microzig");
+
+pub const RegisterAlias = enum(usize) {
+    set = 0x1000,
+    clear = 0x2000,
+    toggle = 0x3000,
+};
+
+/// Write a mask through an atomic alias of a register in a block that provides
+/// SET/CLR/TGL windows. See EFR32xG24 Reference Manual §4.2.4.3.
+pub inline fn write_alias(register: anytype, alias: RegisterAlias, mask: u32) void {
+    const address = @intFromPtr(register) + @backingInt(alias);
+    const window: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(address);
+    window.write_raw(mask);
+}
+
+/// Build a full register value with zero in every unspecified field.
+pub inline fn register_value(register: anytype, fields: anytype) @TypeOf(register.*).underlying_type {
+    const Value = @TypeOf(register.*).underlying_type;
+    var value: Value = @bitCast(@as(u32, 0));
+    inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |name| {
+        const field = @field(fields, name);
+        @field(value, name) = switch (@typeInfo(@TypeOf(field))) {
+            .int, .comptime_int => if (@typeInfo(@FieldType(Value, name)) == .@"enum")
+                @fromBackingInt(@intCast(field))
+            else
+                field,
+            else => field,
+        };
+    }
+    return value;
+}
+
+/// Build a mask from the generated names of single-bit fields.
+pub inline fn field_mask(register: anytype, comptime names: []const []const u8) u32 {
+    const Value = @TypeOf(register.*).underlying_type;
+    return comptime blk: {
+        var mask: u32 = 0;
+        for (names) |name| {
+            if (@bitSizeOf(@FieldType(Value, name)) != 1)
+                @compileError("Expected a single-bit field: " ++ name);
+            mask |= @as(u32, 1) << @bitOffsetOf(Value, name);
+        }
+        break :blk mask;
+    };
+}
+
+pub inline fn write_alias_bits(register: anytype, alias: RegisterAlias, comptime names: []const []const u8) void {
+    write_alias(register, alias, field_mask(register, names));
+}
+
+pub const clocks = @import("hal/clocks.zig");
+pub const security = @import("hal/security.zig");
+pub const power = @import("hal/power.zig");
+pub const time = @import("hal/time.zig");
+
+pub const BoardOptions = struct {
+    clock: clocks.Config = .hfxo_dpll_78mhz,
+    low_frequency: clocks.LfSource = .lfrco,
+    supply: power.Supply = .external_dvdd,
+    hfxo_hz: u32 = 39_000_000,
+    hfxo_tuning: u8 = 60,
+    lfxo_tuning: u7 = 0,
+    lfxo_gain: u2 = 1,
+};
+
+pub const HAL_Options = struct {
+    clock: ?clocks.Config = null,
+    low_frequency: ?clocks.LfSource = null,
+    time_base: clocks.TimeBase = .timer1,
+    em2_debug: bool = false,
+};
+
+pub const options = microzig.options.hal;
+pub const board_options: BoardOptions = if (microzig.config.has_board)
+    microzig.board.options
+else
+    .{};
+
+pub const default_interrupts: microzig.InterruptOptions = .{
+    .SMU_SECURE = .{ .c = security.fault },
+    .TIMER1 = if (options.time_base == .timer1) .{ .c = time.interrupt } else null,
+};
+
+extern const _vector_table: u8;
+
+pub fn early_core_init() void {
+    const arm = microzig.cpu;
+    arm.interrupt.disable_interrupts();
+    stop_systick();
+    for (0..3) |bank| {
+        arm.peripherals.nvic.ICER[bank] = 0xffff_ffff;
+        arm.peripherals.nvic.ICPR[bank] = 0xffff_ffff;
+    }
+    // The core has already installed the vector table of a RAM image.
+    if (!arm.using_ram_vector_table and !microzig.config.ram_image) arm.peripherals.scb.VTOR = @intFromPtr(&_vector_table);
+    arm.enable_fpu();
+    clocks.start_cycle_counter();
+}
+
+pub inline fn stop_systick() void {
+    const peripherals = microzig.cpu.peripherals;
+    peripherals.systick.CTRL.write(.{ .ENABLE = 0, .TICKINT = 0, .CLKSOURCE = 0, .COUNTFLAG = 0 });
+    const icsr = &peripherals.scb.ICSR;
+    icsr.write(register_value(icsr, .{ .PENDSTCLR = 1 }));
+}
+
+pub fn init() void {
+    early_core_init();
+    const cause = power.read_reset_cause();
+    power.ensure_reset(cause);
+    security.init();
+    clocks.open_startup_gates();
+    power.init_voltage();
+    clocks.select_fsrco();
+    power.init(cause, options.em2_debug, board_options.supply);
+    clocks.init_high_frequency();
+    clocks.init_low_frequency();
+    if (options.time_base == .timer1) time.init();
+    security.check();
+    microzig.cpu.interrupt.enable_interrupts();
+}
+
+pub const gpio = @import("hal/gpio.zig");
+pub const uart = @import("hal/uart.zig");

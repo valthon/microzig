@@ -1,0 +1,9 @@
+.{
+    .name = .examples_silabs_efr32,
+    .fingerprint = 0x08cd20c20b143ef8,
+    .version = "0.0.0",
+    .dependencies = .{
+        .microzig = .{ .path = "../../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

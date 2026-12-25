@@ -11,6 +11,7 @@ const example_dep_names: []const []const u8 = &.{
     //"microchip/atmega",
     //"microchip/attiny",
     "gigadevice/gd32",
+    "silabs/efr32",
     "stmicro/stm32",
     "no_hal/stm32_l031",
     "espressif/esp",
