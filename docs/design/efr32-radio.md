@@ -1,8 +1,8 @@
 # EFR32 radio: RAIL, IEEE 802.15.4 and Bluetooth LE
 
-Covers: port/silabs/efr32/src/hal/radio/, port/silabs/efr32/tools/
+Covers: port/silabs/efr32/src/hal/radio/, port/silabs/efr32/tools/, examples/silabs/efr32/
 
-Status: design. The paths below are where the code goes.
+Status: linking RAIL and the radio trial are implemented. The portable driver and Bluetooth are designs.
 
 Sources: "SDK" is Silicon Labs' Simplicity SDK 2026.12.0, "RM" the EFR32xG24 reference manual
 Rev 1.1, "SCH" Seeed's XIAO MG24 schematic v1.1.
@@ -55,29 +55,40 @@ archive holds only pointers, and an archive of the whole SDK is well over 100 MB
 
 - `tools/fetch_sdk.zig` reads `tools/sdk_manifest.zon`: SDK version, and the path, SHA-256 and size of each file.
 - It downloads each file from the vendor's public servers, straight for source files and through the
-  LFS batch interface for libraries, and rejects a wrong hash or size. The output is a normal Zig cache
-  entry, so a file is downloaded once.
+  LFS batch interface for libraries, using host curl. The tool verifies each size and SHA-256 before writing
+  it to the local Zig build cache. A matching build reuses that cache entry.
 - The manifest has one set for the radio, one for multiprotocol and one for Bluetooth. A build
   step pulls only the sets its options need.
-- An `sdk_path` build option uses a local copy instead, for offline builds. The hashes still apply.
+- In the EFR32 examples, `-Drail-msla=true` enables the `rail_*` images. An optional
+  `-Dsdk_path=<absolute SDK root>` takes the files from a local copy, with the same size and hash checks.
+  The offline files are build inputs, so changes invalidate the cache entry.
+- Applications call the EFR32 port's `link_rail_msla` for their firmware and set
+  `microzig_options.hal.radio` to enable the RAIL vectors. The build exposes the vendor API as
+  `@import("rail")`.
 - An update of the SDK changes the version and the manifest in one PR.
 
 ## Linking RAIL
 
-- **Library variant.** The LLVM build, `librail_efr32xg24_llvm_release.a`. Its enums are 32 bits wide, as
-  Zig's are; the GCC build uses short enums and would corrupt structures. The "release" variant expects the
+- **Library variant.** The LLVM build, `librail_efr32xg24_llvm_release.a`. Its enums use the same C ABI as the
+  translated headers; the GCC build uses short enums and would corrupt structures. The "release" variant expects the
   Non-secure peripheral addresses that [startup](efr32mg24.md#startup-sequence) sets up.
 - **Platform functions.** For IEEE 802.15.4, RAIL calls a dozen functions of the vendor's platform code: clock gate,
   critical and atomic sections, chip revision, clock rates, two GPIO writes and one DC-DC setting.
   `hal/radio/platform.zig` implements them over the HAL. The build fails on any other unresolved symbol, so an
-  SDK update that needs more says so. The C library functions come from `modules/foundation-libc`.
+  SDK update that needs more says so. C library routines come from `modules/foundation-libc` and ARM ABI
+  helpers from compiler-rt. Critical sections save and restore PRIMASK. Atomic sections save and
+  restore BASEPRI and apply the SDK level 3 threshold without relaxing a stronger existing mask.
+  The DC-DC request changes only the PFMX timeout and restores the register clock and lock
+  (RM §12.7.5, §12.7.9–11). It leaves the converter disabled.
 - **Vectors.** RAIL defines the handlers of the radio blocks (AGC, BUFC, FRC, MODEM, PROTIMER, RAC, SYNTH, RFECA,
   HOSTMAILBOX, SYSRTC_SEQ, EMUDG). The HAL installs them only in radio images, at one priority
-  that `radio.Options` sets. An application handler on one of these lines is a compile error.
+  that `radio.Options` sets. Priorities 3 through 15 are masked by RAIL's atomic sections.
+  RAIL controls when the lines are enabled. An application handler on one of these lines is a compile error.
 - **Hardware RAIL owns.** The radio blocks, PROTIMER, and the SYSRTC sequencer group. PRS and LDMA channels that a
   feature needs are taken through the HAL's owners.
-- **Antenna.** The board powers the antenna switch and selects a path before the radio is on. The board
-  option picks the on-board antenna or the U.FL connector.
+- **Antenna.** The antenna switch needs power and a selected path before the radio is on. The trial images
+  do both themselves and use the on-board antenna. The driver takes the path, on-board antenna or U.FL
+  connector, from a board option.
 
 ## IEEE 802.15.4 driver
 
@@ -121,7 +132,7 @@ on, RAIL's scheduler shares the antenna. How the 802.15.4 driver reports a preem
 
 ## Radio trial
 
-Phase 2 answers these on a board before the driver is designed in detail:
+The trial images answer these on a board, before the driver is designed in detail:
 
 | Question | Test |
 | --- | --- |
@@ -135,6 +146,28 @@ Phase 2 answers these on a board before the driver is designed in detail:
 
 If a frame cannot be secured at launch, the driver takes the counter at submission and holds back ACKs that would use a
 higher one, or reports the limit in `capabilities`. That choice is made with the measurement.
+
+### Link
+
+The `rail_link` image stays in EM0. It starts the 39 MHz IEEE 802.15.4 PHY in promiscuous
+mode on channel 25, then sends a short broadcast at 0 dBm once per second. RAIL maintains
+the RX state after RX and TX. Foreground code serializes the RAIL calls and owns the UART.
+The callback reads packet metadata and copies a bounded prefix into a 64-frame print queue
+before the RAIL packet expires. If serial output falls behind, the foreground reports the
+number of frame records dropped. Invalid packet-info results and failed packet-details calls
+have separate counters. The report includes the first and last failing details status.
+The callback records calibration requests and TX completions. It saves the first eight
+assertion codes and line numbers for foreground printing and counts any further assertions.
+Short interrupt-masked sections protect queue access and counter snapshots.
+The foreground reports every five seconds. PASS requires an RX frame and a TX completion
+without a radio error or assertion. A full print queue does not make the radio trial fail.
+
+For frequency offset, the SDK's public `sl_rail.h` describes a live synthesizer estimate and
+warns that a radio state transition can replace it. The link image samples at primary sync-word
+detection, attaches the value to the next successful completion, and discards it on RX errors or
+when sync and completion arrive together. The IEEE 802.15.4 public header gives no PHY-specific
+guarantee that this estimate is populated. A zero is a reported synthesizer value and is
+insufficient evidence of matching clocks.
 
 ## Prior art
 

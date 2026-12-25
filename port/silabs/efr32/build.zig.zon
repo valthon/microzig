@@ -4,6 +4,7 @@
     .version = "0.0.0",
     .dependencies = .{
         .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
+        .foundation_libc = .{ .path = "../../../modules/foundation-libc" },
         .regz = .{ .path = "../../../tools/regz", .lazy = true },
     },
     .paths = .{ "build.zig", "build.zig.zon", "README.md", "src", "tools", "patches" },

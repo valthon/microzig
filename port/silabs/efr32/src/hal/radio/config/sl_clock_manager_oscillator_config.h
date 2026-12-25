@@ -1,0 +1,2 @@
+#pragma once
+#define SL_CLOCK_MANAGER_HFXO_FREQ 39000000

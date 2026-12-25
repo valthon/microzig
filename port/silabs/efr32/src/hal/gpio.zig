@@ -10,13 +10,7 @@ pub const Pin = struct {
     index: u4,
 
     pub fn validate(comptime self: Pin) void {
-        const width: u5 = switch (self.port) {
-            .a => 10,
-            .b => 6,
-            .c => 10,
-            .d => 6,
-        };
-        if (self.index >= width) @compileError("Pin does not exist on EFR32MG24B220F1536IM48");
+        if (comptime self.index >= port_width(self.port)) @compileError("Pin does not exist on EFR32MG24B220F1536IM48");
     }
 
     pub fn output(comptime self: Pin, initial: bool) void {
@@ -46,10 +40,7 @@ pub const Pin = struct {
     }
 
     fn write_output_alias(comptime self: Pin, action: hal.RegisterAlias) void {
-        const reg = &@field(gpio.*, port_name(self.port)).DOUT;
-        const pin_mask = @as(u32, 1) << self.index;
-        const value = hal.register_value(reg, .{ .DOUT = pin_mask });
-        hal.write_alias(reg, action, @bitCast(value));
+        write_output(self.port, self.index, action);
     }
 
     const Mode = @TypeOf(gpio.P0.MODEL.read().MODE0);
@@ -72,4 +63,27 @@ fn port_name(comptime port: Port) []const u8 {
         .c => "P2",
         .d => "P3",
     };
+}
+
+fn port_width(port: Port) u5 {
+    return switch (port) {
+        .a, .c => 10,
+        .b, .d => 6,
+    };
+}
+
+/// Radio callbacks get port and pin numbers at runtime from the vendor ABI.
+pub fn try_put(port: Port, index: u8, high: bool) bool {
+    if (index >= port_width(port)) return false;
+    switch (port) {
+        inline else => |bank| write_output(bank, @intCast(index), if (high) .set else .clear),
+    }
+    return true;
+}
+
+inline fn write_output(comptime port: Port, index: u4, action: hal.RegisterAlias) void {
+    const reg = &@field(gpio.*, port_name(port)).DOUT;
+    const pin_mask = @as(u32, 1) << index;
+    const value = hal.register_value(reg, .{ .DOUT = pin_mask });
+    hal.write_alias(reg, action, @bitCast(value));
 }

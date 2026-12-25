@@ -54,6 +54,8 @@ pub const security = @import("hal/security.zig");
 pub const power = @import("hal/power.zig");
 pub const time = @import("hal/time.zig");
 
+pub const radio = @import("hal/radio/platform.zig");
+
 pub const BoardOptions = struct {
     clock: clocks.Config = .hfxo_dpll_78mhz,
     low_frequency: clocks.LfSource = .lfrco,
@@ -69,6 +71,7 @@ pub const HAL_Options = struct {
     low_frequency: ?clocks.LfSource = null,
     time_base: clocks.TimeBase = .timer1,
     em2_debug: bool = false,
+    radio: ?radio.Options = null,
 };
 
 pub const options = microzig.options.hal;
@@ -77,9 +80,13 @@ pub const board_options: BoardOptions = if (microzig.config.has_board)
 else
     .{};
 
-pub const default_interrupts: microzig.InterruptOptions = .{
-    .SMU_SECURE = .{ .c = security.fault },
-    .TIMER1 = if (options.time_base == .timer1) .{ .c = time.interrupt } else null,
+pub const default_interrupts: microzig.InterruptOptions = blk: {
+    var vectors: microzig.InterruptOptions = .{
+        .SMU_SECURE = .{ .c = security.fault },
+        .TIMER1 = if (options.time_base == .timer1) .{ .c = time.interrupt } else null,
+    };
+    if (options.radio) |config| radio.install_vectors(&vectors, config);
+    break :blk vectors;
 };
 
 extern const _vector_table: u8;
@@ -117,6 +124,7 @@ pub fn init() void {
     clocks.init_high_frequency();
     clocks.init_low_frequency();
     if (options.time_base == .timer1) time.init();
+    if (options.radio) |settings| radio.init(settings);
     security.check();
     microzig.cpu.interrupt.enable_interrupts();
 }
