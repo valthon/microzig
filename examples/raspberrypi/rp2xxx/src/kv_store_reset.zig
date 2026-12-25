@@ -26,8 +26,9 @@ comptime {
 
 extern const microzig_flash_end: u8;
 extern const microzig_data_load_start: u8;
-extern const microzig_data_start: u8;
-extern const microzig_data_end: u8;
+// Startup writes here. If they were const, the compiler could drop that copy.
+extern var microzig_data_start: u8;
+extern var microzig_data_end: u8;
 
 // Pico 2 W Datasheet §1, 4 MiB onboard flash. Reserve the final three sectors.
 const store_size = workload.store_sectors * Flash.erase_size;

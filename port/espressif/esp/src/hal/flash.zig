@@ -16,8 +16,9 @@ const microzig = @import("microzig");
 const rom = @import("rom.zig").functions;
 const FlashChip = @import("rom.zig").FlashChip;
 extern const _start: u8;
-extern const microzig_data_start: u8;
-extern const microzig_data_end: u8;
+// Startup writes here. If they were const, the compiler could drop that copy.
+extern var microzig_data_start: u8;
+extern var microzig_data_end: u8;
 
 pub const sector_size = 4096;
 pub const IO_Error = error{ OutOfBounds, Unaligned, RunningImage, RomFailure, Timeout };
