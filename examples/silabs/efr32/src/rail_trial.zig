@@ -151,3 +151,14 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
     const line = std.mem.print(&buffer, fmt ++ "\r\n", args) catch @panic("RAIL serial line too long");
     serial.write(line, serial.deadline_for(line.len)) catch @panic("RAIL serial write failed");
 }
+
+pub const PreambleStart = struct { status: rail.sl_rail_status_t, time: u32 };
+
+/// The start of the last preamble that RAIL sent, an ACK's excepted. Called masked
+/// or from the callback.
+pub fn read_preamble_start() PreambleStart {
+    var details = std.mem.zeroes(rail.sl_rail_tx_packet_details_t);
+    details.time_sent.total_packet_bytes = rail.SL_RAIL_TX_STARTED_BYTES;
+    const code = rail.sl_rail_get_tx_time_preamble_start(handle, &details);
+    return .{ .status = code, .time = details.time_sent.packet_time };
+}

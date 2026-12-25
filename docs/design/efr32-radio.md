@@ -137,7 +137,7 @@ The trial images answer these on a board, before the driver is designed in detai
 | Question | Test |
 | --- | --- |
 | Does RAIL run on our startup, clocks and vectors? | `sl_rail_init`, calibration and receive, with no assertion |
-| Is the crystal tuning right? | frequency offset and packet loss against a known peer |
+| Is the crystal tuning right? | HFXO against the sniffer clock, LFXO against TIMER1 |
 | Does the antenna selection work? | signal strength on both paths |
 | Is there time to build a secured enhanced ACK? | time from the data request event to the last moment `write_enh_ack` succeeds, against the cost of the ACK and its CCM on RADIOAES |
 | Can a frame be secured at launch? | rewrite the transmit buffer in the channel clear event, as [decision 3](ieee802154-enhanced.md#3-counter-and-encryption-at-launch-not-at-submission) asks, and check it at the receiver |
@@ -168,6 +168,39 @@ detection, attaches the value to the next successful completion, and discards it
 when sync and completion arrive together. The IEEE 802.15.4 public header gives no PHY-specific
 guarantee that this estimate is populated. A zero is a reported synthesizer value and is
 insufficient evidence of matching clocks.
+
+### Link measurements
+
+`rail_measure` uses the same RAIL startup and PA configuration as `rail_link`. It stays in EM0
+on channel 25 at 0 dBm. The foreground owns the schedule, packet FIFO submissions, antenna
+switch, trims and UART. The callback records events and timestamps, copies peer sequence and RSSI
+before the RAIL packet expires, and requests calibration. The foreground snapshots these records
+with interrupts masked and services calibration between operations. It waits for a terminal event
+or aborts on a bounded timeout before submitting again. Each phase reports a local verdict.
+
+| Phase | Measurement and output |
+| --- | --- |
+| HFXO | Sweep symmetric code changes around the active XI/XO pair with the radio idle, alternating one-code writes and allowing each step to settle (RM §9.2.3.8 and `HFXO_XTALCFG`, SDK `em_cmu.c` oscillator access sequence). Print actual TX preamble timestamps. Compare their slope to the sniffer's hardware SFD timestamps. The fixed RAIL schedule also lets a capture estimate the slope from sequence numbers alone. Restore the active trims. |
+| LFXO | Sweep from the startup value to the largest load, changing CAPTUNE by one code while CAL synchronization is idle (RM §9.5.3.8), and restore the startup value after measuring. Print signed parts per billion from SYSRTC edges against TIMER1. The host combines that ratio with the board-setting HFXO ratio to propose the closest measured `lfxo_tuning` and `hfxo_tuning` relative to the peer. Factory or manufacturing trims may override the HFXO board option. |
+| Antenna | Alternate PB4 between the on-board and U.FL paths with the radio idle (SCH sheets 4–6). Tag broadcasts with the path and print path and RSSI for received Nordic coexistence broadcasts. |
+| Loss | Broadcast and listen at startup trims on the on-board path. Tag sequenced frames with the loop and phase, and print completed TX and received peer sequences. The host counts MG24 broadcasts captured by the sniffer and compares the MG24's receive log with peer broadcasts captured inside the loss interval. The reverse measurement is relative to what the sniffer heard. |
+| Timed | Reduce the submission lead and report start offset extrema and median, misses, submit rejections and the shortest tested lead with all starts observed. TX uses RAIL's captured on-air preamble start. RX uses the RAIL time read on entry to the scheduled-window start event, so it includes callback delivery latency and measures the start of receiver turn-on (SDK `sl_rail.h` and `sl_rail_types.h`). |
+| Cost | Sample DWT cycles around the RAIL vector handlers and inside the callback. Print IRQ and callback cycles per TX in idle-to-idle runs, idle RX interrupt load from quiet windows, and RX cycles per frame after subtracting the measured quiet-window rate. IRQ cycles include callback cycles and omit exception entry and exit and the sampling code. |
+
+The broadcast payload identifies the trial (`RM24`), phase, setting, loop and sequence. The
+HFXO setting is XI CTUNE, the link setting is the antenna path, and the timed TX setting is the
+index in the descending lead sweep. See `rail_measure.zig` for the schedule.
+
+Build and flash `rail_measure` with `zig build -Drail-msla=true -Dexample=rail_measure -Doptimize=ReleaseSmall`
+from the EFR32 examples directory. Record its UART at 115200 baud. Flash
+`xiao_nrf52840_sense_ieee802154_sniffer` from the Nordic examples and capture with the
+`microzig_802154.py --channels 25 --port <sniffer port> --output <capture>` script in
+`scripts/ieee802154_sniffer`. Hold the MG24's reset button, start the capture and the log, release the
+button and record a whole loop. The capture and the log must each hold a single run, and the script
+rejects one in which the loops start again. For the reverse measurements and receive cost, run
+`xiao_nrf52840_sense_coex` on another nRF52840. A sniffer on its own is passive. Run
+`python3 tools/rail_measure.py <capture> <UART log>` from the EFR32 examples directory to print the
+crystal, RSSI and loss tables.
 
 ## Prior art
 

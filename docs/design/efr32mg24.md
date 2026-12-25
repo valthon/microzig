@@ -90,6 +90,7 @@ its field, to offset an imbalance inside the chip (SDK `emlib/src/em_cmu.c`, `ct
 12 pF and SCH has none, so the on-chip ones carry the whole load. That is outside what the table specifies, so
 start-up time and accuracy rest on measurements of the board. `CAPTUNE` 74 gives 12.4 pF. Zephyr's 44 gives
 8.5 pF, and the crystal then runs about 100 ppm fast.
+[`rail_measure`](efr32-radio.md#link-measurements) checks both trims, HFXO against another radio.
 
 ## Flashing, debugging and recovery
 

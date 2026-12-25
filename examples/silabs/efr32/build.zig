@@ -15,6 +15,10 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run host tests and link a RAM image");
     test_step.dependOn(&b.addRunArtifact(reset_tests).step);
 
+    const measure_tests = b.addSystemCommand(&.{ "python3", "-B" });
+    measure_tests.addFileArg(b.path("tools/test_rail_measure.py"));
+    test_step.dependOn(&measure_tests.step);
+
     const mb = MicroBuild.init(b, b.dependency("microzig", .{})) orelse return;
     const ram_image = mb.add_firmware(.{
         .name = "ram_image",
@@ -24,7 +28,7 @@ pub fn build(b: *std.Build) void {
     });
     ram_image.get_emitted_elf().addStepDependencies(test_step);
 
-    for ([_][]const u8{ "blinky", "boot_selftest", "rail_link" }) |name| {
+    for ([_][]const u8{ "blinky", "boot_selftest", "rail_link", "rail_measure" }) |name| {
         const radio = std.mem.startsWith(u8, name, "rail_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
