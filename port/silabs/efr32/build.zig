@@ -93,6 +93,9 @@ pub fn build(b: *std.Build) void {
         "src/hal/time_arithmetic.zig",
         "src/hal/uart_receive.zig",
         "src/hal/clocks/uart_baud.zig",
+        "src/hal/uart_buffered_state.zig",
+        "src/hal/uart_stream.zig",
+        "src/hal/eusart_sequence.zig",
         "src/hal/voltage_limits.zig",
         "src/hal/reset_causes.zig",
     }) |source| {
@@ -135,6 +138,8 @@ fn add_uart_pin_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void 
         expression: []const u8,
         diagnostic: []const u8,
     }{
+        .{ .name = "eusart0-tx-route", .expression = "hal.uart_buffered.BufferedUart(.eusart0, .{ .port = .c, .index = 0 }, a)", .diagnostic = "EUSART0 TX requires port A or B" },
+        .{ .name = "eusart0-rx-route", .expression = "hal.uart_buffered.resources(.eusart0, a, .{ .port = .d, .index = 0 })", .diagnostic = "EUSART0 RX requires port A or B" },
         .{ .name = "polling-uart-pins", .expression = "hal.uart.Uart(a, a, 115200)", .diagnostic = "UART needs distinct TX and RX pins" },
         .{ .name = "polling-uart-resources", .expression = "hal.uart.resources(.usart0, a, a)", .diagnostic = "UART needs distinct TX and RX pins" },
     };

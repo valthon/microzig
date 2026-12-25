@@ -53,7 +53,7 @@ pub fn build(b: *std.Build) void {
         probe.get_emitted_elf().addStepDependencies(test_step);
     }
 
-    for ([_][]const u8{ "blinky", "boot_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
+    for ([_][]const u8{ "blinky", "boot_selftest", "uart_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
         const radio = std.mem.startsWith(u8, name, "rail_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
