@@ -73,6 +73,7 @@ pub const HAL_Options = struct {
     low_frequency: ?clocks.LfSource = null,
     time_base: clocks.TimeBase = .timer1,
     em2_debug: bool = false,
+    low_power: ?power.Options = null,
     radio: ?radio.Options = null,
     /// Use driver resource functions to declare instances and pins before clocks resolve.
     claims: []const ownership.Claim = &.{},
@@ -88,6 +89,7 @@ else
     .{};
 
 pub const default_interrupts: microzig.InterruptOptions = blk: {
+    if (options.low_power != null) power.validate_interrupts(microzig.options.interrupts);
     var vectors: microzig.InterruptOptions = .{
         .SMU_SECURE = .{ .c = security.fault },
         .TIMER1 = if (options.time_base == .timer1) .{ .c = time.interrupt } else null,
@@ -119,19 +121,23 @@ pub inline fn stop_systick() void {
     icsr.write(register_value(icsr, .{ .PENDSTCLR = 1 }));
 }
 
+pub const console_claim: ?ownership.Claim = if (microzig.config.has_board and options.reserve_board_console and @hasDecl(microzig.board, "console_claim"))
+    microzig.board.console_claim
+else
+    null;
+
+pub const radio_claim: ?ownership.Claim = if (microzig.config.has_board and options.radio != null and @hasDecl(microzig.board, "radio_claim"))
+    microzig.board.radio_claim
+else
+    null;
+
+pub const claims = options.claims ++
+    (if (console_claim) |claim| &[_]ownership.Claim{claim} else &[_]ownership.Claim{}) ++
+    (if (radio_claim) |claim| &[_]ownership.Claim{claim} else &[_]ownership.Claim{}) ++
+    (if (options.low_power != null) &[_]ownership.Claim{power.claim()} else &[_]ownership.Claim{});
+
 pub fn init() void {
-    comptime ownership.validate(
-        options.time_base,
-        if (microzig.config.has_board and options.reserve_board_console and @hasDecl(microzig.board, "console_claim"))
-            microzig.board.console_claim
-        else
-            null,
-        if (microzig.config.has_board and options.radio != null and @hasDecl(microzig.board, "radio_claim"))
-            microzig.board.radio_claim
-        else
-            null,
-        options.claims,
-    );
+    comptime ownership.validate(options.time_base, null, null, claims);
     early_core_init();
     const cause = power.read_reset_cause();
     power.ensure_reset(cause);
@@ -143,6 +149,7 @@ pub fn init() void {
     clocks.init_high_frequency();
     clocks.init_low_frequency();
     if (options.time_base == .timer1) time.init();
+    if (options.low_power != null) power.init_sleep();
     if (options.radio) |settings| radio.init(settings);
     security.check();
     microzig.cpu.interrupt.enable_interrupts();

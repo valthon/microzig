@@ -4,6 +4,7 @@
 //! All calls are for foreground code with interrupts enabled. The engine
 //! reads and writes only static memory of this file.
 const std = @import("std");
+const Bus = @import("power_bus.zig").Bus;
 const mz = @import("microzig");
 const hal = @import("../hal.zig");
 const sequence = @import("se_sequence.zig");
@@ -31,15 +32,7 @@ const IO = struct {
     pub const has_time = hal.options.time_base != .none;
 
     pub fn foreground(_: IO) bool {
-        return asm volatile ("mrs %[out], ipsr"
-            : [out] "=r" (-> u32),
-        ) == 0 and asm volatile ("mrs %[out], primask"
-            : [out] "=r" (-> u32),
-        ) == 0 and asm volatile ("mrs %[out], faultmask"
-            : [out] "=r" (-> u32),
-        ) == 0 and asm volatile ("mrs %[out], basepri"
-            : [out] "=r" (-> u32),
-        ) == 0;
+        return Bus.foreground();
     }
 
     pub fn address(_: IO, pointer: *const anyopaque) u32 {
@@ -55,16 +48,16 @@ const IO = struct {
     }
 
     pub fn sync(_: IO) void {
-        asm volatile ("dsb" ::: .{ .memory = true });
+        Bus.dsb();
     }
 
     pub fn response_ready(_: IO) bool {
         return !selftest.hide_responses and
-            mailbox.RX_STATUS.raw & (comptime hal.field_mask(&mailbox.RX_STATUS, &.{"RXINT"})) != 0;
+            Bus.read_raw(&mailbox.RX_STATUS) & (comptime hal.field_mask(&mailbox.RX_STATUS, &.{"RXINT"})) != 0;
     }
 
     pub fn read_header(_: IO) u32 {
-        return mailbox.RX_HEADER.raw;
+        return Bus.read_raw(&mailbox.RX_HEADER);
     }
 
     pub fn has_room(_: IO) bool {
@@ -178,6 +171,21 @@ pub fn command_running() bool {
 
 /// Faults and views for `crypto_selftest`.
 pub const selftest = struct {
+    /// Seed a command already admitted by the driver for the power model.
+    pub fn set_mailbox_state(comptime state: enum { idle, running, late }) void {
+        comptime std.debug.assert(@hasDecl(mz, "power_bus"));
+        driver = .{ .io = .{}, .phase = .idle };
+        switch (state) {
+            .idle => {},
+            .running => {
+                driver.phase = .busy;
+                driver.job = .running;
+                driver.job_limit.end = hal.time.get_time_since_boot() + 100_000;
+            },
+            .late => driver.phase = .{ .late = .{ .block = .call } },
+        }
+    }
+
     pub var limit_us: ?u32 = null;
     pub var hide_responses = false;
 
