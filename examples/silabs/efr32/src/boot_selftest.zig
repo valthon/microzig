@@ -3,7 +3,8 @@ const mz = @import("microzig");
 const hal = mz.hal;
 const clocks = hal.clocks;
 const reset = @import("boot_reset.zig");
-const serial = mz.board.usb_serial;
+const selftest = @import("selftest.zig");
+const print = selftest.print;
 const p = mz.chip.peripherals;
 const rtc = p.SYSRTC0;
 const systick = mz.cpu.peripherals.systick;
@@ -38,8 +39,8 @@ var before_reset: ?ResetRecord = null;
 var after_reset: [facts.len]u32 = undefined;
 var buram_after_reset: u32 = undefined;
 var reset_action: reset.Action = .request_reset;
+var startup_complete = false;
 
-var serial_ready = false;
 var sampled_time: u64 = 0;
 var samples: u32 = 0;
 var isr_reversed = false;
@@ -92,26 +93,13 @@ pub fn init() void {
     hal.init();
 }
 
-fn transmit(bytes: []const u8) void {
-    if (!serial_ready) return;
-    serial.write(bytes, serial.deadline_for(bytes.len)) catch {
-        serial_ready = false;
-    };
-}
-
-fn print(comptime fmt: []const u8, args: anytype) void {
-    var buffer: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(&buffer, fmt, args) catch @panic("Self-test line exceeds buffer");
-    transmit(line);
-}
-
 fn log(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_literal), comptime fmt: []const u8, args: anytype) void {
     print(@tagName(level) ++ " " ++ @tagName(scope) ++ ": " ++ fmt ++ "\r\n", args);
 }
 
 fn panic_message(message: []const u8, _: ?usize) noreturn {
     mz.cpu.interrupt.disable_interrupts();
-    const early = !serial_ready;
+    const early = !startup_complete;
     if (early) {
         hal.security.init();
         hal.write_alias_bits(&p.CMU.CLKEN0, .set, &.{ "SYSCFG", "FSRCO", "GPIO" });
@@ -119,50 +107,7 @@ fn panic_message(message: []const u8, _: ?usize) noreturn {
         clocks.select_fsrco_for_panic();
         clocks.start_cycle_counter();
     }
-    const led = mz.board.user_led;
-    led.output(true);
-    const mhz: u32 = if (early) 20 else 78;
-    while (true) {
-        const start = clocks.cycles();
-        if (!serial_ready) {
-            const configured = if (early)
-                serial.init_fsrco_for_panic(clocks.deadline(5000, 22))
-            else
-                serial.init(serial.deadline_for(1));
-            if (configured) |_| {
-                serial_ready = true;
-            } else |_| {
-                // Keep blinking and retry the diagnostic on the next period.
-            }
-        }
-        transmit("panic: ");
-        transmit(message);
-        transmit("\r\nboot_selftest: FAIL (");
-        if (early) transmit("startup: ");
-        for (message) |byte| {
-            const clean = if (byte == '\r' or byte == '\n') ' ' else byte;
-            transmit(&.{clean});
-        }
-        transmit(")\r\n");
-        if (serial_ready) serial.flush(serial.deadline_for(0)) catch {
-            serial_ready = false;
-        };
-        led.put(false);
-        panic_wait(start, 100_000 * mhz);
-        led.put(true);
-        panic_wait(start, 200_000 * mhz);
-        led.put(false);
-        panic_wait(start, 300_000 * mhz);
-        led.put(true);
-        panic_wait(start, 5_000_000 * mhz);
-    }
-}
-
-fn panic_wait(start: u32, ticks: u32) void {
-    // Also bounded if the DWT counter itself stopped.
-    for (0..ticks) |_| {
-        if (clocks.cycles() -% start >= ticks) return;
-    }
+    selftest.report_panic("boot_selftest", message, early);
 }
 
 fn cycle_counter_running() bool {
@@ -211,7 +156,7 @@ fn prepare_reset() noreturn {
         @panic("reset_retention: could not arm the reset attempt");
 
     // A panic after the clock change must reinitialize the UART for FSRCO.
-    serial_ready = false;
+    startup_complete = false;
     p.CMU.EM01GRPACLKCTRL.write(.{ .CLKSEL = .FSRCO });
     p.CMU.EM01GRPCCLKCTRL.write(.{ .CLKSEL = .FSRCO });
     clocks.select_fsrco();
@@ -343,27 +288,6 @@ fn test_alias() u32 {
     return flags;
 }
 
-const Results = struct {
-    names: [160]u8 = undefined,
-    len: usize = 0,
-
-    fn check(self: *Results, comptime name: []const u8, pass: bool, comptime fmt: []const u8, args: anytype) void {
-        print(name ++ ": " ++ fmt ++ " {s}\r\n", args ++ .{if (pass) "ok" else "fail"});
-        if (!pass) {
-            if (self.len != 0) {
-                self.names[self.len] = ',';
-                self.len += 1;
-            }
-            @memcpy(self.names[self.len..][0..name.len], name);
-            self.len += name.len;
-        }
-    }
-
-    fn finish(self: *const Results) void {
-        if (self.len == 0) print("boot_selftest: PASS\r\n", .{}) else print("boot_selftest: FAIL ({s})\r\n", .{self.names[0..self.len]});
-    }
-};
-
 pub fn main() void {
     // Capture recovery before the test changes the restored registers.
     // RM §1.2 allows reserved-bit readback to vary. Show the full word but
@@ -407,17 +331,15 @@ pub fn main() void {
     clocks.start_cycle_counter();
 
     mz.board.user_led.output(true);
-    serial.init(serial.deadline_for(1)) catch @panic("USB serial initialization timed out");
-    serial_ready = true;
+    startup_complete = true;
+    selftest.reopen_console();
     clocks.enable(.buram);
     const lfxo_cycles = measure_lfxo();
     const lfxo_ready = if (lfxo_cycles) |_| true else |err| err == error.CycleCounterStopped;
     const rtc_running = lfxo_ready and rtc_start();
     if (reset_action == .request_reset) {
         print("reset_retention: no valid record, requesting one software reset\r\n", .{});
-        serial.flush(serial.deadline_for(0)) catch {
-            serial_ready = false;
-        };
+        selftest.flush();
         prepare_reset();
     }
 
@@ -427,7 +349,7 @@ pub fn main() void {
     const flags = test_alias();
     while (true) {
         const started = hal.time.get_time_since_boot();
-        var results: Results = .{};
+        var results: selftest.Results = .{};
         const cause = hal.power.reset_cause;
         results.check("reset_cause", cause & reset_requested != 0, "0x{x}, required mask 0x{x}", .{ cause, reset_requested });
         if (reset_action == .record_lost)
@@ -495,11 +417,7 @@ pub fn main() void {
             else
                 results.check(name, elapsed <= limit * 22, "~{d} us, limit {d} us", .{ elapsed / 20, limit });
         }
-        results.finish();
-        for (1..11) |step| {
-            const target = started + @as(u64, step) * 500_000;
-            hal.time.sleep_us(@intCast(target -| hal.time.get_time_since_boot()));
-            mz.board.user_led.toggle();
-        }
+        results.report("boot_selftest");
+        results.signal(started);
     }
 }

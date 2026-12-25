@@ -23,9 +23,19 @@ pub const pins = [_]Pin{
     .{ .port = .d, .index = 2 },
 };
 pub const user_led: Pin = .{ .port = .a, .index = 7 };
-pub const usb_serial = hal.uart.Uart(pins[12], pins[11], 115_200);
+const console_tx = pins[12];
+const console_rx = pins[11];
+pub const usb_serial = hal.uart.Uart(console_tx, console_rx, 115_200);
+pub const console_claim: hal.ownership.Claim = .{
+    .owner = "board USB serial console",
+    .resources = hal.uart.resources(.usart0, console_tx, console_rx),
+};
 pub const antenna_power: Pin = .{ .port = .b, .index = 5 };
 pub const antenna_select: Pin = .{ .port = .b, .index = 4 };
+pub const radio_claim: hal.ownership.Claim = .{
+    .owner = "board radio antenna switch",
+    .resources = &.{ .{ .pin = antenna_power }, .{ .pin = antenna_select } },
+};
 pub const battery_enable: Pin = .{ .port = .d, .index = 3 };
 pub const battery_read: Pin = .{ .port = .d, .index = 4 };
 pub const flash_cs: Pin = .{ .port = .a, .index = 6 };

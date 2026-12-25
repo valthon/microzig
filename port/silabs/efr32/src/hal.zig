@@ -53,6 +53,7 @@ pub const clocks = @import("hal/clocks.zig");
 pub const security = @import("hal/security.zig");
 pub const power = @import("hal/power.zig");
 pub const time = @import("hal/time.zig");
+pub const ownership = @import("hal/ownership.zig");
 
 pub const radio = @import("hal/radio/platform.zig");
 
@@ -72,6 +73,11 @@ pub const HAL_Options = struct {
     time_base: clocks.TimeBase = .timer1,
     em2_debug: bool = false,
     radio: ?radio.Options = null,
+    /// Use driver resource functions to declare instances and pins before clocks resolve.
+    claims: []const ownership.Claim = &.{},
+    /// Release the default USB serial reservation when the application provides
+    /// its own console claim or can leave the board UART idle while in use.
+    reserve_board_console: bool = true,
 };
 
 pub const options = microzig.options.hal;
@@ -113,6 +119,18 @@ pub inline fn stop_systick() void {
 }
 
 pub fn init() void {
+    comptime ownership.validate(
+        options.time_base,
+        if (microzig.config.has_board and options.reserve_board_console and @hasDecl(microzig.board, "console_claim"))
+            microzig.board.console_claim
+        else
+            null,
+        if (microzig.config.has_board and options.radio != null and @hasDecl(microzig.board, "radio_claim"))
+            microzig.board.radio_claim
+        else
+            null,
+        options.claims,
+    );
     early_core_init();
     const cause = power.read_reset_cause();
     power.ensure_reset(cause);

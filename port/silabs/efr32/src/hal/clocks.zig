@@ -10,6 +10,7 @@ pub const LfSource = plan.LfSource;
 pub const TimeBase = plan.TimeBase;
 pub const selected = plan.resolve(hal.options.clock orelse hal.board_options.clock, hal.board_options.hfxo_hz, hal.options.time_base);
 pub const rates = selected.rates;
+pub const fsrco_hz = plan.fsrco_hz;
 pub const pclk_tolerance = plan.tolerance(selected.config.sysclk);
 pub const timer_tolerance = plan.tolerance(selected.config.em01a);
 
@@ -50,6 +51,7 @@ pub fn start_cycle_counter() void {
 }
 
 pub fn cycles() u32 {
+    if (@import("builtin").is_test and @import("builtin").cpu.arch != .thumb) return mz.cpu.cycles();
     return core.dwt.CYCCNT;
 }
 
@@ -69,11 +71,31 @@ pub fn deadline(us: u32, max_mhz: u32) Deadline {
     return .{ .start = cycles(), .budget = budget };
 }
 
+pub fn minimum_cpu_cycles(us: u32) ?u32 {
+    return arithmetic.minimum_ticks(us, rates.cpu, pclk_tolerance.high_ppm);
+}
+
+pub const cycle_budget_at_rate = arithmetic.cycle_budget_hz;
+
+pub fn deadline_at_rate(us: u32, cpu_hz: u32) Deadline {
+    const budget = cycle_budget_at_rate(us, cpu_hz) orelse @panic("Deadline is too long for the cycle counter");
+    return .{ .start = cycles(), .budget = budget };
+}
+
+pub fn cpu_cycle_budget(us: u32) ?u32 {
+    return cycle_budget_at_rate(us, rates.cpu);
+}
+
+/// Use after the configured CPU clock has been installed.
+pub fn cpu_deadline(us: u32) Deadline {
+    return deadline_at_rate(us, rates.cpu);
+}
+
 /// A ready event wins if it is already visible when the deadline is checked.
 pub fn wait(register: anytype, mask: u32, wanted: u32, limit: Deadline) bool {
     // At most one observation per cycle even if CYCCNT gets stopped.
     for (0..@max(limit.budget, 1)) |_| {
-        if (register.raw & mask == wanted) return true;
+        if (@as(u32, @bitCast(register.read())) & mask == wanted) return true;
         if (limit.expired()) return false;
     }
     return false;
@@ -86,9 +108,19 @@ pub fn wait_or_panic(register: anytype, mask: u32, wanted: u32, limit: Deadline,
 pub const Gate = enum {
     ldma,
     prs,
+    timer0,
     timer1,
+    timer2,
+    timer3,
+    timer4,
     usart0,
     eusart0,
+    eusart1,
+    i2c0,
+    i2c1,
+    iadc0,
+    wdog0,
+    msc,
     sysrtc,
     gpio,
     buram,
@@ -101,11 +133,60 @@ pub fn enable(comptime gate: Gate) void {
 
 pub fn disable(comptime gate: Gate) void {
     switch (gate) {
-        .ldma, .prs, .sysrtc, .gpio => @compileError("This EFR32 gate stays open"),
+        // Startup and shared bus gates stay open once enabled (startup design, invariants).
+        .msc, .sysrtc, .gpio, .ldma, .prs => @compileError("This EFR32 gate stays open"),
         .timer1 => if (hal.options.time_base == .timer1) @compileError("TIMER1 belongs to the time base"),
         else => {},
     }
     gate_write(gate, .clear);
+}
+
+pub const KernelClock = struct {
+    // The nominal frequency is source_hz / divisor. Keep the division exact
+    // even when a custom PCLK gives LSPCLK a half-Hz nominal rate.
+    source_hz: u32,
+    divisor: u2 = 1,
+    tolerance: plan.Tolerance,
+};
+
+const hclk: KernelClock = .{ .source_hz = rates.cpu, .tolerance = pclk_tolerance };
+const pclk: KernelClock = .{ .source_hz = rates.pclk, .tolerance = pclk_tolerance };
+
+/// LDMAXBAR is on PCLK while the LDMA engine runs on HCLK (RM Fig. 8.1).
+pub const ldmaxbar_clock = pclk;
+
+/// Functional clock before the peripheral's own divider. For flash and PRS
+/// this reports the host clock. Flash mutation timing is independent of HCLK,
+/// and synchronous PRS signals follow their peripheral clock (RM §§6.3, 13.3).
+pub fn kernel_clock(comptime gate: Gate) KernelClock {
+    // RM Figs. 8.1–8.3 and CMU_EUSART0CLKCTRL.CLKSEL.
+    return switch (gate) {
+        .ldma, .msc => hclk,
+        .usart0, .i2c1, .prs => pclk,
+        .i2c0 => .{ .source_hz = rates.pclk, .divisor = 2, .tolerance = pclk_tolerance },
+        .timer0, .timer1, .timer2, .timer3, .timer4, .iadc0 => .{
+            .source_hz = rates.em01a,
+            .tolerance = timer_tolerance,
+        },
+        .eusart0, .eusart1 => .{
+            .source_hz = rates.em01c,
+            .tolerance = plan.tolerance(selected.config.em01c),
+        },
+        // EFR32MG24 Data Sheet Table 4.30, 944–1095 Hz.
+        .wdog0 => .{ .source_hz = 1000, .tolerance = .{ .low_ppm = 56_000, .high_ppm = 95_000 } },
+        else => @compileError("No driver kernel clock for " ++ @tagName(gate)),
+    };
+}
+
+/// Select the source used by kernel_clock. Call with the peripheral disabled
+/// and any disable synchronization complete (RM §§4.2.4.4, 8.5).
+pub fn select_kernel_clock(comptime gate: Gate) void {
+    switch (gate) {
+        .eusart0 => cmu.EUSART0CLKCTRL.write(.{ .CLKSEL = .EM01GRPCCLK }),
+        .iadc0 => cmu.IADCCLKCTRL.write(.{ .CLKSEL = .EM01GRPACLK }),
+        .wdog0 => cmu.WDOG0CLKCTRL.write(.{ .CLKSEL = .ULFRCO }),
+        else => @compileError("No driver clock mux for " ++ @tagName(gate)),
+    }
 }
 
 /// Poll a single snapshot of the named bits per iteration.
@@ -119,22 +200,35 @@ fn wait_bits_or_panic(register: anytype, comptime names: []const []const u8, com
 }
 
 fn gate_write(comptime gate: Gate, action: hal.RegisterAlias) void {
-    if (gate == .eusart0) {
-        hal.write_alias_bits(&cmu.CLKEN1, action, &.{"EUSART0"});
-    } else {
-        const field = switch (gate) {
-            .ldma => "LDMA",
-            .timer1 => "TIMER1",
-            .usart0 => "USART0",
-            .gpio => "GPIO",
-            .prs => "PRS",
-            .buram => "BURAM",
-            .burtc => "BURTC",
-            .sysrtc => "SYSRTC0",
-            .eusart0 => unreachable,
-        };
-        hal.write_alias_bits(&cmu.CLKEN0, action, &.{field});
+    const fields = comptime gate_fields(gate);
+    switch (gate) {
+        .eusart0, .eusart1, .msc => hal.write_alias_bits(&cmu.CLKEN1, action, fields),
+        else => hal.write_alias_bits(&cmu.CLKEN0, action, fields),
     }
+}
+
+fn gate_fields(comptime gate: Gate) []const []const u8 {
+    return switch (gate) {
+        .ldma => &.{ "LDMA", "LDMAXBAR" },
+        .prs => &.{"PRS"},
+        .timer0 => &.{"TIMER0"},
+        .timer1 => &.{"TIMER1"},
+        .timer2 => &.{"TIMER2"},
+        .timer3 => &.{"TIMER3"},
+        .timer4 => &.{"TIMER4"},
+        .usart0 => &.{"USART0"},
+        .eusart0 => &.{"EUSART0"},
+        .eusart1 => &.{"EUSART1"},
+        .i2c0 => &.{"I2C0"},
+        .i2c1 => &.{"I2C1"},
+        .iadc0 => &.{"IADC0"},
+        .wdog0 => &.{"WDOG0"},
+        .msc => &.{"MSC"},
+        .sysrtc => &.{"SYSRTC0"},
+        .gpio => &.{"GPIO"},
+        .buram => &.{"BURAM"},
+        .burtc => &.{"BURTC"},
+    };
 }
 
 pub fn open_startup_gates() void {

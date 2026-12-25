@@ -2,15 +2,28 @@ const mz = @import("microzig");
 const hal = @import("../hal.zig");
 const receive = @import("uart_receive.zig");
 const arithmetic = @import("time_arithmetic.zig");
+const pins = @import("uart_pins.zig");
 const uart = mz.chip.peripherals.USART0;
 
 // USART0's single RX consumer owns this state across all Uart instantiations.
 var drain_after_overrun = false;
 
+pub const Instance = enum { usart0 };
+
+/// Resources can be declared before HAL options and clock rates are resolved.
+pub fn resources(comptime instance: Instance, comptime tx: hal.gpio.Pin, comptime rx: hal.gpio.Pin) []const hal.ownership.Resource {
+    pins.validate(.usart0, tx, rx);
+    return &.{
+        .{ .peripheral = switch (instance) {
+            .usart0 => .USART0,
+        } },
+        .{ .pin = tx },
+        .{ .pin = rx },
+    };
+}
+
 pub fn Uart(comptime tx: hal.gpio.Pin, comptime rx: hal.gpio.Pin, comptime baud: u32) type {
-    tx.validate();
-    rx.validate();
-    if (tx.port == rx.port and tx.index == rx.index) @compileError("USART needs distinct TX and RX pins");
+    pins.validate(.usart0, tx, rx);
     const plan = @import("clocks/plan.zig");
     const divider = plan.uart_divider(hal.clocks.rates.pclk, hal.clocks.pclk_tolerance, baud);
 
@@ -23,9 +36,10 @@ pub fn Uart(comptime tx: hal.gpio.Pin, comptime rx: hal.gpio.Pin, comptime baud:
 
         /// Best-effort diagnostic only. PCLK must be the undivided FSRCO.
         pub fn init_fsrco_for_panic(limit: hal.clocks.Deadline) Error!void {
-            const nominal_divider = (40_000_000 + baud / 2) / baud;
-            if (nominal_divider < 32 or nominal_divider - 32 > 0xfffff) return error.Timeout;
-            return configure(@intCast(nominal_divider - 32), limit);
+            const accuracy = comptime plan.tolerance(.fsrco);
+            const selected_baud = comptime @import("clocks/uart_baud.zig").select(plan.fsrco_hz, accuracy.low_ppm, accuracy.high_ppm, baud, 1_000_000) orelse
+                return error.Timeout;
+            return configure(selected_baud.divider, limit);
         }
 
         fn configure(clock_divider: u20, limit: hal.clocks.Deadline) Error!void {
@@ -68,41 +82,47 @@ pub fn Uart(comptime tx: hal.gpio.Pin, comptime rx: hal.gpio.Pin, comptime baud:
         /// read drains a FIFO entry before reporting any further overrun.
         /// A parity or framing error consumes only the affected entry.
         pub fn read(limit: hal.clocks.Deadline) Error!u8 {
-            for (0..@max(limit.budget, 1)) |_| {
-                const ready = @backingInt(uart.STATUS.read().RXDATAV) != 0;
-                const overrun = @backingInt(uart.IF.read().RXOF) != 0;
-                switch (receive.status(overrun, ready, drain_after_overrun)) {
-                    .report_overrun => {
-                        // RM §20.3.2.8: acknowledge the overflow without popping data.
-                        hal.write_alias_bits(&uart.IF, .clear, &.{"RXOF"});
-                        drain_after_overrun = true;
-                        return error.Overrun;
-                    },
-                    .read_byte => {
-                        // RXDATAV guards against underflow. RXDATAX associates
-                        // parity and framing flags with this entry, unlike IF.
-                        const data = uart.RXDATAX.read();
-                        drain_after_overrun = false;
-                        return receive.byte(
-                            @truncate(@backingInt(data.RXDATA)),
-                            @backingInt(data.PERR) != 0,
-                            @backingInt(data.FERR) != 0,
-                        );
-                    },
-                    .wait => {},
-                }
-                if (limit.expired()) break;
-            }
-            return error.Timeout;
+            return receive.read(ReceiveRegisters{}, limit, &drain_after_overrun);
         }
 
         /// Time to send `bytes` twice over, up to the longest deadline. Split a
         /// write that needs more.
         pub fn deadline_for(bytes: usize) hal.clocks.Deadline {
+            return deadline_for_rate(bytes, hal.clocks.rates.cpu);
+        }
+
+        /// Use the active CPU rate when executing before clock startup.
+        pub fn deadline_for_rate(bytes: usize, cpu_hz: u32) hal.clocks.Deadline {
             // 8N1 is 10 bit times per byte. Allow the same time again for
             // servicing the FIFO plus three frames for those already queued.
             const wire_us = ((@as(u64, bytes) + 3) * 20_000_000 + baud - 1) / baud;
-            return hal.clocks.deadline(@intCast(@min(wire_us, arithmetic.longest_budget / 78)), 78);
+            const max_us = @as(u64, arithmetic.longest_budget) * 1_000_000 / cpu_hz;
+            return hal.clocks.deadline_at_rate(@intCast(@min(wire_us, max_us)), cpu_hz);
         }
     };
 }
+
+const ReceiveRegisters = struct {
+    pub inline fn data_ready(_: ReceiveRegisters) bool {
+        return @backingInt(uart.STATUS.read().RXDATAV) != 0;
+    }
+
+    pub inline fn overrun(_: ReceiveRegisters) bool {
+        return @backingInt(uart.IF.read().RXOF) != 0;
+    }
+
+    pub inline fn clear_overrun(_: ReceiveRegisters) void {
+        // RM §20.3.2.8: acknowledge overflow without popping data.
+        hal.write_alias_bits(&uart.IF, .clear, &.{"RXOF"});
+    }
+
+    pub inline fn pop(_: ReceiveRegisters) receive.Frame {
+        // RXDATAX reports errors for this FIFO entry (RM §20.3.2.14).
+        const data = uart.RXDATAX.read();
+        return .{
+            .data = @truncate(@backingInt(data.RXDATA)),
+            .parity = @backingInt(data.PERR) != 0,
+            .framing = @backingInt(data.FERR) != 0,
+        };
+    }
+};

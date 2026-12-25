@@ -20,7 +20,12 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/rail_events_plan.zig"),
         .target = b.graph.host,
     }) });
-    const test_step = b.step("test", "Run host tests and link a RAM image");
+    const reporter_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest_reporter.zig"),
+        .target = b.graph.host,
+    }) });
+    const test_step = b.step("test", "Run host tests and link firmware probes");
+    test_step.dependOn(&b.addRunArtifact(reporter_tests).step);
     test_step.dependOn(&b.addRunArtifact(reset_tests).step);
     test_step.dependOn(&b.addRunArtifact(ack_plan_tests).step);
     test_step.dependOn(&b.addRunArtifact(events_plan_tests).step);
@@ -37,6 +42,16 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/blinky.zig"),
     });
     ram_image.get_emitted_elf().addStepDependencies(test_step);
+
+    for ([_][]const u8{ "uart_claim", "blinky_fsrco" }) |name| {
+        const probe = mb.add_firmware(.{
+            .name = name,
+            .target = mb.ports.efr32.boards.seeed_xiao_mg24,
+            .optimize = optimize,
+            .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
+        });
+        probe.get_emitted_elf().addStepDependencies(test_step);
+    }
 
     for ([_][]const u8{ "blinky", "boot_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
         const radio = std.mem.startsWith(u8, name, "rail_");

@@ -5,6 +5,10 @@ const gpio = mz.chip.peripherals.GPIO;
 
 pub const Port = enum(u2) { a, b, c, d };
 
+/// IADC uses allocation slot 0. Ports C and D share one analog bus
+/// (EFR32xG24 RM §24.3.12.2).
+pub const AnalogBus = enum { AEVEN0, AODD0, BEVEN0, BODD0, CDEVEN0, CDODD0 };
+
 pub const Pin = struct {
     port: Port,
     index: u4,
@@ -20,6 +24,60 @@ pub const Pin = struct {
 
     pub fn input(comptime self: Pin) void {
         self.set_mode(.INPUT);
+    }
+
+    pub const Pull = enum { up, down };
+
+    pub fn input_pull(comptime self: Pin, comptime pull: Pull) void {
+        self.put(pull == .up);
+        self.set_mode(.INPUTPULL);
+    }
+
+    /// A high latch releases the line. Set the latch before enabling the pad
+    /// driver (EFR32xG24 RM Table 24.1).
+    pub fn wired_and(comptime self: Pin, released: bool, comptime pull_up: bool, comptime filter: bool) void {
+        self.put(released);
+        self.set_mode(if (pull_up)
+            if (filter) .WIREDANDPULLUPFILTER else .WIREDANDPULLUP
+        else if (filter) .WIREDANDFILTER else .WIREDAND);
+    }
+
+    pub fn disable(comptime self: Pin) void {
+        self.set_mode(.DISABLED);
+        // A high DOUT enables a pull-up even in DISABLED (RM Table 24.1).
+        self.put(false);
+    }
+
+    pub fn analog_bus(comptime self: Pin) AnalogBus {
+        self.validate();
+        const even = self.index % 2 == 0;
+        return switch (self.port) {
+            .a => if (even) .AEVEN0 else .AODD0,
+            .b => if (even) .BEVEN0 else .BODD0,
+            .c, .d => if (even) .CDEVEN0 else .CDODD0,
+        };
+    }
+
+    /// The IADC must be disabled when granting or releasing the allocation.
+    /// On release the pad stays disabled.
+    pub fn analog(comptime self: Pin, comptime allocated: bool) void {
+        if (allocated) self.disable();
+        const cs = mz.interrupt.enter_critical_section();
+        defer cs.leave();
+        const register = switch (self.port) {
+            .a => &gpio.ABUSALLOC,
+            .b => &gpio.BBUSALLOC,
+            .c, .d => &gpio.CDBUSALLOC,
+        };
+        register.modify_one(@tagName(self.analog_bus()), if (allocated) .ADC0 else .TRISTATE);
+    }
+
+    /// Applies to all pads in the port using normal port control (RM §24.3.3).
+    pub fn set_slew_rate(comptime self: Pin, rate: u3) void {
+        self.validate();
+        const cs = mz.interrupt.enter_critical_section();
+        defer cs.leave();
+        @field(gpio.*, port_name(self.port)).CTRL.modify_one("SLEWRATE", @fromBackingInt(rate));
     }
 
     pub fn put(comptime self: Pin, high: bool) void {
