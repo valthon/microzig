@@ -129,6 +129,9 @@ pub fn build(b: *std.Build) void {
         .{ .target = qtpy, .name = "qtpy_ch32v203_selftest_wdg", .file = "src/selftest_wdg.zig" },
         .{ .target = qtpy, .name = "qtpy_ch32v203_selftest_rtc", .file = "src/selftest_rtc.zig" },
 
+        // The loader, and an image that runs behind it.
+        .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203_uf2, .name = "qtpy_ch32v203_uf2_selftest", .file = "src/uf2_selftest.zig", .uf2 = true },
+
         // CH32V30x
         .{ .target = mb.ports.ch32v.chips.ch32v303xb, .name = "empty_ch32v303", .file = "src/empty.zig" },
         .{ .target = mb.ports.ch32v.chips.ch32v303xb, .name = "blinky_ch32v303", .file = "src/blinky.zig" },
@@ -228,6 +231,14 @@ pub fn build(b: *std.Build) void {
         // This will also install into `$prefix/firmware` instead of `$prefix/bin`.
         mb.install_firmware(fw, .{ .format = .elf });
 
+        if (example.uf2) {
+            mb.install_firmware(fw, .{});
+            const loader = example.target.dep.artifact("ch32v203_uf2_loader.elf");
+            b.getInstallStep().dependOn(&b.addInstallArtifact(loader, .{
+                .dest_dir = .{ .override = .{ .custom = "firmware" } },
+            }).step);
+        }
+
         // Use GNU objcopy to create .bin files (avoids LLVM objcopy 512MB issue)
         if (gnu_objcopy) |objcopy_path| {
             const bin_filename = b.fmt("{s}.bin", .{example.name});
@@ -251,4 +262,6 @@ const Example = struct {
     network: bool = false,
     fat: bool = false,
     compile_only: bool = false,
+    /// Runs behind the UF2 loader, which the build also installs.
+    uf2: bool = false,
 };
