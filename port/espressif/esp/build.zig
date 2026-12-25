@@ -1594,6 +1594,19 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(gdma_tests).step);
 
+    const spi_host = b.createModule(.{ .root_source_file = b.path("src/hal/test_spi_microzig.zig") });
+    spi_host.addImport("core-utilities", b.createModule(.{ .root_source_file = b.path("../../../core/src/utilities.zig") }));
+    const spi_tests = b.addTest(.{
+        .name = "spi",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/test_spi.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    spi_tests.root_module.addImport("microzig", spi_host);
+    test_step.dependOn(&b.addRunArtifact(spi_tests).step);
+
     const cat_exe = b.addExecutable(.{
         .name = "cat",
         .root_module = b.createModule(.{

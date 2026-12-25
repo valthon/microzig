@@ -352,7 +352,7 @@ pub const SPI = enum(u2) {
         std.debug.assert(remaining == read_vec.size()); // the length of the written data must equal the length of the read data
 
         while (remaining > 0) {
-            const transfer_len = @min(remaining, fifo_byte_len);
+            const transfer_len: u18 = @min(remaining, fifo_byte_len);
 
             self.fill_fifo(&write_iter, transfer_len);
 
