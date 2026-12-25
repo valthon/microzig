@@ -79,6 +79,8 @@ pub const HAL_Options = struct {
     cc310_invert_units: ?usize = null,
     /// Combine CryptoCell TRNG bytes with the separate RNG peripheral's bytes.
     cc310_trng: enum { off, harvest, collect } = .off,
+    /// Track the CDC host's terminal-ready line for the bench serial reports.
+    usb_track_dtr: bool = false,
 };
 
 pub const default_interrupts: microzig.cpu.InterruptOptions = interrupts: {

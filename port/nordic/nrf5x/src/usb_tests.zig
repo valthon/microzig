@@ -30,6 +30,14 @@ test "Nordic VBUS detach preserves the CDC DTR drop count" {
     try usbd.testing.dtr_across_detach();
 }
 
+test "Nordic DTR follows accepted CDC line-state requests" {
+    try usbd.testing.accepted_line_state();
+}
+
+test "Nordic DTR counts independent CDC interfaces and clears them on reconfiguration" {
+    try usbd.testing.dtr_across_interfaces();
+}
+
 test "reselecting the active USB configuration invalidates the previous CDC lifetime" {
     try @import("hal/usbd.zig").testing.configuration_reselection();
 }
