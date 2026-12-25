@@ -16,8 +16,9 @@ comptime {
 
 extern const microzig_flash_end: u8;
 extern const microzig_data_load_start: u8;
-extern const microzig_data_start: u8;
-extern const microzig_data_end: u8;
+// Startup writes here. If they were const, the compiler could drop that copy.
+extern var microzig_data_start: u8;
+extern var microzig_data_end: u8;
 
 const name = "kv_store_reset";
 const cut_stage = 0x4b56;

@@ -16,8 +16,9 @@ comptime {
 
 extern const microzig_flash_end: u8;
 extern const microzig_data_load_start: u8;
-extern const microzig_data_start: u8;
-extern const microzig_data_end: u8;
+// Startup writes here. If they were const, the compiler could drop that copy.
+extern var microzig_data_start: u8;
+extern var microzig_data_end: u8;
 
 const suite = "storage";
 const app_start = 0x27000;
