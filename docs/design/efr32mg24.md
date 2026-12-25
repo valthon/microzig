@@ -84,11 +84,12 @@ stack in use today ships only as Espressif libraries.
 
 This is the plain XIAO MG24; the motion sensor and microphone of the Sense version are not covered.
 The board has a reset button and no user button. Its I2C pins follow SCH; Zephyr's board file has the
-two swapped. The board definition starts from Zephyr's crystal tuning (HFXO 95, LFXO 44); phase 2
-checks the radio's frequency offset against a known peer. The HFXO value applies to the XI side; the XO
-side gets 40 more, clamped to its field, to offset an imbalance inside the chip (SDK `emlib/src/em_cmu.c`,
-`ctuneDelta`). LFXO runs with `GAIN` 2, the setting for a 12.5 pF crystal (DS Table 4.26). The same table asks
-for external capacitors above 12 pF and SCH has none, so phase 1 measures this crystal against HFXO.
+two swapped. The HFXO tuning, 95, is Zephyr's. It applies to the XI side; the XO side gets 40 more, clamped to
+its field, to offset an imbalance inside the chip (SDK `emlib/src/em_cmu.c`, `ctuneDelta`). LFXO runs with
+`GAIN` 2, the setting for a 12.5 pF crystal (DS Table 4.26). The same table asks for external capacitors above
+12 pF and SCH has none, so the on-chip ones carry the whole load. That is outside what the table specifies, so
+start-up time and accuracy rest on measurements of the board. `CAPTUNE` 74 gives 12.4 pF. Zephyr's 44 gives
+8.5 pF, and the crystal then runs about 100 ppm fast.
 
 ## Flashing, debugging and recovery
 

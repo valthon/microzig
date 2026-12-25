@@ -7,7 +7,9 @@ pub const options: hal.BoardOptions = .{
     .supply = .external_dvdd,
     .hfxo_hz = 39_000_000,
     .hfxo_tuning = 95,
-    .lfxo_tuning = 44,
+    // 12.4 pF for the 12.5 pF crystal, which has no external capacitors
+    // (DS Table 4.26: 5.2 pF to 26.2 pF per pin, in series across the crystal).
+    .lfxo_tuning = 74,
     .lfxo_gain = 2,
 };
 
