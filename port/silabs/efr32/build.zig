@@ -104,6 +104,8 @@ pub fn build(b: *std.Build) void {
     }
 
     add_clock_rejection_tests(b, test_step);
+    const fetch_tests = b.addTest(.{ .root_module = sdk_fetch_module(b) });
+    test_step.dependOn(&b.addRunArtifact(fetch_tests).step);
 
     const svd = b.step("svd", "Generate the EFR32MG24 register definitions");
     if (headers != null and sdk_version != null and output != null) {
@@ -217,3 +219,110 @@ fn clock_config(comptime sysclk: []const u8, comptime em01a: []const u8, comptim
     return ".{ .custom = .{ .sysclk = " ++ sysclk ++ ", .em01a = " ++ em01a ++
         ", .em01c = .fsrco, .pclk_div = " ++ pclk_div ++ ", .rhclk_div = .div1 } }";
 }
+
+pub const RailOptions = struct {
+    sdk_path: ?[]const u8 = null,
+};
+
+/// Link the IEEE 802.15.4 RAIL library and expose its public API as "rail".
+/// The application selects the vectors with microzig_options.hal.radio.
+pub fn link_rail_msla(port: Self, zig: *std.Build.Step.Compile, options: RailOptions) void {
+    const b = port.chips.efr32mg24b220f1536im48.dep.builder;
+    const firmware = zig.root_module;
+    const fetch = b.addRunArtifact(b.addExecutable(.{
+        .name = "fetch_silabs_sdk",
+        .root_module = sdk_fetch_module(b),
+    }));
+    const sdk = fetch.addOutputDirectoryArg2("sisdk-radio", .{});
+    fetch.addArg("radio");
+    if (options.sdk_path) |path| {
+        const offline: std.Build.LazyPath = .{ .cwd_relative = path };
+        fetch.addDirectoryArg2(offline, .{});
+        for (@import("tools/fetch_sdk.zig").manifest.radio) |file|
+            fetch.addFileInput(offline.path(b, file.path));
+    }
+
+    const libc = b.dependency("foundation_libc", .{
+        .target = firmware.resolved_target.?,
+        .optimize = firmware.optimize.?,
+        .single_threaded = true,
+    }).artifact("foundation");
+
+    const config = b.path("src/hal/radio/config");
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/hal/radio/api.h"),
+        .target = firmware.resolved_target.?,
+        .optimize = firmware.optimize.?,
+        .link_libc = false,
+    });
+    translate.addCFlags(&.{ "-mcpu", "cortex_m33" });
+    translate.addIncludePath(config);
+    translate.addIncludePath(libc.getEmittedIncludeTree());
+    firmware.addIncludePath(config);
+    firmware.linkLibrary(libc);
+    for (rail_include_dirs) |dir| {
+        const include = sdk.path(b, dir);
+        firmware.addIncludePath(include);
+        translate.addIncludePath(include);
+    }
+    for (rail_defines) |define| {
+        const split = std.mem.indexOfScalar(u8, define, '=').?;
+        firmware.addCMacro(define[0..split], define[split + 1 ..]);
+        translate.defineCMacroRaw(define);
+    }
+    for (rail_sources) |path|
+        firmware.addCSourceFile(.{ .file = sdk.path(b, path), .flags = &.{"-ffreestanding"} });
+    firmware.addObjectFile(sdk.path(b, "rail_library/autogen/librail_release/librail_efr32xg24_llvm_release.a"));
+    firmware.addImport("rail", translate.createModule());
+}
+
+fn sdk_fetch_module(b: *std.Build) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tools/fetch_sdk.zig"),
+        .target = b.graph.host,
+    });
+}
+
+const phys = "rail_library/plugin/sl_rail_util_built_in_phys/";
+const pa = "rail_library/plugin/sl_rail_util_pa_conversions/";
+const platform = "platform_core/platform/";
+const rail_sources = [_][]const u8{
+    phys ++ "sl_rail_util_built_in_phys.c",
+    phys ++ "efr32xg24/sl_rail_ble_config_39MHz.c",
+    phys ++ "efr32xg24/sl_rail_ieee802154_config_39MHz.c",
+    phys ++ "efr32xg24/sl_rail_rfsense_ook_config_39MHz.c",
+    pa ++ "sl_rail_util_pa_conversions.c",
+    pa ++ "sl_rail_util_pa_tables.c",
+};
+
+const rail_include_dirs = [_][]const u8{
+    "rail_library/plugin/sl_rail_util_pa_tables/efr32xg24/config/20dbm",
+    platform ++ "service/sl_log/config",
+    platform ++ "service/sl_log/inc",
+    "rail_library/plugin/sl_rail_util_compatible_pa",
+    platform ++ "service/device_manager/inc",
+    platform ++ "service/power_manager/inc",
+    "rail_library/common",
+    "rail_library/chip/efr32/efr32xg2x",
+    "rail_library/protocol/ble",
+    "rail_library/protocol/ieee802154",
+    "rail_library/protocol/zwave",
+    "rail_library/protocol/sidewalk",
+    pa,
+    "rail_library/plugin/sl_rail_util_pa_tables/efr32xg24",
+    "rail_library/plugin/sl_rail_util_pa_tables/efr32xg24/config",
+    phys ++ "efr32xg24",
+    platform ++ "Device/SiliconLabs/EFR32MG24/Include",
+    "cmsis/Core/Include",
+    platform ++ "common/inc",
+    platform ++ "common/config",
+    platform ++ "emlib/inc",
+    platform ++ "peripheral/inc",
+};
+
+const rail_defines = [_][]const u8{
+    "EFR32MG24B220F1536IM48=1",
+    "SL_COMPONENT_CATALOG_PRESENT=1",
+    "SL_RAIL_LIB_MULTIPROTOCOL_SUPPORT=0",
+    "SL_RAIL_UTIL_PA_CONFIG_HEADER=\"sl_rail_util_pa_config.h\"",
+};

@@ -6,12 +6,28 @@ const MicroBuild = microzig.MicroBuild(.{ .efr32 = true });
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const selected = b.option([]const u8, "example", "only build matching examples");
+    const rail_msla = b.option(bool, "rail-msla", "Download closed libraries from Silicon Labs under their Master Software License Agreement") orelse false;
+    const sdk_path = b.option([]const u8, "sdk_path", "Use an offline Simplicity SDK checkout for RAIL");
     const reset_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/boot_reset.zig"),
         .target = b.graph.host,
     }) });
-    const test_step = b.step("test", "Run the boot self-test's host tests and link a RAM image");
+    const ack_plan_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/rail_ack_plan.zig"),
+        .target = b.graph.host,
+    }) });
+    const events_plan_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/rail_events_plan.zig"),
+        .target = b.graph.host,
+    }) });
+    const test_step = b.step("test", "Run host tests and link a RAM image");
     test_step.dependOn(&b.addRunArtifact(reset_tests).step);
+    test_step.dependOn(&b.addRunArtifact(ack_plan_tests).step);
+    test_step.dependOn(&b.addRunArtifact(events_plan_tests).step);
+
+    const measure_tests = b.addSystemCommand(&.{ "python3", "-B" });
+    measure_tests.addFileArg(b.path("tools/test_rail_measure.py"));
+    test_step.dependOn(&measure_tests.step);
 
     const mb = MicroBuild.init(b, b.dependency("microzig", .{})) orelse return;
     const ram_image = mb.add_firmware(.{
@@ -22,8 +38,14 @@ pub fn build(b: *std.Build) void {
     });
     ram_image.get_emitted_elf().addStepDependencies(test_step);
 
-    for ([_][]const u8{ "blinky", "boot_selftest" }) |name| {
+    for ([_][]const u8{ "blinky", "boot_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
+        const radio = std.mem.startsWith(u8, name, "rail_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
+        if (radio and !rail_msla) {
+            if (selected != null)
+                b.getInstallStep().dependOn(&b.addFail(b.fmt("{s} needs -Drail-msla=true", .{name})).step);
+            continue;
+        }
         const board = mb.ports.efr32.boards.seeed_xiao_mg24;
         const target = if (std.mem.eql(u8, name, "boot_selftest")) blk: {
             const retained = board.derive(.{ .linker_script = .{ .file = b.path("src/boot_retained.ld") } });
@@ -42,6 +64,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
+        });
+        if (radio) mb.ports.efr32.link_rail_msla(firmware.exe, .{
+            .sdk_path = sdk_path,
         });
         mb.install_firmware(firmware, .{});
     }

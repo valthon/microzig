@@ -84,11 +84,13 @@ stack in use today ships only as Espressif libraries.
 
 This is the plain XIAO MG24; the motion sensor and microphone of the Sense version are not covered.
 The board has a reset button and no user button. Its I2C pins follow SCH; Zephyr's board file has the
-two swapped. The board definition starts from Zephyr's crystal tuning (HFXO 95, LFXO 44); phase 2
-checks the radio's frequency offset against a known peer. The HFXO value applies to the XI side; the XO
-side gets 40 more, clamped to its field, to offset an imbalance inside the chip (SDK `emlib/src/em_cmu.c`,
-`ctuneDelta`). LFXO runs with `GAIN` 2, the setting for a 12.5 pF crystal (DS Table 4.26). The same table asks
-for external capacitors above 12 pF and SCH has none, so phase 1 measures this crystal against HFXO.
+two swapped. The HFXO tuning, 95, is Zephyr's. It applies to the XI side; the XO side gets 40 more, clamped to
+its field, to offset an imbalance inside the chip (SDK `emlib/src/em_cmu.c`, `ctuneDelta`). LFXO runs with
+`GAIN` 2, the setting for a 12.5 pF crystal (DS Table 4.26). The same table asks for external capacitors above
+12 pF and SCH has none, so the on-chip ones carry the whole load. That is outside what the table specifies, so
+start-up time and accuracy rest on measurements of the board. `CAPTUNE` 74 gives 12.4 pF. Zephyr's 44 gives
+8.5 pF, and the crystal then runs about 100 ppm fast.
+[`rail_measure`](efr32-radio.md#link-measurements) checks both trims, HFXO against another radio.
 
 ## Flashing, debugging and recovery
 
@@ -163,7 +165,7 @@ disables the chip for good; the debug port is not affected (ER SE_E301).
 | 8 | Disable the DPLL and wait for `DPLL_EN.DISABLING` and `DPLL_STATUS.ENS` to clear. Set the HFRCO band and the factory tuning, select HFXO as the DPLL reference, set up the DPLL (N, M, phase lock, falling edge, automatic recovery), wait for lock | RM 9.4; SDK `emlib/src/em_cmu.c:CMU_DPLLLock`. Its configuration cannot change while it is enabled, and after a wake it may be |
 | 9 | Select the EM01 peripheral clocks, then SYSCLK | One change, after everything it feeds is ready. USART0 uses PCLK (RM Figure 8.2 and §20.3.2.3) |
 | 10 | If `SYSRTC_EN` shows SYSRTC enabled or still disabling, unlock it, reset it with `SYSRTC_SWRST` and wait for `RESETTING` to clear, before its clock changes. Unlock the selected oscillator. If the selected low-frequency oscillator already runs with the wanted settings, `CTRL` included, leave it alone. Otherwise release and disable it, wait until it is off, configure it and start it without waiting for it. Select it for SYSRTC, the watchdogs and the EM23 and EM4 groups. Release the low-frequency oscillator that is not selected, both with `.none` | Both can be running, see [What a reset leaves alone](#what-a-reset-leaves-alone). After a reset SYSRTC's clock is LFRCO, on demand, so the bound on `RESETTING` covers LFRCO's start and several of its cycles; a SYSRTC that is off may get no clock at all, and needs no reset. LFXO's configuration faults unless it is off (RM 9.5.3.7), and so does SYSRTC's (RM 4.2.4.4). An oscillator that keeps running also keeps BURTC's time. It starts slowly, and only sleep and the watchdogs need it. Their drivers wait for it |
-| 11 | Start the time base. Panic if the SMU recorded a fault since step 3. Enable interrupts | Interrupts were masked until here |
+| 11 | Start the time base. Set the radio interrupt priorities in radio images. Panic if the SMU recorded a fault since step 3. Enable interrupts | Interrupts were masked until here |
 
 ### What a reset leaves alone
 
@@ -177,7 +179,7 @@ and a power-on reset also end EM4, but they are hard resets. These do not always
 | `EMU_CTRL`, with `EM2DBGEN` | yes | yes | step 5 writes the whole register |
 | `EMU_RSTCTRL` | yes | yes | step 5 writes it |
 | EMU's sleep and brown-out settings | yes | yes | untouched: a brown-out detector that is on stays on, and the power driver writes in full each register it uses |
-| Register locks of EMU, LFXO, LFRCO, SYSRTC, BURTC and DCDC | with their block | with their block | whoever writes a block unlocks it first: steps 4 and 10, and the BURTC and power drivers |
+| Register locks of EMU, LFXO, LFRCO, SYSRTC, BURTC and DCDC | with their block | with their block | whoever writes a block unlocks it first: steps 4 and 10, the BURTC and power drivers, and the RAIL platform timeout hook |
 | Core voltage level | yes | yes | step 4 raises it to VSCALE2 when necessary |
 | DC-DC converter | yes | no, EM4 needs it off first (RM 12.3.8.4) | untouched in phase 1 |
 | Pin states latched for EM4 | yes, if not yet released | yes, if the image selected `SWUNLATCH` in `EMU_EM4CTRL.EM4IORETMODE` | untouched: the power driver releases them with `EMU_CMD.EM4UNLATCH` once the image has set up its pins. `EMU_STATUS.EM4IORET` tells it that they are latched; the reset cause does not |

@@ -1,0 +1,2 @@
+#pragma once
+#define SL_CATALOG_CLOCK_MANAGER_PRESENT 1
