@@ -74,6 +74,8 @@ drivers' contracts.
 chip several times before its first report, also through a lockup and the
 watchdog, so run it with the debugger detached. It also writes the storage
 pages. See [the crypto design](../../../docs/design/efr32mg24-crypto.md).
+The image `rail_engines_selftest` checks that the closed radio library leaves
+both engines alone. It links that library and needs `-Drail-msla=true`.
 
 See [the startup design](../../../docs/design/efr32mg24.md) for the clock
 presets, startup order, reset behavior, and register ownership. For
