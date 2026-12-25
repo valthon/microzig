@@ -8,14 +8,14 @@ pub const Options = struct {
     wait_bound: u32 = 64_000,
     opcode_wait_bound: ?u32 = null,
     trng_mode: TrngMode = .off,
-    // Calibrated point on the XIAO nRF52840.
+    // Calibrated point from cc310_trng on the XIAO nRF52840.
     trng_rosc_len: u2 = 0,
     trng_sample_cnt: u32 = 128,
     // A turn takes at least a cycle. Cover the measured interval even
     // without the calibration counters that slowed each sweep turn.
     trng_wait_bound: u32 = entropy.calibrated_collection_us * cycles_per_us,
     trng_start_turns: u32 = 8,
-    // XIAO nRF52840 sweep, ROSC_LEN=0 and SAMPLE_CNT=128:
+    // XIAO nRF52840 cc310_trng sweep, ROSC_LEN=0 and SAMPLE_CNT=128:
     // 0 of 64 discarded. The one-sided 95% upper bound is 1 - 0.05^(1/64).
     // Nine is the first run length whose probability is at most 2^-40.
     trng_max_discards: u32 = 9,

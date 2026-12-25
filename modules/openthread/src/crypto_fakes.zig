@@ -30,7 +30,7 @@ pub const steps: provider.Steps = .{
     .normalize_jac = normalize,
 };
 pub const multiply: provider.Multiply = .{ .run = multiply_point, .public_max_us = 1 };
-/// Both modes and no generator terms.
+/// Both modes and no generator terms, as the CC310 descriptor binds them.
 pub const multiply_without_generator: provider.Multiply = .{
     .run = multiply_point,
     .secret_max_us = 1,

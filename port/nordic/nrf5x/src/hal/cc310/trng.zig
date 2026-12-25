@@ -150,7 +150,7 @@ pub const StepCosts = struct {
     }
 };
 
-// XIAO nRF52840, bench runs 4 and 6. Each measured maximum is
+// cc310_trng, XIAO nRF52840, bench runs 4 and 6. Each measured maximum is
 // rounded up to whole microseconds. The start maximum covers all three
 // full read-back outcomes, and start plus shutdown covers the miss and
 // latch paths through return. The same machine code placed at another
@@ -259,7 +259,7 @@ pub fn Engine(comptime Driver: type, comptime options: core.Options) type {
         pub fn harvests(comptime kind: core.Kind) bool {
             if (options.disable_harvest) return false;
             if (options.bench_harvest_all) return kind != .trng_measure;
-            // .harvest, XIAO nRF52840, bench run 2:
+            // cc310_timing with .harvest, XIAO nRF52840, bench run 2:
             // these were the only kinds with a valid ready read-out.
             return kind == .add_mixed or kind == .normalize_jac;
         }

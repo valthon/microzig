@@ -689,7 +689,7 @@ an adapter over `hal.ecc.multiply` (verify-then-multiply) that serves `public` r
 `generator = true` because the accelerator takes the generator like any other point. A whole
 capability needs a measured cost for each mode it serves (OpenThread §5, timing table), so the
 image binds it through the nRF image's qualification-record rule
-([nRF CC310](nrf-cc310.md), Binding),
+(`examples/nordic/nrf5x/src/whole_multiply_binding.zig`, [nRF CC310](nrf-cc310.md), Binding),
 reimplemented in `examples/espressif/esp/src/ecc_binding.zig` with an ESP key:
 
 | Image | Binding | Record entry |

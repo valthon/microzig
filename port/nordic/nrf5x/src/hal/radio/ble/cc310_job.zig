@@ -7,7 +7,7 @@ pub const Scalar = software.Scalar;
 pub const Coordinates = software.Coordinates;
 pub const Entropy = software.Entropy;
 pub const Unit = enum { draw, table, add, dbl, invert, encode };
-// selftest_p256 and ble_gate (peripheral) on the XIAO nRF52840,
+// cc310_timing, selftest_p256 and ble_gate (peripheral) on the XIAO nRF52840,
 // bench run 2: 32 balanced slices fit the threshold. This is the smallest
 // count measured, with the least passing count still to be established by
 // the selection images and confirmed by the BLE gate.

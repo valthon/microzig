@@ -219,7 +219,7 @@ port glue. The hardware image supplies diagnostics storage in its descriptor. Th
 adapters count hardware faults (including rejected hardware output and fatal cleanup failures)
 and attempted software recovery separately for SHA-256 and P-256. Initial unavailability,
 input errors and RNG errors are outside these counts. The counters contain no secrets and
-can be sampled independently.
+can be sampled independently, including by the CC310 KAT.
 
 ECP retry also isolates Mbed TLS's mutable group precomputation. Preserve original operands
 before dispatch, compute into temporary output, and discard any group cache produced by a failed
@@ -325,7 +325,7 @@ the buffers. HAL contention between independent clients remains a normal Busy re
 | --- | --- | --- |
 | CC310 power bracket | Bounded opcode waits; hook target 1 ms except whole inversion, whose measured cost is included in the outer call ([CC310 Timing model and budget](nrf-cc310.md#timing-model)). nRF52840 PS v1.11, CRYPTOCELL Usage/Power gating/Interrupt handling governs entry/exit; it gives no operation latency guarantee. | Keep current point brackets, with no entropy callback or foreground service inside them. |
 | Whole multiplication and muladd | One synchronous foreground hold, including validation, RNG/reseed, all point calls, the software term and addition of a muladd, conversion, cleanup and any software retry. Measure on each supported chip/revision and optimize mode. | A short hardware poll or CC310 bracket does not bound this enclosing hold. A measurement enables only the build it was taken in: a build whose inputs (optimize mode and whatever else the timing depends on) were not measured binds no whole multiplication and admits nothing on that measurement ([CC310 Binding](nrf-cc310.md#whole-multiplication-for-openthread)). |
-| BLE coexistence | Below 200 ms for any admitted foreground hold: project limit from `mpsl.h` "a few hundred ms" ([CC310 Timing budget](nrf-cc310.md#timing-and-size-budget)). | The BLE and Thread image shares one gate across a join, the whole period its commissioner is enabled, and the whole period its SRP client has a host name ([CC310 BLE admission](nrf-cc310.md#whole-multiplication-for-openthread)). |
+| BLE coexistence | Below 200 ms for any admitted foreground hold: project limit from `mpsl.h` "a few hundred ms" ([CC310 Timing budget](nrf-cc310.md#timing-and-size-budget)). | In the CC310 coexistence image, the completed EC-JPAKE join windows reached 1 926 727 µs on the commissioner and 2 857 421 µs on the joiner. The first SRP registration with a reseed also exceeded the hold threshold. The BLE and Thread image shares one gate across a join, the whole period its commissioner is enabled, and the whole period its SRP client has a host name ([CC310 BLE admission](nrf-cc310.md#whole-multiplication-for-openthread)). |
 | BLE SMP work | Existing 1 ms slices and gate thresholds ([CC310 BLE P-256](nrf-cc310.md#ble-p-256-on-the-pka)). | SMP retains its sliced job; this synchronous provider does not replace that API. |
 | Long hash update | Cost grows with supplied bytes. RP2350 CPU path: at least 64 cycles feeding + 57 digest cycles per block, RP2350 Datasheet §12.13.2. | Measure whole DTLS/HMAC calls and input bounds, not only compression. The OpenThread adapter uses no asynchronous DMA borrow. |
 
@@ -336,6 +336,8 @@ EC-JPAKE as Busy. Do not add yields that re-enter `Node.process`, Mbed TLS or BL
 an active crypto operation. Connected SRP/ECDSA and other admitted workloads must independently
 meet the hold limit; gating joins alone does not excuse a slow software secret multiplication.
 Support beside an open BLE connection requires measured evidence.
+The [CC310 bench-only qualification image](nrf-cc310.md#test-plan-seeed-xiao-nrf52840) allows the CLI join
+and SRP updates with BLE connected so the foreground holds can be measured.
 
 #### Consumer trace and required verification
 
@@ -346,7 +348,7 @@ Support beside an open BLE connection requires measured evidence.
 | ESP32-C6 ECC | Optional whole public multiply over `hal.ecc`, bound from the qualification record; software addition for muladd. C6 TRM v1.2 §20.4.2 lists operations without standalone add | Keep hardware verify/multiply; the adapter declines `secret` requests and no record entry can bind them. Host tests cover every HAL error's answer and the binding rule. |
 | ESP32-H2 ECC | Same whole capability; H2 can add (§20.4.2.5) but this adapter does not need another slot; revision security mode §20.4.3 | Public only, as above, through `hal.ecc.multiply` on every revision. The security mode (§20.4.3) and the timing erratum of revisions v0.0 and v0.1 (ESP32-H2 Series SoC Errata, ECC-11400) concern secret scalars, which the adapter declines. A record entry names the chip revision it was measured on, and a request on another revision runs in software. Enabling secret hardware later requires RNG/blinding review and evidence. Both ESP images explicitly choose P-256 retry. |
 | RP2350 SHA-256 | Streaming CPU adapter over lease-bearing `Context`, with independent software clone; SUM read-only, RP2350 Datasheet §12.13.5 | Replace the deferred private OT hash proposal with this provider. Busy at initial claim selects software. Default fail on engine fault, not std-shaped panic. Test DTLS transcript cloned while HMAC/DRBG hash another message, original/clone lifetime, lease generations, failed cleanup, no state load. No RP2350 OT image exists yet: integration is planned, not hardware evidence. |
-| nRF52840 CC310 | `steps`, streaming SHA over `hash.block`, and `multiply` over the BLE job's units in the modes the image binds, with `generator` false ([CC310 whole multiplication](nrf-cc310.md#whole-multiplication-for-openthread)). PS v1.11 CRYPTOCELL, PKA engine, HASH engine and Direct memory access (DMA); register sequencing sources are in [CC310 Spec rules](nrf-cc310.md#spec-rules) | Move bindings out of Node into image descriptor. The whole multiply is bound only with the steps, and the module feature and the descriptor come from one per-image binding; an image with no mode bound takes the routes of the steps image, with staged output and RNG status unchanged; its bytes are not promised. SHA only enabled after comparison shows gain. Both policies fail: injected hardware faults reach Mbed TLS with zero software retries. Preserve power-off, aliasing, complete-point and trace tests, RNG outside bracket. |
+| nRF52840 CC310 | `steps`, streaming SHA over `hash.block`, and `multiply` over the BLE job's units in the modes the image binds (the bench-qualified ones; both in the known-answer image), with `generator` false ([CC310 whole multiplication](nrf-cc310.md#whole-multiplication-for-openthread)). PS v1.11 CRYPTOCELL, PKA engine, HASH engine and Direct memory access (DMA); register sequencing sources are in [CC310 Spec rules](nrf-cc310.md#spec-rules) | Move bindings out of Node into image descriptor. The whole multiply is bound only with the steps, and the module feature and the descriptor come from one per-image binding; an image with no mode bound, which includes every build whose optimize mode or TRNG mode has no qualification entry, takes the routes of the steps image, with staged output and RNG status unchanged; its bytes are not promised. SHA only enabled after comparison shows gain. Both policies fail: injected hardware faults reach Mbed TLS with zero software retries. Preserve power-off, aliasing, complete-point and trace tests, RNG outside bracket, join admission tests; cover the commissioner's enabled period and the SRP client's named period with the shared admission gate. |
 | Software-only image | Module software hash and ECP; no port imports | Descriptor can be omitted. Same known answers, no HAL symbols, no ALT hook-family options. Software is a complete implementation, not an error callback. |
 | OpenThread RCP | No Mbed TLS provider consumption | Role build never instantiates/validates the descriptor or compiles these shims; no fake Owner fields. MAC security remains the radio's API, not this provider. Check RCP link/map for absence of ECP/SHA TLS symbols. |
 | Host tests | Explicit fake or software descriptor per test image; multiple capabilities in one image | Merge hook suites; test whole+steps enabled simultaneously, whole routing per term (none, one, both taken; the generator by address, never by value) and step routing, steps without whole, true hardware-free retry, fail policy, invalid input and RNG error, independent hashes, aliasing, public key derivation inside ecp.c, EC-JPAKE self-test, ECDSA sign/verify, SRP key generation. No import of `crypto_test.zig` in library selection. |
@@ -390,7 +392,14 @@ software under either policy. The bridge captures it before update or padding be
 the call can change the RAM tail or count before trying to claim hardware. This selection
 leaves the fault and retry counters alone.
 
-The ESP OpenThread image binds the
+The implemented hardware binding is Nordic CC310: point steps, SHA and the whole
+multiplication ([CC310 whole multiplication](nrf-cc310.md#whole-multiplication-for-openthread)),
+which leaves generator terms to the steps (`generator` false) and is bound in an image only
+for a mode its build key has board evidence for; the KAT image binds both modes to measure
+them. The image enables its SHA provider with
+`-Dcc310-ot-sha256`, off by default, and the CC310 KAT always enables it for paired comparisons
+against the software stream. The Nordic examples' `crypto-size` build step prints linked
+flash and RAM sizes and the retained private ECP symbols. The ESP OpenThread image binds the
 streaming SHA adapter over `hal.sha` with both policies `retry_software`, and a whole multiply
 over `hal.ecc` for `public` requests only (`generator` true), bound by the nRF image's
 qualification-record rule keyed on the chip and optimize mode. A record entry carries no secret

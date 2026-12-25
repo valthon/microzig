@@ -50,7 +50,7 @@ The layout as implemented; a change to a name here changes this doc in the same 
 | `scripts/image_compare.sh` | Builds every non-radio nRF and ESP example at two commits and compares image hashes (Off means unchanged). |
 | `examples/nordic/nrf5x/src/selftest/ble.zig` | The nRF BLE self-test for the XIAO nRF52840 Sense advertises and accepts a connection, scans for and connects to a peer, and reports the measurements listed under Evidence. It reports the `provider_aes_vectors` check separately from `provider_draws`. Its link is the undefined-symbol gate. Built from `examples/nordic/nrf5x/build.zig` on a `with_ble` target. |
 | `examples/nordic/nrf5x/src/selftest/ble_gate.zig`, `examples/espressif/esp/src/selftest_ble_gate_peer.zig` | The pairing gate's two images (Gate): the nRF side, and the ESP32-C6 peer that drives each run's traffic. The peer builds from `examples/espressif/esp/build.zig`. The nRF side wraps the crypto provider, to time each `step_fn` call with its unit kind and each job's wall time, and forwards `encrypt_fn`, timing each call (report only); it reads `Ble.low_priority_stats()` once when the connection completes and once at the app's own `disconnect` (or at the reported Disconnection Complete, if the link drops first), so the low-priority figures cover the whole connection (Gate). For the control repetition the provider wrapper runs a whole job in one `step_fn` call. |
-| `examples/nordic/nrf5x/src/selftest/p256.zig` | `selftest_p256`: the one-shot P-256 times, and the sliced job's result against `std` and the worst time of each unit kind, the key-pair job's draw included (P-256 is sliced). |
+| `examples/nordic/nrf5x/src/selftest/p256.zig` | `selftest_p256`: the one-shot P-256 times, and the sliced job's result against `std` and the worst time of each unit kind, the key-pair job's draw included (P-256 is sliced). With the CryptoCell backend ([nrf-cc310.md](nrf-cc310.md), BLE P-256 on the PKA) it indexes its arrays by `std.EnumArray(Unit, …)` and prints every `std.enums.values(Unit)` of the chosen job's `Unit`, so the same code reports either job's unit kinds. |
 
 ## Invariants
 
@@ -289,7 +289,8 @@ The layout as implemented; a change to a name here changes this doc in the same 
     With the HAL option `cc310_p256` the job is `cc310_job.zig` instead: the same algorithm, slice
     budget and unit order, with the field arithmetic on the CryptoCell's PKA and its own `Unit`
     enum, whose units are whole point operations (no `_finish` halves); its unit table is in
-    [nrf-cc310.md](nrf-cc310.md) (BLE P-256 on the PKA).
+    [nrf-cc310.md](nrf-cc310.md) (BLE P-256 on the PKA). `last_unit`, the self-test and the gate
+    name units from the chosen job's `Unit`.
 
     The key-pair job's draw is its own unit, the job's first, so no arithmetic unit's time includes
     it and the split rule (Slice budget) applies to it like any other kind; the steps of a draw that

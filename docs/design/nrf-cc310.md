@@ -1,6 +1,6 @@
 # nRF52840 CryptoCell CC310 (design)
 
-Covers: port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/cc310/, port/nordic/nrf5x/src/hal/radio/ble/crypto.zig, port/nordic/nrf5x/src/hal/radio/ble/p256_job.zig, port/nordic/nrf5x/src/hal/radio/ble/cc310_job.zig, examples/nordic/nrf5x/src/selftest/p256.zig, examples/nordic/nrf5x/src/selftest/cc310_trng.zig, examples/nordic/nrf5x/src/selftest/cc310_timing.zig, examples/nordic/nrf5x/src/selftest/cc310_kat.zig, modules/openthread/build.zig, examples/nordic/nrf5x/src/cc310_provider.zig, examples/nordic/nrf5x/src/join_gate.zig, examples/nordic/nrf5x/src/openthread_cli.zig, examples/nordic/nrf5x/build.zig, modules/openthread/src/provider.zig, modules/openthread/src/sha256_bridge.zig, modules/openthread/src/ecp_provider.c, modules/openthread/src/ecp_steps.c, modules/openthread/src/owner.zig, modules/openthread/src/root.zig, modules/openthread/include/mbedtls-microzig-config.h, docs/design/openthread.md, docs/design/nrf-ble.md
+Covers: port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/cc310/, port/nordic/nrf5x/src/hal/radio/ble/crypto.zig, port/nordic/nrf5x/src/hal/radio/ble/p256_job.zig, port/nordic/nrf5x/src/hal/radio/ble/cc310_job.zig, examples/nordic/nrf5x/src/selftest/p256.zig, examples/nordic/nrf5x/src/selftest/cc310_trng.zig, examples/nordic/nrf5x/src/selftest/cc310_timing.zig, examples/nordic/nrf5x/src/selftest/cc310_kat.zig, examples/nordic/nrf5x/src/cc310_settings_foreign.zig, modules/openthread/build.zig, examples/nordic/nrf5x/src/cc310_provider.zig, examples/nordic/nrf5x/src/join_gate.zig, examples/nordic/nrf5x/src/openthread_cli.zig, examples/nordic/nrf5x/build.zig, modules/openthread/src/provider.zig, modules/openthread/src/sha256_bridge.zig, modules/openthread/src/ecp_provider.c, modules/openthread/src/ecp_steps.c, modules/openthread/src/owner.zig, modules/openthread/src/root.zig, modules/openthread/include/mbedtls-microzig-config.h, docs/design/openthread.md, docs/design/nrf-ble.md
 
 ## Purpose
 
@@ -335,7 +335,7 @@ the scalar, described below; `public` mode shares them, so one path serves both 
 
 The spec rule above is the adapter's. The call a consumer makes is `mbedtls_ecp_mul`, and in
 this tree that symbol is the dispatcher's own (`ecp_provider.c:374-379`): the build deletes
-upstream's definition from `ecp.c` (`modules/openthread/build.zig`) and renames
+upstream's definition from `ecp.c` (`modules/openthread/build.zig:444-471`) and renames
 upstream's `mbedtls_ecp_mul_restartable` in that file to `microzig_step_mul`
 (`include/ecp-microzig-renames.h:3`), so the call enters this tree's code at once. Around the
 adapter's `run` the dispatcher and the bridge handle the same values:
@@ -399,8 +399,8 @@ adapter's `run` the dispatcher and the bridge handle the same values:
   (`bignum.c:825-843`). The commit is a swap of two structures
   (`ecp_provider.c:272`, `:9-14`). In EC-JPAKE's last multiplication the result is the shared point.
 - The adapter draws the factor and checks its range in constant time, independently of the
-  scalar (`cc310_multiply.zig`). It copies the 32 scalar bytes into the job
-  (`cc310_multiply.zig`), whose trace is fixed (the spec rule above).
+  scalar (`cc310_multiply.zig:27-50`). It copies the 32 scalar bytes into the job
+  (`cc310_multiply.zig:76-77`), whose trace is fixed (the spec rule above).
 
 So a `secret` mode is
 judged over all of that, by one board rule:
@@ -519,10 +519,10 @@ by the address the caller passed, never by the point's value, because the point 
 request may itself be secret (Constant time).
 
 Why beside the steps and not in place of them: every image that can bind the CC310 to OpenThread
-already selects the steps (`point_steps`, `examples/nordic/nrf5x/build.zig`), the dispatcher
+already selects the steps (`point_steps`, `examples/nordic/nrf5x/build.zig:355`), the dispatcher
 stages its output and tracks the RNG status only while a P-256 capability is compiled in
 (`ecp_provider.c:24-32`, `:234-235`, `:280-281`), and the TRNG harvest set and its failure check
-are built on the point-hook brackets (`trng.zig:259-265`, `selftest/cc310_trng.zig`).
+are built on the point-hook brackets (`trng.zig:259-265`, `selftest/cc310_trng.zig:281-289`).
 With the steps kept, an image whose binding holds no mode behaves as it does today in each of
 those respects. That is a statement about its P-256 routes, not about its bytes (Same bytes).
 
@@ -530,17 +530,17 @@ Binding:
 
 | Item | Rule |
 | --- | --- |
-| Selector | `point_steps` (`build.zig`: the BLE and Thread images, the KAT image, or `-Dcc310-ot-p256`), unchanged. The whole multiplication has no option of its own |
-| Build key | The build inputs a whole multiplication's time, and the times it is compared with, depend on: the image's optimize mode after the Thread rule (`fw_optimize`, `build.zig`), which is also the module's (`build.zig`) and decides how Mbed TLS's arithmetic is compiled (`modules/openthread/build.zig`), and `-Dcc310-trng` (`build.zig`), which decides what a step-path bracket collects and what the image's entropy function adds. Not in the key, because they do not reach these measurements: `-Dcc310-ot-sha256` (no SHA-256 inside a multiplication or a verification of a given hash; the stack's CTR_DRBG, which the qualification draws from, hashes only when it reseeds, Mbed TLS `entropy.c:270`, `:331`, and a timed call that a reseed fell in is not a sample, Test plan), and `-Dcc310-invert-units`, which reaches no Thread image (`build.zig`). The board is the one board of this design |
+| Selector | `point_steps` (`build.zig:355`: the BLE and Thread images, the KAT image, or `-Dcc310-ot-p256`), unchanged. The whole multiplication has no option of its own |
+| Build key | The build inputs a whole multiplication's time, and the times it is compared with, depend on: the image's optimize mode after the Thread rule (`fw_optimize`, `build.zig:321`), which is also the module's (`build.zig:383`) and decides how Mbed TLS's arithmetic is compiled (`modules/openthread/build.zig:406-407`, `:415-416`), and `-Dcc310-trng` (`build.zig:30`, `:361`, `:370`), which decides what a step-path bracket collects and what the image's entropy function adds. Not in the key, because they do not reach these measurements: `-Dcc310-ot-sha256` (no SHA-256 inside a multiplication or a verification of a given hash; the stack's CTR_DRBG, which the qualification draws from, hashes only when it reseeds, Mbed TLS `entropy.c:270`, `:331`, and a timed call that a reseed fell in is not a sample, Test plan), and `-Dcc310-invert-units`, which reaches no Thread image (`build.zig:459-462`). The board is the one board of this design |
 | Qualification record | A constant beside the selector in `examples/nordic/nrf5x/build.zig`: a list of entries, `{ optimize, cc310_trng, secret_max_us: ?u32, public_max_us: ?u32 }`, at most one per build key, and empty until the bench fills it (Qualification, below). An entry holds what one run of the KAT image measured under exactly its key; a recorded cost is a measured maximum, so never zero. Only the image binding reads the record |
-| Image binding | One value per Thread image, `{ secret_max_us: ?u32, public_max_us: ?u32 }`, computed in one place beside `point_steps` (`build.zig`): empty (both null) in an image without `point_steps`; both modes in the KAT image, each at the largest `u32`, a cost no admission could accept; in every other image the two costs of the record's entry for the image's own build key, and empty when the record has no such entry. So a build in a mode nobody measured, whatever another mode's entry holds, binds no whole multiplication and is the steps image. Whatever binds the whole multiplication reads this value and nothing else: the module feature `crypto_multiply` (`modules/openthread/build.zig`), passed beside `crypto_steps` (`build.zig`), is true exactly when the binding holds a mode, and the binding's two costs reach the image through `thread_crypto_options` as `point_steps` does (`build.zig`) |
-| Descriptor | `.p256 = .{ .steps = …, .multiply = … }` in `openthread_cli.zig`: `multiply` is null when the binding is empty; otherwise `run`, the binding's two costs and `generator = false`. `ecp_bridge.zig:7-18` rejects a descriptor that disagrees with the build's capability flags, a multiply with no mode, and a zero cost. The feature and the descriptor come from the one binding, so they agree in every image, and a binding with one mode passes the mode and cost checks as the host fake with only a public cost does (`modules/openthread/src/crypto_fakes.zig:32`) |
+| Image binding | One value per Thread image, `{ secret_max_us: ?u32, public_max_us: ?u32 }`, computed in one place beside `point_steps` (`build.zig:355-362`): empty (both null) in an image without `point_steps`; both modes in the KAT image, each at the largest `u32`, a cost no admission could accept; in every other image the two costs of the record's entry for the image's own build key, and empty when the record has no such entry. So a build in a mode nobody measured, whatever another mode's entry holds, binds no whole multiplication and is the steps image. Whatever binds the whole multiplication reads this value and nothing else: the module feature `crypto_multiply` (`modules/openthread/build.zig:19`, `:346`), passed beside `crypto_steps` (`build.zig:387-388`), is true exactly when the binding holds a mode, and the binding's two costs reach the image through `thread_crypto_options` as `point_steps` does (`build.zig:368-373`) |
+| Descriptor | `.p256 = .{ .steps = …, .multiply = … }` in `openthread_cli.zig:32-41`: `multiply` is null when the binding is empty; otherwise `run`, the binding's two costs and `generator = false`. `ecp_bridge.zig:7-18` rejects a descriptor that disagrees with the build's capability flags, a multiply with no mode, and a zero cost. The feature and the descriptor come from the one binding, so they agree in every image, and a binding with one mode passes the mode and cost checks as the host fake with only a public cost does (`modules/openthread/src/crypto_fakes.zig:32`) |
 | Empty binding with `point_steps` | `MICROZIG_ECP_STEPS` is defined and `MICROZIG_ECP_MULTIPLY` is not, as at every `point_steps` image today. `supports_p256` stays true (`ecp_provider.c:24-32`), so a multiplication still computes into a candidate, tracks the RNG status and commits on success only (`:239-272`), and a multiply-add does the same (`:286-359`). The binding never removes the steps |
 | Image without `point_steps` | Not a consumer of this design, whatever the record holds: its binding is empty, so it has neither capability and runs upstream Mbed TLS with the caller's output (`ecp_provider.c:234-235`, `:280-281`), as today. The rule that a failed call leaves the caller's output unchanged is a rule of images with a P-256 capability |
 | `generator` | A new member of `provider.Multiply` (`provider.zig:29-37`): `generator: bool = true`, a constant of the image. True means the provider also takes multiplications by the group's generator, which is what the ESP whole multiplication needs and what a descriptor that does not name the member gets (`modules/openthread/src/crypto_fakes.zig:32`). The CC310 descriptor sets it false. The provider has no callback that sees a point before `run`: nothing outside the dispatcher's validation and `run` itself is handed a coordinate |
 | Generator recognition | In the dispatcher, for either mode: a term is a generator term exactly when its point argument is the address of the generator inside the group argument (`point == &group->G`). Upstream passes that address wherever it multiplies by the generator: key generation (`ecp.c:3154`), the public key from a private key (`ecp.c:3399`, `pk_ecc.c:140`), ECDSA signing (`ecdsa.c:426`), the generator term of a verification (`ecdsa.c:658`) and EC-JPAKE's first round (`ecjpake.c:521`, `:535`, down to `ecp.c:3140`). A point at any other address is not compared with the generator by this design, whatever its value. `mbedtls_ecp_check_pub_priv` multiplies a copied group by the original's generator (`ecp.c:3375-3379`), so with `secret` bound it gets a correct whole multiplication without the comb's advantage; nothing in the OpenThread sources calls it or `mbedtls_pk_check_pair`, and in Mbed TLS only the pk layer does |
 
-The binding of each Thread image (`build.zig`), for every state of the record:
+The binding of each Thread image (`build.zig:266`, `:281-283`), for every state of the record:
 
 | Image | `point_steps` | Binding, no entry for the image's build key | Binding, an entry for its build key with one mode or both |
 | --- | --- | --- | --- |
@@ -551,7 +551,7 @@ The binding of each Thread image (`build.zig`), for every state of the record:
 The first binding column covers an empty record and a record whose entries are all for other
 build keys. A bound mode implies `point_steps` in every row, so the diagnostics storage the
 bridge requires of a hardware provider (`ecp_bridge.zig:17-18`) is there
-(`openthread_cli.zig`). The KAT image does not depend on the record, so it measures a mode
+(`openthread_cli.zig:39`). The KAT image does not depend on the record, so it measures a mode
 the same way under every build key, before and after the record holds an entry for it
 (Qualification, below).
 
@@ -580,8 +580,8 @@ the dispatcher keeps its two whole multiplications and software addition
 
 Route setting in the KAT image. The KAT image binds both modes and has to time the step route
 too, as the dispatcher of an image with no mode bound runs it. Under the module's
-`crypto_reference` feature, which only the KAT image sets (`build.zig`;
-`modules/openthread/build.zig`), the bridge's answer to the mode query
+`crypto_reference` feature, which only the KAT image sets (`build.zig:393`;
+`modules/openthread/build.zig:21`, `:398`), the bridge's answer to the mode query
 (`ecp_bridge.zig:53-59`) also depends on a route setting, `whole` or `steps`, which only the
 test writes, between calls. At `steps` the answer is that neither mode is bound, and the
 dispatcher runs the lines it runs in an image whose binding is empty
@@ -595,11 +595,11 @@ inside a timed call of the qualification (Test plan, Deployed work).
 The call (`run`, in `cc310_provider.zig`):
 
 1. Before any hardware: return `unavailable` when the adapter is not initialized
-   (`cc310_provider.zig`), as the step adapters do; the dispatcher
+   (`cc310_provider.zig:83`), as the step adapters do (`:55`, `:62`, `:69`); the dispatcher
    then takes the step path (`ecp_provider.c:249-252`, `:341-343`), with no draw and no
    hardware from this call. In `secret` mode, draw the factor (Secret mode).
 2. Start a job of its own, of the type `cc310_timing` already builds outside the SMP provider
-   (`selftest/cc310_timing.zig`), from the scalar and the point, through its start from a
+   (`selftest/cc310_timing.zig:22-23`), from the scalar and the point, through its start from a
    projective point (`start_projective`, `cc310_job.zig:59-64`); `start_dh` (`:52-55`) is that
    start with Z = 1.
 3. Step the job to its end with no entropy source (`cc310_job.zig:66`): the table, window,
@@ -615,21 +615,21 @@ call returns. The time it waits is the foreground hold of BLE admission, below.
 Adapter states in the KAT image. A figure that qualifies a mode is timed over the work a
 deployed call does and nothing else (Test plan, Deployed work), and the same image must also
 count what each call ran. Every adapter function starts by testing one flag and returns
-`unavailable` when it is clear (`cc310_provider.zig`). That
+`unavailable` when it is clear (`cc310_provider.zig:55`, `:62`, `:69`, `:77`, `:83`). That
 branch is the only place the comptime `kat` option changes the adapter: where every other
 image returns, the KAT image calls the KAT's function for that adapter, the counting wrapper
-(`selftest/cc310_kat.zig`, `whole_run` for `run`). Past the guard every image calls the
-driver directly (`cc310_provider.zig`).
+(`selftest/cc310_kat.zig:136-205`, `whole_run` for `run`). Past the guard every image calls the
+driver directly (`cc310_provider.zig:56`, `:63`, `:70`, `:78`, `:84`).
 
 | State | The flag | What a step hook, `block` or `run` executes |
 | --- | --- | --- |
-| Deployed | set, as `init` leaves it (`cc310_provider.zig`) | the flag test, not taken, then the lines of a deployed adapter: the driver call, or steps 1 to 4 of `run`. No KAT code runs |
-| Counted | clear. Only the KAT clears it, between calls, and it sets it again before it returns to the image | the flag test, taken, then the wrapper: its counters, its cycle stamps and health snapshots, the `ENABLE` read-back (`selftest/cc310_kat.zig`), all around the same driver call or around steps 1 to 4, and in the wrappers of `run` and `normalize_jac` a service of the fallback watchdog (Test plan, Watchdog) |
+| Deployed | set, as `init` leaves it (`cc310_provider.zig:16`, `:18-20`) | the flag test, not taken, then the lines of a deployed adapter: the driver call, or steps 1 to 4 of `run`. No KAT code runs |
+| Counted | clear. Only the KAT clears it, between calls, and it sets it again before it returns to the image | the flag test, taken, then the wrapper: its counters, its cycle stamps and health snapshots, the `ENABLE` read-back (`selftest/cc310_kat.zig:102-114`), all around the same driver call or around steps 1 to 4, and in the wrappers of `run` and `normalize_jac` a service of the fallback watchdog (Test plan, Watchdog) |
 
 The KAT makes its known-answer calls, its byte comparisons and its counted passes in the
 counted state, and its timed passes in the deployed state. A wrapper returns `unavailable`
 itself unless the KAT has put the adapter in the counted state, so a call before `init`
-(`openthread_cli.zig`) is refused in the KAT image as in every other; that test is in the
+(`openthread_cli.zig:295`) is refused in the KAT image as in every other; that test is in the
 counted state only. Outside the KAT image only `init` writes the flag, and the branch returns
 `unavailable` as it does today.
 
@@ -689,9 +689,9 @@ and self-test in a comment:
   entry calls, factor draws included.
 - Neither cost counts the KAT's own known-answer cases, which run in the same image through
   the same wrapper of `run`: their calls draw the factor through the KAT's `rng`, which reads
-  the RNG peripheral directly (`selftest/cc310_kat.zig`), where the qualification's
+  the RNG peripheral directly (`selftest/cc310_kat.zig:237-246`), where the qualification's
   entry calls draw through the stack's `otPlatCryptoRandomGet`
-  (`selftest/cc310_qualification.zig`), the RNG a deployed image has. The wrapper's
+  (`selftest/cc310_qualification.zig:32-34`), the RNG a deployed image has. The wrapper's
   maximum over every call it counted, known-answer cases included, is printed after the
   qualification and recorded beside the costs (Timing and size budget); it is not an entry.
 - A mode that is not faster stays null, and its requests keep the step path.
@@ -731,7 +731,7 @@ in the pinned OpenThread), and the SRP client signs on a timer inside `node.proc
 (`srp_client.cpp:2299-2309`). The first SRP registration exceeded the hold threshold in
 Connected SRP (Evidence), so the same gate covers SRP.
 
-Every way the BLE and Thread image (`cc310_thread_ble`, `build.zig`) can reach P-256 through
+Every way the BLE and Thread image (`cc310_thread_ble`, `build.zig:282`) can reach P-256 through
 OpenThread, and what covers it:
 
 | Holder | Where the P-256 work runs | Coverage |
@@ -750,18 +750,18 @@ CC310 work, is not gated by this design and is unmeasured beside a connection.
 The commissioner gate reuses the join gate; it is not a second gate model:
 
 - Start. `cli_commissioner.cpp` is compiled with `otCommissionerStart` renamed to an image
-  function, as `cli_joiner.cpp` is for `otJoinerStart` (`modules/openthread/build.zig`),
+  function, as `cli_joiner.cpp` is for `otJoinerStart` (`modules/openthread/build.zig:380-381`),
   under the same `cli_join_gate` feature. The image function calls the same `JoinGate.begin` on
   the same gate object, returns `OT_ERROR_BUSY` when it refuses, and otherwise calls
-  `otCommissionerStart`, as `start_joiner` does (`openthread_cli.zig`).
-- One holder. The gate has one `paused` flag (`join_gate.zig`), so a join start while
+  `otCommissionerStart`, as `start_joiner` does (`openthread_cli.zig:451-465`).
+- One holder. The gate has one `paused` flag (`join_gate.zig:3`, `:6`), so a join start while
   the commissioner is enabled is refused, and the reverse. Both open the stack's one secure
   agent for their handshakes (`joiner.cpp:129-130`, `commissioner.cpp:268`); whether upstream
   would run the two together was not examined, and the gate does not need it to.
-- Resume. `resume_if_done` (`join_gate.zig`) takes the commissioner's state beside the
+- Resume. `resume_if_done` (`join_gate.zig:32-46`) takes the commissioner's state beside the
   joiner's and the SRP host-name fact. Its commissioner term requires
   `otCommissionerGetState` to return `OT_COMMISSIONER_STATE_DISABLED`. `poll_ble` already asks on every
-  pass while the gate is paused (`openthread_cli.zig`). Polling the state, not wrapping
+  pass while the gate is paused (`openthread_cli.zig:429-435`). Polling the state, not wrapping
   the stop command, covers every way the commissioner ends: the CLI's stop, a start that fails
   after the gate was taken (`commissioner.cpp:265-266`, `:281-287`), a rejected petition
   (`:726`) and a failed or rejected keep-alive (`:752`, `:791`, `:796`).
@@ -772,14 +772,14 @@ The commissioner gate reuses the join gate; it is not a second gate model:
 
 One condition for every holder. A holder has two parts: the redirect of the call that starts
 it, and its term in the resume predicate. Both parts of every holder are compiled under the one
-value `cli_join_gate` (`build.zig`), which reaches the module's rename as a feature
-(`build.zig`, `modules/openthread/build.zig`) and the image's export and poll as an
-option (`build.zig`, `openthread_cli.zig`). No holder has a condition of
+value `cli_join_gate` (`build.zig:356`), which reaches the module's rename as a feature
+(`build.zig:390`, `modules/openthread/build.zig:380-381`) and the image's export and poll as an
+option (`build.zig:366`, `openthread_cli.zig:429-435`, `:444-448`). No holder has a condition of
 its own, and nothing else selects either part:
 
 | Holder | Redirect | Term in the resume predicate | Condition of both |
 | --- | --- | --- | --- |
-| Joiner | `otJoinerStart` renamed in `cli_joiner.cpp` (`modules/openthread/build.zig`) to the function the image exports (`openthread_cli.zig`) | the joiner is idle (`join_gate.zig`, asked) | `cli_join_gate` |
+| Joiner | `otJoinerStart` renamed in `cli_joiner.cpp` (`modules/openthread/build.zig:380-381`) to the function the image exports (`openthread_cli.zig:444-448`) | the joiner is idle (`join_gate.zig:41-43`, asked at `openthread_cli.zig:429-435`) | `cli_join_gate` |
 | Commissioner | `otCommissionerStart` renamed in `cli_commissioner.cpp` to a function the image exports | the commissioner is disabled | `cli_join_gate` |
 | SRP client | `otSrpClientSetHostName` renamed in `cli_srp_client.cpp` to a function the image exports | the client has no host name | `cli_join_gate` |
 
@@ -838,8 +838,8 @@ Evidence. The shared gate uses the client's host name as its holder state:
 The image keeps advertising off and holds no BLE connection while the commissioner is
 enabled or the SRP host name is set. An open link causes `commissioner start` and the first
 `srp client host name` set to return Busy. The bench-only coexistence image has no redirect and no gate
-(`cli_join_gate` is false there, `build.zig`), so it can measure each holder beside a
-connection. The other Thread images have no BLE (`build.zig`).
+(`cli_join_gate` is false there, `build.zig:356`), so it can measure each holder beside a
+connection. The other Thread images have no BLE (`build.zig:266`, `:281`).
 
 The declared costs stay admission facts for a later decision: nothing in this design admits a
 whole multiplication beside an open connection.
@@ -883,7 +883,7 @@ Consumers (OpenThread v2026.12.0, Mbed TLS 3.6.8):
 | BLE key-pair `draw` (the 32-byte scalar candidate) | pool `take_whole` | pool bytes, then `trng.mix`: up to 32 harvested bytes XORed in, before the scalar checks | same; the application's `top_up` calls refill the buffer between draws | fewer or no bytes mixed; the draw goes on with pool bytes, as today | `.harvest`: nothing mixed; `.collect`: `CryptoFailed` |
 | BLE `random_fn` (pairing nonces, passkey samples) | pool `take` | same as the draw | same | same | same |
 | SDC `rand_poll` | pool | unchanged | unchanged | — | — |
-| OT `Owner.entropy` via `otPlatEntropyGet`: the CTR_DRBG seed (entropy, then nonce: two `mbedtls_entropy_func` calls, `ctr_drbg.c:469-476`), each reseed after `MBEDTLS_CTR_DRBG_RESEED_INTERVAL` requests (`ctr_drbg.c:632`), each call gathering `MBEDTLS_ENTROPY_MAX_GATHER` bytes from the one source (`entropy.c:203-220`, `crypto_platform_mbedtls.cpp:536-566`). OpenThread's non-crypto PRNG seed does not reach it directly: in FTD and MTD builds, the only ones in which this tree builds the stack's crypto (`modules/openthread/build.zig`), it comes from `Random::Crypto::Fill`, the CTR_DRBG (`random.cpp:57-59`); `otPlatEntropyGet` seeds it only in builds that are neither (`:61`) | the application's function fills from `hal.rng` or `hal.ble.random_bytes` | the same function then calls `trng.mix(buffer)` | the same function then calls `trng.xor_fill(buffer, deadline)` | `.harvest`: as the draw. `.collect`: `xor_fill` collects until the buffer is covered; at the deadline `error.Timeout`, a block that never signs on `error.HardwareFault`, and `error.Busy` (unreachable: `f_rng` runs outside every hook), each mapped to `EntropyUnavailable` | `.harvest`: nothing mixed; `.collect`: `error.TrngFailed`, mapped to `EntropyUnavailable`, which OpenThread treats as fatal (`modules/openthread/src/platform.zig:8`, `radio.fail(.entropy)`), as an RNG timeout is today |
+| OT `Owner.entropy` via `otPlatEntropyGet`: the CTR_DRBG seed (entropy, then nonce: two `mbedtls_entropy_func` calls, `ctr_drbg.c:469-476`), each reseed after `MBEDTLS_CTR_DRBG_RESEED_INTERVAL` requests (`ctr_drbg.c:632`), each call gathering `MBEDTLS_ENTROPY_MAX_GATHER` bytes from the one source (`entropy.c:203-220`, `crypto_platform_mbedtls.cpp:536-566`). OpenThread's non-crypto PRNG seed does not reach it directly: in FTD and MTD builds, the only ones in which this tree builds the stack's crypto (`modules/openthread/build.zig:66-73`, `:350-351`), it comes from `Random::Crypto::Fill`, the CTR_DRBG (`random.cpp:57-59`); `otPlatEntropyGet` seeds it only in builds that are neither (`:61`) | the application's function fills from `hal.rng` or `hal.ble.random_bytes` | the same function then calls `trng.mix(buffer)` | the same function then calls `trng.xor_fill(buffer, deadline)` | `.harvest`: as the draw. `.collect`: `xor_fill` collects until the buffer is covered; at the deadline `error.Timeout`, a block that never signs on `error.HardwareFault`, and `error.Busy` (unreachable: `f_rng` runs outside every hook), each mapped to `EntropyUnavailable` | `.harvest`: nothing mixed; `.collect`: `error.TrngFailed`, mapped to `EntropyUnavailable`, which OpenThread treats as fatal (`modules/openthread/src/platform.zig:8`, `radio.fail(.entropy)`), as an RNG timeout is today |
 
 `modules/openthread` is unchanged: `Owner.entropy` keeps its type, and the application composes the
 RNG fill with `mix` or `xor_fill`. Where the TRNG is most valuable is the long-lived secret, the
@@ -1213,7 +1213,7 @@ Worst case per entry point:
 | Whole-multiplication qualification record and each image's binding | `examples/nordic/nrf5x/build.zig`: a build constant with one entry per measured build key, and one value per image derived from the entry of the image's key | the record is read by the binding only; the binding by the image options and the module feature | immutable in an image |
 | BLE admission gate (`JoinGate.paused`), BLE and Thread image only | the redirected `joiner start`, `commissioner start` and `srp client host name` functions (set) and `poll_ble` (clear), in `openthread_cli.zig` | the same functions; one holder at a time: the joiner, the commissioner or the SRP client while it has a host name | foreground only: the CLI and `poll_ble` run from the one main loop |
 | KAT route setting (`whole`, `steps`) | the KAT self-test, between calls; KAT image only | read by the bridge's mode query, before the dispatcher converts an operand or reaches the adapter | foreground only; compiled under the module's `crypto_reference` feature, so into no other image |
-| Adapter flag (`initialized`, `cc310_provider.zig`) | `init`; in the KAT image also the KAT self-test, between calls, to pick the counted or the deployed state | read by every adapter function as its first test | foreground only; the KAT restores it before it returns |
+| Adapter flag (`initialized`, `cc310_provider.zig:16`) | `init`; in the KAT image also the KAT self-test, between calls, to pick the counted or the deployed state | read by every adapter function as its first test | foreground only; the KAT restores it before it returns |
 
 ### Events × phases
 
@@ -1294,7 +1294,7 @@ is open.
 | Software generator multiplication | about 104 ms (comb over the fixed table) | earlier board measurement | why the CC310 descriptor leaves generator terms on their existing routes |
 | Longest foreground hold in an EC-JPAKE join coexistence window | threshold 200 ms − q (Hold reading, below); whole route: commissioner 1 505 036 µs, joiner 2 239 746 µs, both at 30 ms BLE | XIAO nRF52840 Sense, ReleaseSmall, TRNG off, coexistence image with the TRNG-off entry of the qualification run before the record's, hard-float build (Evidence, which also gives the earlier soft-float figures) | both Over limit; decision 7 and the commissioner gate stay |
 | Foreground hold in a Connected SRP update pass | threshold 200 ms − q; first registration with no key and a primed reseed 317 688 µs on the hard-float build. The other kinds were measured only on the earlier soft-float build, on the point-step route: removal 131 867 µs, stored-key registration 131 623 µs, lease refresh 132 202 µs, retry 132 111 µs | same coexistence image and board, 30 ms BLE (Evidence) | first registration Over limit; SRP holds the gate while a host name is set |
-| Hold reading | a measured hold passes only below the hold threshold, 200 ms − q = 199 968 µs; a reading at or past it is over the limit, since it cannot show the hold under 200 ms | derivation from the code: `read_unchecked` (`port/nordic/nrf5x/src/hal/time.zig:169-173`) takes the whole RTC ticks counted at 32 768 Hz and floors their microseconds, so a reading falls short of the true instant by under 10⁶/32 768 + 1 ≈ 31.52 µs and never exceeds it. A hold is the difference of two readings, so it is within 31.52 µs of the true hold either way, and q = 32 µs (the reading quantum of the Timing model, and of [nrf-ble.md](nrf-ble.md), Gate thresholds) bounds it: a reading below 199 968 µs means a true hold under 200 ms, and a reading at the threshold may come from a true hold as short as 200 ms − 2q. The bound takes the RTC's tick rate as exact: the image starts MPSL on the crystal (`openthread_cli.zig`), and the frequency tolerance of the board's crystal is not in q (unverified) | every comparison of a measured hold with 200 ms in this document; `stats`' "Thread hold below 200 ms" (`openthread_cli.zig`) |
+| Hold reading | a measured hold passes only below the hold threshold, 200 ms − q = 199 968 µs; a reading at or past it is over the limit, since it cannot show the hold under 200 ms | derivation from the code: `read_unchecked` (`port/nordic/nrf5x/src/hal/time.zig:169-173`) takes the whole RTC ticks counted at 32 768 Hz and floors their microseconds, so a reading falls short of the true instant by under 10⁶/32 768 + 1 ≈ 31.52 µs and never exceeds it. A hold is the difference of two readings, so it is within 31.52 µs of the true hold either way, and q = 32 µs (the reading quantum of the Timing model, and of [nrf-ble.md](nrf-ble.md), Gate thresholds) bounds it: a reading below 199 968 µs means a true hold under 200 ms, and a reading at the threshold may come from a true hold as short as 200 ms − 2q. The bound takes the RTC's tick rate as exact: the image starts MPSL on the crystal (`openthread_cli.zig:281`), and the frequency tolerance of the board's crystal is not in q (unverified) | every comparison of a measured hold with 200 ms in this document; `stats`' "Thread hold below 200 ms" (`openthread_cli.zig:85`, `:489-491`) |
 | `ENABLE` power-up to the first register access | measured (`HOST_SIGNATURE` poll count, and the span in `CYCCNT` cycles) | the PS CRYPTOCELL chapter gives no figure | the first wait's bound; C_up, the opening path plus twice the slowest span plus the re-read and the `IMR` write (Timing model, 7) |
 | SHA-256 block | faster than software including power-up and the staging copy, or decision 3 leaves it off | to be measured | decision 3 |
 | TRNG start read-back | at most `trng_start_turns` = 8 turns (two register writes and a read each); the turns taken are measured. Not a wait past a bound: a miss drops the collection, never the operation. One step: never cut short by a time check, so a miss is the hardware's | design choice over the 4-cycle `RNG_SW_RESET` (SVD); `cc310_trng` self-test | Harvest cost inside a bracket; hardware discards |
@@ -1379,18 +1379,18 @@ The opt-ins are comptime and separate per consumer, the `with_ble` pattern in
   a mode is bound. `cc310_thread_ble` has admission redirects for the commissioner and SRP
   client regardless of the record.
   The KAT image binds both modes and gains the qualification. Their flash and RAM are compared
-  with the `crypto-size` step (`build.zig`).
+  with the `crypto-size` step (`build.zig:301`).
 - Entropy: the HAL option `cc310_trng` (default `.off`). Off, nothing references
   `hal.cc310.trng`, `crypto.zig`'s draws call no `mix` (the call sits under a comptime check), the
   `call` bracket has no collection steps, and `modules/openthread` has no TRNG option at all: the
   application's `Owner.entropy` function decides.
 
 `scripts/image_compare.sh BASE HEAD` checks the non-Thread part, as it did for the BLE work. It
-builds each examples directory once, with default options at ReleaseSmall, so the
+builds each examples directory once, with default options at ReleaseSmall (`:103`), so the
 opt-ins are off, and compares every `examples/nordic/nrf5x` image except the ones it sets
 aside: the radio images in its table, `openthread_cli` among them (`:27`), are compared only
-with `IMAGE_COMPARE_RADIO=1`, and every `cc310_` bench image is
-skipped, `cc310_thread_ble`, the coexistence image and the KAT image included. The script
+with `IMAGE_COMPARE_RADIO=1` (`:116-121`), and every `cc310_` bench image is
+skipped (`:114-115`), `cc310_thread_ble`, the coexistence image and the KAT image included. The script
 therefore neither proves nor contradicts anything about the Thread images of this design.
 
 ## Test plan (Seeed XIAO nRF52840)
@@ -1409,15 +1409,21 @@ Rules every bench self-test below follows, so that a figure means what its row s
   side closes and reopens the port gets the summary printed again. On the first bench run,
   `cc310_kat` results printed before the host opened the port were lost. The KAT image also
   sends every line to the port as it prints it, and prints a `BEGIN` line naming each case
-  before the case runs (`openthread_cli.zig`, `selftest/cc310_kat.zig`), so the last line the host has names the
+  before the case runs (`openthread_cli.zig:377-381`, `selftest/cc310_kat.zig:1009-1013`), so the last line the host has names the
   case a reset or a hang interrupted. After the run, and again on each reopen, it replays the
   whole report after a `SELFTEST cc310_kat REPORT bytes=<n> crc32=<hex>` line, written in one
-  piece (`openthread_cli.zig`), and the run counts as reported once that replay is
+  piece (`openthread_cli.zig:130-142`), and the run counts as reported once that replay is
   delivered. A terminal open when the run ends gets that replay too, the one that answered the
   QSPI erase prompt included: that terminal is first sent the `Done` answer to `erase`, ahead of
-  the run's lines, and once the report exists, the image clears the terminal it
-  recorded when it showed the prompt. A host keeps the replay whose length and CRC-32 match: one
+  the run's lines (`:311-318`), and once the report exists, the image clears the terminal it
+  recorded when it showed the prompt (`:324`). A host keeps the replay whose length and CRC-32 match: one
   that reopened the port during the run has only the tail of the live lines, then the replay.
+  Input is read only from an open terminal: a line sent while DTR is clear, `uf2` and the answer
+  to the QSPI erase prompt included, is not read then; it stays queued in the CDC driver and is
+  read once a terminal sets DTR. The bench image `cc310_settings_foreign`
+  (`cc310_settings_foreign.zig`) writes other data at the start of the Thread settings region
+  when that region holds the settings tag or is blank, so that a run can show the prompt. A
+  region that already holds other data shows the prompt anyway, and the image leaves it alone.
 - Failure detail. A check that fails prints what it observed, the limit or expected value it
   compared with, and which comparison failed (for a call, the error it returned and the step it
   was in); a bare FAIL is a defect of the test. The first bench run's `cc310_fault` follow-up
@@ -1446,11 +1452,11 @@ Rules every bench self-test below follows, so that a figure means what its row s
   figure that is compared with another route's or another implementation's figure, on every
   side of the comparison: test work on one side moves the verdict. The KAT's counting wrappers
   read the cycle counter twice and `ENABLE` once per hook, and with the TRNG on take two health
-  snapshots and update the harvest counters (`selftest/cc310_kat.zig`); a step-route
+  snapshots and update the harvest counters (`selftest/cc310_kat.zig:70-114`); a step-route
   multiplication calls a hook for every doubling and addition, so a step figure taken through
   the wrappers is longer than the deployed step route, and a whole route that is slower than
   the deployed steps could come out ahead. So the KAT makes every call it measures in two
-  passes (`selftest/cc310_qualification.zig`, and for SHA-256 `selftest/cc310_kat.zig`):
+  passes (`selftest/cc310_qualification.zig:207-323`, and for SHA-256 `selftest/cc310_kat.zig:607-648`):
   - a counted pass, never timed, with the adapter in its counted state (Whole multiplication
     for OpenThread, Adapter states): it gives the whole-multiplication and hook counts, the
     per-kind harvest counts, the `run` interval and the `ENABLE` check;
@@ -1459,7 +1465,7 @@ Rules every bench self-test below follows, so that a figure means what its row s
 
   What is checked for a timed call itself is read before and after its interval, from state
   the deployed code keeps: its result, the provider's fault counts (`provider.zig:59-66`), and
-  with the TRNG on the driver's harvest counters, as `hold_sample` reads them (`selftest/cc310_kat.zig`).
+  with the TRNG on the driver's harvest counters, as `hold_sample` reads them (`selftest/cc310_kat.zig:814-829`).
   The plan has two places where a compared interval is not the deployed one, and each is named
   with its direction, which is never in favour of what the figure qualifies: the route setting
   of the qualification, which adds the same load and test to both hardware routes and nothing
@@ -1477,7 +1483,7 @@ Rules every bench self-test below follows, so that a figure means what its row s
 - Route. Every timed P-256 figure names the route it measured (`steps`, `whole` or `software`)
   and prints, beside its sample count, the counts of its counted pass: the whole
   multiplications the adapter accepted and the point-hook calls of that one call, from counters
-  the KAT's wrappers keep as they keep the hook counters (`selftest/cc310_kat.zig`).
+  the KAT's wrappers keep as they keep the hook counters (`selftest/cc310_kat.zig:70-205`).
   Each route has an expected count (Whole multiplication qualification, below); a figure whose
   counted pass differs fails the test and is not a timing result, so a software or step-path
   time is never reported as a whole-multiplication time. The timed pass takes the route of its
@@ -1487,7 +1493,7 @@ Rules every bench self-test below follows, so that a figure means what its row s
   takes a clear flag, written by the test alone and checked by it before and after the timed
   call, or `error.Busy` from the first bracket, which the driver returns only to a bracket
   opened inside another (`core.zig:119`) and the KAT image has one foreground context and
-  no BLE (`build.zig`). With the TRNG on, a timed call also tells the step route from the
+  no BLE (`build.zig:281`). With the TRNG on, a timed call also tells the step route from the
   other two by itself, from the driver's harvest counters (Whole multiplication qualification,
   Configuration).
 - Evidence where it is used. A figure that qualifies something (a mode for the record, a hold
@@ -1498,13 +1504,13 @@ Rules every bench self-test below follows, so that a figure means what its row s
   call on the same inputs, in the coexistence image for the pass itself. The rows below say
   how each measurement meets this.
 - Pass. In the coexistence image a hold is one pass of the main loop. The service gap the loop
-  takes at its top (`openthread_cli.zig`) spans exactly the pass that just ended: its
-  BLE service, its `node.process` and its command handling. The window's longest
-  gap says how long the longest pass was, not what ran in it. So the coexistence
+  takes at its top (`openthread_cli.zig:332-338`) spans exactly the pass that just ended: its
+  BLE service, its `node.process` and its command handling (`:345-358`). The window's longest
+  gap (`:335`) says how long the longest pass was, not what ran in it. So the coexistence
   image, and no other, keeps a record per pass: where it takes a pass's gap it reads and clears
   that pass's counters (Counters per interval), which are the calls of the image's entropy
-  function and the P-256 calls its OpenThread adapter completed on the CC310,
-  point hooks (`cc310_provider.zig`) and whole multiplications per mode. `stats` reports,
+  function (`:583-597`) and the P-256 calls its OpenThread adapter completed on the CC310,
+  point hooks (`cc310_provider.zig:54-73`) and whole multiplications per mode. `stats` reports,
   for its window: the longest gap; the passes with P-256 calls, with their number, the longest
   gap among them and their hook and whole-multiplication totals; of those, the passes that also
   had an entropy call, with their number and the longest gap among them; and the entropy calls
@@ -1516,7 +1522,7 @@ Rules every bench self-test below follows, so that a figure means what its row s
   contiguous, each from one loop top to the next, so whatever the loop does belongs to some
   pass. It is a few counter increments where the adapter and the entropy function are called
   and one read-and-clear at the top; the only deployed work the image leaves out of a pass is
-  the gate's test of `paused` (`openthread_cli.zig`), which is less. A pass of this image is therefore no
+  the gate's test of `paused` (`openthread_cli.zig:429-430`), which is less. A pass of this image is therefore no
   shorter than the same pass of the gated image, and its holds are compared with a limit only
   (Deployed work).
 - Outcome. Every bench run, and every read inside one, ends in exactly one of the outcomes
@@ -1536,7 +1542,7 @@ Rules every bench self-test below follows, so that a figure means what its row s
   terminal preserves reset causes with a waiting breadcrumb. It marks the run started
   immediately before entering the KAT. The snapshot and fallback follow the pattern
   in `selftest/coex.zig`. The KAT image does this
-  (`openthread_cli.zig`) and the KAT prints the cause at its start and in its summary. In the coexistence
+  (`openthread_cli.zig:255-276`, `:321`) and the KAT prints the cause at its start and in its summary. In the coexistence
   image `stats` prints it beside the connection epoch, the delivered reply number since
   boot, the timing window number and the provider's fault counts (`provider.zig:59-66`) and the TRNG failure latch when enabled.
   A gap in the window numbers makes the read inconclusive even if the delivered reply
@@ -1558,7 +1564,7 @@ Rules every bench self-test below follows, so that a figure means what its row s
   same outcomes with no link: a check that fails is over limit or a fault by what it printed
   (Failure detail), a run that restarts before its summary is a reset, and a figure with no
   samples fails the run (Interval). The `_ble` TRNG image has a link and decides link loss
-  itself (`selftest/cc310_trng.zig`); its row says what follows. A host test, a known
+  itself (`selftest/cc310_trng.zig:60`); its row says what follows. A host test, a known
   answer and a gate check measure nothing: each holds or fails, and a failure is a defect to
   fix before the change ships.
 - Yield. Harvest yield is measured during the workload as its consumers leave the buffer: only the
@@ -1604,18 +1610,18 @@ The tests:
   the stack rejects after the gate was taken releases it on the next poll.
 - Host, the binding function. The function that computes an image's whole-multiplication
   binding from the record and the image's build key is in a file `build.zig` imports and the
-  `test` step runs (`build.zig`, as it runs `join_gate.zig`): with the record empty
+  `test` step runs (`build.zig:4`, `:92-104`, as it runs `join_gate.zig` at `build.zig:85-90`): with the record empty
   every image but the KAT image gets the empty binding; an entry binds its modes only under its
   own optimize mode and TRNG mode, and a build under any other key gets the empty binding; the
   KAT image gets both modes at the test cost under every key; an image without `point_steps`
   gets the empty binding whatever the record holds.
 - Host, the build with steps and no whole multiplication, the configuration of a `point_steps`
-  image whose binding is empty (`modules/openthread/build.zig`): a multiplication whose RNG
+  image whose binding is empty (`modules/openthread/build.zig:152`): a multiplication whose RNG
   callback fails returns the callback's status, `MBEDTLS_ERR_MPI_NOT_ACCEPTABLE` included, never
   `MBEDTLS_ERR_ECP_RANDOM_FAILED` in its place, and leaves the output unchanged when the output
   is also the input point; a multiply-add that fails after its first step leaves the output
   unchanged, through both entries. The same assertions run in the build with both capabilities
-  (`modules/openthread/build.zig`).
+  (`modules/openthread/build.zig:103`).
 - Known answers on the board, per operation: SHA-256 (NIST CAVP SHA byte vectors, short and long,
   from flash and from RAM); P-256 point multiply and ECDH (NIST CAVP ECC CDH, P-256); ECDSA sign and
   verify (RFC 6979 A.2.5, CAVP SigVer); the Bluetooth Core Vol 3 Part H P-256 sample data through
@@ -1636,10 +1642,10 @@ The tests:
   errors. Off-curve and zero inputs are rejected on both paths. The KAT image also counts the point hooks inside one `ecp_mul` and
   one `ecp_muladd` (the OT multiplication hold row), in counted passes. Every cycle count of
   this test is a timed pass in the adapter's deployed state (Deployed work), SHA-256 through
-  the fourth adapter included (`cc310_provider.zig`), with its hook counts from a counted
+  the fourth adapter included (`cc310_provider.zig:76-80`), with its hook counts from a counted
   pass on the same inputs; the P-256 figures are the route figures of the qualification below.
   The `comparing` path, whose wrappers send the hooks to `NoHarvest`
-  (`selftest/cc310_kat.zig`), is left to the byte comparisons, which are not
+  (`selftest/cc310_kat.zig:6-7`, `:136-165`), is left to the byte comparisons, which are not
   timed. Outcomes: a byte mismatch or a count that differs fails the run; a hardware figure
   slower than software is a result that decides decision 3 for that operation, not a failure;
   a reset or a fault is a failed run (Outcome).
@@ -1662,21 +1668,21 @@ The tests:
   rule.
   - Configuration (Evidence where it is used). Every qualification call is the call a consumer
     makes, `mbedtls_ecp_mul` or `mbedtls_ecdsa_verify` on the image's provider
-    (`selftest/cc310_qualification.zig`), made twice on the same inputs: a counted pass,
+    (`selftest/cc310_qualification.zig:110-120`), made twice on the same inputs: a counted pass,
     then a timed pass around the whole call (Deployed work). In the timed pass the hardware
     routes run the adapter's deployed lines on the driver the production adapter binds,
-    `cc310.p256` (`cc310_provider.zig`), in the build's own TRNG mode, and the
+    `cc310.p256` (`cc310_provider.zig:56`, `:63`, `:70`), in the build's own TRNG mode, and the
     KAT's wrappers are not entered. For the qualification this replaces the
     comparison path of the image's hardware-against-software rounds. Those set `comparing`,
-    which sends every hook to `NoHarvest` (`selftest/cc310_kat.zig`), a driver
+    which sends every hook to `NoHarvest` (`selftest/cc310_kat.zig:6-7`, `:136-165`), a driver
     with the harvest compiled out (`trng.zig:259-260`); a step figure taken there in a
     `-Dcc310-trng=harvest` build would enter the record under a key whose step route it did
     not run. The qualification never sets `comparing`, in either pass.
     In a build whose TRNG mode is not `.off`, a step bracket of a harvesting kind starts a
     collection unless the buffer is full (`core.zig:164`, `trng.zig:367-372`), so the step
     route has two states and is timed in both: after the test drains the buffer as
-    `hold_sample` does (`selftest/cc310_kat.zig`), where the call must show a
-    harvest, and with
+    `hold_sample` does (`selftest/cc310_kat.zig:815-820`), where the call must show a
+    harvest (`:824-827`), and with
     the buffer full, checked before the call, where it must show none harvested and at least
     one bracket skipped for a full buffer (`trng.zig:370`). A call in the drained state that
     shows no harvest is not a sample of that state and is taken again; a state that ends with
@@ -1695,8 +1701,8 @@ The tests:
     multiplications draw from (`secure_transport.cpp:205`, `mbedtls.cpp:198-203`,
     `random.hpp:83`) and which is seeded when the node is initialized, before the KAT runs
     (`random.cpp:58`, from the instance `modules/openthread/src/root.zig:97-99` creates;
-    `openthread_cli.zig`). The KAT image counts the calls of its
-    entropy function (`openthread_cli.zig`) and the test reads the count before and
+    `openthread_cli.zig:296-304`, `:322`). The KAT image counts the calls of its
+    entropy function (`openthread_cli.zig:581-584`) and the test reads the count before and
     after each timed call. The increment runs only inside a reseed, so a timed call that is
     kept as a sample did not execute it. A call that a reseed fell in is not a sample: it is
     taken again, and the run prints how many there were. A call that reseeds again when it is
@@ -1705,7 +1711,7 @@ The tests:
     What a reseed adds to a hold is measured beside BLE (Connected SRP, below).
   - Timing. Each operation below runs on the same inputs on all three routes, the routes
     interleaved round by round, each round on new inputs
-    (`selftest/cc310_qualification.zig`), and prints one figure per route, and per harvest state
+    (`selftest/cc310_qualification.zig:339-368`, `:480-489`), and prints one figure per route, and per harvest state
     of the step route, with the counts of its counted passes (Route rule).
   - Expected counts, in the counted pass of each measured call, the same in every build since
     the binding of the KAT image is fixed. A whole multiplication is counted by the wrapper of
@@ -1732,9 +1738,9 @@ The tests:
     `run` itself: a statistic taken there would pass a call whose time still follows its inputs
     in the software around the adapter (Constant time).
     The samples are compared with Welch's t-test
-    at the threshold of the opcode t-tests (`selftest/welch.zig`, `selftest/cc310_timing.zig`). Each class below
+    at the threshold of the opcode t-tests (`selftest/welch.zig:6`, `selftest/cc310_timing.zig:88`). Each class below
     is its own test against its own random class, as each fixed operand pair is in the opcode
-    t-tests (`selftest/cc310_timing.zig`):
+    t-tests (`selftest/cc310_timing.zig:72-91`):
 
     | Class | Fixed side | Random side |
     | --- | --- | --- |
@@ -1746,7 +1752,7 @@ The tests:
 
     Samples: 256 pairs per class in every run (David's decision, Open question 10), the two
     sides interleaved pair by pair; a class with fewer is a figure with no verdict and fails
-    the run. That is a quarter of the opcode t-tests' pairs (`selftest/cc310_timing.zig`).
+    the run. That is a quarter of the opcode t-tests' pairs (`selftest/cc310_timing.zig:74`).
     At the largest secret `run` interval of the qualification's counted entry calls, the calls
     these t-tests make, 132 526 µs (Timing budget), the adapter
     work for five classes × 256 pairs × two sides is estimated at about 5.7 minutes
@@ -1766,7 +1772,7 @@ The tests:
     wrapper of `run` stamps the entry and the return of `run` in the counted passes, and each
     class takes the t statistic of that inner interval over its counted passes, as failure
     detail. Per class the run judges the provider t and prints the inner t beside it
-    (Constant time, `selftest/whole_qualification_rules.zig`), one line per class:
+    (Constant time, `selftest/whole_qualification_rules.zig:182-189`), one line per class:
 
     ```
     CC310 whole_ttest_provider <class> n=<pairs> t=<provider t> inner_t=<t> fixed_max_cycles=<c> random_max_cycles=<c> passes=<provider |t| < 4.5>
@@ -1775,18 +1781,18 @@ The tests:
     `passes` is the class's verdict, and the `secret` qualify line's `t_under_threshold` is true
     when every class passes. The test runs the
     adapter the images bind, with the production wait bounds; the KAT image has no BLE, so no
-    MPSL handler runs (`build.zig`), and the KAT runs before the main loop's first
-    `node.process`, which `cli.step` runs (`openthread_cli.zig`). The Welch accumulator is one file both self-tests
+    MPSL handler runs (`build.zig:281`), and the KAT runs before the main loop's first
+    `node.process`, which `cli.step` runs (`openthread_cli.zig:306-325`, `:357`). The Welch accumulator is one file both self-tests
     import (`selftest/welch.zig`).
   - Watchdog. The image arms the fallback watchdog at 20 s before the KAT
-    (`openthread_cli.zig`), the KAT ends before the main loop's first
-    feed, and a watchdog that is running keeps its period
+    (`openthread_cli.zig:274`), the KAT ends before the main loop's first
+    feed (`:306-325`, `:356`), and a watchdog that is running keeps its period
     (`port/nordic/nrf5x/src/boards/adafruit_uf2.zig:64-65`), so the qualification
     services it itself. The largest secret `run` interval of the qualification's counted entry
     calls is about 132.5 ms (Timing budget), and of every call the KAT counted about 140.6 ms
     (Evidence).
     At the entry calls' cost, since only entry calls make up the qualification's pairs, the opcode test's interval
-    of 32 pairs (`selftest/cc310_timing.zig`) would represent about 17.0 s of adapter work with both passes and both sides, before
+    of 32 pairs (`selftest/cc310_timing.zig:85`) would represent about 17.0 s of adapter work with both passes and both sides, before
     input preparation and library overhead. The test feeds after every counted and every
     timed call, outside the timed interval, in the t-tests and in the route timing
     rounds on all three routes, and before each known-answer case. Each timed entry call runs
@@ -1806,7 +1812,7 @@ The tests:
   - Known answers and the Mbed TLS self-tests run once at each setting, in the counted state:
     none of them is timed. The hook counts and harvest yield of that workload are reported
     per setting. Yield is counted only on calls
-    through the image's own driver (`selftest/cc310_kat.zig`), so each setting's yield
+    through the image's own driver (`selftest/cc310_kat.zig:85-90`), so each setting's yield
     is that of its own routes: at `whole`, of an image that binds both modes; at `steps`, of
     one that binds none. The timed calls of the qualification, before some of which the test
     drains the buffer, are not part of that workload (Yield rule).
@@ -1823,7 +1829,7 @@ The tests:
     whole route's figure against the step route's in each harvest state and the software
     reference's, the largest `run` interval of the mode's counted entry calls, and for
     `secret` each class's statistics and verdict (above). The whole route is faster than a route it is compared with when its largest
-    timed call is below that route's smallest (`selftest/whole_qualification_rules.zig`),
+    timed call is below that route's smallest (`selftest/whole_qualification_rules.zig:131-133`),
     so the verdict does not rest on a mean that one slow call could hide in. A mode that does not
     qualify (slower than a route it is compared with, or for `secret` a class whose provider t
     is at or over the threshold) is the over-limit outcome of this test: a result, not
@@ -1939,7 +1945,7 @@ The tests:
     requests (Mbed TLS `ctr_drbg.c:632-637`; the default interval, `ctr_drbg.h:126-127`, which
     the module's configuration does not set). A reseed calls the image's entropy function
     (`crypto_platform_mbedtls.cpp:565`, `:541`, `modules/openthread/src/platform.zig:6-10`,
-    `openthread_cli.zig`), so the pass then also holds for that function, with
+    `openthread_cli.zig:300`, `:583-597`), so the pass then also holds for that function, with
     whatever `-Dcc310-trng` adds to it. A seeded DRBG would otherwise reseed only after
     thousands of draws, and a bench run would never see it. The coexistence image gets a
     bench-only command, `prime-reseed`, that draws single bytes through
@@ -2058,7 +2064,7 @@ The tests:
   are compared with a limit only: the reads of `hal.time` are around each call, and bench
   work inside a call can only lengthen its reading (Deployed work). Outcomes (Outcome rule): a reading over the limit is over limit whether or not the link
   survived, and `.collect` beside BLE does not ship with that `top_up_budget`; the figures go
-  to David. A link lost with every reading inside the limit (`selftest/cc310_trng.zig`) is
+  to David. A link lost with every reading inside the limit (`selftest/cc310_trng.zig:60`) is
   link lost: the run is repeated, each repeat followed by a control run of the same image
   with its `top_up` calls left out, and three losses in a row with surviving controls leave
   `.collect` beside BLE unsupported and go to David. A run with too few writes from the
@@ -2088,7 +2094,7 @@ The tests:
   checks that the latch sets and the harvest buffer is zero. The `.harvest` image then checks that
   its consumers get the RNG peripheral's bytes unchanged; the `.collect` image, that `xor_fill`
   and `top_up` return `TrngFailed`. The `.harvest` image's workload is the `normalize_jac`
-  point hook called on the HAL directly (`selftest/cc310_trng.zig`), a kind the
+  point hook called on the HAL directly (`selftest/cc310_trng.zig:281-289`), a kind the
   production predicate selects (`trng.zig:259-265`). It goes through no OpenThread provider, so
   it needs no whole-multiplication mode and no new harvest kind, and it is the same check with
   an empty record and a full one. The

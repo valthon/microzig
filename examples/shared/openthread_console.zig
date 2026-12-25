@@ -3,6 +3,18 @@
 const std = @import("std");
 const Lines = @import("lines").Lines;
 
+/// The longest line `report_header` writes, less the length of the suite's name.
+pub const report_header_max = "SELFTEST  REPORT bytes=4294967295 crc32=00000000\r\n".len;
+
+/// The line before a self-test image's repeated report: the report's length and CRC-32
+/// (ISO-HDLC, as `zlib.crc32`), so that a host that opened the port late or lost bytes can tell
+/// a whole copy from a spliced one.
+pub fn report_header(buffer: []u8, comptime suite: []const u8, report: []const u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "SELFTEST " ++ suite ++ " REPORT bytes={d} crc32={x:0>8}\r\n", .{
+        report.len, std.hash.Crc32.hash(report),
+    }) catch unreachable;
+}
+
 /// `openthread` is the module, and `Board` is the example's serial port and clock:
 ///
 /// - `connection() ?u32` or `?u64` services the port. It returns a number that changes whenever the
@@ -51,7 +63,8 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
         /// there is no connection at all, or while the connection awaits its first terminal, waits
         /// for the first one. A host that sends on a connection awaiting a terminal is that first one.
         pub const out = struct {
-            var buffer: [if (@hasDecl(Board, "output_len")) Board.output_len else 16 * 1024]u8 = undefined;
+            pub const capacity = if (@hasDecl(Board, "output_len")) Board.output_len else 16 * 1024;
+            var buffer: [capacity]u8 = undefined;
             var head: usize = 0;
             var len: usize = 0;
             /// The connection the queued text belongs to. Null while the text waits for a first one.
@@ -122,9 +135,35 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
                 };
             }
 
+            /// Hold all of `text` or none of it: false, with nothing held, when it does not fit.
+            pub fn write_whole(text: []const u8) bool {
+                if (text.len > buffer.len - len) return false;
+                write(text);
+                return true;
+            }
+
             pub fn print(comptime format: []const u8, args: anytype) void {
                 var text: [512]u8 = undefined;
                 write(std.fmt.bufPrint(&text, format, args) catch "(line too long)\r\n");
+            }
+
+            /// Drop what is held, for a host whose session ended.
+            pub fn clear() void {
+                head = 0;
+                len = 0;
+                owner = null;
+            }
+
+            /// The bytes held for the host.
+            pub fn pending() usize {
+                return len;
+            }
+
+            /// The bytes held for the host, oldest first, in at most two parts, for a caller that
+            /// delivers them itself and then calls `clear`. Borrowed until the next write or send.
+            pub fn held() [2][]const u8 {
+                const first = buffer[head..@min(head + len, buffer.len)];
+                return .{ first, buffer[0 .. len - first.len] };
             }
 
             /// Pass what fits to the port. Requires a connection. Holds the text while the connection
@@ -223,7 +262,8 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
             openthread.cli.input_line(line[0..command.len :0]);
         }
 
-        fn print_stats(adapter: anytype) void {
+        /// The `stats` reply, for a board that prints its own figures first.
+        pub fn print_stats(adapter: anytype) void {
             out.print("radio faults: {f}\r\nlongest process: {d} us\r\nlongest command: {d} us\r\nDone\r\n> ", .{
                 fault_list(adapter), longest_process_us, longest_command_us,
             });
@@ -349,6 +389,50 @@ const Fake = struct {
         command.clearAndFree(std.testing.allocator);
     }
 };
+
+test "a report header carries the report's length and CRC-32" {
+    var buffer: [report_header_max + "ecc_kat".len]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "SELFTEST ecc_kat REPORT bytes=9 crc32=cbf43926\r\n",
+        report_header(&buffer, "ecc_kat", "123456789"),
+    );
+}
+
+test "a whole write holds all of its text or none" {
+    const cli = CommandLine(Fake.module, struct {
+        pub const connection = Fake.connection;
+        pub const read = Fake.read;
+        pub const write = Fake.write;
+        pub const flush = Fake.flush;
+        pub const run_command = Fake.run_command;
+        pub const now_us = Fake.now_us;
+    });
+    cli.out.clear();
+    defer cli.out.clear();
+    const filler: [cli.out.capacity - 4]u8 = @splat('x');
+    try std.testing.expect(cli.out.write_whole(&filler));
+    try std.testing.expect(!cli.out.write_whole("12345"));
+    try std.testing.expectEqual(filler.len, cli.out.pending());
+    try std.testing.expect(cli.out.write_whole("1234"));
+    try std.testing.expectEqual(cli.out.capacity, cli.out.pending());
+}
+
+test "held text comes out oldest first across the end of the buffer" {
+    defer Fake.deinit();
+    const cli = CommandLine(Fake.module, Fake);
+    cli.out.clear();
+    defer cli.out.clear();
+    try std.testing.expectEqual(0, cli.out.held()[0].len + cli.out.held()[1].len);
+    const filler: [cli.out.capacity - 3]u8 = @splat('x');
+    cli.out.write(&filler);
+    Fake.room = filler.len;
+    cli.out.send();
+    try std.testing.expectEqual(0, cli.out.pending());
+    cli.out.write("Done\r\n> ");
+    const parts = cli.out.held();
+    try std.testing.expectEqualStrings("Don", parts[0]);
+    try std.testing.expectEqualStrings("e\r\n> ", parts[1]);
+}
 
 test "commands are echoed, edited and passed on, and output waits for the host" {
     defer Fake.deinit();
@@ -682,4 +766,19 @@ test "a host that types without opening a terminal is the first one" {
     Port.awaiting = false;
     cli.step(&node);
     try std.testing.expectEqualStrings("", Fake.drain(cli));
+}
+
+test "cleared output is not sent, and what follows is" {
+    defer Fake.deinit();
+    const cli = CommandLine(Fake.module, struct {
+        pub const write = Fake.write;
+        pub const flush = Fake.flush;
+    });
+    cli.out.write("stale");
+    try std.testing.expectEqual(5, cli.out.pending());
+    cli.out.clear();
+    try std.testing.expectEqual(0, cli.out.pending());
+    cli.out.write("fresh");
+    try std.testing.expectEqualStrings("fresh", Fake.drain(cli));
+    try std.testing.expectEqual(0, cli.out.pending());
 }
