@@ -727,7 +727,44 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             try device_itf.set_halt(ep, .clear);
         }
 
+        /// The interfaces that declare an alternate setting other than 0. Core does not
+        /// track alternate settings: their drivers own SET_INTERFACE and GET_INTERFACE.
+        const interface_has_alternates = blk: {
+            var has: [configurations[0].interface2driver.len]bool = @splat(false);
+            const Drivers = @TypeOf(config_descriptor.drv);
+            for (@typeInfo(Drivers).@"struct".field_names) |drv| {
+                const drv_desc = @field(config_descriptor.drv, drv);
+                const info = @typeInfo(@TypeOf(drv_desc)).@"struct";
+                for (info.field_names, info.field_types) |name, T| if (T == descriptor.Interface) {
+                    const itf = @field(drv_desc, name);
+                    if (itf.alternate_setting != 0) has[itf.interface_number] = true;
+                };
+            }
+            break :blk has;
+        };
+
+        /// Answers a standard read of an interface of the active configuration with `reply`,
+        /// which is as long as the request's wLength must be. In the Address state, or for an
+        /// interface that does not exist, the request is a Request Error (USB 2.0 §9.4).
+        fn interface_read(self: *@This(), setup: *const types.SetupPacket, reply: []const u8) ?[]const u8 {
+            if (self.driver_data == null or setup.index.native() >= configurations[0].interface2driver.len or
+                setup.request_type.direction != .in or setup.value.native() != 0 or
+                setup.length.native() != reply.len) return nak;
+            return reply;
+        }
+
         fn process_interface_setup(self: *@This(), device_itf: *DeviceInterface, setup: *const types.SetupPacket) ?[]const u8 {
+            if (setup.request_type.type == .standard) {
+                const index = setup.index.native();
+                switch (@as(types.SetupRequest, @fromBackingInt(setup.request))) {
+                    // Every bit of the interface status is reserved (USB 2.0 §9.4.5, Figure 9-5).
+                    .get_status => return self.interface_read(setup, &.{ 0, 0 }),
+                    // The interface declares no alternate setting but 0 (§9.4.4).
+                    .get_interface => if (index >= interface_has_alternates.len or !interface_has_alternates[index])
+                        return self.interface_read(setup, &.{0}),
+                    else => {},
+                }
+            }
             const itf_num: u8 = @truncate(setup.index.native());
             switch (itf_num) {
                 inline else => |itf| if (comptime itf < configurations[0].interface2driver.len) {
@@ -2861,6 +2898,132 @@ test "endpoint requests reject unopened addresses and validate EP0 and legacy po
     try expect_setup_reply(&legacy_ctl, &legacy, test_endpoint_request(.set_feature, in), nak);
     try expect_setup_reply(&legacy_ctl, &legacy, test_endpoint_request(.clear_feature, in), nak);
     try std.testing.expectError(error.NotSupported, legacy.interface.ep_halt(in));
+}
+
+/// A standard device-to-host request to an interface.
+fn test_interface_read(request: types.SetupRequest, index: u16, length: u16) types.SetupPacket {
+    return .{
+        .request_type = .{ .recipient = .interface, .type = .standard, .direction = .in },
+        .request = @backingInt(request),
+        .value = .from(0),
+        .index = .from(index),
+        .length = .from(length),
+    };
+}
+
+/// CDC on interfaces 0 and 1 and HID on interface 2.
+const InterfaceTestController = DeviceController(test_options(), &.{test_configuration(.{
+    .serial = drivers.CDC{},
+    .hid = drivers.HID_Interrupt{
+        .subclass = .Boot,
+        .protocol = .Boot,
+        .poll_interval = 1,
+        .report = HID_Report.Finalized.boot_keyboard,
+        .clock_us = TestDevice.read_time_us,
+    },
+})});
+
+test "interface GET_STATUS and GET_INTERFACE answer for each interface of the configuration" {
+    var ctl: InterfaceTestController = .init;
+    var dev: TestDevice = .{};
+    const interfaces = InterfaceTestController.config_descriptor.first.num_interfaces;
+    try std.testing.expectEqual(3, interfaces);
+
+    // Address state: a Request Error (USB 2.0 §9.4.4, §9.4.5).
+    for (0..interfaces) |itf| {
+        try expect_setup_reply(&ctl, &dev, test_interface_read(.get_status, @intCast(itf), 2), nak);
+        try expect_setup_reply(&ctl, &dev, test_interface_read(.get_interface, @intCast(itf), 1), nak);
+    }
+
+    // Configured: two zero bytes, and alternate setting 0.
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    for (0..interfaces) |itf| {
+        try expect_setup_reply(&ctl, &dev, test_interface_read(.get_status, @intCast(itf), 2), &.{ 0, 0 });
+        try expect_setup_reply(&ctl, &dev, test_interface_read(.get_interface, @intCast(itf), 1), &.{0});
+    }
+
+    // An interface the configuration does not have is a Request Error (USB 2.0 §9.4).
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_status, interfaces, 2), nak);
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_interface, interfaces, 1), nak);
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_status, 0x100, 2), nak);
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_interface, 0x100, 1), nak);
+
+    // Malformed: wValue other than zero, the wrong wLength, or host-to-device.
+    var invalid = test_interface_read(.get_status, 0, 2);
+    invalid.value = .from(1);
+    try expect_setup_reply(&ctl, &dev, invalid, nak);
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_status, 0, 1), nak);
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_interface, 0, 2), nak);
+    invalid = test_interface_read(.get_interface, 0, 1);
+    invalid.request_type.direction = .out;
+    try expect_setup_reply(&ctl, &dev, invalid, nak);
+
+    // Back in the Address state.
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(0));
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_status, 0, 2), nak);
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_interface, 0, 1), nak);
+}
+
+test "other standard interface requests still reach the class driver" {
+    var ctl: InterfaceTestController = .init;
+    var dev: TestDevice = .{};
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = InterfaceTestController.config_descriptor.drv.hid;
+    const report = HID_Report.Finalized.boot_keyboard.descriptor;
+
+    // HID 1.11 §7.1.1: the report descriptor is a standard GET_DESCRIPTOR to the interface.
+    var get_report_descriptor = test_interface_read(.get_descriptor, hid.interface.interface_number, report.len);
+    get_report_descriptor.value = .from(@as(u16, @backingInt(descriptor.HID.CsType.Report)) << 8);
+    // The first packet of it.
+    try expect_setup_reply(&ctl, &dev, get_report_descriptor, report[0..@min(report.len, dev.packet_size)]);
+}
+
+/// A driver whose interface has a second alternate setting, and which answers GET_INTERFACE
+/// itself.
+const TestAlternateDriver = struct {
+    pub const Descriptor = extern struct {
+        itf: descriptor.Interface,
+        itf_alt: descriptor.Interface,
+    };
+
+    pub fn driver_info(_: @This(), comptime _: DeviceCapabilities, alloc: *DescriptorAllocator) DriverInfo(Descriptor) {
+        const itf = alloc.next_itf();
+        const desc: descriptor.Interface = .{
+            .interface_number = itf,
+            .alternate_setting = 0,
+            .num_endpoints = 0,
+            .interface_triple = .vendor_specific,
+            .interface_s = 0,
+        };
+        var alt = desc;
+        alt.alternate_setting = 1;
+        return .{ .Runtime = Runtime, .descriptor = .{ .itf = desc, .itf_alt = alt } };
+    }
+
+    pub const Runtime = struct {
+        pub const handlers: DriverHandlers(Descriptor, @This()) = .{};
+
+        pub fn init(_: *@This(), _: TestAlternateDriver, _: *const Descriptor, _: *DeviceInterface) void {}
+
+        pub fn class_request(_: *@This(), setup: *const types.SetupPacket) ?[]const u8 {
+            return if (setup.request == @backingInt(types.SetupRequest.get_interface)) &.{1} else nak;
+        }
+    };
+};
+
+test "the driver of an interface with alternate settings answers GET_INTERFACE" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{
+        .serial = drivers.CDC{},
+        .alt = TestAlternateDriver{},
+    })});
+    var ctl: Controller = .init;
+    var dev: TestDevice = .{};
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const alt_itf = Controller.config_descriptor.drv.alt.itf.interface_number;
+
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_interface, alt_itf, 1), &.{1});
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_status, alt_itf, 2), &.{ 0, 0 });
+    try expect_setup_reply(&ctl, &dev, test_interface_read(.get_interface, 0, 1), &.{0});
 }
 
 test "isochronous endpoints have no halt feature" {
