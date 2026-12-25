@@ -54,6 +54,7 @@ pub const security = @import("hal/security.zig");
 pub const power = @import("hal/power.zig");
 pub const time = @import("hal/time.zig");
 pub const ownership = @import("hal/ownership.zig");
+pub const atomic = @import("hal/atomic.zig");
 
 pub const radio = @import("hal/radio/platform.zig");
 
@@ -158,3 +159,4 @@ pub const watchdog = @import("hal/watchdog.zig");
 pub const flash = @import("hal/flash.zig");
 pub const se = @import("hal/se.zig");
 pub const sha256 = @import("hal/sha256.zig");
+pub const radioaes = @import("hal/radioaes.zig");
