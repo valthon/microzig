@@ -160,3 +160,4 @@ pub const flash = @import("hal/flash.zig");
 pub const se = @import("hal/se.zig");
 pub const sha256 = @import("hal/sha256.zig");
 pub const radioaes = @import("hal/radioaes.zig");
+pub const smp_crypto = @import("hal/smp_crypto.zig");

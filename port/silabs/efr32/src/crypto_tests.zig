@@ -4,4 +4,5 @@ test {
     _ = @import("hal/se_sequence_test.zig");
     _ = @import("hal/sha256.zig");
     _ = @import("hal/radioaes_sequence_test.zig");
+    _ = @import("hal/smp_crypto.zig");
 }
