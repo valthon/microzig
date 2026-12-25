@@ -45,6 +45,8 @@ pub fn main() void {
     }
     var next_send = iface.now_us() +| 1_000_000;
     while (true) {
+        // An earlier image, `usb_cdc` for example, can have left a watchdog running.
+        microzig.board.feed_bootloader_fallback();
         hal.ble.service();
         while (iface.poll()) |event| {
             if (event == .fault) @panic("802.15.4 fault");
