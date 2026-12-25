@@ -154,3 +154,4 @@ pub const spi = @import("hal/spi.zig");
 pub const timer = @import("hal/timer.zig");
 pub const adc = @import("hal/adc.zig");
 pub const i2c = @import("hal/i2c.zig");
+pub const watchdog = @import("hal/watchdog.zig");

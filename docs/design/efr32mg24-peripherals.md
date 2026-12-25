@@ -308,7 +308,8 @@ margin. An enable takes up to three ULFRCO cycles and a command up to
 four, and the first feed after start waits for both, because no status
 bit tells when the enable is done. Stop drains LFSYNC, clears EN, waits
 for DISABLING, clears IF and closes the private gate. A synchronization
-timeout reports failure with the clock still on for cleanup.
+timeout reports failure with the clock still on for cleanup. If stop fails
+before it clears EN, the watchdog still counts and can be fed.
 (RM §4.2.4.4.4–5, §26.5 CFG/CMD/SYNCBUSY.)
 
 ## MSC and KV region
