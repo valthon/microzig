@@ -18,12 +18,14 @@ pub const RunAttempts = struct {
     attempted: u8 = 0,
     repetitions: u8 = 0,
     voids: u8 = 0,
+    usb_voids: u8 = 0,
 
     /// Returns false when the run has exhausted its replacements.
-    pub fn record(self: *RunAttempts, is_void: bool) bool {
+    pub fn record(self: *RunAttempts, outcome: Trial.Outcome) bool {
         self.attempted += 1;
-        if (is_void) {
+        if (outcome.is_void()) {
             self.voids += 1;
+            if (outcome == .usb_void) self.usb_voids += 1;
         } else {
             self.repetitions += 1;
         }
@@ -106,6 +108,7 @@ pub const Snapshot = struct {
     at_us: u64,
     longest_gap_us: u64,
     pends: u64,
+    usb_activity: bool = false,
 
     pub fn read(source: anytype) Snapshot {
         const stats = source.low_priority_stats();
@@ -113,6 +116,7 @@ pub const Snapshot = struct {
             .at_us = source.now_us(),
             .longest_gap_us = stats.longest_gap_us,
             .pends = stats.handled,
+            .usb_activity = source.usb_activity(),
         };
     }
 };
@@ -128,6 +132,7 @@ pub const Checkpoint = struct {
             .at_us = end.at_us,
             .longest_gap_us = @max(self.snapshot.longest_gap_us, end.longest_gap_us),
             .pends = self.handled +| end.pends,
+            .usb_activity = self.snapshot.usb_activity or end.usb_activity,
         };
     }
 };
@@ -148,6 +153,26 @@ pub const Window = struct {
     pub fn close_at(self: *Window, end: Snapshot) void {
         std.debug.assert(self.before != null and self.after == null);
         self.after = end;
+    }
+
+    /// Takes the end sample of a window that no accepted Disconnection Complete closed: a
+    /// procedure error, or a Disconnect that timed out or was refused. Without it, USB activity
+    /// latched after the opening sample would go unseen and a USB void would count as a failure.
+    /// Call it at the end of every measured trial, before USB service resumes.
+    pub fn settle(self: *Window, source: anytype, checkpoint: ?Checkpoint) void {
+        if (self.before == null or self.after != null) return;
+        const end: Snapshot = .read(source);
+        self.close_at(if (checkpoint) |taken| taken.continue_to(end) else end);
+    }
+
+    pub fn classify(self: Window, outcome: Trial.Outcome) Trial.Outcome {
+        const before = self.before orelse return outcome;
+        // settle() ran: an opened window always has its end sample here.
+        std.debug.assert(self.after != null);
+        // An already-latched event is ambiguous. Keep it as evidence since
+        // a second event of the same kind cannot change the latched bit.
+        if (before.usb_activity or (self.after != null and self.after.?.usb_activity)) return .usb_void;
+        return outcome;
     }
 
     pub fn duration_us(self: Window) ?u64 {
@@ -234,7 +259,16 @@ pub const Trial = struct {
     pub const End = struct { reason: u8, own_disconnect: bool };
     pub const Change = enum { none, opened, closed };
     pub const Termination = enum { completed, disconnected, local_error };
-    pub const Outcome = enum { completed, establishment_void, failed };
+    pub const Outcome = enum {
+        completed,
+        establishment_void,
+        usb_void,
+        failed,
+
+        pub fn is_void(self: Outcome) bool {
+            return self == .establishment_void or self == .usb_void;
+        }
+    };
 
     connection: ?Connection = null,
     bad_parameters: ?Parameters = null,
@@ -331,10 +365,15 @@ const FakeMpsl = struct {
     pending_at: ?u64 = null,
     injections: u32 = 0,
     reads: u32 = 0,
+    ep0_datadone: bool = false,
 
     fn pend_swi5(self: *FakeMpsl) void {
         self.injections += 1;
         if (self.pending_at == null) self.pending_at = self.time;
+    }
+
+    fn usb_activity(self: *const FakeMpsl) bool {
+        return self.ep0_datadone;
     }
 
     fn now_us(self: *const FakeMpsl) u64 {
@@ -514,15 +553,15 @@ test "ble_gate: only 0x3e before SMP traffic is an establishment void" {
 
 test "ble_gate: a control 0x3e before SMP is void within the shared replacement budget" {
     var attempts: RunAttempts = .{};
-    for (0..2) |_| try std.testing.expect(attempts.record(true));
-    for (0..10) |_| try std.testing.expect(attempts.record(false));
+    for (0..2) |_| try std.testing.expect(attempts.record(.establishment_void));
+    for (0..10) |_| try std.testing.expect(attempts.record(.completed));
     // The control uses the last replacement and then exhausts the budget.
     const trial: Trial = .{ .end = .{ .reason = 0x3e, .own_disconnect = false } };
     const outcome = trial.classify(.disconnected, false);
     try std.testing.expectEqual(.establishment_void, outcome);
-    try std.testing.expect(attempts.record(outcome == .establishment_void));
+    try std.testing.expect(attempts.record(outcome));
     try std.testing.expectEqual(@as(u8, 10), attempts.repetitions);
-    try std.testing.expect(!attempts.record(outcome == .establishment_void));
+    try std.testing.expect(!attempts.record(outcome));
     try std.testing.expectEqual(RunAttempts{ .attempted = 14, .repetitions = 10, .voids = 4 }, attempts);
 }
 
@@ -668,4 +707,246 @@ test "ble_gate: a hold interrupted by a local error fails even after our disconn
     try std.testing.expectEqual(.completed, trial.classify(.completed, true));
     try std.testing.expectEqual(.failed, trial.classify(.local_error, true));
     try std.testing.expectEqual(.failed, trial.classify(.completed, false));
+}
+
+pub fn usb_poll_allowed(measuring: bool) bool {
+    return !measuring;
+}
+
+pub fn cdc_in_idle(cdc: anytype) bool {
+    return cdc.tx_end == 0 and cdc.tx_ready.load(.seq_cst) and !cdc.tx_zlp_pending.load(.seq_cst);
+}
+
+test "a measured BLE trial never polls USB" {
+    try std.testing.expect(usb_poll_allowed(false));
+    try std.testing.expect(!usb_poll_allowed(true));
+}
+
+test "a BLE trial waits for the data packet and its terminating ZLP" {
+    const CDC = struct {
+        tx_end: usize = 0,
+        tx_ready: std.atomic.Value(bool) = .init(true),
+        tx_zlp_pending: std.atomic.Value(bool) = .init(false),
+    };
+    var cdc: CDC = .{};
+    try std.testing.expect(cdc_in_idle(&cdc));
+    cdc.tx_end = 64;
+    try std.testing.expect(!cdc_in_idle(&cdc));
+    cdc.tx_end = 0;
+    cdc.tx_ready.store(false, .seq_cst);
+    cdc.tx_zlp_pending.store(true, .seq_cst);
+    try std.testing.expect(!cdc_in_idle(&cdc));
+    cdc.tx_zlp_pending.store(false, .seq_cst);
+    try std.testing.expect(!cdc_in_idle(&cdc));
+    cdc.tx_ready.store(true, .seq_cst);
+    try std.testing.expect(cdc_in_idle(&cdc));
+}
+
+const GateTest_IO = struct {
+    const CDC = struct {
+        tx_end: usize = 0,
+        tx_ready: std.atomic.Value(bool) = .init(true),
+        tx_zlp_pending: std.atomic.Value(bool) = .init(false),
+        written: usize = 0,
+
+        pub fn write(self: *@This(), bytes: []const u8) usize {
+            self.written += bytes.len;
+            return bytes.len;
+        }
+
+        pub fn flush(_: *@This()) bool {
+            return true;
+        }
+    };
+    const State = struct {
+        lines: struct {
+            configuration_generation: u32 = 1,
+            fragment: []const u8 = "",
+
+            pub fn sync_configuration(self: *@This(), generation: u32) void {
+                self.configuration_generation = generation;
+                self.clear();
+            }
+
+            pub fn clear(self: *@This()) void {
+                self.fragment = "";
+            }
+        } = .{},
+        report_offset: usize = 0,
+        replay_at: u64 = 0,
+        terminal_generation: ?u32 = null,
+    };
+    runtime: CDC = .{},
+    generation: u32 = 1,
+    polls: usize = 0,
+    active: bool = false,
+
+    pub fn poll_usb(self: *@This()) void {
+        self.polls += 1;
+        if (!self.runtime.tx_ready.load(.seq_cst) and !self.runtime.tx_zlp_pending.swap(false, .seq_cst))
+            self.runtime.tx_ready.store(true, .seq_cst);
+    }
+
+    pub fn set_trial_active(self: *@This(), active: bool) void {
+        self.active = active;
+    }
+
+    pub fn trial_active(self: *@This()) bool {
+        return self.active;
+    }
+
+    pub fn cdc(self: *@This()) ?*CDC {
+        return &self.runtime;
+    }
+
+    pub fn configuration_generation(_: *@This()) u32 {
+        return 1;
+    }
+
+    pub fn terminal_generation(self: *@This()) ?u32 {
+        return self.generation;
+    }
+
+    pub fn now_us(_: *@This()) u64 {
+        return 1;
+    }
+
+    pub fn feed(_: *@This()) void {}
+    pub fn service_radio(_: *@This()) void {}
+};
+
+test "the default BLE gate pump clears a command fragment and replays the prompt after DTR" {
+    const gate = @import("ble_gate.zig");
+    var transport: GateTest_IO = .{};
+    var state: GateTest_IO.State = .{};
+    const prompt = "BLE_GATE send central\r\n";
+    gate.pump_console(&transport, &state, prompt);
+    try std.testing.expectEqual(prompt.len, transport.runtime.written);
+    state.lines.fragment = "c";
+    transport.generation = 2;
+    gate.pump_console(&transport, &state, prompt);
+    try std.testing.expectEqualStrings("", state.lines.fragment);
+    try std.testing.expectEqual(2 * prompt.len, transport.runtime.written);
+}
+
+test "the production BLE gate run drains a ZLP before a trial and its pump cannot poll in it" {
+    const gate = @import("ble_gate.zig");
+    const Result = struct {
+        transport: *GateTest_IO,
+        attempts: RunAttempts = .{},
+        polls_at_entry: usize = 0,
+        polls_in_trial: usize = 0,
+        in_idle_at_entry: bool = false,
+        measured: bool = false,
+
+        pub fn begin(_: *@This(), _: gate.Role) bool {
+            return true;
+        }
+
+        pub fn cdc_timeout(_: *@This(), _: gate.Role) void {
+            unreachable;
+        }
+
+        pub fn measure(self: *@This(), _: gate.Role) void {
+            self.in_idle_at_entry = cdc_in_idle(&self.transport.runtime);
+            self.polls_at_entry = self.transport.polls;
+            self.measured = self.transport.trial_active();
+            var state: GateTest_IO.State = .{};
+            gate.pump_console(self.transport, &state, "");
+            self.polls_in_trial = self.transport.polls - self.polls_at_entry;
+        }
+
+        pub fn attempt(_: *@This(), _: gate.Role, _: void) bool {
+            return false;
+        }
+
+        pub fn finish(_: *@This(), _: gate.Role) void {}
+    };
+    var transport: GateTest_IO = .{};
+    transport.runtime.tx_ready.store(false, .seq_cst);
+    transport.runtime.tx_zlp_pending.store(true, .seq_cst);
+    var result: Result = .{ .transport = &transport };
+    gate.run(.central, &transport, &result);
+    try std.testing.expect(result.measured);
+    try std.testing.expect(result.in_idle_at_entry);
+    try std.testing.expectEqual(2, result.polls_at_entry);
+    try std.testing.expectEqual(0, result.polls_in_trial);
+    try std.testing.expect(!transport.active);
+}
+
+test "an EP0 data event latched inside the BLE window voids the trial" {
+    var hardware: FakeMpsl = .{};
+    var window: Window = .{};
+    window.open(&hardware);
+    hardware.ep0_datadone = true;
+    window.close(&hardware);
+    const outcome = window.classify(.completed);
+    try std.testing.expectEqual(.usb_void, outcome);
+    try std.testing.expect(hardware.ep0_datadone);
+
+    var attempts: RunAttempts = .{};
+    for (0..RunAttempts.max_voids) |_| try std.testing.expect(attempts.record(outcome));
+    try std.testing.expect(!attempts.record(outcome));
+    try std.testing.expectEqual(RunAttempts{ .attempted = 4, .voids = 4, .usb_voids = 4 }, attempts);
+}
+
+test "a window left open by a failed cleanup still samples USB activity and voids the trial" {
+    // No accepted Disconnection Complete: the Disconnect timed out, or was never sent.
+    for ([_]bool{ false, true }) |sent_disconnect| {
+        var hardware: FakeMpsl = .{};
+        var window: Window = .{};
+        window.open(&hardware);
+        hardware.time = 3_000;
+        const checkpoint: ?Checkpoint = if (sent_disconnect) .{ .snapshot = .read(&hardware), .handled = 0 } else null;
+        hardware.time = 5_000;
+        hardware.ep0_datadone = true;
+        window.settle(&hardware, checkpoint);
+        try std.testing.expectEqual(@as(?u64, 5_000), window.duration_us());
+        try std.testing.expectEqual(.usb_void, window.classify(.failed));
+    }
+
+    // Without USB activity the failure stands and is scored.
+    var quiet: FakeMpsl = .{};
+    var window: Window = .{};
+    window.open(&quiet);
+    quiet.time = 5_000;
+    window.settle(&quiet, null);
+    try std.testing.expectEqual(.failed, window.classify(.failed));
+}
+
+test "the production BLE gate settles the window after cleanup on every measure exit" {
+    const source = @embedFile("ble_gate.zig");
+    const start = std.mem.indexOf(u8, source, "fn measure(") orelse return error.MissingMeasure;
+    const end = std.mem.indexOfPos(u8, source, start, "\n    }\n") orelse return error.MissingMeasureEnd;
+    const body = source[start..end];
+    const cleanup = std.mem.indexOf(u8, body, "disconnect() catch |err| break :cleanup err;") orelse return error.MissingCleanup;
+    const settle = std.mem.indexOf(u8, body, "repetition.window.settle(source, repetition.disconnect_checkpoint);") orelse
+        return error.MissingSettle;
+    try std.testing.expect(cleanup < settle);
+    // No return between the cleanup and the end sample.
+    try std.testing.expect(std.mem.indexOf(u8, body[cleanup..settle], "return") == null);
+}
+
+test "settling keeps the end sample of a closed window and leaves an unopened one alone" {
+    var hardware: FakeMpsl = .{};
+    var window: Window = .{};
+    window.settle(&hardware, null);
+    try std.testing.expectEqual(Window{}, window);
+
+    window.open(&hardware);
+    hardware.time = 1_000;
+    window.close(&hardware);
+    const closed = window;
+    hardware.time = 2_000;
+    hardware.ep0_datadone = true;
+    window.settle(&hardware, null);
+    try std.testing.expectEqual(closed, window);
+}
+
+test "a pre-latched USB event cannot establish a clean window" {
+    var hardware: FakeMpsl = .{ .ep0_datadone = true };
+    var window: Window = .{};
+    window.open(&hardware);
+    window.close(&hardware);
+    try std.testing.expectEqual(.usb_void, window.classify(.completed));
 }

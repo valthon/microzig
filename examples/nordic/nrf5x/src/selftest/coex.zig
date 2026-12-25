@@ -126,6 +126,8 @@ pub fn init() void {
     const marker: evidence.RunMarker = switch (board.breadcrumb.*) {
         board.breadcrumb_magic | legacy_running_stage => .legacy,
         board.breadcrumb_magic | stopped_stage => .stopped,
+        board.breadcrumb_magic | waiting_stage => .waiting,
+        board.breadcrumb_magic | reported_stage => .reported,
         board.breadcrumb_magic | running_stage => .running,
         else => .none,
     };
@@ -133,7 +135,7 @@ pub fn init() void {
     const boot_raw: u32 = @bitCast(boot_reason);
     const saved = evidence.boot_reset(boot_raw, if (marker == .none) 0 else retained_reset.*, marker);
     retained_reset.* = saved.reason;
-    board.mark(running_stage);
+    if (marker != .running) board.mark(waiting_stage);
     _ = board.arm_bootloader_fallback(20_000);
 
     if (saved.unexpected) failures.insert(.reset);
@@ -144,9 +146,6 @@ pub fn init() void {
         .unexpected = saved.unexpected,
     };
     report.push(.boot);
-    // The fallback may reboot before reaching this point. Consume the
-    // retained causes only after recording them for the recovered run.
-    retained_reset.* = evidence.reported_reset(saved.reason);
     hal.init();
     board.init();
 }
@@ -155,6 +154,8 @@ pub fn init() void {
 const legacy_running_stage = 0xC0E1;
 const stopped_stage = 0xC0E2;
 const running_stage = 0xC0E3;
+const waiting_stage = 0xC0E4;
+const reported_stage = 0xC0E5;
 // Second word of the eight bytes reserved for the board breadcrumb.
 const retained_reset: *volatile u32 = @ptrFromInt(0x2000000c);
 const channel = 25;
@@ -622,7 +623,11 @@ fn service_console(completed: bool) void {
     // Keep the current run alive through later USB reconfiguration or detach.
     usb_enumerated = usb_enumerated or serial != null;
     if (usb_enumerated) board.feed_bootloader_fallback();
-    const cdc = serial orelse return;
+    const cdc = serial orelse {
+        usb_cursor.rewind();
+        replay_at = null;
+        return;
+    };
     const now = clock_us();
     if (completed and replay_at != null and now >= replay_at.?) {
         usb_cursor.rewind();
@@ -631,7 +636,9 @@ fn service_console(completed: bool) void {
     const bytes = usb_cursor.next();
     if (bytes.len != 0) {
         usb_cursor.sent += cdc.write(bytes);
-    } else if (cdc.flush() and completed and replay_at == null) {
+    } else if (cdc.flush() and cdc.tx_idle() and completed and replay_at == null) {
+        board.mark(reported_stage);
+        retained_reset.* = evidence.reported_reset(report.boot.reason);
         replay_at = now + 2_000_000;
     }
     var input: [16]u8 = undefined;
@@ -669,13 +676,13 @@ fn check_nvic() void {
 
 pub fn main() void {
     failure_rtt.init();
+    board.mark(running_stage);
     run();
     record(.fpu_context, checked(fpu_canary.passed()));
     record(.reset, checked(!failures.contains(.reset)));
     record(.report, checked(!failures.contains(.report)));
     if (exercised.contains(.h1) and h1_max_us <= 1) failures.insert(.h1);
     append_verdict();
-    board.mark(0);
     while (true) {
         if (!ieee802154_only) ble.service();
         service_console(true);

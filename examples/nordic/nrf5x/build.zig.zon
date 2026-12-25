@@ -12,6 +12,7 @@
     .paths = .{
         "README.md",
         "build.zig",
+        "crypto_size.py",
         "build.zig.zon",
         "src",
         "test_no_openthread.sh",

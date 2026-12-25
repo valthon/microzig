@@ -97,7 +97,7 @@ export ZIG_LOCAL_CACHE_DIR=$scratch/cache
 
 build_suite() {
     local side=$1 suite=$2 prefix=$scratch/$1/$2 firmware=$scratch/$1/$2/firmware
-    local file image stem pattern digest optional
+    local file image stem pattern digest optional skip_reason
 
     cd -- "$checkout/examples/$suite"
     if ! "$zig" build -Doptimize=ReleaseSmall --prefix "$prefix"; then
@@ -109,6 +109,28 @@ build_suite() {
         image=$suite/${file#"$firmware"/}
         stem=${file##*/}
         stem=${stem%.*}
+        optional=0
+        skip_reason=
+        if [[ "$suite" == nordic/nrf5x && "$stem" == xiao_nrf52840_sense_cc310_* ]]; then
+            skip_reason='CC310 bench image'
+        else
+            for pattern in "${!excluded[@]}"; do
+                if [[ "$stem" =~ $pattern ]]; then
+                    optional=1
+                    if [[ ${IMAGE_COMPARE_RADIO:-0} != 1 ]]; then
+                        skip_reason=${excluded[$pattern]}
+                    fi
+                    break
+                fi
+            done
+        fi
+        # Excluding an image from the byte comparison still requires it on HEAD
+        # if BASE built it. A new excluded image needs no BASE counterpart.
+        if [[ -n "$skip_reason" ]]; then
+            printf 'SKIP %s %q (%s)\n' "$side" "$image" "$skip_reason"
+            printf '%q\t-\t1\n' "$image" >> "$scratch/$side.hashes"
+            continue
+        fi
         if [[ "$file" == *.elf ]]; then
             # An ELF is compared without its symbol table and debug sections: a new
             # declaration moves DWARF and symbols without changing what is flashed.
@@ -126,17 +148,6 @@ build_suite() {
         else
             digest=$(sha256sum < "$file")
         fi
-        optional=0
-        for pattern in "${!excluded[@]}"; do
-            if [[ "$stem" =~ $pattern ]]; then
-                if [[ ${IMAGE_COMPARE_RADIO:-0} == 1 ]]; then
-                    optional=1
-                    break
-                fi
-                printf 'SKIP %s %q (%s)\n' "$side" "$image" "${excluded[$pattern]}"
-                continue 2
-            fi
-        done
         printf '%q\t%s\t%s\n' "$image" "${digest%% *}" "$optional" >> "$scratch/$side.hashes"
     done
 }
@@ -167,7 +178,7 @@ awk -F '\t' '
             if (!(image in head)) {
                 print "MISSING HEAD", image
                 failed = 1
-            } else {
+            } else if (base[image] != "-") {
                 compared++
                 if (base[image] != head[image]) {
                     print "DIFFER", image, base[image], head[image]
@@ -179,10 +190,11 @@ awk -F '\t' '
         }
         for (image in head) {
             if (!(image in base)) {
-                if (optional[image]) print "SKIP HEAD", image, "(no BASE counterpart)"
-                else {
+                if (!optional[image]) {
                     print "MISSING BASE", image
                     failed = 1
+                } else if (head[image] != "-") {
+                    print "SKIP HEAD", image, "(no BASE counterpart)"
                 }
             }
         }

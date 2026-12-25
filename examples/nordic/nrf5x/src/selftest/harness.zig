@@ -84,6 +84,83 @@ pub fn start_usb() void {
     usb_device = .init();
 }
 
+pub fn start_terminal() void {
+    usb_device = if (microzig.options.hal.ble)
+        USBD.init() catch @panic("USB HFCLK unavailable")
+    else device: {
+        nrf.clocks.hfxo.start();
+        break :device .init();
+    };
+    while (!usb_device.terminal_open()) {
+        poll_usb();
+        feed();
+    }
+}
+
+pub fn finish_terminal(suite: []const u8) noreturn {
+    append_done(suite);
+    serve_terminal({});
+}
+
+pub fn stream_terminal(stream: anytype) noreturn {
+    serve_terminal(stream);
+}
+
+fn serve_terminal(stream: anytype) noreturn {
+    var lines: console.Lines = .{};
+    var terminal_generation: ?u32 = null;
+    var pending: usize = 0;
+    var replay_at: u64 = 0;
+    while (true) {
+        poll_usb();
+        // start_terminal already proved enumeration. Keep the report across
+        // a closed terminal or USB reconnect.
+        feed();
+        lines.sync_configuration(usb_device.get_configuration_generation());
+        if (console.serial(&usb_device, &usb_controller) == null) {
+            lines.clear();
+            terminal_generation = null;
+            continue;
+        }
+        if (!usb_device.terminal_open()) {
+            lines.clear();
+            terminal_generation = null;
+            continue;
+        }
+        const generation = usb_device.get_terminal_generation();
+        if (terminal_generation != generation) {
+            lines.clear();
+            terminal_generation = generation;
+            if (@TypeOf(stream) == void) {
+                pending = 0;
+                replay_at = 0;
+            } else {
+                stream.reopen();
+            }
+        }
+        const serial = console.serial(&usb_device, &usb_controller) orelse continue;
+        if (@TypeOf(stream) == void) {
+            const now = time.get_time_since_boot().to_us();
+            if (pending == report_len and now >= replay_at) pending = 0;
+            if (pending < report_len) {
+                pending += serial.write(report_buf[pending..report_len]);
+                replay_at = now + 2_000_000;
+            }
+            _ = serial.flush();
+        } else {
+            stream.step(serial);
+        }
+        var rx_buf: [64]u8 = undefined;
+        const n = serial.read(&rx_buf);
+        for (rx_buf[0..n]) |byte| {
+            const line = lines.push(byte) orelse continue;
+            if (@TypeOf(stream) != void) stream.command(line);
+            if (@hasDecl(board, "reboot_to_bootloader") and std.mem.eql(u8, std.mem.trim(u8, line, " "), "uf2"))
+                board.reboot_to_bootloader();
+        }
+    }
+}
+
 pub fn poll_usb() void {
     console.poll(&usb_device, &usb_controller);
 }

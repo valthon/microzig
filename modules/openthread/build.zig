@@ -11,6 +11,8 @@ const Features = struct {
     cli: bool = false,
     max_children: u16 = 10,
     test_ecp: bool = false,
+    cli_join_gate: bool = false,
+    bench_drbg: bool = false,
     crypto_sha_hardware: bool = false,
     crypto_steps: bool = false,
     crypto_multiply: bool = false,
@@ -29,6 +31,8 @@ pub fn build(b: *std.Build) void {
         .multiple = b.option(bool, "multiple_instances", "Enable multiple instances on the host") orelse false,
         .commissioner = b.option(bool, "commissioner", "Let the device admit joiners") orelse false,
         .cli = b.option(bool, "cli", "Include OpenThread's command line") orelse false,
+        .bench_drbg = b.option(bool, "bench_drbg", "Observe the stack DRBG draws in the coexistence bench") orelse false,
+        .cli_join_gate = b.option(bool, "cli_join_gate", "Route CLI joiner, commissioner and SRP admission through the image") orelse false,
         .crypto_sha_hardware = b.option(bool, "crypto_sha_hardware", "Image provider uses hardware SHA-256") orelse false,
         .crypto_steps = b.option(bool, "crypto_steps", "Image provider has P-256 steps") orelse false,
         .crypto_multiply = b.option(bool, "crypto_multiply", "Image provider has P-256 whole multiplication") orelse false,
@@ -349,10 +353,31 @@ fn configure(
     module.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
     module.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
 
-    module.addCSourceFiles(.{ .root = sources.upstream.path("src/core"), .files = sources.core, .flags = cxx_flags });
+    const core = sources.upstream.path("src/core");
+    if (features.bench_drbg) {
+        for (sources.core) |file| {
+            const flags = if (std.mem.eql(u8, file, "crypto/crypto_platform_mbedtls.cpp"))
+                cxx_flags ++ .{"-DotPlatCryptoRandomGet=microzig_ot_bench_random_get"}
+            else
+                cxx_flags;
+            module.addCSourceFile(.{ .file = core.path(b, file), .flags = flags });
+        }
+    } else {
+        module.addCSourceFiles(.{ .root = core, .files = sources.core, .flags = cxx_flags });
+    }
     module.addCSourceFile(.{ .file = b.path("src/shim.cpp"), .flags = cxx_flags });
     if (features.cli) {
-        module.addCSourceFiles(.{ .root = sources.upstream.path("src/cli"), .files = sources.cli, .flags = cxx_flags });
+        for (sources.cli) |file| {
+            const flags = if (features.cli_join_gate and std.mem.eql(u8, file, "cli_joiner.cpp"))
+                cxx_flags ++ .{"-DotJoinerStart=microzig_ot_cli_joiner_start"}
+            else if (features.cli_join_gate and std.mem.eql(u8, file, "cli_commissioner.cpp"))
+                cxx_flags ++ .{"-DotCommissionerStart=microzig_ot_cli_commissioner_start"}
+            else if (features.cli_join_gate and std.mem.eql(u8, file, "cli_srp_client.cpp"))
+                cxx_flags ++ .{"-DotSrpClientSetHostName=microzig_ot_cli_srp_client_set_host_name"}
+            else
+                cxx_flags;
+            module.addCSourceFile(.{ .file = sources.upstream.path("src/cli").path(b, file), .flags = flags });
+        }
         module.addCSourceFile(.{ .file = b.path("src/cli.cpp"), .flags = cxx_flags });
     }
     add_abi(b, module);
