@@ -24,6 +24,7 @@ pub const pdm = @import("hal/pdm.zig");
 pub const power = @import("hal/power.zig");
 pub const ppi = @import("hal/ppi.zig");
 pub const pwm = @import("hal/pwm.zig");
+pub const pwm_audio = @import("hal/pwm_audio.zig");
 pub const qspi = @import("hal/qspi.zig");
 pub const rng = @import("hal/rng.zig");
 pub const rtc = @import("hal/rtc.zig");
@@ -38,9 +39,11 @@ pub const time = if (microzig.options.hal.ble) struct {
     pub const sleep_us = time_impl.sleep_us;
 } else time_impl;
 pub const timer = @import("hal/timer.zig");
+pub const touch = @import("hal/touch.zig");
 pub const uart = @import("hal/uart.zig");
 pub const usbd = @import("hal/usbd.zig");
 pub const wdt = @import("hal/wdt.zig");
+pub const ws2812 = @import("hal/ws2812.zig");
 pub const drivers = @import("hal/drivers.zig");
 // TODO: interrupts, wifi, nfc, bt, zigbee
 

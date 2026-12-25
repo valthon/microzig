@@ -18,6 +18,8 @@ pub const Channel = enum(u3) {
     _,
 
     /// Event mode overrides GPIO direction. Connect the pin's input buffer first.
+    /// Release a driven pin before calling this: measured on a board, handing one over directly
+    /// can lose the first edge (docs/design/nrf52840-pwm-audio-touch.md, "Touch").
     /// Keep signal edges at least 1.3 µs apart and periodic signals below 750 kHz
     /// when routing IN events to tasks. On affected nRF52840 silicon (anomaly 155),
     /// faster edges can trigger a task twice.
@@ -57,7 +59,12 @@ pub const Channel = enum(u3) {
         });
     }
 
-    fn check_pin(channel: Channel, pin: gpio.Pin) error{ InvalidPin, PinInUse }!void {
+    pub fn enabled(channel: Channel) bool {
+        return regs().CONFIG[@backingInt(channel)].read().MODE != .Disabled;
+    }
+
+    /// Whether `configure_event` and `configure_task` accept `pin` for this channel.
+    pub fn check_pin(channel: Channel, pin: gpio.Pin) error{ InvalidPin, PinInUse }!void {
         if (pin.port() == 1 and pin.index() >= 16) return error.InvalidPin;
         // PS v1.11 §6.10.3 allows only one channel per pin.
         for (&regs().CONFIG, 0..) |*config, index| {
@@ -90,10 +97,10 @@ pub const Channel = enum(u3) {
         _ = event.raw;
     }
 
-    pub fn set_interrupt(channel: Channel, enabled: bool) void {
+    pub fn set_interrupt(channel: Channel, enable: bool) void {
         const Bits = @FieldType(Regs, "INTENSET").underlying_type;
         const mask = @as(u32, 1 << @bitOffsetOf(Bits, "IN0")) << @backingInt(channel);
-        set_interrupt_mask(mask, enabled);
+        set_interrupt_mask(mask, enable);
     }
 
     pub const Task = enum { out, set, clear };

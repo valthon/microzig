@@ -33,16 +33,23 @@ pub const display = struct {
     pub const colors = @import("display/colors.zig");
 };
 
+pub const audio = struct {
+    pub const sample_queue = @import("audio/sample_queue.zig");
+    pub const SampleQueue = sample_queue.SampleQueue;
+};
+
 pub const input = struct {
     pub const rotary_encoder = @import("input/rotary_encoder.zig");
     pub const keyboard_matrix = @import("input/keyboard_matrix.zig");
     pub const debounced_button = @import("input/debounced_button.zig");
+    pub const touch_pad = @import("input/touch_pad.zig");
 
     // Export generic drivers:
     pub const Key = keyboard_matrix.Key;
     pub const KeyboardMatrix = keyboard_matrix.KeyboardMatrix;
     pub const DebouncedButton = debounced_button.DebouncedButton;
     pub const RotaryEncoder = rotary_encoder.RotaryEncoder;
+    pub const TouchPad = touch_pad.TouchPad;
 
     pub const touch = struct {
         // const xpt2046 = @import("input/touch/xpt2046.zig");
@@ -52,6 +59,7 @@ pub const input = struct {
 pub const led = struct {
     pub const ws2812 = @import("led/ws2812.zig");
 
+    pub const Color = ws2812.Color;
     pub const WS2812 = ws2812.WS2812;
 };
 
@@ -272,9 +280,12 @@ test {
     _ = display.HD44780;
     _ = display.sharp_memory_lcd;
 
+    _ = audio.sample_queue;
+
     _ = input.keyboard_matrix;
     _ = input.debounced_button;
     _ = input.rotary_encoder;
+    _ = input.touch_pad;
 
     _ = sensor.ICM_20948;
     _ = sensor.LIS3DH;

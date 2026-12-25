@@ -315,6 +315,107 @@ nRF52840 Revision 1 Errata §183.
 
 Evidence: ran on a XIAO nRF52840 Sense.
 
+### PCM audio
+
+`hal.pwm_audio.Output` plays 16-bit PCM on one nRF52840 pin through a PWM instance and
+EasyDMA, with a carrier above hearing. Declare the output in RAM, route the instance's
+interrupt to it, and keep the crystal oscillator running while it plays:
+
+```zig
+const Speaker = hal.pwm_audio.Output(.{ .instance = .pwm0, .rate_hz = 16_000 });
+var speaker: Speaker = undefined;
+
+pub const microzig_options: microzig.Options = .{ .interrupts = .{ .PWM0 = .{ .c = pwm0_handler } } };
+fn pwm0_handler() callconv(.c) void {
+    speaker.interrupt();
+}
+
+hal.clocks.hfxo.start();
+try speaker.init(.{ .pin = hal.gpio.num(0, 26), .clock = hal.drivers.clock_device() });
+try speaker.start(.from_ms(50));
+_ = speaker.write(samples); // returns how many fitted
+try speaker.flush(.from_ms(500));
+try speaker.stop();
+```
+
+In a BLE image MPSL owns the crystal: request it with `hal.ble.hfclk_request` instead of
+`hal.clocks.hfxo`.
+
+Pass `.mute` to `init` for an amplifier with a shutdown pin. `start` unmutes it after the
+output has settled at mid-scale. The interrupt has one buffer, `frames` samples, to refill
+the next one. When it runs later than that, an old buffer is heard again; the driver then
+restarts playback in queue order and counts a resync in `status`.
+
+Each interrupt converts a whole buffer. Beside the bare-metal 802.15.4 driver, whose
+acknowledgements depend on short interrupt latency, give it a lower priority than the radio's:
+`microzig.cpu.interrupt.set_priority(.PWM0, .lowest)`. In a BLE image `Ble.init` lowers it.
+
+Evidence: host tests against a model of the sequencer. On a Circuit Playground Bluefruit, the
+board's microphone heard two tones from its speaker, playback kept its rate while other
+peripherals of the board were in use, and an interrupt that came too late led to one resync
+with the queue order kept. A tune at full scale is easy to recognize there, with a slight hiss: that
+board feeds the PWM carrier into its amplifier without a filter. Below 7/8 of full scale it
+distorts far less. For tones alone, a 50% PWM at the
+frequency of the note (`hal.pwm`) has no carrier and no hiss.
+
+### Addressable LEDs
+
+`hal.ws2812.Ws2812` drives a WS2812-style chain from one nRF52840 pin with one PWM sequence.
+Unlike the SPI-based `drivers.led.WS2812` it needs no clock pin, and the bytes have no gaps.
+Name the part, because no bit timing suits all of them, and keep the crystal oscillator
+running until `flush` returns:
+
+```zig
+const Chain = hal.ws2812.Ws2812(.{ .instance = .pwm1, .part = .ws2812b_v5, .max_leds = 10 });
+var chain: Chain = undefined;
+
+try chain.init(hal.gpio.num(0, 13), hal.drivers.clock_device());
+try chain.write(&.{.{ .r = 8, .g = 0, .b = 0 }}); // starts the transfer and returns
+try chain.flush();
+```
+
+A 5 V chain may need a level shifter for its data input.
+
+Evidence: host tests of the words and their timing. On a Circuit Playground Bluefruit, the
+board's light sensor saw its ten LEDs, driven as `.ws2812b`, light up, and a color wheel looks
+right on them. The other parts have not run.
+
+## Capacitive touch
+
+`hal.touch.Sensor` measures bare touch pads on nRF52840 pins, each with a resistor of about
+1 MΩ to ground. It charges the pad, holds it high with the internal pull-up until everything is set
+up, and times the discharge with a TIMER, a PPI channel and a GPIOTE channel, so interrupts do not
+disturb the count. One sensor serves any number of pads,
+one after the other. Choose resources that nothing else uses, and with a radio enabled see
+its reservations. `drivers.input.TouchPad` turns the counts into presses and releases:
+
+```zig
+const Sensor = hal.touch.Sensor(.{
+    .timer = .timer2,
+    .ppi = @fromBackingInt(0),
+    .gpiote = @fromBackingInt(0),
+});
+
+const sensor: Sensor = try .init();
+var pad: microzig.drivers.input.TouchPad = try .init(.{ .press_threshold = 1500, .release_threshold = 750 });
+while (true) {
+    var sum: u32 = 0;
+    for (0..8) |_| sum += (try sensor.measure(pin, hal.touch.default_timeout)).ticks;
+    if (pad.update(sum) == .pressed) toggle_led();
+}
+```
+
+The thresholds depend on the pad, so measure it with and without a finger. `measure` waits
+for the discharge and leaves the pad driven low, or an input while something holds it high.
+A pad that is still high at the timeout is `saturated`. `error.PadLow` means a pad with far too
+little resistance to ground: the internal pull-up of about 13 kΩ cannot hold it high. `error.EdgeMissed`
+means that the pad fell but the chip detected no edge. Both concern that pad only, and the others
+can still be measured.
+
+Evidence: host tests against a model of the peripherals. On a Circuit Playground Bluefruit, all
+seven pads gave steady counts with nothing touching them, and a fingertip raised each count more
+than tenfold on USB power. Touch on battery power has not been tried.
+
 ## PDM
 
 The nRF52840 PDM HAL supports the hardware clock frequencies and decimation

@@ -12,7 +12,8 @@ limits, except for ECB and the clock and time functions, whose source comments d
 
 SPIM, TWIM and TWI are in [Base driver interfaces](base-interfaces.md), USB in [USB device
 stack](usb-device.md), and the radios in [IEEE 802.15.4](ieee802154.md) and [Bluetooth
-LE](nrf-ble.md).
+LE](nrf-ble.md). What is built on several of these drivers is in [PWM audio, addressable LEDs and
+capacitive touch](nrf52840-pwm-audio-touch.md).
 
 ## Code map
 
@@ -22,7 +23,7 @@ All in `port/nordic/nrf5x/src/hal/`, exported from `hal.zig`.
 | --- | --- | --- |
 | Timers | `timer.zig:Timer`, `rtc.zig:Rtc` | an enum value per instance; polled or interrupt |
 | Event routing | `gpiote.zig:Channel`, `ppi.zig:Channel`, `Group` | an enum value per channel; `*_endpoint` functions give the register address to route |
-| DMA streams | `pwm.zig:Pwm`, `pdm.zig:Pdm` | start, poll events, stop; never waits |
+| DMA streams | `pwm.zig:Pwm`, `pdm.zig:Pdm` | start, poll events, stop; PWM events can also raise an interrupt. Only `Pwm.wait_stopped` waits, up to the caller's limit |
 | Blocking with DMA | `saadc.zig:sample_buffer`, `qspi.zig:QSPI`, `ecb.zig:encrypt_block` | returns once the DMA has finished; without that confirmation SAADC and QSPI return an error and keep the buffer, and ECB panics |
 | Blocking without DMA | `nvmc.zig:Region`, `temp.zig:read`, `rng.zig:fill` | returns the result or a timeout |
 | System | `clocks.zig`, `time.zig`, `power.zig`, `wdt.zig` | clocks, time base, sleep ([nrf52-fpu.md](nrf52-fpu.md#sleep)) and reset reason, watchdog |
@@ -58,17 +59,20 @@ gives each one a single owner. What the HAL and the radios take first depends on
   `.timer0`, `Rtc` has no `.rtc1`, the clock, TEMP, RNG and NVMC-write functions are compile errors,
   and a PPI operation on a reserved channel resets the chip, because a channel number is only known
   at run time. Nothing stops an application from touching TIMER3 in an image with the 802.15.4
-  driver, or channels 17–19 and TEMP in an 802.15.4-only image. The mechanisms and reasons are in
+  driver, or channels 17–19 and TEMP in an 802.15.4-only image. A driver that gets its resources at
+  compile time can refuse them there: `ppi.zig:Channel.is_reserved` knows the channels of every
+  image, and `touch.zig:Sensor` checks them and TIMER3. The mechanisms and reasons are in
   [nrf-ble.md](nrf-ble.md#resource-ownership).
 - **`rtc.zig` never offers RTC0,** which is the time base without BLE. PPI channels 28–31 depend on
   its compare 0, so they are of no use to an application.
 - **The HFXO has no reference count without BLE.** The 802.15.4 driver starts it, and so does the
-  application, for USB or for accurate TEMP readings. `clocks.hfxo.stop` turns it off for
-  everyone. `lfclk.calibrate` stops it again only if it started it, so it runs before the others, in
-  `hal.time.init`.
+  application, for USB or for accurate TEMP readings. Drivers that stream through PWM only check
+  that it runs. `clocks.hfxo.stop` turns it off for everyone. `lfclk.calibrate` stops it again only
+  if it started it, so it runs before the others, in `hal.time.init`.
 - **Interrupt vectors belong to the application,** except the time base's RTC and the radios' lines
-  in `hal.zig:default_interrupts`. TIMER, RTC and GPIOTE can enable an interrupt at the peripheral;
-  the application installs the handler and enables the line. The other drivers here are polled.
+  in `hal.zig:default_interrupts`. TIMER, RTC, GPIOTE and PWM can enable an interrupt at the
+  peripheral; the application installs the handler and enables the line. The other drivers here are
+  polled.
 
 ## Invariants
 
@@ -76,9 +80,9 @@ gives each one a single owner. What the HAL and the radios take first depends on
   read, it can return before the clear reaches the peripheral and run again. `clear_compare`,
   `clear_event` and `clear_port` in TIMER, RTC and GPIOTE do this, and so does `take_event` in PWM
   and PDM. The time base's handler in `time.zig` does not.
-- **DMA memory is data RAM.** PWM, PDM and SAADC check the caller's buffer and return an error. QSPI
-  copies through a buffer in its handle, and ECB through its stack, so their callers can pass any
-  memory.
+- **DMA memory is data RAM.** PWM, PDM and SAADC check the caller's buffer and return an error.
+  `Pwm.replace_words`, which an interrupt handler calls, leaves that to its caller. QSPI copies
+  through a buffer in its handle, and ECB through its stack, so their callers can pass any memory.
 - **A barrier orders memory against the DMA** (`dmb`): before the start task when the peripheral
   reads the memory, and after the event that gives it back when the peripheral wrote it.
 - **A timeout does not prove that the DMA is done.** Memory goes back to the caller only on the
@@ -88,9 +92,12 @@ gives each one a single owner. What the HAL and the radios take first depends on
   v1.11 §6.30).
 - **GPIOTE allows one channel per pin** (PS v1.11 §6.10.3). Configuring a second one returns
   `PinInUse`; the check and the configuration are one critical section.
+- **A pin goes to GPIOTE event mode as an input,** not while it is driven. On a board, a pin that
+  was still driven could fall early and without an event ([capacitive
+  touch](nrf52840-pwm-audio-touch.md#touch)).
 - **An errata workaround names its anomaly number in the code.** Some are left to the caller, in the
-  function's comment: TIMER's extra current after STOP (78), double triggers from fast GPIOTE edges
-  (155), and register access while a routed RTC compare is pending (179).
+  function's comment: TIMER's extra current after STOP (78, `Timer.shutdown`), double triggers from
+  fast GPIOTE edges (155), and register access while a routed RTC compare is pending (179).
 
 ## Design tables
 
@@ -101,7 +108,7 @@ gives each one a single owner. What the HAL and the radios take first depends on
 | SAADC | on every return except `StopTimeout` | the caller's for the conversion, then a fixed one for the stop | `StopTimeout`: buffer reserved until reset. The peripheral stays enabled, so every later call returns `Busy` |
 | QSPI | always the caller's own; the handle holds the DMA buffer | one per controller transaction and one per wait for the flash, from `Config`. A `program` or `erase` has several, so neither bounds the call | the handle is `faulted`: it and its buffer stay in place until system reset |
 | ECB without BLE (with BLE, MPSL's service does the work) | on return (it is on the driver's stack) | a fixed number of polls | panic, because the stack frame cannot be kept |
-| PWM | after STOPPED, or after SEQEND of a sequence that nothing replays | none: the caller polls | the caller keeps the buffers |
+| PWM | after STOPPED, or after SEQEND of a sequence that nothing replays | the caller's in `wait_stopped`; none when it polls | `Timeout` from `wait_stopped`; the caller keeps the buffers |
 | PDM | after END and a later STARTED for another buffer that does not overlap it, or after STOPPED | none: the caller polls | the caller keeps the buffers |
 
 A QSPI flash that stays busy is a different case. `wait_flash_ready` also returns `Timeout`, but the
@@ -128,7 +135,13 @@ late, the hardware fills the same buffer again; `queue_buffer`'s comment gives t
 `start` returns `MissingSequence` if its slot has no sequence, or if the other slot has none and the
 loop count and shortcuts let the hardware reach it: DMA would then run from a stale address.
 `request_stop` clears the shortcuts first, so that a loop cannot restart the output. The caller then
-waits for STOPPED before `deinit` or another `start`; neither checks.
+waits for STOPPED, for example with `wait_stopped`, before `deinit` or another `start`; neither
+checks.
+
+Three calls let an interrupt handler keep a loop going. `replace_words` points a slot at another
+buffer of the same length with one register write, so the DMA takes the old buffer or the new one.
+After a stop, `set_shortcuts` puts back what `request_stop` cleared, and `restart` starts a slot
+without the checks of `start`. [PWM audio](nrf52840-pwm-audio-touch.md) uses all three.
 
 ### Flash writes with NVMC
 
@@ -152,7 +165,8 @@ mode. An error before the comparator is turned off changes nothing.
 ## Evidence
 
 - Reserved PPI channels: "ppi: public Channel operations reset for 17-31 in a BLE image" and "ppi:
-  public Group.set_channels resets for masks touching 17-31" in `ppi.zig`. The missing enum values
+  public Group.set_channels resets for masks touching 17-31" in `ppi.zig`, and for `is_reserved`
+  "ppi: the channels reserved in each kind of image". The missing enum values
   and compile errors: `examples/nordic/nrf5x/src/compile_error/ble_ownership.zig`.
 - ECB retries and DMA release: the two "ECB …" tests in `ecb.zig`.
 - Hardware, on a XIAO nRF52840 Sense with no wiring: `selftest/timing.zig` (TIMER, RTC compare,

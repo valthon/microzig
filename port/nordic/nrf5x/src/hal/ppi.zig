@@ -4,10 +4,15 @@ const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
 const ble_enabled = microzig.options.hal.ble;
 const reset = if (@import("builtin").is_test and ble_enabled) Fake.reset_chip else @import("radio/ble.zig").reset;
-// Reserved in a BLE image: 17–31, nrfxlib v3.4.2 sdc_soc.h SDC_PPI_CHANNELS_USED_MASK for
-// nRF52. With IEEE 802.15.4 as well, 14–16 are the 802.15.4 driver's (README, PPI).
-const reserved_channels: u32 = if (ble_enabled and microzig.options.hal.ieee802154) 0xffff_c000 else 0xfffe_0000;
+const reserved_channels = reserved_by(ble_enabled, microzig.options.hal.ieee802154);
 const Regs = microzig.chip.types.peripherals.PPI;
+
+/// BLE: 17–31, nrfxlib v3.4.2 sdc_soc.h SDC_PPI_CHANNELS_USED_MASK for nRF52. The IEEE 802.15.4
+/// driver uses 17–19, or 14–16 beside BLE (README, PPI).
+fn reserved_by(ble: bool, ieee802154: bool) u32 {
+    if (ble) return if (ieee802154) 0xffff_c000 else 0xfffe_0000;
+    return if (ieee802154) 0x000e_0000 else 0;
+}
 
 fn regs() *volatile Regs {
     if (compatibility.chip != .nrf52840) compatibility.unsupported_chip("PPI");
@@ -20,6 +25,11 @@ fn permits(channels: u32) bool {
         return false;
     }
     return true;
+}
+
+/// The endpoint registers have 32 bits, also in host tests.
+fn address(endpoint: *volatile anyopaque) u32 {
+    return @truncate(@intFromPtr(endpoint));
 }
 
 pub const Channel = enum(u5) {
@@ -37,6 +47,12 @@ pub const Channel = enum(u5) {
     rtc0_compare0_timer0_clear = 30,
     rtc0_compare0_timer0_start = 31,
     _, // 0–19 are programmable.
+
+    /// The channel belongs to the radio stack of this image. A driver that takes a channel as a
+    /// comptime option rejects it with this; in a BLE image, using one resets the chip.
+    pub fn is_reserved(channel: Channel) bool {
+        return reserved_channels >> @backingInt(channel) & 1 != 0;
+    }
 
     pub fn mask(channel: Channel) u32 {
         const bits = @as(u32, 1) << @backingInt(channel);
@@ -72,8 +88,8 @@ pub const Channel = enum(u5) {
         const i = @backingInt(channel);
         if (i >= r.CH.len) return error.FixedChannel;
 
-        r.CH[i].EEP.write(.{ .EEP = @intFromPtr(event) });
-        r.CH[i].TEP.write(.{ .TEP = @intFromPtr(task) });
+        r.CH[i].EEP.write(.{ .EEP = address(event) });
+        r.CH[i].TEP.write(.{ .TEP = address(task) });
         channel.write_fork(fork);
     }
 
@@ -84,7 +100,7 @@ pub const Channel = enum(u5) {
     }
 
     fn write_fork(channel: Channel, task: ?*volatile anyopaque) void {
-        regs().FORK[@backingInt(channel)].TEP.write(.{ .TEP = if (task) |t| @intFromPtr(t) else 0 });
+        regs().FORK[@backingInt(channel)].TEP.write(.{ .TEP = if (task) |t| address(t) else 0 });
     }
 };
 
@@ -126,6 +142,19 @@ const Fake = struct {
         resets += 1;
     }
 };
+
+test "ppi: the channels reserved in each kind of image" {
+    // The table in the README, PPI.
+    try std.testing.expectEqual(0, reserved_by(false, false));
+    try std.testing.expectEqual(0b111 << 17, reserved_by(false, true));
+    try std.testing.expectEqual(0x7fff << 17, reserved_by(true, false));
+    try std.testing.expectEqual(0x3_ffff << 14, reserved_by(true, true));
+    if (!ble_enabled) return;
+    for (0..32) |i| {
+        const channel: Channel = @fromBackingInt(@as(u5, @intCast(i)));
+        try std.testing.expectEqual(i >= 17, channel.is_reserved());
+    }
+}
 
 test "ppi: public Channel operations reset for 17-31 in a BLE image" {
     if (!ble_enabled) return;
