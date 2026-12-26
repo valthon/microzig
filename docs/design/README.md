@@ -124,6 +124,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [SAMD21 ADC](samd21-adc.md) | averaged single readings against the supply, saturation, sharing with touch and audio |
 | [SAMD21 external interrupts](samd21-eic.md) | interrupt lines, pins that share a line, edges and levels, lines as events |
 | [SAMD21 infrared](samd21-infrared.md) | carrier and envelope by timers and DMA, capture of received marks, NEC protocol, timer ownership of the port |
+| [SAMD21 capacitive touch](samd21-touch.md) | PTC measurements, which register facts rest on FreeTouch and how they are tested |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
 | [EFR32MG24 port and the XIAO MG24](efr32mg24.md) | chip and board, bus security, startup, clocks, time base, flashing and recovery, phases of the port (design) |
 | [EFR32MG24 peripheral drivers](efr32mg24-peripherals.md) | LDMA, UART, SPI, I²C, TIMER, PWM, IADC, watchdog, and internal flash for the key-value store |
