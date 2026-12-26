@@ -2,8 +2,8 @@
 
 Covers: port/silabs/efr32/, examples/silabs/efr32/
 
-Status: phases 1 to 4 and 6 are implemented, and phases 1 to 4 pass their self-tests on a board. The other phases
-describe the intended design.
+Status: phases 1 to 4, the driver of phase 5 and phase 6 are implemented. Phases 1 to 4 and the driver of phase 5 pass
+their self-tests on a board. The rest describes the intended design.
 
 Sources: "DS" is the EFR32MG24 data sheet Rev 1.2, "RM" the EFR32xG24 reference manual Rev 1.1, "ER"
 the EFR32MG24 errata Rev 0.9, "SCH" Seeed's XIAO MG24 schematic v1.1, and "SDK" Silicon Labs'

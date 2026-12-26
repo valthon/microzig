@@ -104,8 +104,11 @@ pub fn Engine(comptime IO: type) type {
                 self.phase = .late;
                 return error.Timeout;
             }
-            if (self.io.faulted()) return error.EngineFault;
+            // Before the wipe too, which the engine's writes must not follow.
             self.io.barrier();
+            if (self.io.faulted()) return error.EngineFault;
+            // The last wipe is still there, so the engine wrote nothing.
+            if (self.output[0] | self.output[1] | self.output[2] | self.output[3] == 0) return error.EngineFault;
             store(output, &self.output);
         }
 

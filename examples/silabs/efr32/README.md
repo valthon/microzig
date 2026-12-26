@@ -1,4 +1,84 @@
-# XIAO MG24 sleep self-test
+# Silicon Labs EFR32
+
+Examples and self-tests for the Seeed Studio XIAO MG24. The
+[port's README](../../../port/silabs/efr32/README.md) has how to build and flash
+them, and what the self-tests of the peripherals need.
+
+## IEEE 802.15.4 self-test
+
+`ieee802154_selftest` tests the IEEE 802.15.4 driver on the air. It takes two
+boards, some 20 cm apart, with nothing wired between them:
+
+| Board | Image | Built in |
+| --- | --- | --- |
+| XIAO MG24 | `ieee802154_selftest` | `examples/silabs/efr32` |
+| XIAO nRF52840 or XIAO nRF52840 Sense | `xiao_nrf52840_sense_selftest_ieee802154_mg24_peer` | `examples/nordic/nrf5x` |
+
+The XIAO MG24 runs the test and has the verdict. The other board sends the frames
+that a trial needs, and reports what it heard.
+
+```sh
+# In examples/silabs/efr32. The option downloads the closed radio library.
+zig build -Drail-msla=true -Dexample=ieee802154_selftest -Doptimize=ReleaseSmall
+# In examples/nordic/nrf5x.
+zig build -Dexample=ieee802154_mg24_peer -Doptimize=ReleaseSmall
+```
+
+Copy the peer's UF2 file to its bootloader drive. It works only while it is
+connected to a computer, and goes back to the bootloader when its USB serial port
+gets the line `uf2`. Flash the XIAO MG24 with its on-board probe, and detach the
+debugger: a stopped CPU misses its times. Start the boards in any order. Each may
+be reset at any time; a reset of the peer costs a few repeated trials, a reset of
+the XIAO MG24 starts the run again.
+
+The boards use channel 25, and channel 26 for a few trials. A busy network on
+either one leads to repeated trials.
+
+The XIAO MG24 prints a line for each part at 115200 baud, with the number of its
+trials, its measurements and `PASS` or `FAIL`. A run of all parts takes less than
+20 minutes. It ends with this line, which is then repeated:
+
+```text
+ieee802154_selftest: PASS
+```
+
+Anything else is a failure: `ieee802154_selftest: FAIL (<parts>)`, or
+`FAIL (peer not heard, waiting)` as long as there is no peer. The peer prints the
+result of each part as well, and confirms it only if the line is in its log. The
+XIAO MG24 prints `confirmed by the peer` or `not confirmed by the peer` below the
+line of the part, and for the whole run. `PASS` does not depend on that. Unless a
+program reads the peer's serial port, its log is full after a few minutes.
+
+A trial passes only if both boards have evidence for everything that it is about. If
+some is missing, for instance because a frame got lost on the air, the trial has no
+result and runs again, and the part counts it under `repeated`, and by its cause
+under `no result by`. A part fails if a trial stays without a result, or if there
+are too many of one cause. What contradicts a correct driver fails at once and is
+not repeated. A part with a control also has to see that break, under `control
+broke`. The first failed trials of a part have a line each, with their index and the
+times that the driver reported, in microseconds from the start of the trial.
+
+A part also fails if the driver masks the interrupts or stays in a callback for too
+long. Its line counts that apart from the failed trials, under `mask too long` and
+`callback too long`, so that it hides no other failure. `mask` is the longest time
+where something else can be pending, and `mask at a start` where a call begins an
+operation at once. They have different limits.
+
+`late by` compares a timed frame with its time on the clock of the peer, which gives
+whole microseconds. A frame that is on time can be at -1 there.
+
+`-Dselftest-part=<name>` builds an image that runs one part. The names are in
+[cases.zig](src/ieee802154_selftest/cases.zig). `link` is a short check that the
+boards hear each other.
+[The driver's design](../../../docs/design/efr32-ieee802154.md) has what each part
+is for.
+
+`timed_under_traffic` adds a request to calibrate to RAIL's events in a quarter of
+its trials. It shows that the driver calls the calibration only when it may, and
+that launches and reception get along with the call. RAIL has nothing to calibrate
+then, so the trials do not show what a real calibration does or how long it takes.
+
+## Sleep self-test
 
 Build the standard image from this directory.
 
