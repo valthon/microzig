@@ -42639,6 +42639,9 @@ pub fn init(dep: *std.Build.Dependency, hal_imports: []std.Build.Module.Import) 
                 .{ .name = "SRAM2", .tag = .ram, .offset = 0x20008000, .length = 0x8000, .access = .rwx },
             },
         },
+        .hal = .{
+            .root_source_file = b.path("src/hals/STM32WLE.zig"),
+        },
     };
 
     ret.STM32WLE4J8 = b.allocator.create(microzig.Target) catch @panic("out of memory");
@@ -42716,6 +42719,9 @@ pub fn init(dep: *std.Build.Dependency, hal_imports: []std.Build.Module.Import) 
                 .{ .name = "SRAM1", .tag = .ram, .offset = 0x20000000, .length = 0x8000, .access = .rwx },
                 .{ .name = "SRAM2", .tag = .ram, .offset = 0x20008000, .length = 0x8000, .access = .rwx },
             },
+        },
+        .hal = .{
+            .root_source_file = b.path("src/hals/STM32WLE.zig"),
         },
     };
 
@@ -42795,6 +42801,9 @@ pub fn init(dep: *std.Build.Dependency, hal_imports: []std.Build.Module.Import) 
                 .{ .name = "SRAM2", .tag = .ram, .offset = 0x20008000, .length = 0x8000, .access = .rwx },
             },
         },
+        .hal = .{
+            .root_source_file = b.path("src/hals/STM32WLE.zig"),
+        },
     };
 
     ret.STM32WLE5J8 = b.allocator.create(microzig.Target) catch @panic("out of memory");
@@ -42872,6 +42881,9 @@ pub fn init(dep: *std.Build.Dependency, hal_imports: []std.Build.Module.Import) 
                 .{ .name = "SRAM1", .tag = .ram, .offset = 0x20000000, .length = 0x8000, .access = .rwx },
                 .{ .name = "SRAM2", .tag = .ram, .offset = 0x20008000, .length = 0x8000, .access = .rwx },
             },
+        },
+        .hal = .{
+            .root_source_file = b.path("src/hals/STM32WLE.zig"),
         },
     };
 
