@@ -365,7 +365,12 @@ be clamped.
 The loop-back cannot show the order of the bits in a word: transmitter and receiver use the same one, and it
 rests on DS 29.9.7.
 
-The test has passed on a Circuit Playground Express with silicon revision D.
+The last step plays a tone on the speaker and records it with the microphone, both on the same board, and compares
+the level at the tone's frequency with that beside it. It makes a short sound. This also covers the amplifier and
+both rings at once, and it shows whether the microphone's bits are valid at the rising edge of the clock, where the
+I2S samples (DS 29.6.6). That depends on how a board ties the microphone's select pin.
+
+The test has passed on a Circuit Playground Express with silicon revision D, so there the rising edge is right.
 
 ### Output
 
@@ -387,8 +392,5 @@ Unproven by it: how it sounds, the amplifier, the absence of a pop, and the freq
 
 - Board: the shortest settle time that avoids a pop.
 - Board: whether 100 ms is right for the start-up of the microphone.
-- Board: whether the microphone's bit is stable at the rising edge of the clock, where the I2S samples
-  (DS 29.6.6). It depends on how the board ties the microphone's select pin. Adafruit's library reads it in
-  the same mode.
 - A portable audio output interface over this driver and the nRF52840's: the calls match, and the first
   consumer that has to run on both defines it.

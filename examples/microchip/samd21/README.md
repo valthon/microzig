@@ -26,7 +26,7 @@
 | `tune` plays a tune on the speaker, and again for button A | yes | no |
 | `audio_self_test` checks the speaker output's driver with the amplifier off | yes | no |
 | `sound_level` shows on the ten NeoPixels how loud it is at the microphone | yes | no |
-| `microphone_self_test` checks the microphone's driver, and that the microphone gives a signal | yes | no |
+| `microphone_self_test` checks the microphone's driver, and that the microphone hears the speaker | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -342,9 +342,13 @@ Then the I2S sends known bits to its own receiver, through a second DMA ring: a 
 that the driver makes of them must be those that the filter gives for the same bits in memory. The pins take no
 part in this, and it does not show that the I2S receives the most significant bit first.
 
-At the end it listens to the microphone. The samples must change and stay below full scale, so do not
+Then it listens to the microphone. The samples must change and stay below full scale, so do not
 make a loud noise during the test. The record keeps their range and level: compare them between a quiet
-and a noisy room. The test needs a 48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
+and a noisy room.
+
+At the end the speaker plays a tone of 1,065 Hz for less than half a second, and the microphone must hear it:
+at that frequency the level must be four times as high as beside it. Do not cover the speaker or the
+microphone. The test needs a 48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
 
 ## Flash result
 
@@ -905,7 +909,7 @@ Results are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `ChannelInUse`, 4 `ChannelLocke
 | Offset | Field |
 | --- | --- |
 | 0x00 | Magic bytes `4D 49 32 31` (`MI21`) |
-| 0x04 | Version, currently 3 |
+| 0x04 | Version, currently 4 |
 | 0x08–0x0C | Pass and fail bitmasks |
 | 0x10 | Nominal CPU frequency in Hz |
 | 0x14 | DSU.DID. Bits 8–11 are the silicon revision, 0 for A, whose I2S does not work |
@@ -926,7 +930,10 @@ Results are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `ChannelInUse`, 4 `ChannelLocke
 | 0x68 | Times, of 32, that the ring paused, went on and reported the gap |
 | 0x6C | Bus errors of the DMAC after a pause |
 | 0x70 | What went wrong after a pause, a mask: bit 0 a `read` or a new start failed, 1 the ring did not pause, 2 wrong count of lost halves or overruns, 3 no gap reported, 4 a gap reported later, 5 a bus error |
-| 0x74–0xB8 | Zero |
+| 0x74 | Result of `start` of the speaker's output |
+| 0x78–0x7C | Amplitude that the microphone hears at the tone's frequency, and the largest one beside it, in sixteenths of a sample's step |
+| 0x80–0x84 | Pauses of the speaker's output, and halves that its queue could not fill |
+| 0x88–0xB8 | Zero |
 | 0xBC | CRC-32 |
 
 | Bit | Check |
@@ -941,6 +948,7 @@ Results are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `ChannelInUse`, 4 `ChannelLocke
 | 7 | Loop-back of the pattern |
 | 8 | No error during the loop-back, and a restart that undoes its settings |
 | 9 | The microphone's samples change and are not at full scale |
+| 10 | The microphone hears the tone of the speaker, without a pause or a gap |
 
 Results are 0 for none, 1 `Busy`, 2 `NotSupported`, 3 `Timeout`, 4 `ChannelInUse`, 5 `ChannelLocked`, 6
 `NoChannel`, 7 `BusError`, 8 `NotRunning`, 9 another error, and 255 not run.

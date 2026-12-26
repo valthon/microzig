@@ -434,7 +434,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
 | `drivers/src/storage/spi_nor.zig`, [below](#the-spi-flash) | the SPI flash; portable | nothing |
 | rings in `hal/dmac.zig` ([DMAC](samd21-dmac.md#rings)) | audio in both directions; `dma_self_test` covers them | nothing |
-| `hal/pdm_microphone.zig` ([audio](samd21-audio.md)) | the microphone | the rings |
+| `hal/pdm_microphone.zig` ([audio](samd21-audio.md)) | the microphone | the rings, and `hal/dac_audio.zig` for the tone in the self-test |
 | `hal/dac_audio.zig` ([audio](samd21-audio.md)) | the speaker and its amplifier | the rings, portable `sample_queue`, and `hal/adc.zig` for the self-test only |
 
 These examples show the devices at work on the board:
