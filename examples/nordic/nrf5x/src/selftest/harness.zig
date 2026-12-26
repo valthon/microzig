@@ -88,11 +88,38 @@ pub fn poll_usb() void {
     console.poll(&usb_device, &usb_controller);
 }
 
+/// Which terminal `log` lines belong to.
+const LogOwner = union(enum) {
+    /// Each line goes to the terminal open when it is written.
+    each_line,
+    /// The next line written with a CDC runtime takes the identity current then.
+    pending,
+    /// Every line goes to this identity, and is dropped once it is no longer current.
+    pinned: console.Identity,
+};
+var log_owner: LogOwner = .each_line;
+
+/// Keep every later `log` line on the terminal of the first one, so that a report or workload
+/// interrupted by a reopen does not continue on the new terminal.
+pub fn pin_log() void {
+    log_owner = .pending;
+}
+
 pub fn log(comptime fmt: []const u8, args: anytype) void {
     var buffer: [256]u8 = undefined;
     const bytes = std.fmt.bufPrint(&buffer, fmt ++ "\r\n", args) catch "Selftest log line too long\r\n";
     poll_usb();
-    _ = console.write_all(&usb_device, &usb_controller, bytes);
+    const current = console.identity(&usb_device, &usb_controller);
+    const owner = switch (log_owner) {
+        .each_line => current orelse return,
+        .pending => blk: {
+            const owner = current orelse return;
+            log_owner = .{ .pinned = owner };
+            break :blk owner;
+        },
+        .pinned => |owner| owner,
+    };
+    _ = console.write_all(&usb_device, &usb_controller, owner, bytes);
 }
 
 /// Appends the DONE line, then serves the report over USB CDC forever.
@@ -117,6 +144,7 @@ pub fn finish_with_rerun(suite: []const u8, comptime rerun: ?fn () anyerror!void
 
 /// Stream live test output over CDC. The stream supplies one nonblocking
 /// step per USB service pass and owns any bytes a write has yet to accept.
+/// Its `boundary` drops those bytes when the configuration or terminal changes.
 pub fn serve_stream(stream: anytype) noreturn {
     mark(4);
     nrf.clocks.hfxo.start();
@@ -152,17 +180,20 @@ fn serve(
     var rx_buf: [64]u8 = undefined;
     var last_us: u64 = 0;
     var polled = false;
+    var stream_owner: ?console.Identity = null;
     while (true) {
         poll_usb();
-        lines.sync_configuration(usb_device.get_configuration_generation());
+        const current = console.identity(&usb_device, &usb_controller);
+        lines.sync(console.Identity.key(current));
+        if (@TypeOf(stream) != void and !console.Identity.eql(stream_owner, current)) {
+            stream.boundary();
+            stream_owner = current;
+        }
         if (mark_progress and !polled) {
             polled = true;
             mark(7);
         }
-        if (console.serial(&usb_device, &usb_controller) == null) {
-            lines.clear();
-            continue;
-        }
+        const owner = current orelse continue;
         if (mark_progress) mark(8);
         feed();
 
@@ -170,22 +201,26 @@ fn serve(
             const now_us = time.get_time_since_boot().to_us();
             if (now_us - last_us >= 2_000_000) {
                 last_us = now_us;
-                if (!console.write_all(&usb_device, &usb_controller, report_buf[0..report_len])) {
-                    lines.clear();
+                // Each copy starts at byte zero, under the identity current when it starts.
+                if (!console.write_all(&usb_device, &usb_controller, owner, report_buf[0..report_len]))
                     continue;
-                }
             }
         }
 
-        const serial = console.serial(&usb_device, &usb_controller) orelse continue;
+        const serial = console.serial_for(&usb_device, &usb_controller, owner) orelse continue;
         if (@TypeOf(stream) != void) stream.step(serial);
         const n = serial.read(&rx_buf);
         for (rx_buf[0..n]) |byte| {
             const line = lines.push(byte) orelse continue;
             const command = std.mem.trim(u8, line, " ");
             if (rerun) |hook| {
-                if (std.mem.eql(u8, command, "rerun")) hook() catch |err|
-                    log("SELFTEST {s} rerun failed: {s}", .{ suite, @errorName(err) });
+                if (std.mem.eql(u8, command, "rerun")) {
+                    log_owner = .{ .pinned = owner };
+                    defer log_owner = .each_line;
+                    hook() catch |err| log("SELFTEST {s} rerun failed: {s}", .{ suite, @errorName(err) });
+                    // The rerun polls: the rest of this batch belongs to its terminal only.
+                    if (!console.Identity.eql(console.identity(&usb_device, &usb_controller), owner)) break;
+                }
             }
             if (@hasDecl(board, "reboot_to_bootloader") and std.mem.eql(u8, command, "uf2")) {
                 if (before_uf2) |hook| hook();

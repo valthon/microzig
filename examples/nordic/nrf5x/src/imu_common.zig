@@ -223,7 +223,7 @@ pub fn main() !void {
     if (custom) try application.configure(applied);
     var frames: [batch]IMU.Frame = undefined;
     var more = false;
-    var generation = device.get_configuration_generation();
+    var owner: ?console.Identity = null;
     var header_sent = false;
     var continuity: IMU.StreamContinuity = .{};
     var port_open = false;
@@ -248,17 +248,18 @@ pub fn main() !void {
     while (true) {
         board.feed_bootloader_fallback();
         console.poll(&device, &controller);
-        const open = if (console.serial(&device, &controller)) |serial| serial.dtr else false;
-        if (device.get_configuration_generation() != generation or (port_open and !open)) {
-            generation = device.get_configuration_generation();
+        // Stream only to an open terminal. A new configuration or terminal session, which a
+        // DTR fall or rise starts, abandons the rows in progress; CDC drops its unsent bytes.
+        const open = if (console.serial(&device, &controller)) |serial| serial.session().phase == .open else false;
+        const current = console.identity(&device, &controller);
+        if (!console.Identity.eql(owner, current)) {
+            owner = current;
             continuity.boundary();
             const abandoned = IMU.abandoned_frames(count, next, row == .frame, submitted);
             dropped +|= abandoned.dropped;
             unconfirmed +|= abandoned.unconfirmed;
-            // Discard CDC bytes that have not reached the endpoint as well.
             // An in-flight packet remains unconfirmed; the new header begins
             // with a line ending so an old prefix cannot swallow a new row.
-            if (console.serial(&device, &controller)) |serial| serial.tx_end = 0;
             // Keep the loss record and its ID for retransmission.
             row = .idle;
             submitted = false;
@@ -311,7 +312,7 @@ pub fn main() !void {
         if (if (open and opened_at == null) console.serial(&device, &controller) else null) |serial| {
             // `uf2` reboots into the UF2 bootloader, as usb_cdc does, so the
             // board can be reflashed without a double-tap.
-            lines.sync_configuration(generation);
+            lines.sync(console.Identity.key(owner));
             var rx: [64]u8 = undefined;
             for (rx[0..serial.read(&rx)]) |byte| {
                 if (lines.push(byte)) |line| {
@@ -375,7 +376,7 @@ pub fn main() !void {
             if (bytes.len != 0) bytes = bytes[serial.write(bytes)..];
             if (serial.flush() and bytes.len == 0 and row != .idle) {
                 submitted = true;
-                if (serial.tx_ready.load(.acquire)) {
+                if (serial.session().tx_idle) {
                     if (row == .report) report = null;
                     if (row == .reject) {
                         stream.rejection = null;

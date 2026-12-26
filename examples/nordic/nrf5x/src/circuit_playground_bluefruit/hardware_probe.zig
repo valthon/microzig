@@ -85,7 +85,7 @@ fn show_menu(probe: *Probe, reason: power.ResetReason) void {
 }
 
 fn run(probe: *Probe, step: Step) void {
-    probe.attended = if (step.attended) probe.console.device.get_configuration_generation() else null;
+    probe.attended = if (step.attended) probe.console.identity() else null;
     probe.record("--- {c} {s}", .{ step.key, step.title });
     step.run(probe) catch |err| return probe.record("--- {c} stopped: {s}", .{ step.key, @errorName(err) });
     probe.record("--- {c} done", .{step.key});

@@ -146,6 +146,11 @@ const PassiveCapture = struct {
         }
         self.written += serial.write(self.line[self.written..self.len]);
     }
+
+    /// Drop the rest of a line begun for another terminal; later lines are fresh.
+    pub fn boundary(self: *PassiveCapture) void {
+        self.written = self.len;
+    }
 };
 
 // Match the nonce-bearing AS/AR/AT message in the ESP bench. SFD stamps

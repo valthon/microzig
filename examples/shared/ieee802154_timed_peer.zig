@@ -658,6 +658,11 @@ pub fn Peer(comptime Radio: type) type {
             self.written += serial.write(self.line[self.written..self.len]);
             _ = serial.flush();
         }
+
+        /// Drop the rest of a line begun for another terminal; later lines are fresh.
+        pub fn boundary(self: *Self) void {
+            self.written = self.len;
+        }
     };
 }
 

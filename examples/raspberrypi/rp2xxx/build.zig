@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) !void {
         "../../wch/ch32v/src/usb_cdc.zig",
         "../../nordic/nrf5x/src/flash_claim.zig",
         "../../nordic/nrf5x/src/usb_hid.zig",
+        "../../nordic/nrf5x/src/cdc_console.zig",
     }) |source| {
         // Standalone release archives omit sibling examples. Run their host
         // tests when the checkout contains them.
@@ -34,7 +35,9 @@ pub fn build(b: *std.Build) !void {
                 .optimize = optimize,
             }),
         });
-        if (std.mem.eql(u8, source, "../../wch/ch32v/src/usb_cdc.zig")) {
+        if (std.mem.eql(u8, source, "../../wch/ch32v/src/usb_cdc.zig") or
+            std.mem.eql(u8, source, "../../nordic/nrf5x/src/cdc_console.zig"))
+        {
             tests.root_module.addImport("usb-test-core", b.createModule(.{
                 .root_source_file = b.path("../../../core/src/microzig.zig"),
                 .target = b.graph.host,

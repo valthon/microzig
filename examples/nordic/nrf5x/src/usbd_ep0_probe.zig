@@ -1049,11 +1049,8 @@ pub fn main() !void {
     var rx_buf: [64]u8 = undefined;
     while (true) {
         console.poll(&usb_device, &usb_controller);
-        lines.sync_configuration(usb_device.get_configuration_generation());
-        const cdc = console.serial(&usb_device, &usb_controller) orelse {
-            lines.clear();
-            continue;
-        };
+        lines.sync(console.Identity.key(console.identity(&usb_device, &usb_controller)));
+        const cdc = console.serial(&usb_device, &usb_controller) orelse continue;
         board.feed_bootloader_fallback();
         const n = cdc.read(&rx_buf);
         for (rx_buf[0..n]) |byte| {

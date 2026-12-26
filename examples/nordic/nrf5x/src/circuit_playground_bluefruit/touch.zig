@@ -45,6 +45,7 @@ fn run(console: *Console) !noreturn {
 
     var line: [240]u8 = undefined;
     var pending: []const u8 = &.{};
+    var owner = console.identity();
     // Whether the terminal has yet to see the baseline.
     var greet = false;
     var next_scan: u64 = 0;
@@ -62,6 +63,13 @@ fn run(console: *Console) !noreturn {
 
         // Never wait for the host here: the scan sets how long a press takes.
         const opened = console.terminal_opened();
+        // A new configuration or terminal session drops the line in progress; CDC drops
+        // its unsent bytes too.
+        const current = console.identity();
+        if (!Console.Identity.eql(owner, current)) {
+            owner = current;
+            pending = &.{};
+        }
         const serial = console.serial() orelse {
             pending = &.{};
             continue;

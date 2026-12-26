@@ -60,10 +60,11 @@ var controller: usb.DeviceController(.{
 
 /// USB CDC, as the shared command line uses it.
 const Board = struct {
-    pub fn connection() ?u32 {
+    /// The configuration and the CDC terminal session in it, so that a partial command never
+    /// crosses into another terminal.
+    pub fn connection() ?u64 {
         console.poll(&device, &controller);
-        if (console.serial(&device, &controller) == null) return null;
-        return device.get_configuration_generation();
+        return console.Identity.key(console.identity(&device, &controller));
     }
 
     pub fn read(buffer: []u8) usize {
