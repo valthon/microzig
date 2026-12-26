@@ -304,7 +304,16 @@ const Sender = struct {
     busy: u8 = 0,
     slot: ?u64 = null,
 };
-const Measure = struct { kind: Operation, previous: Radio.State };
+const Measure = struct {
+    kind: Operation,
+    previous: Radio.State,
+    channel: u8,
+    threshold: i8,
+    /// Whole symbols after the ramp of the first start, for a scan.
+    end: u64,
+    peak: ?i8 = null,
+    detection: enum { follows, last, none } = .last,
+};
 const Result = struct {
     event: Radio.Event,
     lease: ?u8 = null,
@@ -808,7 +817,9 @@ pub const Model = struct {
     }
 
     fn continue_rx(self: *Model) void {
-        if (!self.enabled or self.reception != null or self.measure != null or self.retirement != null) return;
+        if (!self.enabled or self.reception != null or self.retirement != null) return;
+        if (self.measure != null) self.continue_scan();
+        if (!self.enabled or self.measure != null) return;
         if (self.retry_after_retirement) {
             self.retry_after_retirement = false;
             const sender = &self.sender.?;
@@ -1588,6 +1599,61 @@ pub const Model = struct {
         return null;
     }
 
+    /// esp-ieee802154.md, "Energy scans in pieces": what a scan has left for a
+    /// detection that starts now, after its ramp.
+    fn scan_rest(self: *const Model) i64 {
+        return @as(i64, @bitCast(self.measure.?.end -% self.now)) - 146;
+    }
+
+    /// A piece of a scan ended with ED_DONE. Without a good clock sample only
+    /// a piece that started as the last one ends the scan.
+    fn end_piece(self: *Model, clock_good: bool) void {
+        const measure = &self.measure.?;
+        const level = self.air.peak.?;
+        if (measure.kind == .scan) {
+            measure.peak = if (measure.peak) |peak| @max(peak, level) else level;
+            if (measure.detection == .follows and !(clock_good and self.scan_rest() < 128)) {
+                measure.detection = .none;
+                self.deadline = null;
+                return;
+            }
+            return self.measure_result(measure.peak);
+        }
+        self.measure_result(level);
+    }
+
+    /// The next piece of a live scan, or its terminal when none fits.
+    fn continue_scan(self: *Model) void {
+        if (self.measure.?.detection != .none or self.failure == .clock_stalled) return;
+        const rest = self.scan_rest();
+        if (rest < 128) {
+            self.measure_result(self.measure.?.peak);
+            self.wake = true;
+        } else self.start_piece(rest);
+    }
+
+    fn start_piece(self: *Model, rest: i64) void {
+        const last = rest <= 95 * 16;
+        self.measure.?.detection = if (last) .last else .follows;
+        self.start_detection(if (last) @intCast(@divFloor(rest, 16) * 16) else 63 * 16);
+    }
+
+    fn start_detection(self: *Model, duration: u32) void {
+        self.clear_retired();
+        self.armed = .M;
+        self.arm +%= 1;
+        self.route(bits_of(&.{ .ed_end, .rx_abort }));
+        self.bound(self.now +% (146 + duration + 320));
+        self.emit(.{ .arm_measurement = .{
+            .channel = self.measure.?.channel,
+            .duration = duration,
+            .threshold = self.measure.?.threshold,
+            .cca = self.measure.?.kind == .cca,
+        } });
+        self.reach(.arm);
+        if (self.failure) |reason| self.record_fault(reason);
+    }
+
     fn measure_result(self: *Model, peak: ?i8) void {
         const measure = self.measure.?;
         const event: Radio.Event = switch (measure.kind) {
@@ -1607,16 +1673,18 @@ pub const Model = struct {
         if (self.armed == .C or self.armed == .T or self.armed == .W)
             return self.sender_evidence(evidence, peer_active, closing, faulting, sealing, purpose);
         if (self.armed == .M) {
+            const between = self.measure.?.detection == .none;
             if (evidence.bits.contains(.rx_abort)) switch (evidence.rx_reason) {
                 24, 26 => {
-                    self.measure_result(null);
+                    if (!between) self.measure_result(null);
                     return null;
                 },
-                25 => if (!closing) return .producer_revocation,
+                25 => if (!closing and !between) return .producer_revocation,
                 else => return .producer_revocation,
             };
+            if (between) return null;
             if (evidence.bits.contains(.ed_end) and self.air.peak != null) {
-                self.measure_result(self.air.peak);
+                self.end_piece(self.failure != .clock_stalled);
             } else if (closing or evidence.bits.contains(.rx_abort)) self.measure_result(null);
         }
         return null;
@@ -1723,7 +1791,7 @@ pub const Model = struct {
             self.retirement = switch (phase_before) {
                 .R, .B => if (self.reception == null) producer else null,
                 .C => if (self.armed == .B) producer else null,
-                .M => if (self.measure == null) producer else null,
+                .M => if (self.measure == null or self.measure.?.detection == .none) producer else null,
                 else => null,
             };
         }
@@ -1896,7 +1964,7 @@ pub const Model = struct {
             .C => .cca_tx,
             .T => .tx,
             .W => .peer,
-            .M => if (self.measure.?.kind == .scan) .scan else .cca,
+            .M => if (self.measure.?.detection == .none) null else if (self.measure.?.kind == .scan) .scan else .cca,
             .D, .I => null,
         };
     }
@@ -2054,6 +2122,7 @@ pub const Model = struct {
                 if (!self.close(.cancel))
                     return if (call == .sleep) error.Aborted else error.HardwareFault;
                 if (self.sender != null) self.tx_result(if (self.armed == .W) .no_ack else .aborted, null);
+                if (self.measure != null) self.measure_result(null);
                 if (enhanced) {
                     // Close ends Q `aborted`; Sleep keeps a window whose start
                     // is not reached, Disable and Deinit cancel both (table 4).
@@ -2218,20 +2287,15 @@ pub const Model = struct {
         try self.admit(kind, 1);
         const channel = explicit_channel orelse if (self.window) |window| window.channel else self.channel;
         self.retire_window(false);
-        self.clear_retired();
-        self.measure = .{ .kind = kind, .previous = previous };
-        self.armed = .M;
-        self.arm +%= 1;
-        self.route(bits_of(&.{ .ed_end, .rx_abort }));
-        self.bound(self.now +% (146 + ((duration + 15) / 16) * 16 + 320));
-        self.emit(.{ .arm_measurement = .{
+        const whole = ((duration + 15) / 16) * 16;
+        self.measure = .{
+            .kind = kind,
+            .previous = previous,
             .channel = channel,
-            .duration = @intCast(duration),
             .threshold = self.settings.threshold,
-            .cca = kind == .cca,
-        } });
-        self.reach(.arm);
-        if (self.failure) |reason| self.record_fault(reason);
+            .end = self.now +% 146 +% whole,
+        };
+        self.start_piece(whole);
     }
 
     fn update(self: *Model, setting: Setting) Radio.Error!void {

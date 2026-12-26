@@ -41,7 +41,8 @@ pub const Adapter = struct {
     stage: Stage = .{},
     scan_channel: u8 = 11,
     scan_remaining_us: u64 = 0,
-    scan_peak: i8 = std.math.minInt(i8),
+    /// The highest level of the parts that completed, null until one has.
+    scan_peak: ?i8 = null,
     tx_started: bool = false,
     tx_frame: Frame = undefined,
     tx_bytes: [Radio.max_psdu_len]u8 = undefined,
@@ -206,7 +207,7 @@ pub const Adapter = struct {
         }
         self.scan_channel = channel;
         self.scan_remaining_us = @as(u64, ms) * 1000;
-        self.scan_peak = std.math.minInt(i8);
+        self.scan_peak = null;
         self.stage_scan_part();
         self.try_pump();
         return c.EZB_ERR_NONE;
@@ -245,7 +246,7 @@ pub const Adapter = struct {
         // Only mac_pal_disable sleeps during an operation, and it immediately calls disable to clear owed.
         switch (self.owed) {
             .staged_tx => self.tx_done(.{ .status = .channel_access_failure, .timestamp_us = null }, false),
-            .staged_scan => self.scan_done(c.EZB_RADIO_RSSI_INVALID, false),
+            .staged_scan => self.scan_done(false),
             else => {},
         }
         self.pump();
@@ -255,7 +256,7 @@ pub const Adapter = struct {
             if (self.phase == .tx_staged) {
                 self.tx_done(.{ .status = .channel_access_failure, .timestamp_us = null }, true);
             } else {
-                self.scan_done(c.EZB_RADIO_RSSI_INVALID, true);
+                self.scan_done(true);
             }
             self.pump();
         }
@@ -357,21 +358,8 @@ pub const Adapter = struct {
                 if (self.phase != .tx and self.owed != .tx) return self.unexpected_event();
                 self.tx_done(result, self.phase == .tx);
             },
-            .energy_scan_done => |peak| {
-                if (self.phase != .scan and self.owed != .scan) return self.unexpected_event();
-                self.scan_peak = @max(self.scan_peak, peak);
-                if (self.scan_remaining_us == 0) {
-                    self.scan_done(self.scan_peak, self.phase == .scan);
-                } else if (self.phase == .scan) {
-                    self.stage_scan_part();
-                } else {
-                    self.scan_done(c.EZB_RADIO_RSSI_INVALID, false);
-                }
-            },
-            .energy_scan_failed => {
-                if (self.phase != .scan and self.owed != .scan) return self.unexpected_event();
-                self.scan_done(c.EZB_RADIO_RSSI_INVALID, self.phase == .scan);
-            },
+            .energy_scan_done => |peak| self.scan_part_done(peak),
+            .energy_scan_failed => self.scan_part_done(null),
             else => self.unexpected_event(),
         }
     }
@@ -406,9 +394,21 @@ pub const Adapter = struct {
         });
     }
 
-    fn scan_done(self: *Adapter, peak: i8, resume_rx: bool) void {
+    /// A part ended, with its level if it completed. A level is a lower
+    /// bound of what was on the channel, so a part that did not complete
+    /// takes nothing from the others.
+    fn scan_part_done(self: *Adapter, level: ?i8) void {
+        if (self.phase != .scan and self.owed != .scan) return self.unexpected_event();
+        if (level) |peak| self.scan_peak = @max(self.scan_peak orelse peak, peak);
+        if (self.phase == .scan and self.scan_remaining_us != 0)
+            self.stage_scan_part()
+        else
+            self.scan_done(self.phase == .scan);
+    }
+
+    fn scan_done(self: *Adapter, resume_rx: bool) void {
         if (resume_rx) self.request_rx(self.scan_channel) else self.owed = .none;
-        c.ezb_plat_radio_energy_detect_done(peak);
+        c.ezb_plat_radio_energy_detect_done(self.scan_peak orelse c.EZB_RADIO_RSSI_INVALID);
     }
 
     fn sdk_lqi(rssi: i8) u8 {

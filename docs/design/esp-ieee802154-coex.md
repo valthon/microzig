@@ -826,7 +826,7 @@ Resolve never waits on a software grant or extends an admitted deadline for a gr
 | C | Chained CCA→TX at TX/RX MIDDLE ([fair time-sharing](#fair-time-sharing-with-a-connected-station)) | Base quiet slot or immediate CCA | Base assessment or TX start, or TX break terminates admitted TX | Resolve |
 | T | Direct or chained TX at MIDDLE | Base launch or proven chained start | Base TX DONE/control close or TX break | Resolve |
 | W | Automatic peer ACK RX under the TX scene (MIDDLE) with ACK MIDDLE programmed; keep attempt identity | Base TX_DONE of ACK-requesting TX | Match, timeout, grant loss or base close | Resolve |
-| M | Standalone CCA or ED with RX scene LOW | Base admission | ED_DONE or classified abort, then base continuation | Resolve |
+| M | Standalone CCA or ED with RX scene LOW. Between the pieces of an energy scan after a refusal, quiet at IDLE ([refused scan pieces](#refused-scan-pieces)) | Base admission | ED_DONE of the last piece or of the CCA, or a classified abort, then base continuation | Resolve |
 | K — TX-break recovery | Pinned hook may override PTI, launch TX, poll, STOP and restore PTI with recovery DMA bound | Resolve after old C/T producer retires and its evidence is consumed | Verify the recovery producer retired, drain its latches, then resume base continuation or finish Close. Otherwise isolate or quarantine. K's deadline is the earlier of K entry + `k_budget_us` and the handoff's STOP/park cutoff. The settled attempt's terminal does not bound K | Same masked resolver owns both the old-to-K handoff and all of K |
 | Reset park (internal) | Producers, launch sources, timer roles and IRQ routes fenced. Logical deadlines remain absolute | Verified D proof or Resolve settles and retires the incumbent | Verified restoration and fresh RX admission or fault isolation | Common coordinator owns the permit. Resolve owns the parked proof and route |
 
@@ -848,6 +848,7 @@ Resolve never waits on a software grant or extends an admitted deadline for a gr
 | Coex loss diagnostics | Resolve records current-arm events and samples hardware counters | FG masked port diagnostic snapshot | Keep saturating software event totals and independent hardware deltas across reset. Never add overlapping counts. See GAP-count |
 | Reservations, DMA, timer roles and pending wake | Base owners | Base consumers | Base ownership rows apply, including retirement quarantine. Settle coex evidence with other latches before changing guards, capacity or continuation |
 | TIMER1 `rx_hold` role and hold record | Resolve only | Resolve | Executor mask. Overrides the base rule that TIMER1 serves only the current terminal wait or synchronous STOP and stays off in quiet RX. See [Hold ownership](#hold-ownership) |
+| TIMER1 `scan_hold` role | Resolve only | Resolve | Executor mask. Only in M, between two pieces of an energy scan. See [Refused scan pieces](#refused-scan-pieces) |
 
 The common/RF lease and route row replaces the base ownership row. The active channel,
 arm and SFD row gains the applied PTI association. The ACK disposition row gains the
@@ -871,9 +872,10 @@ An unexplained live mismatch faults. Snapshot and clear through the base executo
 | RX_ABORT / ordinary reject (2–6, 8, 9) | Stale | Stale | Apply base reject precedence and retain RX for unambiguous rejects | Apply base reject precedence under the existing backoff deadline | Base own-ACK rules | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: data RX must be off | W1C after base co-latch settlement |
 | RX_ABORT / COEX_BREAK (7) | Stale | Stale | Retire the interrupted RX arm, hold RX for `rx_hold_us` ([RX break hold](#rx-break-hold)), then issue RX_START at LOW for the request or response still eligible | Retire, hold, then restart at LOW under the existing backoff deadline. With the backoff exhausted: retire, publish `channel_access_failure`, then hold as in R if RX intent survives | Preserve saved result and apply base successor checks. The ACK goes on to its own terminal or deadline, also where a handoff waits for it | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: data RX must be off | W1C after reconciling companion latches and before restart |
 | RX_ABORT / TX_ACK_COEX_BREAK (18) | Stale | Stale | Own ACK loss only after accepted END | Own ACK loss only after accepted END | Publish saved frame with both ACK flags clear | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: own ACK must be off | W1C after saving disposition; clear before rearm |
-| RX_ABORT / ED_COEX_REJECT (26) | Stale | Stale | Fault | Fault | Fault | Fault on RX-side reason; kept distinct from chained CCA_BUSY/FAILED | Fault | Fault | Aborted for the whole measurement, whenever in M it arrives; suppress ED_DONE; no retry | Fault: ED must be off | W1C after saving terminal; clear before next measurement |
-| PTI change at arm boundary | No writes to isolated MAC | Apply IDLE | LOW before RX_START; IDLE when retired and quiet, including an RX break hold | LOW before RX_START; IDLE between arms, including an RX break hold | ACK MIDDLE preprogrammed before RX so auto-ACK can launch at END | MIDDLE before CCA_TX_START | MIDDLE before direct TX_START; keep C scene through chained start | Keep TX/RX MIDDLE and ACK MIDDLE through autonomous turnaround | LOW before ED_START | Hook may overwrite the word. Resolve restores bit 8 and verifies defined bits before retirement | Synchronous configuration, no latch. Reapply after MAC reset and before first arm |
+| RX_ABORT / ED_COEX_REJECT (26) | Stale | Stale | Fault | Fault | Fault | Fault on RX-side reason; kept distinct from chained CCA_BUSY/FAILED | Fault | Fault | Suppress ED_DONE, whenever in M it arrives. CCA: Aborted. Energy scan: drop this piece and [try again](#refused-scan-pieces) until the end time; Aborted if no piece completed | Fault: ED must be off | W1C after saving terminal; clear before next measurement |
+| PTI change at arm boundary | No writes to isolated MAC | Apply IDLE | LOW before RX_START; IDLE when retired and quiet, including an RX break hold | LOW before RX_START; IDLE between arms, including an RX break hold | ACK MIDDLE preprogrammed before RX so auto-ACK can launch at END | MIDDLE before CCA_TX_START | MIDDLE before direct TX_START; keep C scene through chained start | Keep TX/RX MIDDLE and ACK MIDDLE through autonomous turnaround | LOW before each ED_START; IDLE through a scan hold | Hook may overwrite the word. Resolve restores bit 8 and verifies defined bits before retirement | Synchronous configuration, no latch. Reapply after MAC reset and before first arm |
 | MAC TIMER1 compare, role `rx_hold` | Stale | Stale | Replaces the base R cell for this role: restart RX at LOW per [Hold events](#hold-events) | Replaces the base B cell for this role: restart at LOW under the backoff deadline | Stale: retired before any producer arm | Stale | Stale | Stale | Stale | Stale | Settle TIMER0 first. Stop and clear before RX_START |
+| MAC TIMER1 compare, role `scan_hold` | Stale | Stale | Stale | Stale | Stale | Stale | Stale | Stale | Replaces the base M cell for this role: start the next piece at LOW, or end the scan ([refused scan pieces](#refused-scan-pieces)) | Stale | Stop and clear before ED_START |
 | Coex latch at FG handoff | No off-MAC access | Pre-arm stale clear | Reconcile loss/END before retune and again after verified STOP | Reconcile before charging slot or committing Close | Finish owed ACK or resolve its loss under the original deadline | Settle break, CCA and sender evidence before Close result | Settle break and sender evidence before Close result | Settle peer evidence before Close result; suppress retry on Close | Settle reject before Close result | Verify K retirement and drain K evidence before Close or rearm | Consume old snapshot once; after verified retirement clear remaining stale bits before successor |
 
 ESP-IDF v6.1.1 `esp_ieee802154_dev.c:ieee802154_mac_init` masks ordinary
@@ -953,8 +955,8 @@ armed producer.
   Preserve reasons already recorded.
   TIMER0 keeps its response and backoff roles, and applies the slot rule only after
   reconciling coex evidence. TIMER1 settles any categorized abort before deciding that
-  progress is missing. The `rx_hold` role is the one TIMER1 role that is not a
-  terminal wait. Its compare restarts RX and never faults missing progress. TIMER0/TIMER1 roles cannot launch during K. Settle due logical
+  progress is missing. The `rx_hold` and `scan_hold` roles are the TIMER1 roles that are not a
+  terminal wait. Their compares restart RX or an energy scan and never fault missing progress. TIMER0/TIMER1 roles cannot launch during K. Settle due logical
   work once after its retirement, under the original deadlines. Software wake follows
   the base settlement and drain rules after K completes or faults.
 
@@ -993,7 +995,7 @@ non-reentry contract. They do not acquire or release a scheme vote in a callback
 | rssi | InvalidState | InvalidState | Resolve; require live settled RX sample | Resolve; require live settled RX sample | Busy | InvalidState | InvalidState | InvalidState | InvalidState | Run after masked recovery finishes |
 | poll, set_notify, settings, source-match calls, blocking wrappers | Base D rules | Resolve | Resolve | Resolve | Resolve | Resolve | Resolve | Resolve | Resolve | Run after masked recovery finishes |
 | Port coex diagnostic snapshot | Read retained totals | Read totals | Read totals | Read totals | Read totals | Read totals | Read totals | Read totals | Read totals | Run after masked recovery finishes |
-| BLE controller start or stop, or task-owned shared reset | Use stored isolation proof, including Deinit. Wait for RF release after verified local recovery. Panic on unverified retirement | Verify quiet park; preserve idle-RX request separately from policy | Settle RX; retain window, deferred Receive and surviving ordinary intent | Settle RX/ACK; cancel pending TX and retain ordinary intent | Drain owed ACK; preserve earned RX and surviving intent | Settle CCA→TX, retaining any earned Pending window | Settle TX, retaining any earned Pending window | Settle match or no_ack; record an eligible Pending window | Settle sample or Aborted; retain surviving RX intent | Finish and verify K by its deadline (entry + `k_budget_us`, at most the park cutoff), then use successor cell |
+| BLE controller start or stop, or task-owned shared reset | Use stored isolation proof, including Deinit. Wait for RF release after verified local recovery. Panic on unverified retirement | Verify quiet park; preserve idle-RX request separately from policy | Settle RX; retain window, deferred Receive and surviving ordinary intent | Settle RX/ACK; cancel pending TX and retain ordinary intent | Drain owed ACK; preserve earned RX and surviving intent | Settle CCA→TX, retaining any earned Pending window | Settle TX, retaining any earned Pending window | Settle match or no_ack; record an eligible Pending window | Settle the last piece's or the CCA's sample, or Aborted; retire a scan hold; retain surviving RX intent | Finish and verify K by its deadline (entry + `k_budget_us`, at most the park cutoff), then use successor cell |
 
 The base `Radio.ieee802154_radio`, observation group and `fault_pending` stay
 observation-only. `set_deliver_bad_fcs` remains unsupported. `receive_at` and timed
@@ -1114,7 +1116,7 @@ Host test names identify cases to add to the portable reducer and executor fixtu
 | IEEE §§7.2.2.3, 7.5.6.4 | Preserve matching rules and original ACK window. Grant break cannot validate a co-latched matching buffer | `coex/peer_loss_and_ack_precedence` |
 | IEEE §§7.3.4, 7.5.6.3 | Open a response receive window only on a verified matching Pending ACK. RX grant loss leaves the admitted window's cutoff unchanged | `coex/pending_and_window_loss` |
 | IEEE §§7.4.1–7.4.2, 7.5.1.4, 7.5.6.4.3 | TX grant break is a failed transmission. CCA_BUSY still charges the existing assessment and only a failed peer ACK wait can consume a frame retry | `coex/cca_tx_break_and_retry` |
-| IEEE §§6.8.3.4, 6.9.7, 6.9.9 | Rejected ED or CCA cannot return a sample or clear channel. RSSI requires a settled current arm and must not return a sample from a different modem or retired arm | `coex/measurement_reject_and_rssi` |
+| IEEE §§6.8.3.4, 6.9.7, 6.9.9 | Rejected ED or CCA cannot return a sample or clear channel. An energy scan reports only the pieces that completed. RSSI requires a settled current arm and must not return a sample from a different modem or retired arm | `coex/measurement_reject_and_rssi` |
 | IEEE §§7.2.2.3, 7.5.6.2–7.5.6.4 | Drain the ACK owed at park under its original deadline. Preserve verified ACK outcomes across reset and retain an earned Pending window on its original cutoff. Promote deferred Receive on expiry | `coex/shared_reset_ack_ownership` |
 
 ### RX break hold
@@ -1258,6 +1260,106 @@ Every call not listed uses its R or B cell of table 4.
 | `IEEE802154_Radio.zig`, `TxRequest.receive_after`; one TX terminal | A break that ends the frame behind which a backoff was exhausted publishes the terminal at once and starts idle RX on the TX channel at the hold's compare, not before. With no RX intent left the phase is I, with no hold. A reason 7 break in A before the terminal owes no hold | `coex/rx_break_hold_receive_after` |
 | Portable receive contract | A hold restarts the latest eligible intent. Admitted producers, the backoff slot, Close, park and fault retire it. Retiring another role never retires it. A stale compare is discarded | `coex/rx_break_hold_restart_and_retire` |
 | C6 RX path deafness | Reason 7 stays enabled in every R and B arm, including the arm a hold restarts | `coex/rx_break_reason7_enabled` |
+
+### Refused scan pieces
+
+Status: implemented with host tests. The measurements below remain.
+
+An energy scan runs as short detections
+([Energy scans in pieces](esp-ieee802154.md#energy-scans-in-pieces)), and each one is a new request to the
+arbiter at LOW.
+
+**Problem.** RX_ABORT reason 26 (ED_COEX_REJECT) reports that the arbiter refused a detection. With a connected
+station the Wi-Fi slot takes 51.2 ms of each 102.4 ms, so a scan longer than the slot always has
+pieces inside one. If one refusal ended a scan, every such scan would fail.
+
+**Rule.** After a refusal Resolve retires the piece, drops its level and holds for `scan_hold_us`, 1 ms
+from a clock sample at the end of the service, on TIMER1 with role `scan_hold`. At the compare it starts the
+next piece. The scan's end time does not move. If less than 1274 µs (the hold, 146 µs and the
+shortest piece of 128 µs) are left at a refusal, the scan ends at once.
+
+If ED_PROC still reads active at the refusal, a STOP retires the piece first. It does not end the scan,
+and the hold starts after it is verified
+([between pieces](esp-ieee802154.md#pieces-states-and-ownership)).
+
+| Pieces | Terminal |
+| --- | --- |
+| At least one completed | `energy_scan_done` with the highest level of those that completed |
+| None completed | `energy_scan_failed` with Aborted |
+
+So a level is a lower bound, for the part of the time that 802.15.4 had the RF. That is what
+time-sharing already means for reception: frames inside the slot are not heard
+([fair time-sharing](#fair-time-sharing-with-a-connected-station)). Aborted without a sample is what
+`IEEE802154_Radio.zig` asks for ("Slot starvation reports `energy_scan_failed` with `Aborted`"). The
+portable event does not say how much was measured, and gets no field for it, because no consumer has a
+place for it: OpenThread's `otPlatRadioEnergyScanDone` and Zigbee's `ezb_plat_radio_energy_detect_done`
+each take one level. The coexistence loss count of the port's diagnostic snapshot counts every refused
+piece, and is the only place where a client can see it.
+
+The end time is the first start + 146 µs + the duration, so at a refusal the duration + 146 µs, less
+the time since the first start, is left. A second try therefore needs a duration of at least 1128 µs
+(1274 − 146) plus the time that the refusal took to arrive and be served. A scan of up to 1120 µs
+(70 symbols) never gets one and ends as Aborted at its first refusal. Standalone CCA is not a scan and
+stays Aborted too.
+
+**Prior art.** ESP-IDF v6.1.1 (`esp_ieee802154_dev.c:isr_handle_rx_abort`) fails the ED at ED_ABORT and at
+ED_COEX_REJECT, with no second try. The [RX break hold](#rx-break-hold) paces a restart that the
+arbiter would refuse again, for the same reason and with the same length. The nRF driver admits each
+ED sample by itself ([Nordic BLE and 802.15.4](nrf-ble-ieee802154-coex.md)) and extends the scan until it has
+all its samples; here the end time is fixed, because the caller's channel time is.
+
+Rejected: ending the scan at its first refusal (above); trying again at once, which requests the RF
+as often as the service allows during a whole Wi-Fi slot; raising the scan to MIDDLE, which would take
+RF from Wi-Fi for a measurement that can wait.
+
+**Ownership and events.** `scan_hold` is a second TIMER1 role that is not a terminal wait. Resolve arms
+and retires it under the mask, with its own timer generation, and it can only exist in M. Every place
+that exempts `rx_hold` from the rules of a terminal wait exempts `scan_hold` too: `finish_wait`, which
+retires a producer's wait, the retirement of a producer after its STOP, and the due compare in a
+settlement, which would otherwise fault as `terminal_watchdog`.
+
+| Event while holding | Action |
+| --- | --- |
+| Compare, matching generation | Write LOW and start the next piece, or end the scan if less than 146 + 128 µs are left |
+| Compare, stale generation | Clear and discard |
+| ED latch or abort of the refused piece | Stale. Clear and discard. The state decides this, not the arm ID, which stays the refused piece's until the next start |
+| Sleep, Disable, Deinit, park | No producer is active, so there is no STOP and no final snapshot. The call itself retires the hold, applies IDLE and publishes the scan's Aborted |
+| Refused park | Keep the hold, or start the piece if its compare has passed. A refusal that the park itself settled has left the scan Owed with no hold, and the resume starts the piece |
+| Fault | Base fault. The hold retires with the other timer roles |
+| Foreground calls | The M cell of table 4 |
+
+PTI is IDLE through the hold, as in an RX break hold, and LOW is written before each ED_START. The
+executor writes IDLE for a stopped MAC in I, R and B; it does so in M only while Holding, never while a
+piece runs or a CCA is live.
+
+A refusal that Close or park settles follows the rule above. With less than 1274 µs left it ends the
+scan, with the terminal of the table. With more left the scan has not ended, and Close and a park that
+succeeds publish Aborted.
+
+**Load.** While the arbiter refuses, at most one piece starts per `scan_hold_us` + `t_svc`, where `t_svc` is
+the refusal's service and the restart's at the compare. The CPU share is at most
+`t_svc` / (`scan_hold_us` + `t_svc`), as for the RX break hold. One start escapes that pace: a refused
+park that settled a refusal itself leaves no hold, so its resume starts a piece at once. That is at
+most one piece for each refused park.
+
+**To be measured** (GAP-scan, beside a connected station with traffic, and in the BLE pair):
+
+- the refused pieces of a scan, the share of its time that was measured, and scans with no piece at all,
+  for 7, 20, 65 and 300 ms;
+- whether the arbiter can also end a running piece, and with which reason. Reason 26 takes the rule
+  above whenever it arrives. Reason 24 (ED_ABORT) ends the scan with Aborted; if the arbiter turns out to report its
+  breaks that way, reason 24 takes the rule above in coexistence images;
+- whether a piece can finish on time without having measured, while another radio holds the RF. Its level
+  is then the noise floor, the scan can report done without a sample, and the documentation of the
+  example must say so;
+- the scan's end. A scan with a refusal must not end before its end time − 1274 µs
+  ([timing of a scan](esp-ieee802154.md#timing-of-a-scan));
+- `t_svc`, and what a scan costs the Wi-Fi link, against the same traffic without a scan.
+
+| Host test | Shows |
+| --- | --- |
+| `coex/scan_refused_piece_retries` | Refusals in the first, a middle and the last piece, at the start and late in a piece; the hold's length and PTI; the end time does not move; the level comes from completed pieces only. ED_PROC still active at the refusal: the STOP publishes nothing and the hold starts after it. A late ED_DONE or abort during the hold is discarded. The hold's compare never faults as a watchdog. Close, park and fault during a hold, and Close with a refusal latched: one terminal, and no STOP during a hold. A park that settles a refusal itself: if it succeeds, the scan ends as Aborted; if it is then refused, its resume starts the next piece without a hold |
+| `coex/scan_all_refused_aborts` | No completed piece gives one Aborted terminal at the end; a scan of 1120 µs ends at its first refusal, and one of 1504 µs that is refused at once tries again; standalone CCA does not try again |
 
 ### Fair time-sharing with a connected station
 
@@ -3414,6 +3516,7 @@ proof. Its CPU traps take the ordinary trap log, which prints a single
 - GAP-recovery: the natural condition that clears C6 CCM status bit 18 is unknown. The register bench forces it.
 - GAP-count: the wrap and clear behavior of the C6 coexistence counters is undocumented, so they support diagnostics and not accounting.
 - GAP-load (#159): the interrupt load of RX coexistence breaks while Wi-Fi is active is unmeasured in qualification. The RX break hold bounds it by `t_svc` / (`rx_hold_us` + `t_svc`). Qualification records `t_svc` and the measured share.
+- GAP-scan: how often a scan's pieces are refused beside Wi-Fi or BLE, with which reason a running piece ends, and whether a piece can finish without having measured ([refused scan pieces](#refused-scan-pieces)).
 - GAP-downlink: whether an unexplained Wi-Fi echo is lost over the air or inside the vendor Wi-Fi library is unknown without an air capture. The control comparison bounds its rate, not its cause.
 - Whether the pinned blob sets CONNECTING again, or reports `StaDisconnected`, on every failed association cycle inside one connect call. A hardware trace that shows it allows a per-cycle liveness deadline of 23.92 s plus margin in place of 75 s.
 - Whether to hold the pause through DHCP. The HAL has no IP event today, so that needs a network interface hook.

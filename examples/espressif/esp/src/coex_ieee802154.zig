@@ -117,13 +117,13 @@ noinline fn report_main_stack() bool {
 }
 
 // The coexistence bench implies the 802.15.4 fault record, whose IRAM,
-// RAM-placed constants and data would leave the three-radio image short of
-// the 12 KiB boot stack, so its heap gives up 4 KiB. The heap peaked near
-// 96 KiB on the bench, failing runs included, which leaves the 106 KiB heap
-// about 10 KiB spare at worst. A Debug build links Debug helpers into RAM.
-// It only checks the link, since it does not fit the app partition, so its
-// heap gives up 1 KiB more.
-const triple_storage = if (options.compact_debug) 105 * 1024 else 106 * 1024;
+// RAM-placed constants and data would, with the energy scans' IRAM, leave the
+// three-radio image short of the 12 KiB boot stack, so its heap gives up
+// 5 KiB. The heap peaked near 96 KiB on the bench, failing runs included,
+// which leaves the 105 KiB heap about 9 KiB spare at worst. A Debug build
+// links Debug helpers into RAM. It only checks the link, since it does not
+// fit the app partition.
+const triple_storage = 105 * 1024;
 var shared_storage: [if (debug_wifi) 104 * 1024 else if (triple) triple_storage else 112 * 1024]u8 align(16) = undefined;
 var shared_heap: radio.SharedHeap = undefined;
 var shared_heap_ready = false;

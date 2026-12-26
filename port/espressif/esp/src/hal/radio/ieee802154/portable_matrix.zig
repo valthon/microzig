@@ -6321,19 +6321,27 @@ test "an energy scan accepts the longest duration that OpenThread asks for" {
         for ([_]bool{ true, false }) |completes| {
             var scenario: Scenario = .{};
             try scenario.setup(.I);
-            const start = scenario.mac.now;
-            try std.testing.expectEqual(reference.Reply.ok, try scenario.dispatch(long_scan(duration), &.{}));
-            const armed = try armed_measurement(&scenario);
-            try std.testing.expectEqual(duration, armed.duration);
-            // RX ramp, whole symbols and the base guard.
             const symbols: u64 = std.math.divCeil(u32, duration, 16) catch unreachable;
-            try std.testing.expectEqual(start + 146 + symbols * 16 + 320, armed.watchdog);
+            const end = scenario.mac.now + 146 + symbols * 16;
+            try std.testing.expectEqual(reference.Reply.ok, try scenario.dispatch(long_scan(duration), &.{}));
+            var armed = try armed_measurement(&scenario);
+            // RX ramp, whole symbols and the base guard.
+            try std.testing.expectEqual(scenario.mac.now + 146 + armed.duration + 320, armed.watchdog);
+            try std.testing.expectEqual(@min(symbols * 16, 63 * 16), armed.duration);
             if (completes) {
-                try scenario.step(null, &.{
-                    at(.read, .{ .time = start + 146 + duration }),
-                    at(.read, .{ .measurement = .{ .peak = -61, .clear = false } }),
-                    latch(.read, .ed_end),
-                });
+                while (true) {
+                    // The clock skips what no test needs of the longest scan.
+                    const ended = @max(armed.watchdog - 320, end -| 20_000);
+                    try scenario.step(null, &.{
+                        at(.read, .{ .time = ended }),
+                        at(.read, .{ .measurement = .{ .peak = -61, .clear = false } }),
+                        latch(.read, .ed_end),
+                    });
+                    if (scenario.mac.state.phase != .M) break;
+                    armed = try armed_measurement(&scenario);
+                    try std.testing.expectEqual(ended + 146 + armed.duration + 320, armed.watchdog);
+                }
+                try std.testing.expect(scenario.mac.now <= end and scenario.mac.now + 274 > end);
                 try expect_scan_result(&scenario, -61);
             } else {
                 try scenario.step(null, &.{ at(.read, .{ .time = armed.watchdog }), latch(.read, .watchdog) });
@@ -6354,12 +6362,19 @@ test "an energy scan accepts the longest duration that OpenThread asks for" {
     }
 }
 
-test "coexistence can end an energy scan early or late, once and without a retry" {
+// The fixture and the oracle have no coexistence hold, so reason 26 ends the
+// scan here. The coex/scan_* reducer tests cover the hold.
+test "without a coexistence hold an abort ends an energy scan early or late, once" {
     const duration: u32 = if (core.enhanced) 2_000_000 else Radio.max_portable_scan_us;
-    for ([_]u8{ 24, 26 }) |code| for ([_]u32{ 0, 146 + duration - 16 }) |elapsed| {
+    for ([_]u8{ 24, 26 }) |code| for ([_]u32{ 0, 146 + 63 * 16 }) |elapsed| for ([_]u32{ 0, 3 }) |completed| {
         var scenario: Scenario = .{};
         try scenario.setup(.I);
         try scenario.step(long_scan(duration), &.{});
+        for (0..completed) |_| try scenario.step(null, &.{
+            at(.read, .{ .time = scenario.mac.now + 146 + 63 * 16 }),
+            at(.read, .{ .measurement = .{ .peak = -30, .clear = false } }),
+            latch(.read, .ed_end),
+        });
         try scenario.step(null, &.{
             at(.read, .{ .time = scenario.mac.now + elapsed }),
             // The peak so far does not cover the requested time.

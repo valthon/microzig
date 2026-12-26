@@ -11,5 +11,7 @@ test {
     _ = @import("ieee802154/portable_coex_recovery.zig");
     _ = @import("ieee802154/portable_matrix.zig");
     _ = @import("ieee802154/portable_qualification.zig");
+    _ = @import("ieee802154/portable_scan_bench.zig");
+    _ = @import("ieee802154/portable_scan_tests.zig");
     _ = @import("ieee802154/wire/tests.zig");
 }

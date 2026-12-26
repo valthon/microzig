@@ -35,6 +35,9 @@ pub const Step = struct {
     ack: bool = false,
     /// Scan length.
     duration_us: u16 = 0,
+    /// A frame's TX power. Null: the peer's own. Sent in the place of a scan's
+    /// length.
+    power_dbm: ?i8 = null,
 
     const size = 16;
 };
@@ -127,7 +130,8 @@ pub fn encode_command(out: *[max_frame_len]u8, sequence: u8, command: *const Com
                 raw[0..6].* = .{ @backingInt(step.kind), step.sequence, step.count, step.channel, step.len, @intFromBool(step.ack) };
                 std.mem.writeInt(u32, raw[6..10], step.delay_us, .little);
                 std.mem.writeInt(u32, raw[10..14], step.spacing_us, .little);
-                std.mem.writeInt(u16, raw[14..16], step.duration_us, .little);
+                const power: u16 = if (step.power_dbm) |dbm| 0x100 | @as(u16, @as(u8, @bitCast(dbm))) else 0;
+                std.mem.writeInt(u16, raw[14..16], if (step.kind == .send) power else step.duration_us, .little);
             }
             return out[0 .. header_len + 2 + @as(usize, plan.len) * Step.size];
         },
@@ -169,8 +173,14 @@ pub fn decode_command(bytes: []const u8) ?Command {
                     .ack = raw[5] != 0,
                     .delay_us = std.mem.readInt(u32, raw[6..10], .little),
                     .spacing_us = std.mem.readInt(u32, raw[10..14], .little),
-                    .duration_us = std.mem.readInt(u16, raw[14..16], .little),
                 };
+                const last = std.mem.readInt(u16, raw[14..16], .little);
+                switch (step.kind) {
+                    .send => if (last & 0x100 != 0) {
+                        step.power_dbm = @bitCast(@as(u8, @truncate(last)));
+                    },
+                    .scan => step.duration_us = last,
+                }
                 if (step.count == 0 or step.len < reference_len or step.len > max_frame_len) return null;
             }
             return .{ .plan = plan };
@@ -388,6 +398,7 @@ pub fn Peer(comptime Radio: type) type {
                         .channel = action.step.channel,
                         .csma_ca = false,
                         .max_frame_retries = 0,
+                        .tx_power = action.step.power_dbm,
                         .tx_at_us = at,
                     });
                     schedule.advance();
@@ -478,6 +489,7 @@ test "commands survive encoding and foreign frames decode to nothing" {
         .{ .sequence = 7, .count = 17, .delay_us = 30_000, .spacing_us = 10_000 },
         .{ .kind = .scan, .sequence = 0x40, .count = 3, .delay_us = 100_000, .spacing_us = 5_000, .channel = second_channel, .duration_us = 3_000 },
         .{ .sequence = 9, .delay_us = 1 << 20, .len = 40, .ack = true },
+        .{ .sequence = 10, .delay_us = 1 << 19, .power_dbm = -20 },
     };
     var buffer: [max_frame_len]u8 = undefined;
     const plan: Command = .{ .plan = .init(0xa5, &steps) };

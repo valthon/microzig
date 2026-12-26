@@ -46,8 +46,10 @@
 //! with mapped air SFD. Busy chains require a local MAC abort and no air match.
 //! Retain both `AIR_REFERENCE` pairs, all `ED_WINDOW`, `cca_occupied_sample`
 //! and `CCA_TRIAL` lines, and the per-arm TRACE.
-//! The traces report standalone ED_PROC edges, chained process activity,
-//! programmed symbols, slot-to-command time, and the TX SFD or abort latch.
+//! The traces report the ED_PROC edges of a CCA and of the scan in the gap,
+//! chained process activity, programmed symbols, slot-to-command time, and the
+//! TX SFD or abort latch. The 40 ms scans take many short detections: their
+//! `ED_WINDOW` runs from the first one's start to the last one's end.
 //!
 //! Keep both ESP logs and the observer log through the test console's
 //! `SELFTEST bench_cca_ed DONE` line. Check all verdicts in that run.

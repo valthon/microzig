@@ -15,10 +15,12 @@
 //!
 //! In each scan the peer sends one frame, near the scan's start, past its middle
 //! or near its end, and the peak has to show it. In a control the frame comes
-//! after the scan. A SCAN line gives one scan. Its `levels` are the MAC's level
-//! register, read during the scan: they tell a level that the MAC did not
-//! measure from one that it measured and did not report. The longest scan the
-//! driver accepts is in `selftest_ieee802154_timed_scan`.
+//! after the scan. A SCAN line gives one scan. Its `before_dbm` is the highest
+//! level that the MAC's register showed before the frame, `during_dbm` around it,
+//! `quiet_dbm` just before that, and `after_dbm` from there to the scan's end.
+//! `after_end_us` is the scan's end after its end time. The longest scan that the
+//! driver accepts, and a strong frame after a faint one, are in
+//! `selftest_ieee802154_timed_scan`.
 const std = @import("std");
 const bench = @import("ieee802154_bench.zig");
 const protocol = @import("ieee802154_timed_peer");
@@ -26,6 +28,7 @@ const timed = @import("selftest_ieee802154_timed.zig");
 const launch = @import("timed_launch_verdict.zig");
 const verdict = @import("timed_rxafter_verdict.zig");
 const exchanges = @import("timed_rxafter_exchange.zig");
+const energy_scan = @import("energy_scan_verdict.zig");
 const Radio = bench.Interface;
 const Session = timed.Session;
 const Driver = bench.hal.radio.ieee802154_portable;
@@ -64,7 +67,7 @@ pub fn run_cases(s: *Session, _: launch.Limits) !void {
     timed.print("RESULT {s} untimed_lead_us={d} foreign_frames={d}", .{ suite, exchanges.untimed_lead_us, foreign });
     const reference = try burst_reference(s) orelse return;
     for (scan_lengths) |duration_us| for (std.enums.values(verdict.Burst)) |burst|
-        try scan_case(s, burst, duration_us, reference, .{ .wanted = 4, .limit = 6 });
+        try scan_case(s, verdict.judge_scan, burst, duration_us, reference, .{ .wanted = 4, .limit = 6 });
 }
 
 const Bench = struct {
@@ -109,32 +112,60 @@ noinline fn exchange_case(s: *Session, case: exchanges.Case) !void {
 
 var name_buffer: [48]u8 = undefined;
 
-fn case_name(comptime fmt: []const u8, args: anytype) []const u8 {
+pub fn case_name(comptime fmt: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(&name_buffer, fmt, args) catch unreachable;
 }
 
-const burst_frame = 1;
 /// The largest duration of ESP-IDF's 16-bit field, and one well above it.
 const scan_lengths = [_]u32{ 65_535 * 16, 2_000_000 };
 
-/// How long after the duration the driver may serve the scan's end: the rest of
-/// a symbol, the ramp and the interrupt's entry.
-const scan_slack_us = 16 + Driver.rx_ramp_us + Driver.irq_entry_allowance_us;
+/// The nRF52840's lowest TX power.
+const faint_dbm = -40;
 
-/// Scan for `duration_us` while the peer sends one frame, `burst_us` into the
-/// scan. Null if the peer is lost.
-pub fn scan_burst(s: *Session, duration_us: u32, burst_us: u32) !?verdict.Scan {
-    if (!try s.start_attempt(&.{.{ .sequence = burst_frame, .delay_us = timed.first_us + burst_us, .len = verdict.longest_len }})) return null;
+/// A frame of the peer in a scan.
+pub const Frame = struct {
+    /// Its SFD after the call.
+    at_us: u32,
+    faint: bool = false,
+    /// Without its FCS.
+    len: u8 = verdict.longest_len,
+};
+
+pub const Taken = struct {
+    scan: verdict.Scan,
+    record: ?Driver.LaunchBench.Scan,
+    /// The peer sent every frame during the scan.
+    sent: bool,
+};
+
+/// Scan for `duration_us` while the peer sends `frames`. The scan's burst is the
+/// first strong one, or the first if none is. Null if the peer is lost.
+pub fn scan_frames(s: *Session, duration_us: u32, frames: []const Frame) !?Taken {
+    var steps: [protocol.max_steps]protocol.Step = undefined;
+    var burst: usize = 0;
+    for (frames, steps[0..frames.len], 0..) |frame, *step, i| {
+        step.* = .{
+            .sequence = @intCast(i + 1),
+            .delay_us = timed.first_us + frame.at_us,
+            .len = frame.len,
+            .power_dbm = if (frame.faint) faint_dbm else null,
+        };
+        if (frames[burst].faint and !frame.faint) burst = i;
+    }
+    if (!try s.start_attempt(steps[0..frames.len])) return null;
     try s.wait_until(s.epoch + timed.first_us);
-    _ = timed.device.bench_take_scan_abort();
     _ = timed.device.bench_take_scan();
     const called = try begin_scan(s, duration_us);
-    var scan: verdict.Scan = .{ .terminal = .none, .called_us = called };
+    var scan: verdict.Scan = .{ .terminal = .none };
     const give_up = called + duration_us + 1_000_000;
-    // Before the burst, by more than the two clocks drift apart.
-    const burst_begins = called + burst_us - @min(burst_us, 10_000);
-    while (scan.terminal == .none and Bench.now_us() < give_up) {
-        if (timed.device.bench_energy_level()) |level| scan.levels.add(level, Bench.now_us() >= burst_begins);
+    const burst_due = called + frames[burst].at_us;
+    while (scan.terminal == .none) {
+        const now = Bench.now_us();
+        if (now >= give_up) break;
+        if (timed.device.bench_energy_level()) |level| {
+            if (now + verdict.guard_us < burst_due) scan.before.add(level);
+            scan.around.add(@as(i64, @intCast(now)) - @as(i64, @intCast(burst_due)), level);
+        }
         while (bench.poll_with_fault_log(s.radio)) |event| {
             switch (event) {
                 .energy_scan_done => |peak| {
@@ -148,16 +179,27 @@ pub fn scan_burst(s: *Session, duration_us: u32, burst_us: u32) !?verdict.Scan {
             scan.since_call_us = Bench.now_us() - called;
         }
     }
-    if (timed.device.bench_take_scan()) |times| if (times.ended_us) |ended| {
-        scan.served_us = ended - times.started_us;
+    const record = timed.device.bench_take_scan();
+    if (record) |times| if (times.ended_us) |ended| {
+        scan.after_end_us = @as(i64, @intCast(ended)) - @as(i64, @intCast(times.end_us));
     };
     try s.fetch_attempt();
-    if (s.find(.sent, burst_frame)) |sent| scan.burst_us = @as(i64, @intCast(s.epoch + sent.at_us)) - @as(i64, @intCast(called));
-    return if (s.tally.lost == null) scan else null;
+    if (s.tally.lost != null) return null;
+    var sent = true;
+    for (frames, 1..) |frame, sequence| {
+        const entry = s.find(.sent, @intCast(sequence)) orelse {
+            sent = false;
+            continue;
+        };
+        const at_us = @as(i64, @intCast(s.epoch + entry.at_us)) - @as(i64, @intCast(called));
+        if (sequence == burst + 1) scan.burst_us = at_us;
+        sent = sent and verdict.lies_within(at_us, frame.len, duration_us);
+    }
+    return .{ .scan = scan, .record = record, .sent = sent };
 }
 
 /// Returns the time just before the call that the driver took.
-fn begin_scan(s: *Session, duration_us: u32) !u64 {
+pub fn begin_scan(s: *Session, duration_us: u32) !u64 {
     const begin = Bench.now_us();
     while (true) {
         const called = Bench.now_us();
@@ -170,41 +212,63 @@ fn begin_scan(s: *Session, duration_us: u32) !u64 {
     }
 }
 
-/// The level that one frame of the peer gives a short scan around it.
-pub noinline fn burst_reference(s: *Session) !?i8 {
-    const duration_us = 10_000;
-    var peaks: [5]i8 = undefined;
-    var taken: usize = 0;
-    for (0..2 * peaks.len) |_| {
-        const scan = try scan_burst(s, duration_us, 3_000) orelse break;
-        if (scan.terminal != .done or !scan.has_burst(duration_us)) continue;
-        peaks[taken] = scan.peak_dbm;
-        taken += 1;
-        if (taken == peaks.len) break;
+/// The levels, in ascending order, that short scans give one frame of the peer.
+pub const Levels = struct {
+    peaks: [5]i8 = undefined,
+    taken: usize = 0,
+
+    /// Null: too few scans had the frame.
+    pub fn median(self: *Levels) ?i8 {
+        return if (self.taken == self.peaks.len) launch.median(&self.peaks) else null;
     }
+};
+
+pub fn frame_levels(s: *Session, faint: bool) !Levels {
+    var levels: Levels = .{};
+    for (0..2 * levels.peaks.len) |_| {
+        const taken = try scan_frames(s, 10_000, &.{.{ .at_us = 3_000, .faint = faint }}) orelse break;
+        if (taken.scan.terminal != .done or !taken.sent) continue;
+        levels.peaks[levels.taken] = taken.scan.peak_dbm;
+        levels.taken += 1;
+        if (levels.taken == levels.peaks.len) break;
+    }
+    return levels;
+}
+
+/// The level of the peer's frames, if it stands clear of the idle channel.
+pub noinline fn burst_reference(s: *Session) !?i8 {
+    var levels = try frame_levels(s, false);
     const idle = s.idle.?.median;
-    const reference = if (taken == peaks.len) launch.median(&peaks) else null;
+    const reference = levels.median();
     const usable = reference != null and verdict.reference_usable(reference.?, idle);
     s.judge("scan_reference", .of(false, usable), "peak_dbm={?d} min_dbm={?d} max_dbm={?d} idle_dbm={d} scans={d}/{d}", .{
-        reference, if (reference != null) peaks[0] else null, if (reference != null) peaks[peaks.len - 1] else null, idle, taken, peaks.len,
+        reference,    if (reference != null) levels.peaks[0] else null, if (reference != null) levels.peaks[levels.peaks.len - 1] else null, idle,
+        levels.taken, levels.peaks.len,
     });
     try s.tally.end_case();
     return if (usable) reference else null;
 }
 
-pub noinline fn scan_case(s: *Session, burst: verdict.Burst, duration_us: u32, reference_dbm: i8, wanted: verdict.Scans) !void {
+pub noinline fn scan_case(
+    s: *Session,
+    judge_scan: *const @TypeOf(verdict.judge_scan),
+    burst: verdict.Burst,
+    duration_us: u32,
+    reference_dbm: i8,
+    wanted: verdict.Scans,
+) !void {
     var scans = wanted;
     while (scans.more()) {
-        const scan = try scan_burst(s, duration_us, burst.at_us(duration_us)) orelse break;
-        const abort = timed.device.bench_take_scan_abort();
-        const outcome = verdict.judge_scan(burst, scan, duration_us, reference_dbm, scan_slack_us);
+        const taken = try scan_frames(s, duration_us, &.{.{ .at_us = burst.at_us(duration_us) }}) orelse break;
+        const scan = taken.scan;
+        const outcome = judge_scan(burst, scan, duration_us, reference_dbm);
         scans.add(outcome);
-        const levels = scan.levels;
-        timed.print("SCAN duration_us={d} burst={s} outcome={s} terminal={s} peak_dbm={d} since_call_us={d} served_us={?d} at_most_us={d} burst_us={?d} abort_reason={?d} levels: first={?d} changes={d} before={?d} from={?d} last={d}", .{
-            duration_us,   @tagName(burst),                             @tagName(outcome), @tagName(scan.terminal),
-            scan.peak_dbm, scan.since_call_us,                          scan.served_us,    duration_us + scan_slack_us,
-            scan.burst_us, if (abort) |record| record.reason else null, levels.first,      levels.changes,
-            levels.before, levels.from,                                 levels.last,
+        const record: Driver.LaunchBench.Scan = taken.record orelse .{ .end_us = 0, .started_us = 0, .last_started_us = 0 };
+        timed.print("SCAN duration_us={d} burst={s} outcome={s} terminal={s} peak_dbm={d} since_call_us={d} after_end_us={?d} at_least_us=-{d} at_most_us={d} pieces={d} burst_us={?d} before_dbm={?d} quiet_dbm={?d} during_dbm={?d} after_dbm={?d} abort_reason={?d}", .{
+            duration_us,         @tagName(burst),    @tagName(outcome), @tagName(scan.terminal),
+            scan.peak_dbm,       scan.since_call_us, scan.after_end_us, energy_scan.early_us,
+            energy_scan.late_us, record.pieces,      scan.burst_us,     scan.before.highest,
+            scan.around.quiet,   scan.around.during, scan.around.after, if (record.abort) |abort| abort.reason else null,
         });
     }
     s.judge(case_name("scan_{d}_{s}", .{ duration_us, @tagName(burst) }), scans.verdict(), "scans={d} reference_dbm={d} outcomes: {f}", .{

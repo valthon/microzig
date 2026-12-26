@@ -5,10 +5,12 @@ const std = @import("std");
 const security_registers = @import("portable_security_registers.zig");
 const microzig = @import("microzig");
 const Cutoff = @import("../ieee802154_coex.zig").Cutoff;
+const assessment = @import("portable_assessment.zig");
 const core = @import("portable_core.zig");
 const timing = @import("portable_timing.zig");
 const enhanced_mac = @import("portable_enhanced.zig");
 const launch_waits = @import("portable_launch_waits.zig");
+const scan_bench = @import("portable_scan_bench.zig");
 const security = @import("security.zig");
 const ack_aes = @import("ack_aes.zig");
 const trace_types = @import("portable_trace.zig");
@@ -114,8 +116,7 @@ const H2_DMA_Fault = struct {
     exceptions: [4]struct { status: u2, master: u5, mode: u2, address: u32 },
 };
 
-/// The timed-launch self-test: the image root declares `esp_ieee802154_launch_bench`.
-pub const launch_bench = core.enhanced and @hasDecl(root, "esp_ieee802154_launch_bench") and root.esp_ieee802154_launch_bench;
+pub const launch_bench = enhanced_mac.launch_bench;
 
 /// The timed-launch measurement, on top of the self-test's bench.
 pub const launch_probe = launch_bench and enhanced_mac.launch_probe;
@@ -133,28 +134,14 @@ pub const LaunchBench = struct {
     record: ?Record = null,
     /// TX_ABORT_STATUS of the first TX abort since it was last taken.
     tx_abort: ?u8 = null,
-    /// The first RX abort in a measurement since it was last taken.
-    scan_abort: ?ScanAbort = null,
-    /// The last measurement.
-    scan: ?Scan = null,
+    scans: scan_bench.Recorder = .{},
     /// Here, not in the executor: a further field there would move others in
     /// the self-test's image.
     probe: if (launch_probe) LaunchProbe else void = if (launch_probe) .{} else {},
 
     pub const Held = launch_waits.Held;
 
-    pub const ScanAbort = struct {
-        /// RX_ABORT_STATUS.
-        reason: u8,
-        at_us: u64,
-    };
-
-    pub const Scan = struct {
-        /// Just before the start command.
-        started_us: u64,
-        /// The driver's first sample of the MAC with the end event in it.
-        ended_us: ?u64 = null,
-    };
+    pub const Scan = scan_bench.Scan;
 
     /// Reads of TIMER0's count while it runs: `clocks[i]` and `clocks[i + 1]`
     /// are the ticks around `values[i]`.
@@ -853,11 +840,8 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             }
             if (launch_bench and bits.tx_abort and self.launch_bench_state.tx_abort == null)
                 self.launch_bench_state.tx_abort = tx.TX_ABORT_STATUS;
-            if (launch_bench and bits.rx_abort and state.phase == .M and self.launch_bench_state.scan_abort == null)
-                self.launch_bench_state.scan_abort = .{ .reason = rx.RX_ABORT_STATUS, .at_us = now };
-            if (launch_bench and bits.ed_end and state.phase == .M) if (self.launch_bench_state.scan) |*scan| {
-                if (scan.ended_us == null) scan.ended_us = now;
-            };
+            if (launch_bench and state.phase == .M and (bits.rx_abort or bits.ed_end))
+                self.launch_bench_state.scans.end(now, if (bits.rx_abort) rx.RX_ABORT_STATUS else null);
             const settled = self.read_rssi and (!pair_enabled or !bits.rx_abort or rx.RX_ABORT_STATUS != 7) and
                 (state.phase == .R or state.phase == .B) and
                 rssi_ready(process, now -% self.rx_started_at);
@@ -1223,6 +1207,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
 
         /// The interrupt handler's entry and exit.
         pub inline fn mark_interrupt(self: *Self, comptime entered: bool) void {
+            if (launch_bench and !launch_probe) {
+                const scans = &self.launch_bench_state.scans;
+                if (entered) scans.enter(bench_cycles()) else scans.leave(bench_cycles());
+            }
             if (!launch_probe) return;
             if (entered) self.mark_launch(.entry);
             self.launch_bench_state.probe.marks.interrupt = entered;
@@ -1610,8 +1598,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     channel(config.channel);
                     auto_ack(false, config.ack_wait_us != 0);
                     mac.TX_POWER.modify(.{ .TX_POWER = variant.power_index(config.power) });
-                    assessment(config.threshold, config.cca_mode);
-                    if (instrumented) mac.ED_SCAN_CFG.modify(.{ .ED_SAMPLE_MODE = 0 });
+                    assessment.configure(&mac.ED_SCAN_CFG, config.threshold, config.cca_mode);
                     mac.ED_SCAN_DURATION.modify(.{ .ED_SCAN_DURATION = @as(u24, @intCast(timing.symbols(timing.cca_us))) });
                     const ack_timeout: u16 = @intCast(timing.symbols(config.ack_wait_us));
                     mac.ACK_TIMEOUT.modify(.{ .ACK_TIMEOUT = if (instrumented)
@@ -1652,8 +1639,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     }
                     channel(config.channel);
                     auto_ack(false, false);
-                    assessment(config.threshold, .energy);
-                    if (instrumented) mac.ED_SCAN_CFG.modify(.{ .ED_SAMPLE_MODE = 0 });
+                    assessment.configure(&mac.ED_SCAN_CFG, config.threshold, .energy);
                     mac.ED_SCAN_DURATION.modify(.{ .ED_SCAN_DURATION = @as(u24, @intCast(timing.symbols(config.duration))) });
                     const inactive = if (instrumented and self.bench.inspect_assessment)
                         self.assessment_inactive()
@@ -1662,7 +1648,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     if (comptime core.entropy_enabled) if (state.measurement.?.entropy) |*arm| {
                         arm.started = self.clock();
                     };
-                    if (launch_bench) self.launch_bench_state.scan = .{ .started_us = self.clock() };
+                    if (launch_bench) self.launch_bench_state.scans.start(self.clock(), state.measurement.?.end, config.duration);
                     if (self.clock_fault) continue;
                     command(.ed_start);
                     if (inactive) |lower| {
@@ -1721,8 +1707,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                         channel(config.channel);
                         auto_ack(false, config.ack_wait_us != 0);
                         mac.TX_POWER.modify(.{ .TX_POWER = variant.power_index(config.power) });
-                        assessment(config.threshold, config.cca_mode);
-                        if (instrumented) mac.ED_SCAN_CFG.modify(.{ .ED_SAMPLE_MODE = 0 });
+                        assessment.configure(&mac.ED_SCAN_CFG, config.threshold, config.cca_mode);
                         mac.ED_SCAN_DURATION.modify(.{ .ED_SCAN_DURATION = @as(u24, @intCast(timing.symbols(timing.cca_us))) });
                         const ack_timeout: u16 = @intCast(timing.symbols(config.ack_wait_us));
                         mac.ACK_TIMEOUT.modify(.{ .ACK_TIMEOUT = if (instrumented)
@@ -1743,8 +1728,8 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             if (self.clock_fault) return;
             if (instrumented) if (pending_compare) |trial| self.inspect_compare(trial);
             if (instrumented and self.clock_fault) return;
-            if (pair_enabled and self.routed and (state.phase == .I or state.phase == .R or state.phase == .B) and
-                state.data == null and !self.coexistence.break_due and self.coexistence.pti & 0xf != 1 and stopped(mac.TXRX_STATUS.read()))
+            if (pair_enabled and self.routed and state.requests_no_rf() and
+                !self.coexistence.break_due and self.coexistence.pti & 0xf != 1 and stopped(mac.TXRX_STATUS.read()))
             {
                 if (!self.set_pti(.idle)) self.startup_fault = true;
             }
@@ -2055,7 +2040,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             return if (mac.TXRX_STATUS.read().ED_PROC == 0) before else null;
         }
 
-        fn inspect_assessment(self: *Self, duration_us: core.Duration, inactive: u64, chained: bool) linksection(".iram1.esp154") void {
+        fn inspect_assessment(self: *Self, duration_us: u32, inactive: u64, chained: bool) linksection(".iram1.esp154") void {
             // ESP-IDF v6.1.1 C6/H2 ieee802154_reg.h exposes ED_PROC and
             // ED_TRIGGER_TX_PROC separately. The latter tracks the chain;
             // its edges are diagnostic and do not define the CCA window.
@@ -2389,16 +2374,6 @@ inline fn auto_ack(tx: bool, rx: bool) void {
         .HW_AUTO_ACK_TX_EN = @intFromBool(tx),
         .HW_ENHANCE_ACK_TX_EN = @intFromBool(tx),
         .HW_AUTO_ACK_RX_EN = @intFromBool(rx),
-    });
-}
-
-inline fn assessment(threshold: i8, mode: core.CcaMode) void {
-    mac.ED_SCAN_CFG.modify(.{
-        .CCA_ED_THRESHOLD = @as(u8, @bitCast(threshold)),
-        .CCA_MODE = switch (mode) {
-            .energy => 1, // common_ll.h:IEEE802154_CCA_MODE_ED
-        },
-        .DIS_ED_POWER_SEL = 0,
     });
 }
 

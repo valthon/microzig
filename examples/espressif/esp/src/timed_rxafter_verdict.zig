@@ -1,6 +1,7 @@
 //! Air times and verdicts for `selftest_ieee802154_timed_rxafter`, in
 //! microseconds. A frame's place is the end of its SFD.
 const std = @import("std");
+const energy_scan = @import("energy_scan_verdict.zig");
 const launch = @import("timed_launch_verdict.zig");
 const Verdict = launch.Verdict;
 
@@ -315,26 +316,51 @@ pub const Burst = enum {
 
 pub const Terminal = enum { done, failed, none };
 
-/// The MAC's level register, read again and again during a scan. ESP-IDF reads
-/// it only at the scan's end, so whether it follows a running scan is itself a
-/// result.
-pub const Levels = struct {
-    /// What it read first, which can be the scan before.
+/// The levels that the MAC's register showed before the first strong frame of a
+/// scan. Between two detections it holds the level of the first.
+pub const Before = struct {
     first: ?i8 = null,
-    last: i8 = 0,
-    changes: u32 = 0,
-    /// The highest value before the burst, and the highest from the burst on.
-    /// Neither has a value from before the first change.
-    before: ?i8 = null,
-    from: ?i8 = null,
+    /// The highest value from the first change on. The register can start with
+    /// the level of the scan before.
+    highest: ?i8 = null,
 
-    pub fn add(self: *Levels, level: i8, burst_begun: bool) void {
-        if (self.first == null) {
+    pub fn add(self: *Before, level: i8) void {
+        const first = self.first orelse {
             self.first = level;
-        } else self.changes += @intFromBool(level != self.last);
-        self.last = level;
-        if (self.changes == 0) return;
-        const highest = if (burst_begun) &self.from else &self.before;
+            return;
+        };
+        if (self.highest == null and level == first) return;
+        self.highest = @max(self.highest orelse level, level);
+    }
+};
+
+/// How far a burst can be from its place: more than the two clocks drift apart in
+/// the longest scan.
+pub const guard_us = 10_000;
+/// The window before a burst's. Some pieces fit in it.
+const quiet_us = 5_000;
+
+/// The highest levels that the MAC's register showed near the burst. Null: no
+/// piece ran when the register was read.
+pub const Around = struct {
+    /// Just before the burst's window.
+    quiet: ?i8 = null,
+    /// From `guard_us` before the burst's place to `guard_us` after its end. The
+    /// longest frame fills more than one piece, so the register shows its level.
+    during: ?i8 = null,
+    /// From there to the scan's end.
+    after: ?i8 = null,
+
+    /// `from_burst_us`: the time of the reading after the burst's place.
+    pub fn add(self: *Around, from_burst_us: i64, level: i8) void {
+        const highest = if (from_burst_us < -guard_us - quiet_us)
+            return
+        else if (from_burst_us < -guard_us)
+            &self.quiet
+        else if (from_burst_us < air_us(longest_len) + guard_us)
+            &self.during
+        else
+            &self.after;
         highest.* = @max(highest.* orelse level, level);
     }
 };
@@ -342,46 +368,48 @@ pub const Levels = struct {
 pub const Scan = struct {
     terminal: Terminal,
     peak_dbm: i8 = 0,
-    called_us: u64 = 0,
     /// From just before the call to the terminal's poll.
     since_call_us: u64 = 0,
-    /// From the driver's start command to its service of the scan's end. Null:
+    /// The driver's service of the scan's end, after the scan's end time. Null:
     /// it has no record.
-    served_us: ?u64 = null,
+    after_end_us: ?i64 = null,
     /// The burst's SFD after the call, by the peer's log. Null: not sent.
     burst_us: ?i64 = null,
-    levels: Levels = .{},
+    before: Before = .{},
+    around: Around = .{},
 
-    /// The scan ended before `duration_us` was over. The poll can come later
-    /// than the end that it reports, so the driver's record counts as well.
-    pub fn ended_early(self: Scan, duration_us: u32) bool {
-        return @min(self.since_call_us, self.served_us orelse self.since_call_us) < duration_us;
+    /// The scan ended before the time that the design allows, `refused` for one
+    /// with a refused piece. The poll can come later than the end that it
+    /// reports, so the driver's record counts as well.
+    pub fn ended_early(self: Scan, duration_us: u32, refused: bool) bool {
+        const allowed_us: u32 = if (refused) energy_scan.refused_early_us else energy_scan.early_us;
+        if (self.since_call_us + allowed_us < duration_us + rx_ramp_us) return true;
+        const record_us: u32 = if (refused) energy_scan.refused_record_early_us else energy_scan.early_us;
+        return energy_scan.judge_end(self.after_end_us orelse return false, record_us) == .early;
     }
 
-    /// The peer sent the whole burst while the MAC scanned.
+    /// The peer sent the whole burst during the scan.
     pub fn has_burst(self: Scan, duration_us: u32) bool {
-        const at = self.burst_us orelse return false;
-        return at >= 1_000 and at + air_us(longest_len) + 500 <= duration_us;
+        return lies_within(self.burst_us orelse return false, longest_len, duration_us);
     }
 };
+
+/// Whether a frame of `len` bytes with its SFD `at_us` after the call lies in a
+/// scan of `duration_us`, by more than the error of the two clocks.
+pub fn lies_within(at_us: i64, len: u32, duration_us: u32) bool {
+    return at_us >= 1_000 and at_us + air_us(len) + 500 <= duration_us;
+}
 
 pub const ScanOutcome = enum {
     /// The time is right, and the peak shows the burst, or none in a control.
     right,
     /// The terminal is no `energy_scan_done`.
     not_done,
-    /// Before the programmed time was over.
+    /// Before the time that the design allows, or after it.
     early,
-    /// The driver served the scan's end after the time that the design allows.
     late,
-    /// The level register follows the scan and did not rise at a burst that was
-    /// on air during the scan.
+    /// The peak does not show a burst that was on air during the scan.
     missed,
-    /// It rose at the burst, but the peak is below the burst's level.
-    low,
-    /// The peak does not show the burst, and the register did not follow the
-    /// scan: this does not say when the MAC measured.
-    unseen,
     /// The level was as high without the burst: another sender's.
     masked,
     /// The peer did not send the burst, or not in its place.
@@ -389,8 +417,7 @@ pub const ScanOutcome = enum {
     /// The driver has no record of the scan's times.
     no_times,
 
-    /// It decides the case against the driver or the MAC. The outcomes after
-    /// `missed` say too little.
+    /// It decides the case against the driver. The others say too little.
     pub fn is_wrong(self: ScanOutcome) bool {
         return switch (self) {
             .not_done, .early, .late, .missed => true,
@@ -403,25 +430,61 @@ pub const ScanOutcome = enum {
 /// far below it a scan without a burst has to stay.
 const burst_tolerance_db = 6;
 const quiet_db = 10;
+/// How far the register, read during the scan, and the scan's own reading of the
+/// same frame may differ.
+const reading_error_db = 2;
 
-/// `reference_dbm`: the peak of short scans with the same burst. `slack_us`: the
-/// ramp and the service that the design allows after the duration.
-pub fn judge_scan(burst: Burst, scan: Scan, duration_us: u32, reference_dbm: i8, slack_us: u32) ScanOutcome {
-    if (scan.terminal != .done) return .not_done;
-    if (scan.ended_early(duration_us)) return .early;
-    if ((scan.served_us orelse return .no_times) > duration_us + slack_us) return .late;
+/// `reference_dbm`: the peak of short scans with the same burst. No other radio
+/// may run, so the end is held to the bound without a refused piece.
+pub fn judge_scan(burst: Burst, scan: Scan, duration_us: u32, reference_dbm: i8) ScanOutcome {
+    if (judge_end(scan, duration_us)) |outcome| return outcome;
     const shown = shows_burst(scan, reference_dbm);
     if (burst == .control) {
-        const after = scan.burst_us != null and scan.burst_us.? > duration_us + slack_us;
+        const after = scan.burst_us != null and scan.burst_us.? > duration_us + rx_ramp_us + energy_scan.late_us;
         return if (!after) .no_burst else if (shown == false) .right else .masked;
     }
     if (!scan.has_burst(duration_us)) return .no_burst;
-    const levels = scan.levels;
-    if (levels.before) |before| if (@as(i16, reference_dbm) - before < quiet_db) return .masked;
-    if (shown == true) return .right;
-    const before = levels.before orelse return .unseen;
-    const from = levels.from orelse return .missed;
-    return if (@as(i16, from) - before >= quiet_db) .low else .missed;
+    if (scan.before.highest) |before| if (@as(i16, reference_dbm) - before < quiet_db) return .masked;
+    return if (shown == true) .right else .missed;
+}
+
+/// Null: the scan is done, and its times are right.
+fn judge_end(scan: Scan, duration_us: u32) ?ScanOutcome {
+    if (scan.terminal != .done) return .not_done;
+    if (scan.ended_early(duration_us, false)) return .early;
+    if (energy_scan.judge_end(scan.after_end_us orelse return .no_times, energy_scan.early_us) == .late) return .late;
+    return null;
+}
+
+/// `judge_scan` for a scan so long that it nearly always hears another sender.
+/// Only a sender at the burst's level or above, or next to the burst, masks it.
+/// The register shows that the scan listens around the burst's time, and the
+/// peak has to be at least the level there. If the level was lower at all other
+/// times, only that time can have given the peak.
+///
+/// It needs no control with a burst after the scan. The other times are the
+/// control for the level, and a scan whose result arrives before that burst
+/// would be on air cannot have it in its peak.
+pub fn judge_busy_scan(burst: Burst, scan: Scan, duration_us: u32, reference_dbm: i8) ScanOutcome {
+    std.debug.assert(burst != .control);
+    if (judge_end(scan, duration_us)) |outcome| return outcome;
+    if (scan.since_call_us + shr_us >= Burst.control.at_us(duration_us)) return .late;
+    const levels = scan.around;
+    // Whoever sent it, the scan listened then.
+    if (levels.during) |during| if (scan.peak_dbm < during) return .missed;
+    const place = burst.at_us(duration_us);
+    if (@abs((scan.burst_us orelse return .no_burst) - place) >= guard_us) return .no_burst;
+    const quiet = levels.quiet orelse return .missed;
+    const during: i16 = levels.during orelse return .missed;
+    const after = levels.after orelse return .missed;
+    if (@as(i16, reference_dbm) - quiet < quiet_db) return .masked;
+    if (reference_dbm - during > burst_tolerance_db) return .missed;
+    if (during - reference_dbm > burst_tolerance_db) return .masked;
+    const elsewhere = @max(after, scan.before.highest orelse after);
+    if (during - elsewhere < reading_error_db) return .masked;
+    // The readings missed a sender above the burst.
+    if (scan.peak_dbm - during > reading_error_db) return .masked;
+    return .right;
 }
 
 /// Whether the peak is at the burst's level or clear below it. Null: between
@@ -583,20 +646,20 @@ test "one lost response in ten passes, more fail, and unusable attempts decide n
 
 const scan_duration = 2_000_000;
 
-/// A scan with its burst in place, on a register that follows it.
+/// A scan with its burst in place.
 fn good_scan(burst: Burst) Scan {
     return .{
         .terminal = .done,
         .peak_dbm = if (burst == .control) -88 else -42,
-        .since_call_us = scan_duration + 380,
-        .served_us = scan_duration + 180,
+        .since_call_us = scan_duration + 100,
+        .after_end_us = -50,
         .burst_us = burst.at_us(scan_duration),
-        .levels = .{ .first = -42, .last = -90, .changes = 9, .before = -88, .from = -42 },
+        .before = .{ .first = -42, .highest = -88 },
     };
 }
 
 fn judge_good(burst: Burst, scan: Scan) ScanOutcome {
-    return judge_scan(burst, scan, scan_duration, -40, 226);
+    return judge_scan(burst, scan, scan_duration, -40);
 }
 
 test "a scan is judged by its terminal, its times and its burst" {
@@ -607,15 +670,16 @@ test "a scan is judged by its terminal, its times and its burst" {
         var scan = good_scan(burst);
         scan.burst_us = null;
         try expectEqual(.no_burst, judge_good(burst, scan));
-        scan.served_us = null;
+        scan.after_end_us = null;
         try expectEqual(.no_times, judge_good(burst, scan));
-        scan.served_us = scan_duration + 227;
+        scan.after_end_us = 177;
         try expectEqual(.late, judge_good(burst, scan));
         // The poll alone came late enough.
-        scan.served_us = scan_duration - 1;
+        scan.after_end_us = -275;
         try expectEqual(.early, judge_good(burst, scan));
-        scan.served_us = scan_duration;
+        scan.after_end_us = -274;
         try expectEqual(.no_burst, judge_good(burst, scan));
+        // A MAC that cuts the duration, whatever the driver's record says.
         scan.since_call_us = 1_048_560;
         try expectEqual(.early, judge_good(burst, scan));
         scan.terminal = .failed;
@@ -634,26 +698,18 @@ test "a scan with a burst counts only if the burst was in it, and a control's wa
     try expectEqual(.no_burst, judge_good(.control, scan));
 }
 
-test "a peak without the burst is the MAC's only if its register followed the scan" {
+test "a peak without the burst is the driver's unless another sender was as loud" {
     for ([_]Burst{ .early, .middle, .late }) |burst| {
-        // The register never moved, so the peak alone speaks.
         var scan = good_scan(burst);
-        scan.levels = .{ .first = -42, .last = -42 };
+        scan.before = .{ .first = -42 };
         try expectEqual(.right, judge_good(burst, scan));
-        scan.peak_dbm = -80;
-        try expectEqual(.unseen, judge_good(burst, scan));
-        // It moved, and not at the burst.
-        scan.levels = .{ .changes = 3, .before = -82, .from = -80 };
-        try expectEqual(.missed, judge_good(burst, scan));
-        scan.levels.from = null;
-        try expectEqual(.missed, judge_good(burst, scan));
-        // It moved at the burst, to less than the burst's level.
-        scan.levels = .{ .changes = 3, .before = -90, .from = -60 };
-        scan.peak_dbm = -60;
-        try expectEqual(.low, judge_good(burst, scan));
+        for ([_]i8{ -80, -48 }) |peak| {
+            scan.peak_dbm = peak;
+            try expectEqual(.missed, judge_good(burst, scan));
+        }
         // It was high already.
         scan = good_scan(burst);
-        scan.levels.before = -45;
+        scan.before.highest = -45;
         try expectEqual(.masked, judge_good(burst, scan));
     }
     var control = good_scan(.control);
@@ -661,20 +717,184 @@ test "a peak without the burst is the MAC's only if its register followed the sc
     try expectEqual(.masked, judge_good(.control, control));
 }
 
+const longest_duration = 65_535_000;
+
+/// The longest scan with another sender 8 dB below the burst before it, and
+/// 6 dB below it afterwards.
+fn busy_scan(burst: Burst) Scan {
+    return .{
+        .terminal = .done,
+        .peak_dbm = -41,
+        .since_call_us = longest_duration + 400,
+        .after_end_us = -20,
+        .burst_us = burst.at_us(longest_duration) + 100,
+        .before = .{ .first = -41, .highest = -49 },
+        .around = .{ .quiet = -90, .during = -41, .after = -47 },
+    };
+}
+
+fn judge_busy(burst: Burst, scan: Scan) ScanOutcome {
+    return judge_busy_scan(burst, scan, longest_duration, -40);
+}
+
+const with_burst = [_]Burst{ .early, .late };
+
+test "the longest scans decide with another sender below the burst" {
+    for (with_burst) |burst| try expectEqual(.right, judge_busy(burst, busy_scan(burst)));
+
+    // Scans of an ESP32-C6 and an ESP32-H2.
+    const Measured = struct { burst: Burst, reference: i8, peak: i8, before: i8, around: @FieldType(Scan, "around"), since_call_us: u64, after_end_us: i64, burst_us: i64 };
+    for ([_]Measured{
+        .{ .burst = .early, .reference = -54, .peak = -54, .before = -105, .around = .{ .quiet = -105, .during = -54, .after = -67 }, .since_call_us = 65_535_363, .after_end_us = -11, .burst_us = 19_853 },
+        .{ .burst = .late, .reference = -54, .peak = -53, .before = -84, .around = .{ .quiet = -99, .during = -53, .after = -97 }, .since_call_us = 65_535_438, .after_end_us = -22, .burst_us = 65_434_928 },
+        .{ .burst = .early, .reference = -48, .peak = -48, .before = -98, .around = .{ .quiet = -98, .during = -48, .after = -53 }, .since_call_us = 65_535_470, .after_end_us = -7, .burst_us = 19_881 },
+        .{ .burst = .late, .reference = -48, .peak = -48, .before = -56, .around = .{ .quiet = -98, .during = -48, .after = -92 }, .since_call_us = 65_535_458, .after_end_us = -12, .burst_us = 65_434_934 },
+    }) |measured| try expectEqual(.right, judge_busy_scan(measured.burst, .{
+        .terminal = .done,
+        .peak_dbm = measured.peak,
+        .since_call_us = measured.since_call_us,
+        .after_end_us = measured.after_end_us,
+        .burst_us = measured.burst_us,
+        .before = .{ .highest = measured.before },
+        .around = measured.around,
+    }, longest_duration, measured.reference));
+}
+
+test "another sender above the burst hides whether its time is in the peak" {
+    // An ESP32-C6.
+    try expectEqual(.masked, judge_busy_scan(.early, .{
+        .terminal = .done,
+        .peak_dbm = -52,
+        .since_call_us = 65_535_454,
+        .after_end_us = -14,
+        .burst_us = 19_943,
+        .before = .{ .highest = -105 },
+        .around = .{ .quiet = -105, .during = -54, .after = -52 },
+    }, longest_duration, -54));
+    for (with_burst) |burst| {
+        var scan = busy_scan(burst);
+        scan.before.highest = -42;
+        try expectEqual(.masked, judge_busy(burst, scan));
+        scan = busy_scan(burst);
+        scan.around.after = -42;
+        try expectEqual(.masked, judge_busy(burst, scan));
+    }
+}
+
+test "the longest scan fails when it stops listening" {
+    for (with_burst) |burst| {
+        // The register keeps the level of the last piece.
+        var scan = busy_scan(burst);
+        scan.around = .{ .quiet = -90, .during = -90, .after = -90 };
+        for ([_]i8{ -90, -49, -41, -30 }) |peak| {
+            scan.peak_dbm = peak;
+            try expectEqual(.missed, judge_busy(burst, scan));
+        }
+        // No piece runs: before the burst, from it on, or after it.
+        scan = busy_scan(burst);
+        scan.around.quiet = null;
+        try expectEqual(.missed, judge_busy(burst, scan));
+        scan = busy_scan(burst);
+        scan.around.during = null;
+        try expectEqual(.missed, judge_busy(burst, scan));
+        scan = busy_scan(burst);
+        scan.around.after = null;
+        try expectEqual(.missed, judge_busy(burst, scan));
+        // A register that keeps a high level says nothing of the burst.
+        scan = busy_scan(burst);
+        scan.around = .{ .quiet = -41, .during = -41, .after = -41 };
+        try expectEqual(.masked, judge_busy(burst, scan));
+    }
+}
+
+test "the longest scan fails when its peak lacks the burst's time" {
+    for (with_burst) |burst| {
+        var scan = busy_scan(burst);
+        // Within the tolerance of the reference, but the register showed more.
+        for ([_]i8{ -90, -49, -45, -42 }) |peak| {
+            scan.peak_dbm = peak;
+            try expectEqual(.missed, judge_busy(burst, scan));
+        }
+        // Whoever sent it.
+        scan.around.during = -30;
+        scan.peak_dbm = -41;
+        scan.burst_us = null;
+        try expectEqual(.missed, judge_busy(burst, scan));
+    }
+}
+
+test "another sender in the burst's window decides nothing" {
+    for (with_burst) |burst| {
+        var scan = busy_scan(burst);
+        scan.around.quiet = -49;
+        try expectEqual(.masked, judge_busy(burst, scan));
+        scan = busy_scan(burst);
+        scan.around.during = -33;
+        scan.peak_dbm = -33;
+        try expectEqual(.masked, judge_busy(burst, scan));
+    }
+}
+
+test "the longest scan needs its burst in place and its result before a frame could follow it" {
+    for (with_burst) |burst| {
+        const place = burst.at_us(longest_duration);
+        for ([_]?i64{ null, place - guard_us, place + guard_us }) |at| {
+            var scan = busy_scan(burst);
+            scan.burst_us = at;
+            try expectEqual(.no_burst, judge_busy(burst, scan));
+        }
+        var scan = busy_scan(burst);
+        scan.since_call_us = Burst.control.at_us(longest_duration) - shr_us;
+        try expectEqual(.late, judge_busy(burst, scan));
+        scan.after_end_us = 177;
+        try expectEqual(.late, judge_busy(burst, scan));
+        scan.after_end_us = null;
+        try expectEqual(.no_times, judge_busy(burst, scan));
+        scan.after_end_us = -275;
+        try expectEqual(.early, judge_busy(burst, scan));
+        scan.terminal = .failed;
+        try expectEqual(.not_done, judge_busy(burst, scan));
+    }
+}
+
+test "levels near the burst are kept apart by their time" {
+    var around: Around = .{};
+    around.add(-15_001, -20);
+    try expectEqual(Around{}, around);
+    for ([_]i64{ -15_000, -10_001, -10_000, 14_095, 14_096 }, [_]i8{ -80, -81, -40, -41, -70 }) |at, level| around.add(at, level);
+    try expectEqual(Around{ .quiet = -80, .during = -40, .after = -70 }, around);
+}
+
+test "a scan beside another radio may end earlier" {
+    var scan = good_scan(.early);
+    scan.after_end_us = -1_402;
+    scan.since_call_us = scan_duration + rx_ramp_us - 1_274;
+    try expect(scan.ended_early(scan_duration, false));
+    try expect(!scan.ended_early(scan_duration, true));
+    // Its last piece's terminal, and its own.
+    scan.after_end_us = -1_403;
+    try expect(scan.ended_early(scan_duration, true));
+    scan.after_end_us = -1_274;
+    scan.since_call_us -= 1;
+    try expect(scan.ended_early(scan_duration, true));
+}
+
 test "the level register counts from its first change" {
-    var levels: Levels = .{};
+    var before: Before = .{};
     // Left from the scan before.
-    for (0..3) |_| levels.add(-40, false);
-    try expectEqual(null, levels.before);
-    for ([_]i8{ -95, -91, -94 }) |level| levels.add(level, false);
-    for ([_]i8{ -94, -50, -92 }) |level| levels.add(level, true);
-    try expectEqual(Levels{ .first = -40, .last = -92, .changes = 5, .before = -91, .from = -50 }, levels);
+    for (0..3) |_| before.add(-40);
+    try expectEqual(null, before.highest);
+    for ([_]i8{ -95, -91, -94 }) |level| before.add(level);
+    try expectEqual(Before{ .first = -40, .highest = -91 }, before);
+    // Its first value counts too once it comes back.
+    before.add(-40);
+    try expectEqual(-40, before.highest);
 }
 
 test "scans that say too little decide nothing, and a wrong one fails its case" {
     var scans: Scans = .{ .wanted = 2, .limit = 4 };
     scans.add(.right);
-    while (scans.more()) scans.add(.low);
+    while (scans.more()) scans.add(.masked);
     try expectEqual(4, scans.made());
     try expectEqual(.no_verdict, scans.verdict());
 

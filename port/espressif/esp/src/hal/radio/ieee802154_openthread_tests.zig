@@ -405,10 +405,15 @@ test "an energy scan of any length that OpenThread asks for runs as one operatio
         var node: Node = undefined;
         try node.start(listens);
         try expect_equal(none, ot.otPlatRadioEnergyScan(node.handle(), tx_channel, duration_ms));
-        const measurement = node.radio.mac.state.measurement orelse return error.ScanRefused;
-        try expect_equal(@as(u32, duration_ms) * 1000, measurement.duration);
-        node.radio.mac.now += @as(u32, duration_ms) * 1000;
-        node.radio.interrupt(&.{ event(.{ .measurement = .{ .peak = -40, .clear = false } }), latch(.ed_end) });
+        const state = &node.radio.mac.state;
+        const end = (state.measurement orelse return error.ScanRefused).end;
+        while (state.measurement != null) {
+            // The driver ends one detection and starts the next.
+            node.radio.mac.now = state.timers[@backingInt(core.Timer.terminal)].target - 320;
+            node.radio.interrupt(&.{ event(.{ .measurement = .{ .peak = -40, .clear = false } }), latch(.ed_end) });
+        }
+        const asked = @as(u64, duration_ms) * 1000;
+        try expect(node.radio.mac.now > asked - 274 and node.radio.mac.now <= end);
         node.process();
         try expect_equal(1, node.scans);
         try expect_equal(@as(i8, -40), node.peak);
