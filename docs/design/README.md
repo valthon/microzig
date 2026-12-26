@@ -121,5 +121,6 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
 | [EFR32MG24 port and the XIAO MG24](efr32mg24.md) | chip and board, bus security, startup, clocks, time base, flashing and recovery, phases of the port (design) |
 | [EFR32MG24 peripheral drivers](efr32mg24-peripherals.md) | LDMA, UART, SPI, I²C, TIMER, PWM, IADC, watchdog, and internal flash for the key-value store |
+| [EFR32MG24 crypto hardware](efr32mg24-crypto.md) | Secure Engine mailbox, random numbers, SHA-256, P-256, RADIOAES blocks, provider bindings |
 | [EFR32 radio](efr32-radio.md) | RAIL and its licences, library download, IEEE 802.15.4 driver plan, Bluetooth LE option, radio trial (design) |
 | [CI selection and image comparison](ci.md) | when jobs run, port selection from the build files, package cache, firmware image comparison |

@@ -145,16 +145,29 @@ pub fn issue(io: anytype, address: usize, operation: Operation, call: anytype, b
     try io.mutate(address, operation, limit, cleanup);
 }
 
+/// `io.settle(call)` ends what a stalled flash would disturb. It fails with
+/// `Timeout` if that takes longer than `call`, and with `Busy` if it cannot
+/// wait here. Then nothing has changed.
+pub fn erase_page(io: anytype, address: usize, call: anytype, budget: u32, cleanup: u32) Error!void {
+    if (io.page_locked(address)) return error.Locked;
+    try io.settle(call);
+    try issue(io, address, .erase, call, budget, cleanup);
+}
+
+/// Settles like `erase_page`, but only if there is something to program.
 pub fn program_words(io: anytype, address: usize, data: []const u8, call: anytype, budget: u32, cleanup: u32) Error!void {
     for (0..data.len / 4) |index| {
         const target = address + 8 * index;
         if (io.page_locked(target)) return error.Locked;
         if (io.mapped(target) != erased or io.mapped(target + 4) != erased) return error.NotErased;
     }
+    var settled = false;
     for (0..data.len / 4) |index| {
         const word = std.mem.readInt(u32, data[index * 4 ..][0..4], .little);
         if (word == erased) continue;
         const target = address + 8 * index;
+        if (!settled) try io.settle(call);
+        settled = true;
         try issue(io, target, .{ .program = word }, call, budget, cleanup);
         if (io.mapped(target) != word or io.mapped(target + 4) != erased) return error.VerifyFailed;
     }

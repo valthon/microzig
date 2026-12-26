@@ -127,9 +127,23 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(i2c_tests).step);
 
+    const crypto_microzig = b.createModule(.{
+        .root_source_file = b.path("tools/crypto_test_microzig.zig"),
+        .imports = &.{.{ .name = "drivers", .module = i2c_drivers }},
+    });
+    const crypto_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/crypto_tests.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "microzig", .module = crypto_microzig }},
+    }) });
+    const run_crypto_tests = b.addRunArtifact(crypto_tests);
+    b.step("test-crypto", "Run the crypto driver tests").dependOn(&run_crypto_tests.step);
+    test_step.dependOn(&run_crypto_tests.step);
+
     add_spi_trace_tests(b, test_step);
     add_clock_rejection_tests(b, test_step);
     add_ownership_rejection_tests(b, test_step);
+    add_crypto_rejection_tests(b, test_step);
     add_uart_pin_rejection_tests(b, test_step);
     add_i2c_route_rejection_tests(b, test_step);
     const fetch_tests = b.addTest(.{ .root_module = sdk_fetch_module(b) });
@@ -293,6 +307,16 @@ fn add_ownership_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void
             .diagnostic = "synchronous PRS channel 0 claimed by capture and compare",
         },
         .{
+            .name = "secure-engine",
+            .claims = "&.{claim(\"crypto\", .{ .peripheral = .SEMAILBOX }), claim(\"driver\", .{ .peripheral = .SEMAILBOX })}",
+            .diagnostic = "SEMAILBOX claimed by crypto and driver",
+        },
+        .{
+            .name = "radio-aes",
+            .claims = "&.{claim(\"crypto\", .{ .peripheral = .RADIOAES }), claim(\"driver\", .{ .peripheral = .RADIOAES })}",
+            .diagnostic = "RADIOAES claimed by crypto and driver",
+        },
+        .{
             .name = "duplicate-pin",
             .claims = "&.{.{ .owner = \"UART\", .resources = &.{ pin(.c, 0), pin(.c, 0) } }}",
             .diagnostic = "PC0 claimed by UART and UART",
@@ -327,6 +351,27 @@ fn add_ownership_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void
         });
         object.root_module.addImport("hal", hal);
         object.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&object.step);
+    }
+}
+
+fn add_crypto_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    const sources = b.addWriteFiles();
+    const sequence = b.createModule(.{ .root_source_file = b.path("src/hal/se_sequence.zig") });
+    for ([_][]const u8{ "start_key_pair", "start_multiply", "poll" }) |call| {
+        const object = b.addObject(.{
+            .name = b.fmt("no-time-base-{s}", .{call}),
+            .root_module = b.createModule(.{
+                .root_source_file = sources.add(b.fmt("{s}.zig", .{call}), b.fmt(
+                    \\const sequence = @import("sequence");
+                    \\const Io = struct {{ pub const has_time = false; }};
+                    \\comptime {{ _ = &sequence.Driver(Io).{s}; }}
+                , .{call})),
+                .target = b.graph.host,
+            }),
+        });
+        object.root_module.addImport("sequence", sequence);
+        object.expect_errors = .{ .contains = "P-256 jobs need a time base" };
         test_step.dependOn(&object.step);
     }
 }
@@ -413,7 +458,7 @@ fn add_clock_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
         test_step.dependOn(&object.step);
     }
     const hal = b.createModule(.{ .root_source_file = b.path("src/hal.zig") });
-    for ([_][]const u8{ "ldma", "prs", "msc", "sysrtc", "gpio" }) |gate| {
+    for ([_][]const u8{ "ldma", "prs", "msc", "sysrtc", "gpio", "semailbox", "radioaes" }) |gate| {
         const object = b.addObject(.{
             .name = b.fmt("disable-{s}", .{gate}),
             .root_module = b.createModule(.{

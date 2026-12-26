@@ -60,15 +60,22 @@ so the LED can report a failure even if the serial receiver cannot decode it.
 
 Each peripheral driver has a self-test image that needs no wiring:
 `uart_selftest`, `spi_selftest`, `i2c_selftest`, `timer_selftest`,
-`adc_selftest`, `watchdog_selftest`, `flash_selftest` and `kv_selftest`. They
-report like `boot_selftest`. `i2c_selftest` and `spi_selftest` expect nothing
-attached to the pins they use. The storage tests erase the last four pages of
-main flash. `kv_selftest` also asks for a power cycle with the debugger
+`adc_selftest`, `watchdog_selftest`, `flash_selftest`, `kv_selftest` and
+`crypto_selftest`. They report like `boot_selftest`. `i2c_selftest` and
+`spi_selftest` expect nothing attached to the pins they use. The storage
+tests erase the last four pages of main flash. `kv_selftest` also asks for a power cycle with the debugger
 disconnected and reports that result on its own `kv_power_cycle` line. If a
 debugger resets the chip in the middle of its run, it can report
 `ExpectedWatchdogReset`; reset the board once more to start the run again. See
 [the peripheral design](../../../docs/design/efr32mg24-peripherals.md) for the
 drivers' contracts.
+
+`crypto_selftest` checks the Secure Engine and RADIOAES drivers. It resets the
+chip several times before its first report, also through a lockup and the
+watchdog, so run it with the debugger detached. It also writes the storage
+pages. See [the crypto design](../../../docs/design/efr32mg24-crypto.md).
+The image `rail_engines_selftest` checks that the closed radio library leaves
+both engines alone. It links that library and needs `-Drail-msla=true`.
 
 See [the startup design](../../../docs/design/efr32mg24.md) for the clock
 presets, startup order, reset behavior, and register ownership. For

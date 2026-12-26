@@ -4,28 +4,15 @@ const hal = @import("../../hal.zig");
 const p = mz.chip.peripherals;
 const irq = mz.cpu.interrupt;
 
-// SDK common/inc/sl_core.h uses BASEPRI level 3 in atomic sections.
-const atomic_priority = 3;
-const priority_bits = mz.chip.properties.interrupt_priority_bits.?;
-const atomic_basepri = atomic_priority << (8 - priority_bits);
+const atomic = hal.atomic;
+pub const AtomicSection = atomic.Section;
+pub const mask_interrupts = atomic.mask_interrupts;
 
 pub const Options = struct {
-    priority: irq.Priority = @fromBackingInt(atomic_priority),
+    priority: irq.Priority = atomic.priority,
     /// Called in the vector after the RAIL handler, with its elapsed DWT cycles.
     interrupt_sample: ?*const fn (u32) void = null,
 };
-
-pub const AtomicSection = struct {
-    previous: u32,
-
-    pub fn leave(self: AtomicSection) void {
-        exit_atomic(self.previous);
-    }
-};
-
-pub fn mask_interrupts() AtomicSection {
-    return .{ .previous = enter_atomic() };
-}
 
 const lines = .{
     .{ .AGC, &AGC_IRQHandler },
@@ -75,7 +62,7 @@ pub fn install_vectors(vectors: *mz.InterruptOptions, comptime options: Options)
 }
 
 pub fn init(comptime options: Options) void {
-    if (comptime @backingInt(options.priority) < atomic_priority)
+    if (comptime @backingInt(options.priority) < atomic.level)
         @compileError("RAIL interrupt priority must be masked by the SDK BASEPRI level");
     if (hal.board_options.hfxo_hz != 39_000_000 or hal.clocks.rates.rhclk != 39_000_000 or
         hal.clocks.selected.config.sysclk == .fsrco)
@@ -83,8 +70,8 @@ pub fn init(comptime options: Options) void {
 
     comptime {
         @export(&clock_enable, .{ .name = "CMU_ClockEnable" });
-        @export(&enter_atomic, .{ .name = "CORE_EnterAtomic" });
-        @export(&exit_atomic, .{ .name = "CORE_ExitAtomic" });
+        @export(&atomic.enter, .{ .name = "CORE_EnterAtomic" });
+        @export(&atomic.exit, .{ .name = "CORE_ExitAtomic" });
         @export(&enter_critical, .{ .name = "CORE_EnterCritical" });
         @export(&exit_critical, .{ .name = "CORE_ExitCritical" });
         @export(&dcdc_timeout, .{ .name = "EMU_DCDCSetPFMXTimeoutMaxCtrl" });
@@ -120,20 +107,6 @@ fn enter_critical() callconv(.c) u32 {
 
 fn exit_critical(previous: u32) callconv(.c) void {
     if (previous == 0) asm volatile ("cpsie i\nisb" ::: .{ .memory = true });
-}
-
-fn enter_atomic() callconv(.c) u32 {
-    return asm volatile ("mrs %[previous], basepri\nmsr basepri_max, %[threshold]"
-        : [previous] "=&r" (-> u32),
-        : [threshold] "r" (@as(u32, atomic_basepri)),
-        : .{ .memory = true });
-}
-
-fn exit_atomic(previous: u32) callconv(.c) void {
-    asm volatile ("msr basepri, %[previous]\nisb"
-        :
-        : [previous] "r" (previous),
-        : .{ .memory = true });
 }
 
 fn dcdc_timeout(value: c_uint) callconv(.c) void {
