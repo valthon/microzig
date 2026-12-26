@@ -1,4 +1,4 @@
-//! Finds out where the self-test hangs or panics. The watchdog resets the hung image, and the next
+//! Finds out where a self-test hangs or panics. The watchdog resets the hung image, and the next
 //! start stores the step that it hung in. Citations are to DS40001882L.
 const std = @import("std");
 const microzig = @import("microzig");
@@ -11,11 +11,14 @@ const wdt = p.WDT;
 /// use it on its way to the image.
 const trace: *volatile Trace = @ptrFromInt(options.trace_address);
 
+const text_length = 36;
+
 const Trace = extern struct {
     magic: u32,
+    test_magic: u32,
     step: u32,
     panic_address: u32,
-    text: [40]u8,
+    text: [text_length]u8,
 
     const valid = 0x4543_4152; // "RACE"
 
@@ -27,11 +30,12 @@ const Trace = extern struct {
 /// Replaces the first page of the test's own record.
 const Record = extern struct {
     magic: u32 = 0x3132_4748, // "HG21"
-    version: u32 = 1,
+    version: u32 = 2,
+    test_magic: u32,
     step: u32,
     reset_cause: u32,
     panic_address: u32,
-    text: [40]u8,
+    text: [text_length]u8,
     checksum: u32 = 0,
 
     comptime {
@@ -41,7 +45,8 @@ const Record = extern struct {
 
 /// Call before `hal.init`. Returns whether the previous run hung or panicked, or the watchdog does not
 /// run, with a record stored.
-pub fn start(region: hal.flash.Region, first_step: u32) bool {
+/// `test_magic` starts the test's own record. A test that has not entered a step is in step 0.
+pub fn start(region: hal.flash.Region, test_magic: u32) bool {
     const reset_cause = p.PM.RCAUSE.raw;
     const crashed = p.PM.RCAUSE.read().WDT != 0 and trace.magic == Trace.valid;
     trace.magic = 0;
@@ -49,7 +54,8 @@ pub fn start(region: hal.flash.Region, first_step: u32) bool {
         store(region, reset_cause);
         return true;
     }
-    trace.step = first_step;
+    trace.test_magic = test_magic;
+    trace.step = 0;
     trace.panic_address = 0;
     set_text("");
     start_watchdog() catch {
@@ -80,6 +86,7 @@ fn enable(on: bool) error{Timeout}!void {
 /// 1 kHz gives each step about 16 s. A reset leaves the watchdog's channel on generator 2. The data sheet
 /// disagrees with itself on whether that clock is on: DS 8.3.1 and 14.8 say so, Tables 15-3 and 15-4 do
 /// not. CLKEN can read 0 then, which does not settle it: it also reads 0 while nothing uses the clock.
+/// Generator 2 stays at 32 kHz for the SERCOM time-outs.
 fn connect_clock() hal.clocks.Error!void {
     try hal.clocks.configure_generator(.GCLK5, .OSCULP32K, 32);
     hal.clocks.connect(.WDT, .GCLK5) catch |err| {
@@ -126,6 +133,7 @@ fn sync() bool {
 
 fn store(region: hal.flash.Region, reset_cause: u32) void {
     var record: Record = .{
+        .test_magic = trace.test_magic,
         .step = trace.step,
         .reset_cause = reset_cause,
         .panic_address = trace.panic_address,

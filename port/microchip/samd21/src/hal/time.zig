@@ -47,6 +47,29 @@ pub fn get_time_since_boot() microzig.drivers.time.Absolute {
     return @fromBackingInt(sample().us());
 }
 
+/// The time-out of a driver's wait. Unlike a comparison with a deadline it also ends while
+/// interrupts are masked, if the wait checks it more than once in each SysTick period of 262 ms.
+/// A wait looks for its event once more after the time-out has expired, since a preemption can last
+/// longer than the time-out.
+pub const Timeout = struct {
+    elapsed: ticks.Elapsed,
+    limit: u64,
+
+    /// Never expires early: it counts for the fastest clock.
+    pub fn init(us: u32) Timeout {
+        return .since(get_ticks(), us);
+    }
+
+    /// For a time that began earlier, at this value of `get_ticks`.
+    pub fn since(start: u64, us: u32) Timeout {
+        return .{ .elapsed = .{ .last = start }, .limit = ticks.delay_cycles(us, clocks.max_hz) };
+    }
+
+    pub fn expired(timeout: *Timeout) bool {
+        return timeout.elapsed.update(get_ticks(), Counter.period) >= timeout.limit;
+    }
+};
+
 pub fn sleep_us(us: u64) void {
     require_systick();
     if (systick.CTRL.read().ENABLE == 0) @panic("SAMD21 time base has not started");

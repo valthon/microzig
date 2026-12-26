@@ -1,8 +1,9 @@
 //! SAMD21 startup table. The target and host model run the same sequence.
 const clock = @import("clock_config.zig");
 
-pub const Wait = enum { osc8m, gclk_idle, handoff_before, handoff_after, handoff_sync, gclk_reset, nvm_ready, apb_ready, cpu_ready, dfll_enable, dfll_mul, dfll_value, main_div, main_sync };
+pub const Wait = enum { osc8m, gclk_idle, handoff_before, handoff_after, handoff_sync, gclk_reset, dmac_disabled, nvm_ready, apb_ready, cpu_ready, dfll_enable, dfll_mul, dfll_value, main_div, main_sync };
 pub const Error = error{
+    DmacDisableTimeout,
     NvmReadyTimeout,
     BusDividerTimeout,
     Osc8mTimeout,
@@ -30,6 +31,8 @@ pub fn run(io: anytype, comptime config: clock.Config, comptime systick: bool) E
     io.unlock_pm();
     inline for (.{ .ahb, .apba, .apbb, .apbc }) |bus| io.reset_bus_mask(bus);
     io.unlock_startup_peripherals();
+    io.disable_dmac();
+    if (!io.wait(.dmac_disabled)) return error.DmacDisableTimeout;
     if (!io.wait(.nvm_ready)) return error.NvmReadyTimeout;
     io.reset_pm_sleep();
     io.disable_startup_interrupt_sources();

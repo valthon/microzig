@@ -7,6 +7,12 @@
 | `blinky` toggles PA17 using HAL time | yes | yes |
 | `buttons` shows both buttons and the slide switch on the red LED | yes | no |
 | `startup_self_test` checks startup, clocks, time and flash | yes | yes |
+| `dma_self_test` checks the DMA channels | yes | yes |
+| `spi_self_test` checks the SPI driver with the board's flash chip | yes | no |
+| `i2c_self_test` checks the I2C driver with the board's accelerometer | yes | no |
+| `uart_self_test` checks the UART driver on pads A2, A5 and A7 | yes | no |
+| `neopixels` turns a rainbow around the ten NeoPixels | yes | no |
+| `neopixel_self_test` checks the NeoPixel driver and the time sharing of its SERCOM | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -29,12 +35,34 @@ An image can open the drive itself with `microzig.board.reset_to_bootloader()`.
 The chip target uses the whole flash, so loading it replaces a bootloader. Connect an
 active-high LED through a resistor to PA17 and load the `.elf` file with a debug probe.
 
+## Self-tests
+
+The self-tests need no wiring. Each one writes its [record](#flash-result) to the last row of
+the flash, then blinks slowly on success and quickly on failure. On the Circuit Playground
+Express it blinks four times and then resets into the bootloader, which opens the drive that
+holds the result.
+
+The watchdog runs during each test. If a step hangs, the watchdog resets the chip after about 16
+seconds, and a panic resets it at once. The next start stores where it happened (see
+[Hang record](#hang-record)) and then opens the drive, or on a bare chip blinks fast for good.
+The tests clock the watchdog from generator 5 and lock both, so that it also covers `hal.init`. The
+lock lasts until the next power-up (DS40001882L §15.6.3.4), so disconnect the power before you run
+an image that uses either. If the watchdog does not start, for example because the user row sets it
+to always on, the test does not run and stores a hang record that says so.
+
+All of them use the same row, so read one test's record before you load the next.
+The first four bytes name the test:
+
+- `ST21`: startup
+- `DM21`: DMA
+- `SP21`: SPI
+- `IC21`: I2C
+- `UA21`: UART
+- `NP21`: NeoPixels
+
 ## Startup self-test
 
-`startup_self_test` blinks slowly on success and quickly on failure. If timekeeping
-fails, the failure blink uses a software loop. On the Circuit Playground Express it
-blinks four times and then resets into the bootloader, which opens the drive that
-holds the result.
+If timekeeping fails, the failure blink uses a software loop.
 
 The test runs on its target's clock: USB recovery mode on the board, where no SOF
 arrives, and the open-loop DFLL on the bare chip. `-Dself-test-clock=osc8m`,
@@ -76,14 +104,6 @@ the channel connects to that one after `disconnect`. The record keeps CLKCTRL as
 call. It does not show that the clock reaches a peripheral. The RTC and TC4/TC5 comparisons do that for
 their channels.
 
-The watchdog runs during the test. If a step hangs, the watchdog resets the chip after about 16
-seconds, and a panic resets it at once. The next start stores where it happened (see
-"Hang record") and then opens the drive, or on a bare chip blinks fast for good. The test clocks the
-watchdog from generator 5 and locks both, so that it also covers `hal.init`. The lock lasts until
-the next power-up (DS40001882L §15.6.3.4), so disconnect the power before you run an image
-that uses either. If the watchdog does not start, for example because the user row sets it to always
-on, the test does not run and stores a hang record that says so.
-
 The test does not show that OSC8M stops when nothing requests it. It checks that
 startup sets ONDEMAND and that OSC8M starts for a consumer. The record keeps
 PCLKSR from before the first request: a clear OSC8MRDY bit there means OSC8M was
@@ -116,11 +136,86 @@ external wiring or a peripheral-specific test. Flash timing and operation at
 voltage and temperature limits require controlled supply, instrumentation
 and temperature. Multi-part serial uniqueness requires multiple devices.
 
+## DMA self-test
+
+`dma_self_test` claims all channels and copies between buffers in RAM with every channel and
+every beat size, by software trigger, once with `poll` and once with the interrupt. It checks each
+beat after its own trigger and the memory on both sides of the buffer. It then stops transfers before
+the first beat, between two triggers and in the middle of a block, and checks that the first
+destination stays as it was while the same channel runs further transfers.
+
+Its last part writes to an address without memory. After such a bus error the DMAC completes one transfer
+without copying anything, which the driver has to absorb. The next copies on the same channel and on another one
+must be right, and so must one that was under way on another channel. If the DMAC loses a transfer before anybody
+has seen the error, that transfer must not end as `done`.
+
+SERCOM3 supplies triggers in SPI mode. It has no pins, so nothing on the board sees a signal.
+
+## SPI self-test
+
+`spi_self_test` uses the 2 MB flash chip on SERCOM3 and only reads from it. It reads the chip's
+identity, then the same bytes by CPU and by DMA, with lengths on both sides of the driver's DMA
+threshold.
+
+With the flash deselected it loops the output back through its own pad, PA20, at each clock
+step and in each SPI mode, and compares the time of a transfer with the clock rate. The loop-back
+buses share SERCOM3 with the flash bus, so every change between them configures the block again. One
+long write out of the internal flash needs two DMA blocks.
+
+It also measures the time of short transfers by CPU and by DMA. The driver's threshold follows from that.
+
+## I2C self-test
+
+`i2c_self_test` talks to the LIS3DH accelerometer on SERCOM1. It reads the identity register once and
+many times over, reads eight configuration registers into two buffers, and calls an address where no
+device is. A second bus at 100 kHz takes turns with the first on the same SERCOM and pins.
+
+Then it breaks the bus twice. It masks interrupts in the middle of a read for longer than the
+hardware lets anybody hold the clock, which must end the read with `Timeout`. And it starts a
+read by GPIO and stops while the accelerometer drives the data line low, as a reset can do; `init` must
+free the line.
+
+During a read of 192 bytes the test watches how much CPU time the handler takes. A bus rate far below the
+one requested points to slow rise times.
+
+## UART self-test
+
+`uart_self_test` drives pads A2, A5 and A7, so nothing else may drive them. Three UARTs loop their output back
+through the output's own pad: 115200 baud on A7, 500000 baud on A2, and 460800 baud with seven data bits, even
+parity and two stop bits on A5. The test compares what comes back, also for transfers longer than the
+rings, and the time of a transfer with the baud rate. A build with `-Dself-test-clock=osc8m` uses 62500 and
+57600 baud on A2 and A5, because the handlers take longer.
+
+It loses bytes on purpose: once it masks interrupts, so that the receiver fills up, and once it does not
+read. Both must report an overrun, keep the first bytes, and work again after it. Framing and parity errors need
+another sender and are tested on the host only. The transmitter and the receiver run on the same clock, so the test says
+nothing about the error of that clock.
+
+## NeoPixel self-test
+
+`neopixel_self_test` reads the data pin of the NeoPixels back while the driver sends. Nothing may be
+connected to pads A4 and A5, which share a SERCOM with the LEDs.
+
+- With interrupts masked, the CPU samples the pin for a whole frame. From the samples the test reads every bit
+  back, compares it with the colors, checks the length of each pulse and its distance to the next, and takes the
+  average bit times. The last sample shows the level of the SERCOM's output after a frame.
+- With interrupts on, the driver takes the pin back at the end of the frame, while the CPU goes on with its
+  samples. They must show exactly one pulse for each bit, and low level after the last one. They have two
+  gaps: while the CPU runs the driver's own code to attach and to detach the pin, nobody samples it.
+- `init` of an I2C bus on the pads must report the missing pull-ups, also during a frame, whose end it waits for.
+- An SPI bus on the pads takes turns with the frames. Its output is looped back through its own pad, A5, and must
+  bring the right bytes, and the frames must keep their bits.
+- A UART on A5, looped back the same way, holds the SERCOM until its `deinit`. A frame gets `Busy` meanwhile and
+  does not disturb the bytes on their way.
+
+At the end the LEDs show red, green, blue and white in turn, dimly. Look at them once: the test can't tell
+what the LEDs make of the signal. It needs a 48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
+
 ## Flash result
 
 The self-test linker reserves row **0x0003FF00–0x0003FFFF**. Each run erases
-this row, programs a probe page at 0x0003FFC0, then writes the result to the
-first three pages. A write failure blinks failure even if the row cannot hold a
+this row and writes its record to the first three pages. `startup_self_test` first programs
+a probe page at 0x0003FFC0. A write failure blinks failure even if the row cannot hold a
 valid result.
 
 On the Circuit Playground Express, read the row through the bootloader:
@@ -133,8 +228,12 @@ On the Circuit Playground Express, read the row through the bootloader:
 
 On a bare chip, read the row with the debug probe.
 
-Decode the first 192 bytes at 0x0003FF00 as little-endian 32-bit words.
-Offsets below are in bytes from the row start.
+Decode the first 192 bytes at 0x0003FF00 as little-endian 32-bit words. Offsets are in bytes
+from the row start. Every record has its magic, version, pass mask and fail mask in the first four words
+and a CRC-32/ISO-HDLC of the bytes before it in the last one, at 0xBC. A checksum mismatch
+indicates an incomplete or corrupt record.
+
+### Startup record
 
 | Offset | Field |
 | --- | --- |
@@ -199,12 +298,207 @@ Calibration bits 0–5 hold DFLL COARSE, 6–10 USB TRANSN, 11–15 USB TRANSP,
 
 Flash error codes are 0 on success, 1 for bounds, 2 for alignment, 3 for a
 non-erased page, 4 for timeout, 5 for a programming command error, 6 for a
-lock error, 7 for an NVM error and 8 for read-back mismatch. A checksum
-mismatch indicates an incomplete or corrupt record.
+lock error, 7 for an NVM error and 8 for read-back mismatch.
 
 Clock channel steps are 0 on success, 1 for the generators, 2 for the first `connect`, 3 for the same call
 again, 4 for the `connect` to the other generator that must give `ChannelInUse`, 5 for `disconnect`, 6 for
 the `connect` to the other generator after it and 7 for the last `disconnect`.
+
+### DMA record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `44 4D 32 31` (`DM21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14–0x1C | Channels whose copy failed, for beats of 1, 2 and 4 bytes. Bits 0–11 are the runs with `poll`, bits 16–27 those with the interrupt |
+| 0x20–0x2C | Outcome codes, below: stop before the first beat, between triggers, in a block, then a bus error and a copy on the same channel |
+| 0x30 | Beats moved when the transfer in the block test was stopped |
+| 0x34 | Result of the access to an address without memory: 0 none, 1 done, 2 bus error |
+| 0x38–0x3C | Shortest and longest time in CPU cycles from a software trigger until the CPU sees the new word |
+| 0x40 | CPU cycles of the same measurement with nothing to wait for |
+| 0x44–0x48 | Beats moved between buffers by a request that stays active, and the CPU cycles until the end or until the test gave up |
+| 0x4C–0x54 | Outcome codes: a bus error and a copy on another channel, a bus error during a transfer on another channel, and a transfer that ends before the error is handled |
+| 0x58–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | Twelve channels, then `NoChannel` |
+| 1 | Copies with every channel and beat size |
+| 2 | Stop before the first beat |
+| 3 | Stop between two triggers |
+| 4 | Stop in the middle of a block |
+| 5 | An address without memory gives `bus_error`, and no other transfer is lost without a report |
+| 6 | A request that is already active starts the transfer |
+| 7 | A software trigger is served within 64 CPU cycles, less those of the measurement |
+
+Outcome codes are 0 on success, 1 not run, 2 the first transfer went wrong, 3 the stop
+timed out, 4 the next transfer on the channel went wrong and 5 the first destination changed
+after the stop. The beats at 0x44 are 256 if the controller takes an active
+request again after each beat; the test does not judge this value.
+
+### SPI record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `53 50 32 31` (`SP21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Flash identity: manufacturer in the low byte, then type and capacity |
+| 0x18 | Lengths whose DMA read differs from the CPU read, a bit for each entry of the test's list |
+| 0x1C | Clock steps whose loop-back failed, a bit for each entry of the list below |
+| 0x20 | SPI modes whose test failed, bits 1–3 |
+| 0x24 | First driver error, below |
+| 0x28–0x48 | CPU cycles of a 256-byte loop-back for requests of 8, 6, 4.8, 4, 3, 2, 1, 0.4 and 0.1 MHz |
+| 0x4C | Shortest length from which on DMA is not slower than the CPU, up to 32. 33 if there is none |
+| 0x50–0x5C | CPU cycles of 4, 8, 16 and 32 bytes by CPU, at 8 MHz |
+| 0x60–0x6C | The same by DMA |
+| 0x70 | CPU cycles of the write in two blocks |
+| 0x74 | Bytes of the flash's first 1,024 that are not 0xFF. With 0 the read comparison says little |
+| 0x78–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | A flash identity of 2 MB |
+| 1 | DMA reads equal CPU reads |
+| 2 | Loop-back at each clock step, also right after a write by DMA |
+| 3 | A transfer lasts at least its time on the wire, and at most twice that |
+| 4 | Loop-back in modes 1 to 3, and the flash identity in mode 3 |
+| 5 | The flash works after the loop-back buses have used its SERCOM |
+| 6 | A selected device keeps the bus: others get `Busy` or `DeviceBusy`, and a device that is not selected `NotConnected` |
+| 7 | Transfers with interrupts masked |
+| 8 | A write of more than 65,535 bytes |
+
+Driver errors are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `Overrun`, 4 `DmaFailed`, and 5 for an
+error of `init`.
+
+### I2C record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `49 43 32 31` (`IC21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Identity of the accelerometer, 0x33 |
+| 0x18 | Lengths whose read failed, bits for 1, 2, 255, 256 and 600 bytes |
+| 0x1C–0x20 | Eight configuration registers, read one by one |
+| 0x24–0x28 | The same with one read into two buffers |
+| 0x2C–0x30 | CPU cycles of a 192-byte read at 400 and at 100 kHz |
+| 0x34–0x3C | CPU cycles in the handler during such a read at 400 kHz, the longest run, and the number of runs |
+| 0x40–0x44 | Results, below: write to and read from an address without a device |
+| 0x48 | Result of a second `start` during a transaction |
+| 0x4C–0x50 | Result of the read with interrupts masked for 60 ms, and the CPU cycles from their end to the result |
+| 0x54–0x58 | Lines after the abandoned read, and after `init`: SDA in bit 0, SCL in bit 1 |
+| 0x5C–0x60 | Result of that `init`, and its CPU cycles |
+| 0x64 | First error where none is expected |
+| 0x68–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | The identity, also through `I2C_Device` |
+| 1 | An address without a device gives `DeviceNotPresent`, and the bus is idle after it |
+| 2 | Reads of each length |
+| 3 | A read into two buffers |
+| 4 | `Busy` for a second transaction, and `cancel` |
+| 5 | A 192-byte read lasts at least its time at 400 kHz, and at most its time at the slowest rate plus 600 CPU cycles for each byte |
+| 6 | A bus at 100 kHz shares the SERCOM, and has its rate |
+| 7 | Transactions with interrupts masked |
+| 8 | A clock held for too long gives `Timeout`, and the bus works after it |
+| 9 | `init` frees the data line |
+
+Results are 0 for none, 1 `DeviceNotPresent`, 2 `NoAcknowledge`, 3 `ArbitrationLost`, 4 `BusError`,
+5 `Timeout`, 6 `BusStuck`, 7 `Busy`, 8 `NoData`, 9 `NoPullUp`, 10 a clock error of `init`, and 255
+not run.
+
+### UART record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `55 41 32 31` (`UA21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Baud rate of the fast UART |
+| 0x18 | Lengths whose loop-back failed at that rate, bits for 1, 2, 255, 256, 257 and 600 bytes |
+| 0x1C–0x24 | CPU cycles from the end of a `write` of 200 bytes to that of `flush`, at 115200 baud, at the fast rate, and at the rate of A5 with 11 bits for each byte |
+| 0x28 | Bytes received while interrupts were masked, 2 or 3 |
+| 0x2C | Position of the third of them in what was sent, or 255 |
+| 0x30 | Bytes received into a 64-byte ring that nobody read |
+| 0x34 | Result, below, of a read through `UART_StreamDevice` when no byte comes |
+| 0x38 | Result of the `init` of an I2C bus on the SERCOM of a UART |
+| 0x3C | Result of a write after `deinit` |
+| 0x40 | CPU cycles of the read without a byte, whose time-out is 2 ms |
+| 0x44 | First error where none is expected |
+| 0x48 | Receive and transmit errors where none are expected: overrun in bit 0, frame, parity, failed transmission |
+| 0x4C–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | The idle lines are high, and a loop-back at 115200 baud |
+| 1 | Loop-back of each length at the fast rate |
+| 2 | The time of 200 bytes is within 2 % of the baud rate, plus a fixed allowance for the CPU |
+| 3 | Loop-back of all seven-bit values with parity and two stop bits |
+| 4 | Interrupts masked for longer than the receiver has room: an overrun, and the first two bytes are good |
+| 5 | A full ring: an overrun, and the bytes in the ring are good |
+| 6 | `write` and `flush` of 600 bytes with interrupts masked |
+| 7 | `UART_StreamDevice`, and `Timeout` from a read without a byte |
+| 8 | `log` |
+| 9 | Another driver on the same SERCOM gets `Busy`, and the UART goes on |
+| 10 | `deinit` in the middle of a transfer leaves the line high, and the UART starts again |
+
+Results are 0 for none, 1 `NotConnected`, 2 `Timeout`, 3 `DmaFailed`, 4 `Busy`, 5 `NoChannel`, 6 `IoError`, 7
+another error, and 255 not run.
+
+### NeoPixel record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `4E 50 32 31` (`NP21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14–0x18 | CPU cycles of the samples of the first frame, and their number |
+| 0x1C–0x24 | Average high time of a 0 and of a 1, and time of a bit, in 1/16 of a CPU cycle. Nominally 256, 512 and 1024 |
+| 0x28–0x2C | Pulses and wrong bits of the first frame that failed, else of the first frame |
+| 0x30 | Level of the output after a frame, while the pin still belongs to the SERCOM. 255 if not measured |
+| 0x34–0x38 | Fewest and most samples from one pulse to the next, over all frames |
+| 0x3C | Correct frames whose end the driver's handler saw in time |
+| 0x40–0x44 | Results, below, of `init` of the I2C bus and of the SPI bus |
+| 0x48 | Result of an SPI transfer during a frame |
+| 0x4C–0x50 | Correct SPI transfers and correct frames, among 32 of each in turn |
+| 0x54–0x58 | Results of `init` of the I2C bus and of the UART during a frame |
+| 0x5C | Result of a `write` while the UART holds the SERCOM |
+| 0x60 | CPU cycles of the `init` of the I2C bus during a frame |
+| 0x64–0x68 | CPU cycles of an SPI transfer of 8 bytes, after a frame and after another transfer |
+| 0x6C–0x70 | CPU cycles of a `write` without a wait, after an SPI transfer and after another frame |
+| 0x74 | CPU cycles from the end of `flush` to that of the next `write` |
+| 0x78 | First error where none is expected |
+| 0x7C–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+The two values at 0x64, and those at 0x6C, differ by the time to configure the SERCOM for the other driver.
+
+| Bit | Check |
+| --- | --- |
+| 0 | The pin is low after `init` |
+| 1 | All bits of frames with different colors, each pulse 3 to 6 or 8 to 11 samples long and 17 to 21 after the one before |
+| 2 | High times within 10 % and the time of a bit within 2 % of the nominal value |
+| 3 | One pulse for each bit and no other, when the driver ends the frame in time |
+| 4 | `NoPullUp` from the I2C bus on the open pads |
+| 5 | SPI transfers and frames in turn, `Busy` and a wait during a frame, and the latch time between two frames |
+| 6 | `Busy` from `write` while a UART holds the SERCOM, right bytes there, and a correct frame after it |
+| 7 | `write` and `flush` with interrupts masked |
+| 8 | `deinit` during a frame waits for its end, leaves the pin low, and the driver starts again |
+
+Results are 0 for none, 1 `Busy`, 2 `DmaFailed`, 3 `Timeout`, 4 `TooManyLeds`, 5 `NoChannel`, 6 `NoPullUp`, 7
+`BusStuck`, 8 `Overrun`, 9 `NotConnected`, 10 another error, and 255 not run.
 
 ### Hang record
 
@@ -213,9 +507,10 @@ After a hang or a panic, or if the watchdog did not start, the row holds this 64
 | Offset | Field |
 | --- | --- |
 | 0x00 | Magic bytes `48 47 32 31` (`HG21`) |
-| 0x04 | Version, currently 1 |
-| 0x08 | Step, in the order of `Step` in `startup_self_test.zig`, from 0 for startup |
-| 0x0C | PM.RCAUSE |
-| 0x10 | Return address of a panic, otherwise zero |
-| 0x14 | Start of the panic message, or `the watchdog does not run`, zero-filled |
+| 0x04 | Version, currently 2 |
+| 0x08 | Test: the magic bytes of the record that the test would have written |
+| 0x0C | Step, in the order of `Step` in the source file of that test, from 0 for startup |
+| 0x10 | PM.RCAUSE |
+| 0x14 | Return address of a panic, otherwise zero |
+| 0x18 | Start of the panic message, or `the watchdog does not run`, zero-filled |
 | 0x3C | CRC-32/ISO-HDLC of bytes 0x00 through 0x3B |
