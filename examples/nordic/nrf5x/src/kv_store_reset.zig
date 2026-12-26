@@ -179,6 +179,8 @@ pub fn main() void {
 
     if (hal.wdt.is_running()) board.feed_bootloader_fallback();
     harness.start_usb();
+    // The workload, its report and the rerun batch stay on the terminal they start on.
+    harness.pin_log();
     const start = hal.time.get_time_since_boot().to_us();
     while (hal.time.get_time_since_boot().to_us() - start < 2_000_000)
         harness.poll_usb();

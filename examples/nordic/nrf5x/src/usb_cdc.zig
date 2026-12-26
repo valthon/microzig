@@ -68,11 +68,9 @@ pub fn main() !void {
 
     while (true) {
         console.poll(&usb_device, &usb_controller);
-        lines.sync_configuration(usb_device.get_configuration_generation());
-        if (console.serial(&usb_device, &usb_controller) == null) {
-            lines.clear();
-            continue;
-        }
+        const current = console.identity(&usb_device, &usb_controller);
+        lines.sync(console.Identity.key(current));
+        const owner = current orelse continue;
         if (has_fallback) board.feed_bootloader_fallback();
 
         const now = time.get_time_since_boot().to_us();
@@ -81,20 +79,20 @@ pub fn main() !void {
             board.led1.toggle();
             i += 1;
             std.log.info("cdc test: {}", .{i});
-            if (!write("This is very very long text sent from nRF52 by USB CDC to your device: {}\r\n", .{i})) {
+            if (!write(owner, "This is very very long text sent from nRF52 by USB CDC to your device: {}\r\n", .{i})) {
                 lines.clear();
                 continue;
             }
         }
 
-        const serial = console.serial(&usb_device, &usb_controller) orelse continue;
+        const serial = console.serial_for(&usb_device, &usb_controller, owner) orelse continue;
         const n = serial.read(&rx_buf);
         for (rx_buf[0..n]) |byte| {
             const line = lines.push(byte) orelse continue;
             if (@hasDecl(board, "reboot_to_bootloader") and
                 std.mem.eql(u8, std.mem.trim(u8, line, " "), "uf2"))
                 board.reboot_to_bootloader();
-            if (!write("Your message to me was: {s}\r\n", .{line})) {
+            if (!write(owner, "Your message to me was: {s}\r\n", .{line})) {
                 lines.clear();
                 break;
             }
@@ -104,10 +102,10 @@ pub fn main() !void {
 
 var usb_tx_buff: [console.Lines.capacity + 64]u8 = undefined;
 
-fn write(comptime fmt: []const u8, args: anytype) bool {
+fn write(owner: console.Identity, comptime fmt: []const u8, args: anytype) bool {
     const tx = std.fmt.bufPrint(&usb_tx_buff, fmt, args) catch {
         std.log.err("CDC response exceeds its TX buffer", .{});
         return true;
     };
-    return console.write_all(&usb_device, &usb_controller, tx);
+    return console.write_all(&usb_device, &usb_controller, owner, tx);
 }

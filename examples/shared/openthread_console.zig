@@ -5,8 +5,8 @@ const Lines = @import("lines").Lines;
 
 /// `openthread` is the module, and `Board` is the example's serial port and clock:
 ///
-/// - `connection() ?u32` services the port. It returns a number that changes when the host
-///   connects again, or null without a host.
+/// - `connection() ?u32` or `?u64` services the port. It returns a number that changes whenever the
+///   host's terminal does, when it connects again or opens the port anew, or null without a host.
 /// - `read(buffer: []u8) usize` and `write(bytes: []const u8) usize` move what fits, without waiting.
 /// - `flush() void` sends what `write` took, if the port still holds it. It follows every write.
 /// - `run_command(command: []const u8) bool` runs a command of the board. It returns false for any
@@ -69,11 +69,9 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
 
         /// The command is borrowed until the next call. The board's own commands run here.
         pub fn read_command() ?[]const u8 {
-            const connection = Board.connection() orelse {
-                lines.clear();
-                return null;
-            };
-            lines.sync_configuration(connection);
+            const connection: ?u64 = if (Board.connection()) |number| number else null;
+            lines.sync(connection);
+            if (connection == null) return null;
             defer out.send();
 
             for (0..64) |_| {

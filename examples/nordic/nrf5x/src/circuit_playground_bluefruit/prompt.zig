@@ -17,10 +17,5 @@ pub fn ask(probe: *Probe, comptime fmt: []const u8, args: anytype) error{Disconn
 
 /// The last key that has arrived, if any.
 pub fn key(probe: *Probe) error{Disconnected}!?u8 {
-    const generation = probe.console.device.get_configuration_generation();
-    probe.poll();
-    const serial = probe.console.serial() orelse return error.Disconnected;
-    if (probe.console.device.get_configuration_generation() != generation) return error.Disconnected;
-    var input: [16]u8 = undefined;
-    return menu.last_key(input[0..serial.read(&input)]);
+    return menu.read_key(probe);
 }

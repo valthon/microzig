@@ -30,7 +30,7 @@ fn report(console: *Console, microphone: *capture.Capture) !noreturn {
     var dropped: u64 = 0;
     var line: [144]u8 = undefined;
     var pending: []const u8 = &.{};
-    var generation = console.device.get_configuration_generation();
+    var owner = console.identity();
     while (true) {
         if (try microphone.poll()) |buffer| {
             sequence += 1;
@@ -47,9 +47,11 @@ fn report(console: *Console, microphone: *capture.Capture) !noreturn {
         }
 
         console.poll();
-        const current_generation = console.device.get_configuration_generation();
-        if (generation != current_generation) {
-            generation = current_generation;
+        // A new configuration or terminal session drops the line in progress; CDC drops
+        // its unsent bytes too.
+        const current = console.identity();
+        if (!Console.Identity.eql(owner, current)) {
+            owner = current;
             if (pending.len != 0) dropped += 1;
             pending = &.{};
         }

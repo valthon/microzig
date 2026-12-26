@@ -108,28 +108,26 @@ pub fn main() !void {
 
     while (true) {
         console.poll(&usb_device, &usb_controller);
-        lines.sync_configuration(usb_device.get_configuration_generation());
-        if (console.serial(&usb_device, &usb_controller) == null) {
-            lines.clear();
-            continue;
-        }
+        const current = console.identity(&usb_device, &usb_controller);
+        lines.sync(console.Identity.key(current));
+        const owner = current orelse continue;
         feed();
 
         const now = time.get_time_since_boot().to_us();
         if (now - last_us >= 2_000_000) {
             last_us = now;
             i += 1;
-            if (!write("PROBE {d} boot: RESETREAS=0x{x:0>8} GPREGRET=0x{x:0>2} GPREGRET2=0x{x:0>2} WDT_RUNNING={} CRV=0x{x:0>8} CRUMB=0x{x:0>8}; now WDT_RUNNING={}\r\n", .{ i, boot.resetreas, boot.gpregret, boot.gpregret2, boot.wdt_running, boot.wdt_crv, boot.crumb, wdt_running() })) {
+            if (!write(owner, "PROBE {d} boot: RESETREAS=0x{x:0>8} GPREGRET=0x{x:0>2} GPREGRET2=0x{x:0>2} WDT_RUNNING={} CRV=0x{x:0>8} CRUMB=0x{x:0>8}; now WDT_RUNNING={}\r\n", .{ i, boot.resetreas, boot.gpregret, boot.gpregret2, boot.wdt_running, boot.wdt_crv, boot.crumb, wdt_running() })) {
                 lines.clear();
                 continue;
             }
         }
 
-        const serial = console.serial(&usb_device, &usb_controller) orelse continue;
+        const serial = console.serial_for(&usb_device, &usb_controller, owner) orelse continue;
         const n = serial.read(&rx_buf);
         for (rx_buf[0..n]) |byte| {
             const line = lines.push(byte) orelse continue;
-            if (!command(std.mem.trim(u8, line, " "))) {
+            if (!command(owner, std.mem.trim(u8, line, " "))) {
                 lines.clear();
                 break;
             }
@@ -137,37 +135,37 @@ pub fn main() !void {
     }
 }
 
-fn command(cmd: []const u8) bool {
+fn command(owner: console.Identity, cmd: []const u8) bool {
     if (std.mem.eql(u8, cmd, "uf2")) {
         board.reboot_to_bootloader();
     } else if (std.mem.eql(u8, cmd, "dog")) {
-        _ = write("PROBE dog: GPREGRET2=0xA5, starving the watchdog\r\n", .{});
+        _ = write(owner, "PROBE dog: GPREGRET2=0xA5, starving the watchdog\r\n", .{});
         p.POWER.GPREGRET2.raw = 0xA5;
         starve();
     } else if (std.mem.eql(u8, cmd, "fall")) {
-        _ = write("PROBE fall: GPREGRET=0x57, starving the watchdog\r\n", .{});
+        _ = write(owner, "PROBE fall: GPREGRET=0x57, starving the watchdog\r\n", .{});
         p.POWER.GPREGRET.raw = 0x57;
         starve();
     } else if (std.mem.eql(u8, cmd, "soft")) {
-        _ = write("PROBE soft: fed, soft reset\r\n", .{});
+        _ = write(owner, "PROBE soft: fed, soft reset\r\n", .{});
         feed();
         microzig.cpu.peripherals.scb.AIRCR.write(.{ .VECTRESET = 0, .VECTCLRACTIVE = 0, .SYSRESETREQ = 1, .PRIGROUP = 0, .ENDIANNESS = 0, .VECTKEY = 0x05FA });
         starve();
     } else if (std.mem.eql(u8, cmd, "lockup")) {
-        _ = write("PROBE lockup: fault with FAULTMASK set\r\n", .{});
+        _ = write(owner, "PROBE lockup: fault with FAULTMASK set\r\n", .{});
         // A fault that cannot escalate locks the core up (ARMv7-M ARM, B1.5.15).
         asm volatile ("cpsid f\n udf #0");
         starve();
     }
-    return write("PROBE unknown command: {s}\r\n", .{cmd});
+    return write(owner, "PROBE unknown command: {s}\r\n", .{cmd});
 }
 
 var usb_tx_buff: [console.Lines.capacity + 64]u8 = undefined;
 
-fn write(comptime fmt: []const u8, args: anytype) bool {
+fn write(owner: console.Identity, comptime fmt: []const u8, args: anytype) bool {
     const tx = std.fmt.bufPrint(&usb_tx_buff, fmt, args) catch {
         std.log.err("probe CDC response exceeds its TX buffer", .{});
         return true;
     };
-    return console.write_all(&usb_device, &usb_controller, tx);
+    return console.write_all(&usb_device, &usb_controller, owner, tx);
 }
