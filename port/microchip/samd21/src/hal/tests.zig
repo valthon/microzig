@@ -29,6 +29,8 @@ test {
     _ = @import("ws2812.zig");
     _ = @import("ws2812_tests.zig");
     _ = @import("ptc_tests.zig");
+    _ = @import("pdm_decimator.zig");
+    _ = @import("pdm_microphone_tests.zig");
 }
 
 const Fake = struct {

@@ -393,7 +393,7 @@ until the test overwrites it.
 | 10 NeoPixels | PB23 | SERCOM5 as SPI, fed by DMAC |
 | LIS3DH accelerometer | PA00, PA01, interrupt PA13 | SERCOM1 I2C, EIC |
 | 2 MB SPI flash | PA16, PA20, PA21, select PB22 | SERCOM3 SPI, DMAC |
-| Microphone (PDM) | clock PA10, data PA08 | I2S receive, DMAC |
+| Microphone (PDM) | clock PA10, data PA08 | I2S receive on a generator of its own, DMAC ring |
 | Speaker and its amplifier's shutdown | PA02, PA30 | DAC, DMAC paced by TC5 |
 | Infrared transmit, receive, proximity | PA23, PA12, PA04 | TCC0 carrier and TCC1 envelope with DMAC; EIC, event system and TC3; ADC |
 | Light sensor, thermistor | PA11, PA09 | ADC |
@@ -434,6 +434,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
 | `drivers/src/storage/spi_nor.zig`, [below](#the-spi-flash) | the SPI flash; portable | nothing |
 | rings in `hal/dmac.zig` ([DMAC](samd21-dmac.md#rings)) | audio in both directions; `dma_self_test` covers them | nothing |
+| `hal/pdm_microphone.zig` ([audio](samd21-audio.md)) | the microphone | the rings |
 
 These examples show the devices at work on the board:
 
@@ -441,6 +442,7 @@ These examples show the devices at work on the board:
 | --- | --- |
 | `infrared` | sending and receiving a frame, proximity |
 | `spi_flash` | identity and size, a read, and a write to a spare sector |
+| `sound_level` | the microphone's level on the NeoPixels |
 
 ### The SPI flash
 

@@ -16,6 +16,8 @@ pub const spi = @import("hal/spi.zig");
 pub const uart = @import("hal/uart.zig");
 pub const ws2812 = @import("hal/ws2812.zig");
 pub const ptc = @import("hal/ptc.zig");
+pub const pdm_decimator = @import("hal/pdm_decimator.zig");
+pub const pdm_microphone = @import("hal/pdm_microphone.zig");
 pub const drivers = @import("hal/drivers.zig");
 
 pub const HAL_Options = struct {
