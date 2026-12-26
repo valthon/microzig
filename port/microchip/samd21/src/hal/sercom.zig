@@ -132,15 +132,7 @@ pub fn Block(comptime number: u3) type {
         /// generator. Neither is closed again: another driver can use the block, and the slow clock of
         /// all SERCOMs is one channel (DS 15.8.3, ER 1.5.1).
         pub fn connect(generator: clocks.Generator) clocks.Error!void {
-            {
-                const cs = microzig.interrupt.enter_critical_section();
-                defer cs.leave();
-                // DS 11.6.2.3. An image that started without a reset can inherit the protection.
-                clocks.enable_bus(.pac2);
-                defer clocks.disable_bus(.pac2);
-                clocks.clear_protection(microzig.chip.peripherals.PAC2, @as(u32, 1) << (2 + number));
-            }
-            clocks.enable_bus(@field(clocks.Bus, "sercom" ++ name));
+            clocks.open_bus(@field(clocks.Bus, "sercom" ++ name));
             try clocks.connect(@field(clocks.Channel, "SERCOM" ++ name ++ "_CORE"), generator);
         }
 

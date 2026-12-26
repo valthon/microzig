@@ -121,6 +121,9 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [SAMD21 startup, clocks and time base](samd21.md) | SAMD21 chip definition, startup order, clock choices, SysTick time base, UF2 memory layout, Circuit Playground Express board |
 | [SAMD21 DMA controller](samd21-dmac.md) | channel claims, one-block transfers, results, stopping a transfer, priorities |
 | [SAMD21 SERCOM drivers](samd21-sercom.md) | interrupt-driven I2C with bus recovery, SPI, UART, NeoPixels through SPI, time sharing of SERCOM5 |
+| [SAMD21 ADC](samd21-adc.md) | averaged single readings against the supply, saturation, sharing with touch and audio |
+| [SAMD21 external interrupts](samd21-eic.md) | interrupt lines, pins that share a line, edges and levels, lines as events |
+| [SAMD21 infrared](samd21-infrared.md) | carrier and envelope by timers and DMA, capture of received marks, NEC protocol, timer ownership of the port |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
 | [EFR32MG24 port and the XIAO MG24](efr32mg24.md) | chip and board, bus security, startup, clocks, time base, flashing and recovery, phases of the port (design) |
 | [EFR32MG24 peripheral drivers](efr32mg24-peripherals.md) | LDMA, UART, SPI, I²C, TIMER, PWM, IADC, watchdog, and internal flash for the key-value store |

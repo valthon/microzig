@@ -13,6 +13,10 @@
 | `uart_self_test` checks the UART driver on pads A2, A5 and A7 | yes | no |
 | `neopixels` turns a rainbow around the ten NeoPixels | yes | no |
 | `neopixel_self_test` checks the NeoPixel driver and the time sharing of its SERCOM | yes | no |
+| `adc_self_test` checks the ADC driver, the DAC and the analog sensors | yes | no |
+| `eic_self_test` checks the external interrupt driver and a timer capture of a pin | yes | no |
+| `infrared` sends and receives remote-control commands and shows how near an object is | yes | no |
+| `ir_self_test` checks the infrared transmitter and receiver | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -27,6 +31,13 @@ The board target keeps the board's UF2 bootloader and needs no debug probe:
 PA17 is the red LED. In `buttons`, button A turns it on, B
 blinks it fast, and A with B blinks it slowly. Moving the slide switch to "+" swaps on
 and off.
+
+In `infrared`, each press of button A sends an NEC command to address 4, starting with 1. The first
+eight NeoPixels show the last command that the receiver heard, one bit each in blue. It hears the board's own
+frames, another board and remote controls. The last two turn red when something near the board sends the light of
+the infrared LED back. That light waits until no frame arrives, but a frame that starts during it is
+lost: then press the button of the remote control again. The LED also reaches the sensor directly, so keep everything
+away from the board while the example starts and measures that.
 
 An image can open the drive itself with `microzig.board.reset_to_bootloader()`.
 
@@ -59,6 +70,9 @@ The first four bytes name the test:
 - `IC21`: I2C
 - `UA21`: UART
 - `NP21`: NeoPixels
+- `AD21`: ADC
+- `EI21`: external interrupts
+- `IR21`: infrared
 
 ## Startup self-test
 
@@ -210,6 +224,37 @@ connected to pads A4 and A5, which share a SERCOM with the LEDs.
 
 At the end the LEDs show red, green, blue and white in turn, dimly. Look at them once: the test can't tell
 what the LEDs make of the signal. It needs a 48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
+
+## ADC self-test
+
+`adc_self_test` reads the internal inputs: a quarter of the supply, the bandgap, and the DAC at five levels. Then
+it reads the thermistor, the light sensor and the proximity sensor. Run it between 0 and 50 °C, and not in
+direct sunlight. Nothing may be connected to pads A0 and A4. It keeps the speaker's amplifier off.
+
+The readings of A4 with its pull-up and its pull-down on are stored but not judged. The data sheet
+does not say whether a pull works on an analog pin.
+
+## External interrupt self-test
+
+`eic_self_test` makes its own edges and counts the calls of the driver. It inverts the polarity of the
+accelerometer's interrupt pin over I2C, and it switches the pull resistor of pad A4 between up and down. Nothing
+may be connected to pads A0, A4 and A5.
+
+Then it holds A4 low for 400 µs of a 1 ms period and measures both times with TC3, which gets the level of the
+pin through the event system without the CPU.
+
+If only the checks that use A4 fail and the levels at 0x30 of the record are not 0x55, the pull does not work
+while the interrupt controller has the pin, which the data sheet does not say.
+
+## Infrared self-test
+
+`ir_self_test` sends frames with the infrared LED. With interrupts masked it reads back at the LED's pin in which
+units the carrier is on, and measures the carrier. It stops a frame in a mark, and makes the DMAC
+read from an address without memory. After each step the LED must be dark. The proximity sensor must read more
+during the carrier than without it.
+
+Then the receiver listens to four frames. The light of the LED reaches it directly on this board. A run without any
+received frame passes too, so look at the counts at 0x44 of the record. Other remote controls must be silent.
 
 ## Flash result
 
@@ -499,6 +544,115 @@ The two values at 0x64, and those at 0x6C, differ by the time to configure the S
 
 Results are 0 for none, 1 `Busy`, 2 `DmaFailed`, 3 `Timeout`, 4 `TooManyLeds`, 5 `NoChannel`, 6 `NoPullUp`, 7
 `BusStuck`, 8 `Overrun`, 9 `NotConnected`, 10 another error, and 255 not run.
+
+### ADC record
+
+A count goes from 0 to 4096, the supply. A reading that failed is stored as 0x10000 plus its result, below.
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `41 44 32 31` (`AD21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Count of a quarter of the supply |
+| 0x18 | Count of the bandgap |
+| 0x1C | Supply in mV, from the bandgap's typical 1.1 V |
+| 0x20–0x30 | Counts of the DAC at 0, 256, 512, 768 and 1023 of 1023 |
+| 0x34–0x38 | Counts of pad A4 with its pull-up, and with its pull-down |
+| 0x3C–0x44 | Counts of the thermistor, the light sensor and the proximity sensor |
+| 0x48–0x4C | Shortest and longest of several readings of a quarter of the supply, in CPU cycles |
+| 0x50–0x54 | Lowest and highest count of these readings |
+| 0x58 | Count of a quarter of the supply, read with interrupts masked |
+| 0x5C | First error where none is expected |
+| 0x60–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | `NotReady` before `init` and after `deinit`, `init` and `deinit` twice each, and a reading after a second start |
+| 1 | A quarter of the supply reads as 1024 |
+| 2 | The supply is between 3.0 and 3.6 V, within the 2 % of the bandgap |
+| 3 | The DAC's levels, in order and in proportion |
+| 4 | A reading takes more than 320 µs and less than 1 ms |
+| 5 | A reading with interrupts masked |
+| 6 | The thermistor shows between 0 and 50 °C |
+| 7 | The light sensor is not saturated |
+
+Results are 0 for none, 1 `Timeout`, 2 `ChannelInUse`, 3 `ChannelLocked`, 4 `Busy` and 5 `NotReady`.
+
+### External interrupt record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `45 49 32 31` (`EI21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Result, below, of an `attach` of A5 while A0 holds the line of both |
+| 0x18–0x20 | Calls for four pulses of the accelerometer's pin: rising edges, falling edges, both |
+| 0x24–0x2C | The same for four pulses of A4 |
+| 0x30 | Levels of A4 after each of these pulls, up and down in turn, the first in bit 0. 0x55 if the pull works |
+| 0x34 | Calls after `attach` without an edge |
+| 0x38–0x3C | Calls while interrupts are masked, during which there are two edges, and after that |
+| 0x40 | Calls for an edge right before `detach` |
+| 0x44 | Calls when the first one makes another edge |
+| 0x48–0x4C | CPU cycles of the low time and the period, as the CPU made them |
+| 0x50–0x54 | The same, as the timer measured them |
+| 0x58 | INTFLAG of the timer after the period |
+| 0x5C | First error where none is expected |
+| 0x60–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | `Busy` for a second pin on a line and for a second `attach`, and the line is free after `detach` |
+| 1 | 4, 4 and 8 calls for the accelerometer's pin |
+| 2 | 4, 4 and 8 calls for A4, and the levels follow the pull |
+| 3 | No call without an edge |
+| 4 | Two masked edges give one call, after the mask |
+| 5 | No call after `detach`, also for the next user of the line |
+| 6 | An edge during a call gives another one |
+| 7 | The timer's times are within 200 cycles of the CPU's |
+
+Results are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `ChannelInUse`, 4 `ChannelLocked`, 5 `UnsupportedPull`, 6 an I2C
+error, and 255 not run.
+
+### Infrared record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `49 52 32 31` (`IR21`) |
+| 0x04 | Version, currently 2 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Units of a frame in whose middle the carrier was on or off when it should not be, or 0xFFFFFFFF |
+| 0x18–0x1C | CPU cycles of this frame, and those that it should last |
+| 0x20–0x24 | Periods of the carrier at the pin, and the CPU cycles that they took |
+| 0x28 | Share of the time for which the pin was high in the mark before these, in thousandths |
+| 0x2C | Checks after which the LED was not dark, by bit number |
+| 0x30–0x34 | Results, below, of two waits after the DMAC read from an address without memory |
+| 0x38 | CPU cycles of the carrier for the proximity sensor |
+| 0x3C–0x40 | Counts of the proximity sensor without the carrier and with it, 4096 for the supply, or 0xFFFFFFFF |
+| 0x44–0x48 | Frames that came back as sent, and others |
+| 0x4C | The first of the others: the command in the low byte, and the address above it |
+| 0x50–0x54 | Frames that the receiver dropped, and overruns |
+| 0x58 | First error where none is expected |
+| 0x5C–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | Calls in the wrong phase fail with the right error, and the transmitter starts again after `deinit` |
+| 1 | The carrier is on and off as the frame says, and the frame lasts its time within 2,600 cycles |
+| 2 | A carrier of 37.5 to 38.5 kHz against the CPU clock, high for 25 to 42 % of the time |
+| 3 | `stop` in a mark turns the LED off, and the next frame can be sent |
+| 4 | `BusError` once, then success, and the next frame can be sent |
+| 5 | The proximity sensor reads at least 11 counts more with the carrier than without it, and the carrier lasts less than 4 ms |
+| 6 | No received frame differs from the one sent, and the receiver reports a line that is taken |
+
+Results are 0 for none, 1 `Busy`, 2 `NotReady`, 3 `Timeout`, 4 `TooLong`, 5 `BusError`, 6 `NoChannel`,
+7 `ChannelInUse` and 8 `ChannelLocked`.
 
 ### Hang record
 

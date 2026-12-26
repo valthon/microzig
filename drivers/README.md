@@ -83,6 +83,9 @@ Drivers with a checkmark are already implemented, drivers without are missing:
   - [ ] [ST7735](https://github.com/ZigEmbeddedGroup/microzig/issues/250) (WIP)
   - [ ] [ILI9488](https://github.com/ZigEmbeddedGroup/microzig/issues/249)
 
+- **Infrared**
+  - [x] NEC remote-control frames, encoder and decoder without repeat frames
+
 - **LED**
   - [x] WS2812
 

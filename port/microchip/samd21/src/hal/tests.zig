@@ -9,6 +9,12 @@ test {
     _ = @import("gpio_pad.zig");
     _ = @import("dmac_rules.zig");
     _ = @import("dmac_tests.zig");
+    _ = @import("adc.zig");
+    _ = @import("adc_tests.zig");
+    _ = @import("eic.zig");
+    _ = @import("eic_tests.zig");
+    _ = @import("infrared.zig");
+    _ = @import("infrared_tests.zig");
     _ = @import("sercom.zig");
     _ = @import("sercom_rates.zig");
     _ = @import("sercom_tests.zig");
