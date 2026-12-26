@@ -18,9 +18,10 @@ pub fn init() SystickError!void {
     if (microzig.cpu.using_ram_vector_table) {
         microzig.cpu.ram_vector_table.SysTick = .{ .c = SysTick_handler };
     } else {
-        const vector_table: *microzig.cpu.VectorTable = @ptrFromInt(0x0);
+        // The table is at address zero, an alias of the flash, until something moves it.
+        const vector_table: *allowzero const microzig.chip.VectorTable = @ptrFromInt(microzig.cpu.peripherals.scb.VTOR);
         // SysTick_Handler need to be setup in the interrupt table
-        std.debug.assert(vector_table.SysTick.* == @intFromPtr(&SysTick_handler));
+        std.debug.assert(vector_table.SysTick.c == &SysTick_handler);
     }
 
     const use_processor_clk = if (hal.get_sys_clk() > hal.get_systick_clk()) false else true;
