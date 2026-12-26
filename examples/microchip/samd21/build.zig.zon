@@ -1,0 +1,14 @@
+.{
+    .name = .examples_microchip_samd21,
+    .fingerprint = 0x2e15400986af1d1c,
+    .version = "0.0.0",
+    .dependencies = .{
+        .microzig = .{ .path = "../../.." },
+    },
+
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

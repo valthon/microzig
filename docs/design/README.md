@@ -118,6 +118,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP32-P4 Ethernet](esp32-p4-ethernet.md) | EMAC and IP101GRI as the second Ethernet `Link`, portable clause 22 PHY, RX checksum offload |
 | [RP2xxx sleep, dormant and POWMAN low power](rp2xxx-low-power.md) | RP2040/RP2350 sleep and dormant entry, clock restore, wake sources, POWMAN P1 restart and wake reason |
 | [WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN](ch32v-peripherals.md) | CH32V20x/V30x HAL drivers, family differences, USBD and CAN sharing |
+| [SAMD21 startup, clocks and time base](samd21.md) | SAMD21 chip definition, startup order, clock choices, SysTick time base, UF2 memory layout, Circuit Playground Express board |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
 | [EFR32MG24 port and the XIAO MG24](efr32mg24.md) | chip and board, bus security, startup, clocks, time base, flashing and recovery, phases of the port (design) |
 | [EFR32MG24 peripheral drivers](efr32mg24-peripherals.md) | LDMA, UART, SPI, I²C, TIMER, PWM, IADC, watchdog, and internal flash for the key-value store |

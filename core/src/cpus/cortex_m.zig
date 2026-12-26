@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const microzig = @import("microzig");
 const mmio = microzig.mmio;
 const VectorTable = microzig.chip.VectorTable;
+const priority_word = @import("cortex_m/priority_word.zig");
 
 const Core = enum {
     cortex_m0,
@@ -238,12 +239,41 @@ pub const interrupt = struct {
 
     pub fn set_priority(comptime int: Interrupt, priority: Priority) void {
         assert_not_exception(int);
-        nvic.IPR[@backingInt(int)] = @as(u8, @backingInt(priority)) << priority_shift;
+        const num: comptime_int = @backingInt(int);
+        const value = @as(u8, @backingInt(priority)) << priority_shift;
+        switch (cortex_m) {
+            .cortex_m0,
+            .cortex_m0plus,
+            => {
+                // Another context may be changing an interrupt in the same word.
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                priority_word.set(&nvic.IPR, num, value);
+            },
+            .cortex_m3,
+            .cortex_m33,
+            .cortex_m4,
+            .cortex_m55,
+            .cortex_m7,
+            => nvic.IPR[num] = value,
+        }
     }
 
     pub fn get_priority(comptime int: Interrupt) Priority {
         assert_not_exception(int);
-        return @fromBackingInt(@truncate(peripherals.nvic.IPR[@backingInt(int)] >> priority_shift));
+        const num: comptime_int = @backingInt(int);
+        const value = switch (cortex_m) {
+            .cortex_m0,
+            .cortex_m0plus,
+            => priority_word.get(&nvic.IPR, num),
+            .cortex_m3,
+            .cortex_m33,
+            .cortex_m4,
+            .cortex_m55,
+            .cortex_m7,
+            => nvic.IPR[num],
+        };
+        return @fromBackingInt(@truncate(value >> priority_shift));
     }
 };
 
@@ -711,6 +741,14 @@ pub const startup_logic = struct {
         for (@typeInfo(@TypeOf(microzig.options.interrupts)).@"struct".field_names) |field_name| {
             const maybe_handler = @field(microzig.options.interrupts, field_name);
             const maybe_default = get_hal_default_handler(field_name);
+
+            // Some vendors' register files list the reset vector among the interrupts. It always
+            // enters the start-up code.
+            if (std.mem.eql(u8, field_name, "Reset")) {
+                if (maybe_handler != null or maybe_default != null)
+                    @compileError("The Reset vector enters MicroZig's start-up code; it cannot have a handler.");
+                continue;
+            }
 
             @field(tmp, field_name) = blk: {
                 if (maybe_handler) |handler| {

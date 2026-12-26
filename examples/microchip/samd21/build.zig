@@ -1,0 +1,89 @@
+const std = @import("std");
+const microzig = @import("microzig");
+
+const MicroBuild = microzig.MicroBuild(.{
+    .samd21 = true,
+});
+
+const ClockSource = enum { osc8m, dfll48m, dfll48m_usb };
+const result_row = 0x3ff00;
+const trace_address = 0x2000_7fc0;
+const trace_size = 56;
+
+pub fn build(b: *std.Build) void {
+    const optimize = b.standardOptimizeOption(.{});
+    const maybe_example = b.option([]const u8, "example", "only build matching examples");
+
+    const mz_dep = b.dependency("microzig", .{});
+    const mb = MicroBuild.init(b, mz_dep) orelse return;
+
+    const chip = mb.ports.samd21.chips.atsamd21g18;
+    const board = mb.ports.samd21.boards.adafruit.circuit_playground_express;
+    const self_test_clock = b.option(ClockSource, "self-test-clock", "clock for startup_self_test (default: the target's own)");
+    const self_test_options = b.addOptions();
+    self_test_options.addOption(?[]const u8, "clock", if (self_test_clock) |source| @tagName(source) else null);
+    self_test_options.addOption(usize, "result_row", result_row);
+    self_test_options.addOption(usize, "trace_address", trace_address);
+    self_test_options.addOption(usize, "trace_size", trace_size);
+
+    const available_examples = [_]Example{
+        .{ .target = chip, .name = "atsamd21g18-blinky", .file = "src/blinky.zig" },
+        .{ .target = chip, .name = "atsamd21g18-startup_self_test", .file = "src/startup_self_test.zig", .self_test = true },
+
+        .{ .target = board, .name = "circuit_playground_express-blinky", .file = "src/blinky.zig" },
+        .{ .target = board, .name = "circuit_playground_express-buttons", .file = "src/buttons.zig" },
+        .{ .target = board, .name = "circuit_playground_express-startup_self_test", .file = "src/startup_self_test.zig", .self_test = true },
+    };
+
+    for (available_examples) |example| {
+        // If we specify example, only select the ones that match
+        if (maybe_example) |selected_example|
+            if (!std.mem.containsAtLeast(u8, example.name, 1, selected_example))
+                continue;
+
+        // `add_firmware` basically works like addExecutable, but takes a
+        // `microzig.Target` for target instead of a `std.zig.CrossTarget`.
+        //
+        // The target will convey all necessary information on the chip,
+        // cpu and potentially the board as well.
+        const fw = mb.add_firmware(.{
+            .name = example.name,
+            .target = if (example.self_test) with_reserved_memory(b, example.target) else example.target,
+            .optimize = optimize,
+            .root_source_file = b.path(example.file),
+        });
+
+        if (example.self_test) fw.exe.root_module.addOptions("self_test_options", self_test_options);
+
+        // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
+        // and allows installing the firmware as a typical firmware file.
+        //
+        // This will also install into `$prefix/firmware` instead of `$prefix/bin`.
+        mb.install_firmware(fw, .{});
+
+        // For debugging, we also always install the firmware as an ELF file
+        mb.install_firmware(fw, .{ .format = .elf });
+    }
+}
+
+/// Ends the linker's flash at the self-test's result row and its RAM at the trace of a hang.
+fn with_reserved_memory(b: *std.Build, target: *const microzig.Target) *const microzig.Target {
+    var chip = target.chip;
+    const regions = b.allocator.dupe(microzig.MemoryRegion, chip.memory_regions) catch @panic("out of memory");
+    for (regions) |*region| {
+        switch (region.tag) {
+            .flash => region.length = result_row - region.offset,
+            .ram => region.length = trace_address - region.offset,
+            .none => {},
+        }
+    }
+    chip.memory_regions = regions;
+    return target.derive(.{ .chip = chip });
+}
+
+const Example = struct {
+    target: *const microzig.Target,
+    name: []const u8,
+    file: []const u8,
+    self_test: bool = false,
+};

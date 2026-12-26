@@ -1,0 +1,14 @@
+.{
+    .name = .mz_port_microchip_samd21,
+    .fingerprint = 0xc98b1589b27c4b7f,
+    .version = "0.0.0",
+    .dependencies = .{
+        .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "patches",
+        "src",
+    },
+}

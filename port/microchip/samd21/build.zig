@@ -1,0 +1,82 @@
+const std = @import("std");
+const microzig = @import("microzig/build-internals");
+
+const Self = @This();
+
+chips: struct {
+    atsamd21g18: *const microzig.Target,
+},
+
+boards: struct {
+    adafruit: struct {
+        circuit_playground_express: *const microzig.Target,
+    },
+},
+
+pub fn init(dep: *std.Build.Dependency) ?Self {
+    const b = dep.builder;
+
+    const chip_atsamd21g18: microzig.Target = .{
+        .dep = dep,
+        .preferred_binary_format = .elf,
+        .zig_target = .{
+            .cpu_arch = .thumb,
+            .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m0plus },
+            .os_tag = .freestanding,
+            .abi = .eabi,
+        },
+        .hal = .{ .root_source_file = b.path("src/hal.zig") },
+        .chip = .{
+            .name = "ATSAMD21G18A",
+            .url = "https://www.microchip.com/en-us/product/ATSAMD21G18",
+            .register_definition = .{ .atdf = b.path("src/chips/ATSAMD21G18A.atdf") },
+            .patch_files = &.{b.path("patches/serial_number.zon")},
+            .memory_regions = &.{
+                .{ .tag = .flash, .offset = 0x00000000, .length = 256 * 1024, .access = .rx },
+                .{ .tag = .ram, .offset = 0x20000000, .length = 32 * 1024, .access = .rwx },
+            },
+        },
+    };
+
+    // Adafruit's uf2-samdx1 bootloader takes the first 8 KiB of flash (inc/uf2format.h,
+    // APP_START_ADDRESS) and keeps its reset flag in the last word of RAM (inc/uf2.h,
+    // DBL_TAP_PTR). The second-last word stays free too, so the stack top is 8-byte aligned.
+    var chip_behind_uf2 = chip_atsamd21g18.chip;
+    chip_behind_uf2.memory_regions = &.{
+        .{ .tag = .flash, .offset = 0x00002000, .length = 0x40000 - 0x2000, .access = .rx },
+        .{ .tag = .ram, .offset = 0x20000000, .length = 0x8000 - 8, .access = .rwx },
+    };
+
+    return .{
+        .chips = .{ .atsamd21g18 = chip_atsamd21g18.derive(.{}) },
+        .boards = .{
+            .adafruit = .{
+                .circuit_playground_express = chip_atsamd21g18.derive(.{
+                    .preferred_binary_format = .{ .uf2 = .{ .family_id = .SAMD21 } },
+                    .chip = chip_behind_uf2,
+                    .board = .{
+                        .name = "Circuit Playground Express",
+                        .url = "https://www.adafruit.com/product/3333",
+                        .root_source_file = b.path("src/boards/adafruit_circuit_playground_express.zig"),
+                    },
+                }),
+            },
+        },
+    };
+}
+
+pub fn build(b: *std.Build) void {
+    const test_step = b.step("test", "Run platform agnostic unit tests");
+    for ([_][]const u8{
+        "src/hal/tests.zig",
+        "../../../examples/microchip/samd21/src/dfll_check.zig",
+    }) |root| {
+        const unit_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(root),
+                .target = b.graph.host,
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    }
+}
