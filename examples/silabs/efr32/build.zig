@@ -90,6 +90,8 @@ pub fn build(b: *std.Build) void {
         probe.get_emitted_elf().addStepDependencies(test_step);
     }
 
+    add_radio_rejection_tests(b, mb, test_step);
+
     for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_engines_selftest" }) |name| {
         if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
         const radio = std.mem.startsWith(u8, name, "rail_");
@@ -136,6 +138,68 @@ pub fn build(b: *std.Build) void {
             .sdk_path = sdk_path,
         });
         mb.install_firmware(firmware, .{});
+    }
+}
+
+/// Options that an image with the radio must not have. Each fails to compile
+/// before the closed library is needed.
+fn add_radio_rejection_tests(b: *std.Build, mb: *MicroBuild, test_step: *std.Build.Step) void {
+    const sources = b.addWriteFiles();
+    const needs_crystal_time = "needs HAL_Options.time_base = .timer1 on a clock plan whose em01a is not .fsrco";
+    const cases = [_]struct { name: []const u8, options: []const u8, check: []const u8, diagnostic: []const u8 }{
+        .{
+            .name = "radio-vector",
+            .options = ".interrupts = .{ .FRC = .{ .c = claimed } }, .hal = .{ .radio = .{} }",
+            .check = "",
+            .diagnostic = "Interrupt FRC belongs to RAIL",
+        },
+        .{
+            .name = "radio-without-time",
+            .options = ".hal = .{ .radio = .{}, .time_base = .none }",
+            .check = "mz.hal.radio.require_crystal_time();",
+            .diagnostic = needs_crystal_time,
+        },
+        .{
+            .name = "radio-time-on-fsrco",
+            .options =
+            \\.hal = .{ .radio = .{}, .clock = .{ .custom = .{ .sysclk = .hfxo, .em01a = .fsrco,
+            \\    .em01c = .fsrco, .pclk_div = .div1, .rhclk_div = .div1 } } }
+            ,
+            .check = "mz.hal.radio.require_crystal_time();",
+            .diagnostic = needs_crystal_time,
+        },
+        .{
+            .name = "driver-without-radio",
+            .options = "",
+            .check = "_ = mz.hal.ieee802154.Radio(.{});",
+            .diagnostic = "The IEEE 802.15.4 driver needs HAL_Options.radio",
+        },
+        .{
+            .name = "driver-without-radioaes",
+            .options = ".hal = .{ .radio = .{}, .ieee802154_enhanced = true }",
+            .check = "_ = mz.hal.ieee802154.Radio(.{});",
+            .diagnostic = "HAL_Options.ieee802154_enhanced needs radioaes.resources() in the HAL option `claims`",
+        },
+    };
+    for (cases) |case| {
+        const firmware = mb.add_firmware(.{
+            .name = case.name,
+            .target = mb.ports.efr32.boards.seeed_xiao_mg24,
+            .optimize = .small,
+            .root_source_file = sources.add(b.fmt("{s}.zig", .{case.name}), b.fmt(
+                \\const mz = @import("microzig");
+                \\pub const microzig_options: mz.Options = .{{ {s} }};
+                \\pub const panic = mz.panic;
+                \\comptime {{
+                \\    mz.export_startup();
+                \\    {s}
+                \\}}
+                \\pub fn main() void {{}}
+                \\fn claimed() callconv(.c) void {{}}
+            , .{ case.options, case.check })),
+        });
+        firmware.exe.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&firmware.exe.step);
     }
 }
 

@@ -2,7 +2,7 @@
 
 Covers: port/silabs/efr32/src/hal/radio/, port/silabs/efr32/tools/, examples/silabs/efr32/
 
-Status: linking RAIL and the radio trial are implemented. The portable driver and Bluetooth are designs.
+Status: linking RAIL, the radio trial and the IEEE 802.15.4 driver are implemented. Bluetooth is a design.
 
 Sources: "SDK" is Silicon Labs' Simplicity SDK 2026.12.0, "RM" the EFR32xG24 reference manual
 Rev 1.1, "SCH" Seeed's XIAO MG24 schematic v1.1.
@@ -92,25 +92,8 @@ archive holds only pointers, and an archive of the whole SDK is well over 100 MB
 
 ## IEEE 802.15.4 driver
 
-`hal/radio/ieee802154.zig` implements `IEEE802154_Radio`, and follows the state machine in
-[ieee802154.md](ieee802154.md) and the decisions in [ieee802154-enhanced.md](ieee802154-enhanced.md).
-Its own phase, ownership, event and entry point tables are written and reviewed before the
-code, after the radio trial has answered the questions below.
-
-| Interface | RAIL |
-| --- | --- |
-| `receive`, `sleep`, `disable` | `sl_rail_start_rx`, `sl_rail_idle` |
-| `receive_at`, timed transmit | scheduled RX and TX on RAIL's microsecond clock |
-| CSMA, `cca`, `energy_scan`, `rssi` | CSMA and LBT transmit, RSSI average |
-| Filtering, coordinator, promiscuous mode | `sl_rail_ieee802154_set_addresses` and the matching calls; it holds three address sets, enough for the alternate short address |
-| Immediate ACKs | sent by hardware, frame pending set through `sl_rail_ieee802154_toggle_frame_pending` in the data request event |
-| Enhanced ACKs | built by `drivers/src/ieee802154/ack.zig`, passed to `sl_rail_ieee802154_write_enh_ack` in the same event. RAIL passes version-2 frames only with `SL_RAIL_IEEE802154_E_OPTION_GB868`, and raises the event for data frames only with data frame pending on. Early frame pending raises it before the payload |
-| Frame security | not in RAIL: `drivers/src/ieee802154/ccm.zig` over the RADIOAES block, which needs its own clock and the radio's, and a mask descriptor before the key |
-| `now_us` | RAIL's 32-bit microsecond clock, extended to 64 bits |
-| Bluetooth beside it | the multiprotocol library, selected at comptime |
-
-The driver reuses the pure frame, ACK and CCM code in `drivers/src/ieee802154/`, as the nRF52840 and ESP
-drivers do. It adds nothing to the shared interface.
+`hal/radio/ieee802154.zig` implements `IEEE802154_Radio` over RAIL. Its design, with the tables of
+[`DRIVER_DESIGN.md`](../../DRIVER_DESIGN.md), is [efr32-ieee802154.md](efr32-ieee802154.md).
 
 ## Bluetooth LE
 

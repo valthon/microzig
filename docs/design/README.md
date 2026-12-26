@@ -121,5 +121,6 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [EFR32MG24 peripheral drivers](efr32mg24-peripherals.md) | LDMA, UART, SPI, I²C, TIMER, PWM, IADC, watchdog, and internal flash for the key-value store |
 | [EFR32MG24 crypto hardware](efr32mg24-crypto.md) | Secure Engine mailbox, random numbers, SHA-256, P-256, RADIOAES blocks, provider bindings |
 | [EFR32MG24 low power](efr32mg24-low-power.md) | EM1, EM2 and EM4, wake by time and pin, time across sleep, sleep rules of the drivers, recovery of a sleeping board, what deep sleep with the radio needs |
-| [EFR32 radio](efr32-radio.md) | RAIL and its licences, library download, IEEE 802.15.4 driver plan, Bluetooth LE option, radio trial (design) |
+| [EFR32 radio](efr32-radio.md) | RAIL and its licences, library download, Bluetooth LE option, radio trial (design) |
+| [EFR32MG24 IEEE 802.15.4 driver](efr32-ieee802154.md) | the portable 802.15.4 radio over RAIL: launch, ACKs, timing, recovery, self-test |
 | [CI selection and image comparison](ci.md) | when jobs run, port selection from the build files, package cache, firmware image comparison |

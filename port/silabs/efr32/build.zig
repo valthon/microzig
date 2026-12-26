@@ -144,6 +144,7 @@ pub fn build(b: *std.Build) void {
 
     add_spi_trace_tests(b, test_step);
     add_power_register_tests(b, test_step);
+    add_ieee802154_tests(b, test_step);
     add_clock_rejection_tests(b, test_step);
     add_ownership_rejection_tests(b, test_step);
     add_power_rejection_tests(b, test_step);
@@ -522,6 +523,34 @@ fn preprocess(b: *std.Build, header: std.Build.LazyPath, stubs: std.Build.LazyPa
     return run.addOutputFileArg("device.i");
 }
 
+fn add_ieee802154_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    const drivers = b.createModule(.{
+        .root_source_file = b.path("../../../drivers/src/root.zig"),
+        .target = b.graph.host,
+    });
+    const config = b.addOptions();
+    config.addOption(bool, "asserts", true);
+    drivers.addOptions("config", config);
+    const driver_step = b.step("test-ieee802154-driver", "Run the IEEE 802.15.4 driver on a simulated radio");
+    for ([_][]const u8{
+        "ieee802154_fake_rail_tests.zig",
+        "ieee802154_scenarios.zig",
+        "ieee802154_rules_tests.zig",
+        "ieee802154_tests.zig",
+        "ieee802154_table_tests.zig",
+        "ieee802154_race_tests.zig",
+        "ieee802154_behavior_tests.zig",
+    }) |source| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/hal/radio/{s}", .{source})),
+            .target = b.graph.host,
+            .imports = &.{.{ .name = "radio_drivers", .module = drivers }},
+        }) });
+        driver_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+    test_step.dependOn(driver_step);
+}
+
 fn add_clock_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
     const sources = b.addWriteFiles();
     const plan = b.createModule(.{ .root_source_file = b.path("src/hal/clocks/plan.zig") });
@@ -625,7 +654,8 @@ pub const RailOptions = struct {
     sdk_path: ?[]const u8 = null,
 };
 
-/// Link the IEEE 802.15.4 RAIL library and expose its public API as "rail".
+/// Link the IEEE 802.15.4 RAIL library and expose its public API as "rail" to
+/// the application and to the HAL.
 /// The application selects the vectors with microzig_options.hal.radio.
 pub fn link_rail_msla(port: Self, zig: *std.Build.Step.Compile, options: RailOptions) void {
     const b = port.chips.efr32mg24b220f1536im48.dep.builder;
@@ -674,7 +704,11 @@ pub fn link_rail_msla(port: Self, zig: *std.Build.Step.Compile, options: RailOpt
     for (rail_sources) |path|
         firmware.addCSourceFile(.{ .file = sdk.path(b, path), .flags = &.{"-ffreestanding"} });
     firmware.addObjectFile(sdk.path(b, "rail_library/autogen/librail_release/librail_efr32xg24_llvm_release.a"));
-    firmware.addImport("rail", translate.createModule());
+    // One module, so that the application and the HAL have the same types.
+    const api = translate.createModule();
+    firmware.addImport("rail", api);
+    const core = firmware.import_table.get("microzig").?;
+    core.import_table.get("hal").?.addImport("rail", api);
 }
 
 fn sdk_fetch_module(b: *std.Build) *std.Build.Module {

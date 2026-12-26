@@ -58,6 +58,22 @@ pub const atomic = @import("hal/atomic.zig");
 
 pub const radio = @import("hal/radio/platform.zig");
 
+/// The IEEE 802.15.4 driver on RAIL, for `drivers.base.IEEE802154_Radio`. It
+/// needs `HAL_Options.radio` and the library (`link_rail_msla` in the port's
+/// build.zig). See docs/design/efr32-ieee802154.md.
+pub const ieee802154 = struct {
+    const driver = @import("hal/radio/ieee802154.zig");
+
+    pub const Config = driver.Config;
+
+    pub fn Radio(comptime config: Config) type {
+        if (options.radio == null) @compileError("The IEEE 802.15.4 driver needs HAL_Options.radio");
+        if (options.ieee802154_enhanced and !ownership.claimed(options.claims, .RADIOAES))
+            @compileError("HAL_Options.ieee802154_enhanced needs radioaes.resources() in the HAL option `claims`");
+        return driver.Radio(microzig.drivers, radio.rail.calls(options.ieee802154_enhanced), options.ieee802154_enhanced, config);
+    }
+};
+
 pub const BoardOptions = struct {
     clock: clocks.Config = .hfxo_dpll_78mhz,
     low_frequency: clocks.LfSource = .lfrco,
@@ -75,6 +91,9 @@ pub const HAL_Options = struct {
     em2_debug: bool = false,
     low_power: ?power.Options = null,
     radio: ?radio.Options = null,
+    /// Include enhanced IEEE 802.15.4 MAC support in the radio's driver. It
+    /// encrypts on RADIOAES, so `claims` has to hold `radioaes.resources()`.
+    ieee802154_enhanced: bool = false,
     /// Use driver resource functions to declare instances and pins before clocks resolve.
     claims: []const ownership.Claim = &.{},
     /// Release the default USB serial reservation when the application provides
