@@ -9,6 +9,10 @@ const Lines = @import("lines").Lines;
 ///   host's terminal does, when it connects again or opens the port anew, or null while the port
 ///   has no connection to a host at all. A port that is connected before a terminal opens it returns
 ///   a number then too, so that a host that sends without opening one is answered.
+/// - `awaiting_terminal() bool`, optional, is true while no terminal has opened the connection yet
+///   and the first one to open it will start a new connection number. Text for that first terminal
+///   is held meanwhile, rather than handed to a port that would drop it when the number changes.
+///   It changes only in `connection`. Without it, a port never awaits a terminal.
 /// - `read(buffer: []u8) usize` and `write(bytes: []const u8) usize` move what fits, without waiting.
 /// - `flush() void` sends what `write` took, if the port still holds it. It follows every write.
 /// - `run_command(command: []const u8) bool` runs a command of the board. It returns false for any
@@ -21,6 +25,8 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
     return struct {
         var lines: Lines = .{};
         var line: [openthread.cli.max_line_len + 1]u8 = undefined;
+        /// The last byte read was a CR, so that a LF after it ends no second line.
+        var after_cr = false;
         var logged_faults: u32 = 0;
         var longest_process_us: u64 = 0;
         var longest_command_us: u64 = 0;
@@ -32,16 +38,87 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
 
         /// Text waiting for the host, so that one that does not read never holds up the radio. Text
         /// that does not fit is dropped.
+        ///
+        /// Text belongs to one connection, as `Board.connection()` numbers it, and a change of
+        /// connection drops the text queued for the old one. OpenThread's CLI gives its output no
+        /// command identity and has no way to cancel a pending command, so `out` attributes it. The
+        /// interpreter runs one command at a time: from the line it accepts until the result line,
+        /// line ending and prompt that `Interpreter::OutputResult` writes, and it ignores lines sent
+        /// in between (src/cli/cli.cpp, `Interpreter::ProcessLine`). All output in that span is the
+        /// command's, and goes only to the connection that sent it. Output outside a command, such
+        /// as a log line, goes to the connection current when it is produced. Text produced while
+        /// there is no connection at all, or while the connection awaits its first terminal, waits
+        /// for the first one. A host that sends on a connection awaiting a terminal is that first one.
         pub const out = struct {
             var buffer: [16 * 1024]u8 = undefined;
             var head: usize = 0;
             var len: usize = 0;
+            /// The connection the queued text belongs to. Null while the text waits for a first one.
+            var owner: ?u64 = null;
+            /// The connection at the last `sync`.
+            var current: ?u64 = null;
+            /// The current connection awaits its first terminal (`Board.awaiting_terminal`), and its
+            /// host has sent nothing.
+            var awaiting = false;
+            /// The connection a host sent on while it awaited a terminal.
+            var heard: ?u64 = null;
+            /// The connection that sent the command the interpreter is running.
+            var command: ?u64 = null;
+            /// How far the output has gone through the end of that command.
+            var ending: enum { none, result, line_end } = .none;
 
+            /// Call after every poll of the port with its connection.
+            pub fn sync(connection: ?u64) void {
+                awaiting = connection != null and !same(heard, connection) and
+                    @hasDecl(Board, "awaiting_terminal") and Board.awaiting_terminal();
+                if (same(current, connection)) return;
+                current = connection;
+                if (owner != null) {
+                    owner = null;
+                    head = 0;
+                    len = 0;
+                }
+            }
+
+            /// Call when the host sends on the current connection: one that awaited a terminal now has
+            /// its first, and the text held for it goes there.
+            pub fn hear() void {
+                if (!awaiting) return;
+                awaiting = false;
+                heard = current;
+            }
+
+            /// Call before giving the interpreter a nonempty line. A line given while a command is
+            /// pending is ignored by the interpreter, and leaves the output with that command.
+            pub fn dispatch() void {
+                if (command != null) return;
+                command = current;
+                ending = .none;
+            }
+
+            /// Text of this application, for the current connection, or the first terminal while it
+            /// awaits one.
             pub fn write(text: []const u8) void {
+                if (owner == null and !awaiting) owner = current;
                 for (text[0..@min(text.len, buffer.len - len)]) |byte| {
                     buffer[(head + len) % buffer.len] = byte;
                     len += 1;
                 }
+            }
+
+            /// One piece of the interpreter's output: the callback for `openthread.cli.init`.
+            pub fn reply(text: []const u8) void {
+                const sender = command orelse return write(text);
+                if (same(sender, current)) write(text);
+                // `OutputLine` writes the result and the line ending separately, then the prompt.
+                ending = switch (ending) {
+                    .none => if (std.mem.eql(u8, text, "Done") or std.mem.startsWith(u8, text, "Error ")) .result else .none,
+                    .result => if (std.mem.eql(u8, text, "\r\n")) .line_end else .none,
+                    .line_end => if (std.mem.eql(u8, text, "> ")) {
+                        command = null;
+                        return;
+                    } else .none,
+                };
             }
 
             pub fn print(comptime format: []const u8, args: anytype) void {
@@ -49,8 +126,11 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
                 write(std.fmt.bufPrint(&text, format, args) catch "(line too long)\r\n");
             }
 
-            /// Pass what fits to the port. Requires a connection.
+            /// Pass what fits to the port. Requires a connection. Holds the text while the connection
+            /// awaits its first terminal.
             pub fn send() void {
+                if (awaiting) return;
+                if (len != 0 and owner == null) owner = current;
                 const n = Board.write(buffer[head..@min(head + len, buffer.len)]);
                 head = (head + n) % buffer.len;
                 len -= n;
@@ -58,7 +138,7 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
             }
         };
 
-        /// One pass of the main loop, after `openthread.cli.init(node.instance, out.write)`.
+        /// One pass of the main loop, after `openthread.cli.init(node.instance, out.reply)`.
         pub fn step(node: anytype) void {
             const start = Board.now_us();
             node.process();
@@ -72,13 +152,18 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
         /// The command is borrowed until the next call. The board's own commands run here.
         pub fn read_command() ?[]const u8 {
             const connection: ?u64 = if (Board.connection()) |number| number else null;
+            if (!same(lines.connection, connection)) after_cr = false;
             lines.sync(connection);
+            out.sync(connection);
             if (connection == null) return null;
             defer out.send();
 
             for (0..64) |_| {
                 var byte: [1]u8 = undefined;
                 if (Board.read(&byte) == 0) break;
+                out.hear();
+                const crlf = after_cr and byte[0] == '\n';
+                after_cr = byte[0] == '\r';
                 switch (byte[0]) {
                     0x08, 0x7f => {
                         if (lines.len != 0) {
@@ -87,17 +172,29 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
                         }
                         continue;
                     },
-                    '\r' => out.write("\r\n"),
-                    '\n' => if (lines.len != 0) out.write("\r\n"),
+                    '\r', '\n' => {
+                        // The CR of a CRLF ended the line already.
+                        if (crlf) continue;
+                        out.write("\r\n");
+                    },
                     else => {
                         // Not echoed either, so that the host shows what the buffer holds.
                         if (lines.len == Lines.capacity) continue;
                         out.write(&byte);
                     },
                 }
-                const pushed = lines.push(byte[0]) orelse continue;
+                // Nothing is pushed past the buffer, so a line end that returns no line ends an
+                // empty one.
+                const pushed = lines.push(byte[0]) orelse "";
+                if (byte[0] != '\r' and byte[0] != '\n') continue;
                 // One that fills the buffer may have lost its end. Keep its blanks, so that it is refused.
                 const command = if (pushed.len == Lines.capacity) pushed else std.mem.trim(u8, pushed, " \t");
+                // An empty line is answered here with a prompt, and is not dispatched: the interpreter
+                // answers one with a prompt alone and no result line, which `out` would not see end.
+                if (command.len == 0) {
+                    out.write("> ");
+                    continue;
+                }
                 if (Board.run_command(command)) return null;
                 return command;
             }
@@ -114,6 +211,7 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
         fn run_command(node: anytype, command: []const u8) void {
             if (command.len >= line.len) return out.write("Error: the line is too long\r\n> ");
             if (std.mem.eql(u8, command, "stats")) return print_stats(&node.adapter);
+            out.dispatch();
             @memcpy(line[0..command.len], command);
             line[command.len] = 0;
             openthread.cli.input_line(line[0..command.len :0]);
@@ -127,6 +225,12 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
             longest_command_us = 0;
         }
     };
+}
+
+fn same(a: ?u64, b: ?u64) bool {
+    const x = a orelse return b == null;
+    const y = b orelse return false;
+    return x == y;
 }
 
 fn fault_list(adapter: anytype) FaultList(@TypeOf(adapter)) {
@@ -314,6 +418,39 @@ test "a partial command does not outlive its connection" {
     try std.testing.expectEqualStrings("ping", Fake.command.items);
 }
 
+test "an empty line is answered with one prompt and is not dispatched" {
+    defer Fake.deinit();
+    const cli = CommandLine(Fake.module, struct {
+        pub const connection = Fake.connection;
+        pub const read = Fake.read;
+        pub const write = Fake.write;
+        pub const flush = Fake.flush;
+        pub const run_command = Fake.run_command;
+        pub const now_us = Fake.now_us;
+    });
+    var node: Fake.Node = .{};
+    defer Fake.connected = 1;
+    // CRLF, LF, CR, then blanks alone.
+    Fake.input = "\r\n\n\r \t\r\n";
+    while (Fake.input.len != 0) cli.step(&node);
+    // A CR at the end of one read and its LF in the next end one line.
+    Fake.input = "\r";
+    cli.step(&node);
+    Fake.input = "\n";
+    cli.step(&node);
+    try std.testing.expectEqualStrings("", Fake.command.items);
+    try std.testing.expectEqualStrings("\r\n> \r\n> \r\n>  \t\r\n> \r\n> ", Fake.drain(cli));
+
+    // A line feed in a new terminal ends a line of its own.
+    Fake.input = "\r";
+    cli.step(&node);
+    Fake.connected = 2;
+    Fake.input = "\n";
+    cli.step(&node);
+    try std.testing.expectEqualStrings("\r\n> ", Fake.drain(cli));
+    try std.testing.expectEqualStrings("", Fake.command.items);
+}
+
 test "stats report the faults by reason and the longest pass" {
     defer Fake.deinit();
     const cli = CommandLine(Fake.module, struct {
@@ -376,4 +513,167 @@ test "output past the buffer is dropped and what is held keeps its order" {
     const rest = Fake.drain(cli);
     try std.testing.expectEqual(16 * 1024, first + rest.len);
     try std.testing.expectEqualStrings("4567", rest);
+}
+
+/// OpenThread's interpreter as far as output attribution sees it (src/cli/cli.cpp
+/// `Interpreter::ProcessLine` and `OutputResult`, src/cli/cli_utils.cpp `OutputLine`): each
+/// formatted piece reaches the output callback on its own, and a command ends with its result
+/// line, a line ending and the prompt.
+fn finish_command(cli: type, rows: []const []const u8) void {
+    for (rows) |row| {
+        cli.out.reply(row);
+        cli.out.reply("\r\n");
+    }
+    cli.out.reply("Done");
+    cli.out.reply("\r\n");
+    cli.out.reply("> ");
+}
+
+test "a reply to a command from a closed terminal never reaches the reopened one" {
+    defer Fake.deinit();
+    const cli = CommandLine(Fake.module, struct {
+        pub const connection = Fake.connection;
+        pub const read = Fake.read;
+        pub const write = Fake.write;
+        pub const flush = Fake.flush;
+        pub const run_command = Fake.run_command;
+        pub const now_us = Fake.now_us;
+    });
+    var node: Fake.Node = .{};
+    defer Fake.connected = 1;
+    // A scan answers after the line that started it has returned.
+    Fake.input = "scan\r";
+    cli.step(&node);
+    try std.testing.expectEqualStrings("scan", Fake.command.items);
+    try std.testing.expectEqualStrings("scan\r\n", Fake.drain(cli));
+
+    // The host closes the terminal and opens it again; the scan is still running.
+    Fake.connected = 2;
+    cli.step(&node);
+    cli.out.reply("| PAN  |");
+    Fake.connected = 3;
+    // The interpreter ignores a line sent while the scan is pending.
+    Fake.input = "leader\r";
+    cli.step(&node);
+    finish_command(cli, &.{"| 1234 |"});
+    try std.testing.expectEqualStrings("leader\r\n", Fake.drain(cli));
+
+    // The next command from the reopened terminal gets its reply, and so does a log line.
+    Fake.input = "leader\r";
+    cli.step(&node);
+    finish_command(cli, &.{"leader"});
+    cli.out.write("log line\r\n");
+    try std.testing.expectEqualStrings("leader\r\nleader\r\nDone\r\n> log line\r\n", Fake.drain(cli));
+}
+
+test "text queued for a terminal is dropped when it closes" {
+    defer Fake.deinit();
+    const cli = CommandLine(Fake.module, struct {
+        pub const connection = Fake.connection;
+        pub const read = Fake.read;
+        pub const write = Fake.write;
+        pub const flush = Fake.flush;
+        pub const run_command = Fake.run_command;
+        pub const now_us = Fake.now_us;
+    });
+    var node: Fake.Node = .{};
+    defer Fake.connected = 1;
+    cli.step(&node);
+    cli.out.write("unsent\r\n");
+    Fake.connected = 2;
+    cli.step(&node);
+    cli.out.write("> ");
+    try std.testing.expectEqualStrings("> ", Fake.drain(cli));
+}
+
+test "text queued before any terminal goes to the first one" {
+    defer Fake.deinit();
+    const cli = CommandLine(Fake.module, struct {
+        pub const connection = Fake.connection;
+        pub const read = Fake.read;
+        pub const write = Fake.write;
+        pub const flush = Fake.flush;
+        pub const run_command = Fake.run_command;
+        pub const now_us = Fake.now_us;
+    });
+    var node: Fake.Node = .{};
+    defer Fake.connected = 1;
+    Fake.connected = null;
+    cli.step(&node);
+    cli.out.write("boot\r\n> ");
+    Fake.connected = 1;
+    cli.step(&node);
+    try std.testing.expectEqualStrings("boot\r\n> ", Fake.drain(cli));
+}
+
+/// A port that is connected before any terminal has opened it, and whose first terminal is a new
+/// connection, such as a CDC port in its Initial session. One for each test, so that none shares
+/// another's command line.
+fn Unopened(comptime id: u8) type {
+    return struct {
+        // A type that captures nothing is the same for every call.
+        const test_id = id;
+        var awaiting = true;
+
+        pub const connection = Fake.connection;
+        pub const read = Fake.read;
+        pub const write = Fake.write;
+        pub const flush = Fake.flush;
+        pub const run_command = Fake.run_command;
+        pub const now_us = Fake.now_us;
+
+        pub fn awaiting_terminal() bool {
+            return awaiting;
+        }
+    };
+}
+
+test "text queued on a port no terminal has opened goes to the first one" {
+    defer Fake.deinit();
+    const Port = Unopened(0);
+    const cli = CommandLine(Fake.module, Port);
+    var node: Fake.Node = .{};
+    defer Fake.connected = 1;
+    defer Port.awaiting = true;
+    Fake.connected = 1;
+    Port.awaiting = true;
+    cli.out.write("notice\r\n> ");
+    // The port would take it all, and lose it when the terminal opens.
+    Fake.room = std.math.maxInt(usize);
+    defer Fake.room = 0;
+    cli.step(&node);
+    cli.out.write("log line\r\n");
+    cli.step(&node);
+    try std.testing.expectEqual(0, Fake.output.items.len);
+
+    // The terminal opens a new connection.
+    Fake.connected = 2;
+    Port.awaiting = false;
+    cli.step(&node);
+    try std.testing.expectEqualStrings("notice\r\n> log line\r\n", Fake.output.items);
+}
+
+test "a host that types without opening a terminal is the first one" {
+    defer Fake.deinit();
+    const Port = Unopened(1);
+    const cli = CommandLine(Fake.module, Port);
+    var node: Fake.Node = .{};
+    defer Fake.connected = 1;
+    defer Port.awaiting = true;
+    Fake.connected = 1;
+    Port.awaiting = true;
+    cli.out.write("notice\r\n> ");
+    cli.step(&node);
+    Fake.input = "state\r";
+    cli.step(&node);
+    try std.testing.expectEqualStrings("state", Fake.command.items);
+    finish_command(cli, &.{"detached"});
+    try std.testing.expectEqualStrings("notice\r\n> state\r\ndetached\r\nDone\r\n> ", Fake.drain(cli));
+
+    // Its text is its own, and does not wait for a terminal that opens later.
+    cli.out.write("unsent\r\n");
+    Fake.connected = 2;
+    Port.awaiting = false;
+    cli.step(&node);
+    try std.testing.expectEqualStrings("", Fake.drain(cli));
 }
