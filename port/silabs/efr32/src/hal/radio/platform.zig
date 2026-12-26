@@ -4,15 +4,54 @@ const hal = @import("../../hal.zig");
 const p = mz.chip.peripherals;
 const irq = mz.cpu.interrupt;
 
+/// Need the library: `link_rail_msla` in the port's build.zig.
+pub const rail = @import("rail.zig");
+pub const rail_calls = @import("rail_calls.zig");
+/// The driver behind `hal.ieee802154`, for a self-test that gives it calls of
+/// its own to inject faults.
+pub const ieee802154 = @import("ieee802154.zig");
+
 const atomic = hal.atomic;
 pub const AtomicSection = atomic.Section;
 pub const mask_interrupts = atomic.mask_interrupts;
+
+/// The radio's driver compares `hal.time` with RAIL's clock, which counts the crystal.
+pub fn require_crystal_time() void {
+    if (hal.options.time_base != .timer1 or hal.clocks.selected.config.em01a == .fsrco)
+        @compileError("The radio's driver needs HAL_Options.time_base = .timer1 on a clock plan whose em01a is not .fsrco");
+}
 
 pub const Options = struct {
     priority: irq.Priority = atomic.priority,
     /// Called in the vector after the RAIL handler, with its elapsed DWT cycles.
     interrupt_sample: ?*const fn (u32) void = null,
 };
+
+/// RAIL's interrupt waits for a mask or a higher priority to end.
+pub fn interrupt_pending() bool {
+    inline for (lines) |line| {
+        if (irq.is_enabled(line[0]) and irq.is_pending(line[0])) return true;
+    }
+    return false;
+}
+
+/// The running handler has a higher priority than RAIL's, so it can come into a
+/// callback. One above the mask is among them: the mask is never below RAIL's priority.
+pub fn outranks_radio() bool {
+    const first_interrupt = 16;
+    const first_settable = 4;
+    const active: u32 = asm volatile ("mrs %[active], ipsr"
+        : [active] "=r" (-> u32),
+    );
+    if (active == 0) return false;
+    if (active < first_settable) return true;
+    const peripherals = mz.cpu.peripherals;
+    const priority = if (active < first_interrupt)
+        peripherals.scb.SHPR[active - first_settable]
+    else
+        peripherals.nvic.IPR[active - first_interrupt];
+    return priority < peripherals.nvic.IPR[@backingInt(@as(mz.cpu.Interrupt, lines[0][0]))];
+}
 
 const lines = .{
     .{ .AGC, &AGC_IRQHandler },
