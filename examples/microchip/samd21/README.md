@@ -23,6 +23,8 @@
 | `touch_self_test` checks the touch driver on pads A1 to A7 | yes | no |
 | `spi_flash` reads the flash chip and writes to a spare sector; pad A7 sends the results at 115200 baud | yes | no |
 | `spi_flash_self_test` checks the flash chip's driver | yes | no |
+| `tune` plays a tune on the speaker, and again for button A | yes | no |
+| `audio_self_test` checks the speaker output's driver with the amplifier off | yes | no |
 | `sound_level` shows on the ten NeoPixels how loud it is at the microphone | yes | no |
 | `microphone_self_test` checks the microphone's driver, and that the microphone gives a signal | yes | no |
 
@@ -87,6 +89,7 @@ The first four bytes name the test:
 - `IR21`: infrared
 - `TO21`: touch
 - `FL21`: flash chip
+- `DA21`: audio output
 - `MI21`: microphone
 
 ## Startup self-test
@@ -316,6 +319,18 @@ overwrites the RAM, loses the content of the sector.
 
 The test also reads the chip's identity, compares short reads with a long one, and compares the sectors on both sides
 before and after.
+
+## Audio self-test
+
+`audio_self_test` plays constant samples through the DAC and reads the DAC's level with the ADC: at rest, during
+each level and after its fade. It keeps the speaker's amplifier off, so it makes no sound. Nothing may be
+connected to pad A0.
+
+It also measures the sample rate, when `flush` returns, and how long the interrupt handler takes to refill a
+half of the DMA ring. It plays while it erases and programs the result row, which must not make the ring pause, and
+with interrupts masked for longer than two halves, which must count as one pause. At the end it stops, starts and
+plays while the other DMA ring stores the count of a timer, and neither ring may lose a beat. The test needs a
+48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
 
 ## Microphone self-test
 
@@ -840,6 +855,50 @@ another one, and 8 an error of the SPI bus's `init`.
 
 After a hang or a panic between the erase and the restore, the text of the hang record starts with `restored.` or `NOT
 RESTORED.`
+
+### Audio record
+
+A count goes from 0 to 4096, the supply. A reading that failed is stored as 0x10000 plus its result, below.
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `44 41 32 31` (`DA21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | First unexpected result, below |
+| 0x18–0x1C | Results of `init` and `start` |
+| 0x20 | CPU cycles of `start`, with its 50 ms of silence |
+| 0x24 | Count of the DAC before the first `start` |
+| 0x28–0x38 | Counts during samples of −32768, −16384, 0, 16384 and 32767 |
+| 0x3C–0x4C | Counts after each of these, when the queue has run dry |
+| 0x50 | Count after `stop` |
+| 0x54 | Average CPU cycles of a half of the ring, nominally 384,000 |
+| 0x58 | CPU cycles until `flush` returned after 512 samples, nominally 2,304,000 |
+| 0x5C–0x60 | Longest interruption of the foreground in CPU cycles, with samples in the queue, and with an empty queue |
+| 0x64–0x6C | While the flash was written: halves that ended, pauses of the output, and halves that the queue could not fill |
+| 0x70–0x74 | Pauses counted right after interrupts were masked for two and a half halves, and five halves later |
+| 0x78 | Result of `start` while the other DMA ring ran |
+| 0x7C–0x80 | That ring: halves that ended, and its pauses, bus errors and values out of turn |
+| 0x84 | Pauses of the output in all other checks |
+| 0x88–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | `init`, `write`, `start`, `flush`, `stop` and `deinit` in the wrong order give the documented results |
+| 1 | The DAC is at half of the supply before, between and after the sounds |
+| 2 | The DAC follows the samples |
+| 3 | The time of a half is within 10 CPU cycles of the nominal one |
+| 4 | `flush` returns six halves after samples for four were queued |
+| 5 | Neither interruption takes longer than two characters of a UART at 115,200 baud |
+| 6 | No pause while the flash is written |
+| 7 | One pause after masked interrupts, counted when the half that began late has ended, and none after that |
+| 8 | `stop` drops the queue, and the output works after another `start` |
+| 9 | `stop`, `start` and a sound work while the other DMA ring runs, and neither ring pauses or loses a beat |
+
+Results are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `ChannelInUse`, 4 `ChannelLocked`, 5 `NoChannel`, 6 `BusError`, 7
+`NotReady`, 8 `NotPlaying`, 9 another error, and 255 not run.
 
 ### Microphone record
 
