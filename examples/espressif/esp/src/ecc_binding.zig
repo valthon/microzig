@@ -20,7 +20,8 @@ pub const Key = struct {
 /// What one run measured under exactly its key, on one chip revision: `public_max_us` is the
 /// largest hold of a `public` request with its software retry, in microseconds, so never zero.
 /// `revision` is the eFuse wafer version of the chip the run was on, as ESP-IDF numbers it,
-/// major * 100 + minor (`efuse_hal_chip_revision`).
+/// major * 100 + minor (`efuse_hal_chip_revision`). The KAT image prints both, in its
+/// `public_max_us` and `build_key` lines.
 pub const Entry = struct {
     chip: Chip,
     optimize: std.builtin.OptimizeMode,
@@ -38,6 +39,14 @@ pub const Binding = struct {
         return self.secret_max_us != null or self.public_max_us != null;
     }
 };
+
+/// A cost no admission could accept. The KAT image binds both modes at it, on every revision:
+/// `public` to measure the accelerator, `secret` so that its counted passes see every secret
+/// request reach `run` and its comparison can route them the way main's hook did.
+pub const test_cost = std.math.maxInt(u32);
+
+/// The KAT image's binding, whatever the record holds.
+pub const kat_binding: Binding = .{ .secret_max_us = test_cost, .public_max_us = test_cost };
 
 pub fn bind(record: []const Entry, key: Key) Binding {
     for (record) |entry| {
@@ -103,6 +112,12 @@ test "no record binds secret requests" {
     for (all_chips) |chip| for (all_optimize) |optimize| {
         try testing.expectEqual(Binding{ .public_max_us = 1, .revision = 0 }, bind(&record, .{ .chip = chip, .optimize = optimize }));
     };
+}
+
+test "the KAT image binds both modes at the test cost on every revision" {
+    try testing.expectEqual(Binding{ .secret_max_us = test_cost, .public_max_us = test_cost }, kat_binding);
+    try testing.expectEqual(null, kat_binding.revision);
+    try testing.expect(kat_binding.holds_mode());
 }
 
 test "a record with a zero cost or a repeated key is refused" {

@@ -62,6 +62,21 @@ The node has the radio to itself: the images contain neither Wi-Fi nor Bluetooth
 `scan energy` measure for the whole time they are given. In an application that also connects to
 Wi-Fi, an energy scan's level can miss what was sent during Wi-Fi's share of the time.
 
+`openthread_ecc_kat`, for the XIAO ESP32C6 and the esp32h2, is the same node with the P-256
+known answers, qualification and slowdown measurement of
+[`src/ecc_kat.zig`](src/ecc_kat.zig) ([design](../../../docs/design/esp-openthread.md#9-crypto-on-the-accelerators)).
+It needs the same partitions, runs once at boot without input, prints `SELFTEST ecc_kat` lines up
+to `DONE`, then repeats the report every few seconds, each copy after a
+`SELFTEST ecc_kat REPORT bytes=<n> crc32=<hex>` line. Keep the first copy whose length and CRC-32
+(as zlib.crc32) match. The SHA-256 checks of [`src/sha_kat.zig`](src/sha_kat.zig) run last.
+
+On an ESP32-H2 v1.2 and an ESP32-C6 v0.1, the `openthread_cli_ftd`, `openthread_cli_mtd` and
+`thread_ble_commissioning` images, and `bench_openthread_wifi` on the ESP32-C6, run each `public`
+P-256 multiplication, such as an ECDSA verification's, on the accelerator, bound from the entries
+that runs of this image on an ESP32-H2-Zero and a XIAO ESP32-C6 put in `esp_whole_multiply_record`
+([`build.zig`](build.zig)). On another chip revision, and for every secret operation, they use Mbed
+TLS software.
+
 ## Thread commissioning over Bluetooth LE
 
 `thread_ble_commissioning` runs both radios in one image. It advertises as `MZ-THREAD`; a central

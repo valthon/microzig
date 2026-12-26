@@ -8,14 +8,19 @@
 //! provider's fault and retry counts and the image's binding.
 //!
 //! The settings are in the data partition `openthread`, which the README describes.
+//!
+//! Built as `openthread_ecc_kat`, the image runs the ECC known answers, qualification and
+//! slowdown measurement of `ecc_kat.zig` once after `init`, then repeats the report.
 const std = @import("std");
 const microzig = @import("microzig");
 const openthread = @import("openthread");
 const crypto = openthread.crypto_provider;
-const cli = @import("openthread_console").CommandLine(openthread, Board);
+const console = @import("openthread_console");
+const cli = console.CommandLine(openthread, Board);
 const MainStack = @import("stack_usage.zig").Main;
 const crypto_options = @import("thread_crypto_options");
 const ecc_provider = @import("ecc_provider.zig");
+const ecc_kat = @import("ecc_kat.zig");
 
 const hal = microzig.hal;
 const portable = hal.radio.ieee802154_portable;
@@ -152,8 +157,53 @@ pub fn main() !void {
         .fatal = fatal,
     });
     openthread.cli.init(node.instance, cli.out.reply);
+    if (comptime crypto_options.kat) run_kat();
 
     while (true) cli.step(&node);
+}
+
+/// The KAT's report, kept for the repeats after its `DONE` line. A repeat, with its header, fits
+/// the command line's buffer whole.
+var kat_report: [if (crypto_options.kat) cli.out.capacity - kat_header_max else 0]u8 = undefined;
+var kat_len: usize = 0;
+const kat_suite = "ecc_kat";
+const kat_header_max = console.report_header_max + kat_suite.len;
+
+/// A live line goes out whole or not at all; the repeats carry the whole report.
+fn capture_kat(comptime format: []const u8, args: anytype) void {
+    const text = std.fmt.bufPrint(kat_report[kat_len..], format, args) catch @panic("ECC KAT report overflow");
+    kat_len += text.len;
+    _ = cli.out.write_whole(text);
+    send_for(50_000);
+}
+
+/// Pass held text to the host until it is all gone or `limit_us` has passed. With no host
+/// reading, the port's FIFO stays full and the text waits or is dropped.
+fn send_for(limit_us: u64) void {
+    const start = Board.now_us();
+    while (cli.out.pending() != 0 and Board.now_us() - start < limit_us) cli.out.send();
+}
+
+/// Runs the KAT once, then repeats its report every few seconds for a host that opens the port
+/// at any time; the image takes no input. Each repeat is its header line, which gives the
+/// report's length and CRC-32, then the whole report, written in one piece once what the buffer
+/// held before has gone out, so that a host can tell a whole copy from one it joined part way.
+fn run_kat() noreturn {
+    {
+        const scope = node.enter();
+        defer scope.leave();
+        ecc_kat.run(capture_kat);
+    }
+    const report = kat_report[0..kat_len];
+    var header_buffer: [kat_header_max]u8 = undefined;
+    const header = console.report_header(&header_buffer, kat_suite, report);
+    while (true) {
+        while (cli.out.pending() != 0) cli.out.send();
+        if (!cli.out.write_whole(header) or !cli.out.write_whole(report)) @panic("ECC KAT repeat does not fit");
+        send_for(5_000_000);
+        const start = Board.now_us();
+        while (Board.now_us() - start < 5_000_000) {}
+    }
 }
 
 fn init_flash() !Flash {
@@ -165,7 +215,11 @@ fn init_flash() !Flash {
     return .init(try flash.data_region(partition.offset, size));
 }
 
+/// Entropy calls, which the KAT reads around each timed call to see a reseed fall in it.
+pub var entropy_calls: u32 = 0;
+
 fn fill_random(buffer: []u8) error{EntropyUnavailable}!void {
+    if (comptime crypto_options.kat) entropy_calls +%= 1;
     try radio.entropy_fill(buffer);
 }
 
@@ -177,11 +231,27 @@ fn encrypt_block(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) !voi
 /// `hal.sha` leaves the state alone when the engine does not finish a block, which it reports only
 /// after it has started the block.
 fn sha256_block(state: *[8]u32, block: *const [64]u8) ?crypto.Failure {
+    var before = if (comptime crypto_options.kat) state.* else {};
+    defer if (comptime crypto_options.kat) std.crypto.secureZero(u32, &before);
     hal.sha.sha256_block(state, block) catch |err| switch (err) {
         error.Timeout => return .hardware_fault,
     };
+    if (comptime crypto_options.kat) {
+        defer sha_blocks +%= 1;
+        if (sha_fault_at == sha_blocks) {
+            sha_fault_at = null;
+            state.* = before;
+            return .hardware_fault;
+        }
+    }
     return null;
 }
+
+/// Blocks the accelerator has run, which the KAT's SHA checks read (`sha_kat.zig`).
+pub var sha_blocks: u32 = 0;
+/// The KAT's injected fault: the block of this count reports a fault after the accelerator ran it,
+/// with the state left as `hal.sha` leaves it on a fault. Cleared when it fires.
+pub var sha_fault_at: ?u32 = null;
 
 /// `hal.sha` has no cleanup that can fail, so nothing calls this.
 fn crypto_fatal() noreturn {

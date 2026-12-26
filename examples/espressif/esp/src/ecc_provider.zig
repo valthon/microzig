@@ -19,6 +19,11 @@ pub const multiply: ?provider.Multiply = if (options.secret_max_us != null or op
 /// Every outcome of `deployed_run` since boot, by mode (`ecc_multiply.zig`).
 pub var tally: whole.Tally = .{};
 
+/// The KAT image's wrapper (`ecc_kat.zig`): while set, `run` enters it instead of the deployed
+/// path, so the KAT counts and times calls or routes them the way main's hook did.
+pub var kat_run: if (options.kat) ?*const fn (*provider.Affine, *const provider.Scalar, *const provider.Affine, provider.Secrecy) ?provider.Failure else void =
+    if (options.kat) null else {};
+
 /// The chip's wafer revision as ESP-IDF numbers it, major * 100 + minor
 /// (`efuse_hal_chip_revision`). The fields are EFUSE_BLK1 WAFER_VERSION_MAJOR and
 /// WAFER_VERSION_MINOR: ESP-IDF v6.1.1 components/efuse/esp32c6/esp_efuse_table.csv (minor at bit
@@ -48,10 +53,11 @@ const Engine = struct {
 
 /// The accelerator never draws randomness, so the request's RNG is unused.
 fn run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, _: provider.Rng) ?provider.Failure {
+    if (comptime options.kat) if (kat_run) |wrapper| return wrapper(out, scalar, point, secrecy);
     return deployed_run(out, scalar, point, secrecy);
 }
 
-/// `run`: a `secret` request, or any request on a revision the binding was
+/// `run` past the KAT's test: a `secret` request, or any request on a revision the binding was
 /// not measured on, is declined without touching the accelerator.
 pub fn deployed_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy) ?provider.Failure {
     var product: Engine.Point = undefined;

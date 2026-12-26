@@ -8,11 +8,15 @@ const ecc_binding = @import("src/ecc_binding.zig");
 
 /// The qualification record of the ECC whole multiplication for OpenThread
 /// (docs/design/esp-openthread.md §9): at most one entry per build key, each the `public` cost
-/// one run measured under exactly that key and the chip revision
+/// one run of the `openthread_ecc_kat` image measured under exactly that key and the chip revision
 /// it names, naming the board in a comment. Only the image binding reads it; an image whose key
 /// has no entry binds nothing from it.
 const esp_whole_multiply_record = [_]ecc_binding.Entry{
     // One entry for each qualifying run, after a comment that names its board.
+    // ESP32-H2-Zero, ESP32-H2 v1.2: the `public` mode qualifies.
+    .{ .chip = .esp32_h2, .optimize = .small, .revision = 102, .public_max_us = 283_128 },
+    // XIAO ESP32-C6, ESP32-C6 v0.1: the `public` mode qualifies.
+    .{ .chip = .esp32_c6, .optimize = .small, .revision = 1, .public_max_us = 320_783 },
 };
 
 const MicroBuild = microzig.MicroBuild(.{
@@ -206,6 +210,8 @@ pub fn build(b: *std.Build) void {
         "src/usj_hold_loss.zig",
         "src/ecc_multiply.zig",
         "src/ecc_binding.zig",
+        "src/ecc_kat_rules.zig",
+        "src/sha_kat_rules.zig",
     }) |path| {
         const oracle_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
@@ -2485,11 +2491,14 @@ fn add_openthread_examples(
     const table = b.addWriteFiles().add("openthread_cli_partitions.bin", &partition_table_with("openthread", 0x5000, 0x100000));
     ecc_binding.check_record(&esp_whole_multiply_record);
     const Role = enum { ftd, mtd };
-    const OpenThreadExample = struct { name: []const u8, role: Role, targets: []const TargetEnum };
+    const OpenThreadExample = struct { name: []const u8, role: Role, crypto: ThreadCrypto = .{}, targets: []const TargetEnum };
     const all_targets: []const TargetEnum = &.{ .esp32_h2, .esp32_c6, .xiao_esp32_c6 };
     for ([_]OpenThreadExample{
         .{ .name = "openthread_cli_ftd", .role = .ftd, .targets = all_targets },
         .{ .name = "openthread_cli_mtd", .role = .mtd, .targets = all_targets },
+        // The ECC qualification and known answers of docs/design/esp-openthread.md §9, on the
+        // boards the bench runs it on.
+        .{ .name = "openthread_ecc_kat", .role = .ftd, .crypto = .{ .kat = true }, .targets = &.{ .esp32_h2, .xiao_esp32_c6 } },
     }) |example| {
         const name = example.name;
         const role = example.role;
@@ -2503,7 +2512,7 @@ fn add_openthread_examples(
                 .optimize = optimize,
                 .root_source_file = b.path("src/openthread_cli.zig"),
             });
-            const binding = add_thread_crypto_options(b, fw, target_enum, optimize);
+            const binding = add_thread_crypto_options(b, fw, target_enum, optimize, example.crypto);
             const openthread = b.dependencyLazy("openthread", .{
                 .target = fw.exe.root_module.resolved_target.?,
                 .optimize = optimize,
@@ -2512,6 +2521,8 @@ fn add_openthread_examples(
                 .cli = true,
                 .crypto_sha_hardware = true,
                 .crypto_multiply = binding.holds_mode(),
+                .crypto_self_test = example.crypto.kat,
+                .crypto_reference = example.crypto.kat,
                 // The radio archives bring their own.
                 .platform_printf = true,
                 .image = desc.prefix,
@@ -2534,6 +2545,12 @@ fn add_openthread_examples(
     }
 }
 
+/// The ECC test modes an OpenThread image is built in. The default is none: a deployed image.
+const ThreadCrypto = struct {
+    /// The ECC known answers of `ecc_kat.zig`, which the image runs once after `init`.
+    kat: bool = false,
+};
+
 /// Binds an OpenThread image's ECC whole multiplication from the record
 /// (docs/design/esp-openthread.md §9) and gives `ecc_provider.zig` the binding as the module
 /// `thread_crypto_options`. Every ESP OpenThread image calls it, so all are bound by one rule.
@@ -2542,8 +2559,9 @@ fn add_thread_crypto_options(
     fw: *MicroBuild.Firmware,
     target_enum: TargetEnum,
     optimize: std.builtin.OptimizeMode,
+    crypto: ThreadCrypto,
 ) ecc_binding.Binding {
-    const binding = ecc_binding.bind(&esp_whole_multiply_record, .{
+    const binding = if (crypto.kat) ecc_binding.kat_binding else ecc_binding.bind(&esp_whole_multiply_record, .{
         .chip = switch (target_enum.chip()) {
             .esp32_c6 => .esp32_c6,
             .esp32_h2 => .esp32_h2,
@@ -2552,6 +2570,7 @@ fn add_thread_crypto_options(
         .optimize = optimize,
     });
     const options = b.addOptions();
+    options.addOption(bool, "kat", crypto.kat);
     options.addOption(?u32, "secret_max_us", binding.secret_max_us);
     options.addOption(?u32, "public_max_us", binding.public_max_us);
     options.addOption(?u16, "revision", binding.revision);
@@ -2592,7 +2611,7 @@ fn add_openthread_wifi_bench(
             .root_source_file = b.path("src/bench_openthread_wifi.zig"),
         });
         const target = fw.exe.root_module.resolved_target.?;
-        const binding = add_thread_crypto_options(b, fw, target_enum, optimize);
+        const binding = add_thread_crypto_options(b, fw, target_enum, optimize, .{});
         const openthread = b.dependencyLazy("openthread", .{
             .target = target,
             .optimize = optimize,
@@ -2669,7 +2688,7 @@ fn add_thread_ble_commissioning(
             .optimize = optimize,
             .root_source_file = b.path("src/" ++ name ++ ".zig"),
         });
-        const binding = add_thread_crypto_options(b, fw, target_enum, optimize);
+        const binding = add_thread_crypto_options(b, fw, target_enum, optimize, .{});
         const openthread = b.dependencyLazy("openthread", .{
             .target = fw.exe.root_module.resolved_target.?,
             .optimize = optimize,
