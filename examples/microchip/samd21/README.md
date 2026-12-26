@@ -7,7 +7,7 @@
 | `blinky` toggles PA17 using HAL time | yes | yes |
 | `buttons` shows both buttons and the slide switch on the red LED | yes | no |
 | `startup_self_test` checks startup, clocks, time and flash | yes | yes |
-| `dma_self_test` checks the DMA channels | yes | yes |
+| `dma_self_test` checks the DMA channels and rings | yes | yes |
 | `spi_self_test` checks the SPI driver with the board's flash chip | yes | no |
 | `i2c_self_test` checks the I2C driver with the board's accelerometer | yes | no |
 | `uart_self_test` checks the UART driver on pads A2, A5 and A7 | yes | no |
@@ -157,18 +157,31 @@ and temperature. Multi-part serial uniqueness requires multiple devices.
 
 ## DMA self-test
 
-`dma_self_test` claims all channels and copies between buffers in RAM with every channel and
+`dma_self_test` claims all channels and rings and copies between buffers in RAM with every channel and
 every beat size, by software trigger, once with `poll` and once with the interrupt. It checks each
 beat after its own trigger and the memory on both sides of the buffer. It then stops transfers before
 the first beat, between two triggers and in the middle of a block, and checks that the first
 destination stays as it was while the same channel runs further transfers.
 
+SERCOM3 supplies triggers in SPI mode. It has no pins, so nothing on the board sees a signal.
+
+Then it runs rings, endless transfers through the two halves of a buffer. Timer TC3 triggers a beat every 960 CPU
+cycles, and TC4 counts the triggers. A ring stores that count at each beat, so the values in its buffer count up, and
+a beat that is missing, double or in a wrong place shows. For the other direction one ring writes a register that
+does nothing while SERCOM3 is off, and the second ring reads it back. The ordinary channels start, end and stop
+transfers beside them all the time.
+
+- Both rings run for thousands of halves, and are stopped and started again at random times.
+- Interrupts are masked until just before or after the end of a half, or for longer. The ring must go on, and report a
+  pause for the half that began late and for no other one. The time at which the driver arms a channel again is aimed
+  at the end of the other half, in steps of single cycles, and the record says what happened on both sides of it.
+- Both rings are started and stopped in each order.
+
 Its last part writes to an address without memory. After such a bus error the DMAC completes one transfer
 without copying anything, which the driver has to absorb. The next copies on the same channel and on another one
 must be right, and so must one that was under way on another channel. If the DMAC loses a transfer before anybody
-has seen the error, that transfer must not end as `done`.
-
-SERCOM3 supplies triggers in SPI mode. It has no pins, so nothing on the board sees a signal.
+has seen the error, that transfer must not end as `done`. A ring that runs beside such an error may go on or
+report it, and one that uses that address must report it. Both must then run as before.
 
 ## SPI self-test
 
@@ -392,10 +405,10 @@ the `connect` to the other generator after it and 7 for the last `disconnect`.
 | Offset | Field |
 | --- | --- |
 | 0x00 | Magic bytes `44 4D 32 31` (`DM21`) |
-| 0x04 | Version, currently 1 |
+| 0x04 | Version, currently 3 |
 | 0x08–0x0C | Pass and fail bitmasks |
 | 0x10 | Nominal CPU frequency in Hz |
-| 0x14–0x1C | Channels whose copy failed, for beats of 1, 2 and 4 bytes. Bits 0–11 are the runs with `poll`, bits 16–27 those with the interrupt |
+| 0x14–0x1C | Channels whose copy failed, for beats of 1, 2 and 4 bytes. Bits 4–11 are the runs with `poll` on channels 4 to 11, bits 20–27 those with the interrupt |
 | 0x20–0x2C | Outcome codes, below: stop before the first beat, between triggers, in a block, then a bus error and a copy on the same channel |
 | 0x30 | Beats moved when the transfer in the block test was stopped |
 | 0x34 | Result of the access to an address without memory: 0 none, 1 done, 2 bus error |
@@ -403,12 +416,23 @@ the `connect` to the other generator after it and 7 for the last `disconnect`.
 | 0x40 | CPU cycles of the same measurement with nothing to wait for |
 | 0x44–0x48 | Beats moved between buffers by a request that stays active, and the CPU cycles until the end or until the test gave up |
 | 0x4C–0x54 | Outcome codes: a bus error and a copy on another channel, a bus error during a transfer on another channel, and a transfer that ends before the error is handled |
-| 0x58–0xB8 | Zero |
+| 0x58–0x6C | What went wrong with rings in checks 8 to 13, one mask for each, below. 0xFFFFFFFF if the check did not run |
+| 0x70 | Halves of rings that ran without a pause |
+| 0x74–0x78 | Transfers on ordinary channels beside rings: ended, and stopped |
+| 0x7C | Rings stopped at a random time |
+| 0x80 | Late interrupts |
+| 0x84–0x88 | Pauses after them, and those that lost no trigger |
+| 0x8C–0x98 | Late interrupts by the time from the end of the other half to the return of `on_half`: 16 bytes for the 512 CPU cycles before that end, 32 cycles each, the earliest first. 255 stands for more |
+| 0x9C | Bits 0–15: steps of that time with a pause. Bits 16–31: steps with a case that had none |
+| 0xA0 | How many different values of that time occurred, of 512 |
+| 0xA4–0xA8 | Signed: the latest such time without a pause, and the earliest one with a pause, in CPU cycles |
+| 0xAC | Rings beside a bus error: those that went on in the low half, those that reported it in the high half |
+| 0xB0–0xB8 | Zero |
 | 0xBC | CRC-32 |
 
 | Bit | Check |
 | --- | --- |
-| 0 | Twelve channels, then `NoChannel` |
+| 0 | Eight channels and two rings, then `NoChannel` |
 | 1 | Copies with every channel and beat size |
 | 2 | Stop before the first beat |
 | 3 | Stop between two triggers |
@@ -416,11 +440,23 @@ the `connect` to the other generator after it and 7 for the last `disconnect`.
 | 5 | An address without memory gives `bus_error`, and no other transfer is lost without a report |
 | 6 | A request that is already active starts the transfer |
 | 7 | A software trigger is served within 64 CPU cycles, less those of the measurement |
+| 8 | Each value of a ring from memory arrives in its place |
+| 9 | Both rings make one beat for each trigger, without a pause |
+| 10 | A ring stops at any time, with the beats of all triggers before, and starts again with its first beat |
+| 11 | After a late interrupt a ring goes on, and reports a pause exactly for the half that began late |
+| 12 | Both rings start and stop in each order |
+| 13 | A bus error on a ring or beside it is reported at most once, and the ring works after it |
 
 Outcome codes are 0 on success, 1 not run, 2 the first transfer went wrong, 3 the stop
 timed out, 4 the next transfer on the channel went wrong and 5 the first destination changed
 after the stop. The beats at 0x44 are 256 if the controller takes an active
 request again after each beat; the test does not judge this value.
+
+Bits of the masks for rings: 0 `start` failed, 1 no half ended in time, 2 halves out of turn, 3 the values in a half do
+not count up, 4 triggers and beats differ in number between two halves without a report of a pause, 5 wrong first
+beat, 6 wrong beats at the stop, 7 a pause reported for the wrong half, 8 a pause not reported, 9 a bus error where
+none belongs or none where one does, 10 memory changed after the stop, 11 a transfer on an ordinary channel went
+wrong, 12 the late interrupts did not cover the whole time around the end of the other half.
 
 ### SPI record
 

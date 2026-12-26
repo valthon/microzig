@@ -477,7 +477,7 @@ register reads.
 
 **Receive: one interrupt per byte into a ring.** DMA is not used here. The error bits belong to the byte
 about to be read and must be read before it (DS 26.8.8), the block has no idle-line time-out to report a
-partly filled buffer, and an endless DMA ring would be a linked descriptor (ER 1.7.2). The block holds two
+partly filled buffer, and an endless DMA ring takes one of the two pairs of channels that audio needs. The block holds two
 characters and receives a third, so the handler may be late by two characters: 174 µs at 115200 baud, 40 µs
 at 500 kbaud. All handlers have the same priority, and the longest one the drivers have is that of the DMAC
 when it starts the next part of a UART's own transmission. By a count of its instructions it takes longer

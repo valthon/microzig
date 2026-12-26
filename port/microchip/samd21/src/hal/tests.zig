@@ -7,6 +7,7 @@ test {
     _ = @import("ticks.zig");
     _ = @import("flash.zig");
     _ = @import("gpio_pad.zig");
+    _ = @import("events.zig");
     _ = @import("dmac_rules.zig");
     _ = @import("dmac_tests.zig");
     _ = @import("adc.zig");
