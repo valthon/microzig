@@ -327,8 +327,10 @@ pub const Mac = struct {
         return self.verified;
     }
 
-    pub fn wait_ack(self: *Mac, state: *core.State, _: u64) core.Evidence {
+    pub fn wait_ack(self: *Mac, state: *core.State, deadline: u64) core.Evidence {
         self.reach(.status);
+        if (ref.ack_wait_expires(self.script[self.cursor..], self.latched.our_ack or self.latched.rx_abort or self.latched.watchdog) and
+            self.now -% deadline >= 1 << 63) self.now = deadline;
         return self.read(state, .ack);
     }
 

@@ -3200,7 +3200,8 @@ pub const State = struct {
 
     /// Complete one handoff under the caller's mask. wait_stop reads process
     /// status alone. The sole event read after the command is the final snapshot.
-    /// wait_ack services the existing ACK deadline with rearm suppressed.
+    /// wait_ack returns at the first latch that can end A, or at the existing
+    /// ACK deadline. Each return is serviced with rearm suppressed.
     fn handoff(self: *State, executor: anytype, out: *Actions, close: Close) linksection(".iram1.esp154") Handoff {
         // The STOP part lives from entry to return: a fault this handoff
         // raises has already copied it, and one raised later reads none.
@@ -3262,9 +3263,15 @@ pub const State = struct {
             if (quiet) return .busy;
             const ack_deadline = self.timers[@backingInt(Timer.terminal)].target;
             const ack_target = if (parking_enabled and cutoff != null) earlier(ack_deadline, cutoff.?) else ack_deadline;
-            const evidence = executor.wait_ack(self, ack_target);
-            _ = self.settle(executor, &evidence, out, .drain, if (parking) .park else null);
-            self.flush(executor, out);
+            // Settlement alone knows which latches end A: a coexistence break
+            // of the finished data RX does not. It clears that latch, and the
+            // ACK keeps the rest of its time.
+            while (true) {
+                const evidence = executor.wait_ack(self, ack_target);
+                _ = self.settle(executor, &evidence, out, .drain, if (parking) .park else null);
+                self.flush(executor, out);
+                if (self.phase != .A or !before_cutoff(self.now, ack_target)) break;
+            }
             if (self.phase == .A) {
                 if (cutoff) |end| {
                     if (!before_cutoff(self.now, end)) self.note_park_cutoff(self.now, end);
@@ -4302,6 +4309,8 @@ pub const TestMac = struct {
     ack_wait_us: u64 = 0,
     /// Time that passes once, while the next settlement's actions apply.
     settlement_us: u64 = 0,
+    /// Latches of an owed ACK's wait, in time order.
+    ack_air: []const AckLatch = &.{},
     parks: u32 = 0,
     reject_rearm: bool = false,
     response_start_delay: u64 = 0,
@@ -4386,6 +4395,8 @@ pub const TestMac = struct {
     air: ?[]const Air = null,
     /// Since when RX has listened: set by RX_START, cleared by a break or STOP.
     rx_live_since: ?u64 = null,
+
+    pub const AckLatch = struct { at: u64, evidence: Evidence };
 
     /// A data RX break of a listening arm, or a frame that requests an ACK.
     /// The arm receives a frame only if it listened from SFD to RX END.
@@ -4819,13 +4830,21 @@ pub const TestMac = struct {
         return self.verified;
     }
 
-    pub fn wait_ack(self: *TestMac, state: *State, _: u64) Evidence {
+    /// Ends as the hardware executor's wait does: on any ACK, RX abort or
+    /// watchdog latch, or at `deadline`.
+    pub fn wait_ack(self: *TestMac, state: *State, deadline: u64) Evidence {
         self.ack_waits += 1;
         self.now +%= self.ack_wait_us;
         if (self.park_ack) |ack| {
             self.service = ack;
             self.park_ack = null;
+        } else if (self.ack_air.len != 0 and !State.before_cutoff(deadline, self.ack_air[0].at)) {
+            self.now = @max(self.now, self.ack_air[0].at);
+            self.service = self.ack_air[0].evidence;
+            self.ack_air = self.ack_air[1..];
         }
+        const latched = self.service.bits;
+        if (!latched.our_ack and !latched.rx_abort and !latched.watchdog) self.now = @max(self.now, deadline);
         return self.read(state, .ack);
     }
 };
@@ -5852,6 +5871,137 @@ test "park drains legacy and enhanced ACKs including RX END at the quiet guard" 
         const arm = state.arm;
         try state.resume_park(&mac);
         try std.testing.expectEqual(arm, state.arm);
+    };
+}
+
+const AckHandoff = enum {
+    sleep,
+    disable,
+    deinit,
+    park,
+
+    const start = 1_000;
+    const done: Evidence = .{ .bits = .{ .our_ack = true }, .ack_pending = false, .quiescent = false };
+    const data_break: Evidence = .{ .bits = .{ .rx_abort = true }, .rx_reason = 7, .quiescent = false };
+    const ack_break: Evidence = .{ .bits = .{ .rx_abort = true }, .rx_reason = 18, .quiescent = false };
+
+    fn owe(state: *State, mac: *TestMac) !u64 {
+        var event: ?Radio.Event = null;
+        state.generations[0].idle = false;
+        state.generations[0].filter.pan = 0x1234;
+        state.generations[0].filter.short = 1;
+        try std.testing.expectEqual(Reply.ok, state.dispatch(mac, &.{ .receive = 11 }, &event));
+        state.rx_dma[0..12].* = .{ 11, 0x61, 0x88, 4, 0x34, 0x12, 1, 0, 2, 0, 0, 0 };
+        mac.service = .{ .bits = .{ .rx_end = true }, .rx_dma_finished = true, .crc_good = true, .quiescent = false };
+        state.dispatch_interrupt(mac);
+        try std.testing.expectEqual(.A, state.phase);
+        const compare = state.timers[@backingInt(Timer.terminal)];
+        try std.testing.expectEqual(.own_ack, compare.role.?);
+        return compare.target;
+    }
+
+    fn run(self: AckHandoff, state: *State, mac: *TestMac, cutoff: u64) !void {
+        var event: ?Radio.Event = null;
+        const reply = switch (self) {
+            .sleep => state.dispatch(mac, &.sleep, &event),
+            .disable => state.dispatch(mac, &.disable, &event),
+            .deinit => state.dispatch(mac, &.deinit, &event),
+            .park => {
+                _ = try state.park(mac, cutoff);
+                return;
+            },
+        };
+        if (reply == .failure) return reply.failure;
+    }
+
+    /// The handoff ends in a radio_timeout fault.
+    fn fail(self: AckHandoff, state: *State, mac: *TestMac, cutoff: u64) !void {
+        const expected: Radio.Error = if (self == .sleep) error.Aborted else error.HardwareFault;
+        try std.testing.expectError(expected, self.run(state, mac, cutoff));
+        try std.testing.expectEqual(.D, state.phase);
+        var event: ?Radio.Event = null;
+        try std.testing.expectEqual(.radio_timeout, state.dispatch(mac, &.fault_pending, &event).fault.reason.?);
+    }
+
+    fn finish(self: AckHandoff, state: *State, mac: *TestMac, cutoff: u64, ack_sent: bool) !void {
+        // Deinit is Busy until the received frame has been taken.
+        if (self == .deinit) try std.testing.expectError(error.Busy, self.run(state, mac, cutoff)) else try self.run(state, mac, cutoff);
+        try std.testing.expectEqual(1, mac.stop_count);
+        var event: ?Radio.Event = null;
+        _ = state.dispatch(mac, &.{ .poll = .drain }, &event);
+        try std.testing.expectEqual(ack_sent, event.?.rx.ack_sent);
+        try std.testing.expectEqual(null, state.dispatch(mac, &.fault_pending, &event).fault.reason);
+    }
+};
+
+test "a data break while our ACK is owed leaves the handoff waiting for the ACK" {
+    if (!parking_enabled) return error.SkipZigTest;
+    const End = enum { completed, completed_with_break, broken };
+    for (std.enums.values(AckHandoff)) |handoff| for (std.enums.values(End)) |end| for ([_]usize{ 0, 1, 3 }) |breaks| {
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .now = AckHandoff.start };
+        const deadline = try AckHandoff.owe(&state, &mac);
+        var air: [4]TestMac.AckLatch = undefined;
+        for (air[0..breaks], 0..) |*latch, index| latch.* = .{ .at = mac.now + 100 * (index + 1), .evidence = AckHandoff.data_break };
+        // The terminal comes in the last microsecond of the ACK's time.
+        air[breaks] = .{ .at = deadline - 1, .evidence = switch (end) {
+            .completed => AckHandoff.done,
+            .completed_with_break => .{ .bits = .{ .our_ack = true, .rx_abort = true }, .rx_reason = 7, .ack_pending = false, .quiescent = false },
+            .broken => AckHandoff.ack_break,
+        } };
+        mac.ack_air = air[0 .. breaks + 1];
+        try handoff.finish(&state, &mac, mac.now + park_settlement_us, end != .broken);
+        try std.testing.expectEqual(deadline - 1, mac.now);
+        try std.testing.expectEqual(breaks + 1, mac.ack_waits);
+        try std.testing.expectEqual(breaks + @intFromBool(end == .completed_with_break), mac.data_losses);
+    };
+}
+
+test "a data break does not extend the wait for our owed ACK" {
+    if (!parking_enabled) return error.SkipZigTest;
+    for (std.enums.values(AckHandoff)) |handoff| for ([_]bool{ false, true }) |early_cutoff| {
+        if (early_cutoff and handoff != .park) continue;
+        for ([_]bool{ false, true }) |at_the_end| {
+            var state: State = .{ .installed = true, .phase = .I };
+            var mac: TestMac = .{ .now = AckHandoff.start };
+            const deadline = try AckHandoff.owe(&state, &mac);
+            const target = if (early_cutoff) deadline - 500 else deadline;
+            // The ACK's terminal comes too late for the wait.
+            const air = [_]TestMac.AckLatch{
+                .{ .at = if (at_the_end) target else mac.now + 100, .evidence = AckHandoff.data_break },
+                .{ .at = target + 1, .evidence = AckHandoff.done },
+            };
+            mac.ack_air = &air;
+            const cutoff = if (early_cutoff) target else mac.now + park_settlement_us;
+            try handoff.fail(&state, &mac, cutoff);
+            try std.testing.expectEqual(target, mac.now);
+            try std.testing.expectEqual(1, mac.ack_air.len);
+            try std.testing.expectEqual(0, mac.stop_count);
+        }
+    };
+}
+
+test "the STOP after an ACK that outlived a data break keeps its limit" {
+    if (!parking_enabled) return error.SkipZigTest;
+    const limit = ack_stop_budget_us - ack_stop_irq_entry_budget_us;
+    for (std.enums.values(AckHandoff)) |handoff| for ([_]u64{ limit - 1, limit }) |delay| {
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .now = AckHandoff.start };
+        _ = try AckHandoff.owe(&state, &mac);
+        const air = [_]TestMac.AckLatch{
+            .{ .at = mac.now + 100, .evidence = AckHandoff.data_break },
+            .{ .at = mac.now + 1_000, .evidence = AckHandoff.done },
+        };
+        mac.ack_air = &air;
+        // From the sample that finds the ACK's terminal to STOP.
+        mac.before_stop_us = delay;
+        const cutoff = mac.now + park_settlement_us;
+        if (delay < limit)
+            try handoff.finish(&state, &mac, cutoff, true)
+        else {
+            try handoff.fail(&state, &mac, cutoff);
+            try std.testing.expectEqual(1, mac.stop_count);
+        }
     };
 }
 
