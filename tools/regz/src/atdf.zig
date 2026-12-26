@@ -886,34 +886,39 @@ fn load_module_instance_from_register_group(
 ) !void {
     log.debug("load_module_instance_from_register_group", .{});
     const db = ctx.db;
-    const register_group_node = blk: {
-        var it = node.iterate(&.{}, &.{"register-group"});
-        const ret = it.next() orelse return error.MissingInstanceRegisterGroup;
-        if (it.next() != null) {
-            return error.TodoInstanceWithMultipleRegisterGroups;
-        }
-
-        break :blk ret;
-    };
-
-    const name = node.get_attribute("name") orelse return error.MissingInstanceName;
-    const name_in_module = register_group_node.get_attribute("name-in-module") orelse return error.MissingNameInModule;
-    const offset = try register_group_node.get_attribute_int(u64, "offset") orelse return error.MissingOffset;
+    const instance_name = node.get_attribute("name") orelse return error.MissingInstanceName;
     const desc = node.get_attribute("caption");
     const parent_id = try db.get_peripheral_struct(peripheral_id);
-    const struct_decl = try db.get_struct_decl_by_name(ctx.arena.allocator(), parent_id, name_in_module);
 
-    _ = try db.create_device_peripheral(device_id, .{
-        // If offset is zero then it's likely that the register group uses absolute
-        // offsets
-        .offset_bytes = if (offset == 0)
-            ctx.inferred_register_group_offsets.get(struct_decl.struct_id) orelse offset
+    var count_it = node.iterate(&.{}, &.{"register-group"});
+    if (count_it.next() == null) return error.MissingInstanceRegisterGroup;
+    const is_single = count_it.next() == null;
+
+    // An instance can list several blocks: an alias of the same registers on another bus (PORT and
+    // PORT_IOBUS on the SAMD21), or unrelated blocks (its FUSES). Each becomes a peripheral, and
+    // only the register group's name tells them apart.
+    var it = node.iterate(&.{}, &.{"register-group"});
+    while (it.next()) |register_group_node| {
+        const name = if (is_single)
+            instance_name
         else
-            offset,
-        .name = name,
-        .description = desc,
-        .struct_id = struct_decl.struct_id,
-    });
+            register_group_node.get_attribute("name") orelse return error.MissingRegisterGroupName;
+        const name_in_module = register_group_node.get_attribute("name-in-module") orelse return error.MissingNameInModule;
+        const offset = try register_group_node.get_attribute_int(u64, "offset") orelse return error.MissingOffset;
+        const struct_decl = try db.get_struct_decl_by_name(ctx.arena.allocator(), parent_id, name_in_module);
+
+        _ = try db.create_device_peripheral(device_id, .{
+            // If offset is zero then it's likely that the register group uses absolute
+            // offsets
+            .offset_bytes = if (offset == 0)
+                ctx.inferred_register_group_offsets.get(struct_decl.struct_id) orelse offset
+            else
+                offset,
+            .name = name,
+            .description = desc,
+            .struct_id = struct_decl.struct_id,
+        });
+    }
 }
 
 fn load_register_group_instance(
@@ -1018,10 +1023,12 @@ fn load_interrupt(
         return err;
     };
 
-    const full_name = if (node.get_attribute("module-instance")) |module_instance|
-        try std.mem.join(db.gpa, "_", &.{ module_instance, name })
+    // A module with a single interrupt can give it the instance's own name.
+    const module_instance = node.get_attribute("module-instance") orelse name;
+    const full_name = if (std.mem.eql(u8, module_instance, name))
+        try db.gpa.dupe(u8, name)
     else
-        try db.gpa.dupe(u8, name);
+        try std.mem.join(db.gpa, "_", &.{ module_instance, name });
     defer db.gpa.free(full_name);
 
     _ = try db.create_interrupt(device_id, .{
@@ -1339,6 +1346,75 @@ test "atdf.instance of register group" {
     try expectEqual(@as(u64, 0x0), pinb.offset_bytes);
 }
 
+test "atdf.instance with multiple register groups" {
+    const text =
+        \\<avr-tools-device-file>
+        \\  <devices>
+        \\    <device name="ATSAMD21G18A" architecture="CORTEX-M0PLUS" family="SAMD">
+        \\      <peripherals>
+        \\        <module name="PORT">
+        \\          <instance name="PORT">
+        \\            <register-group name="PORT" name-in-module="PORT" address-space="base" offset="0x41004400"/>
+        \\            <register-group name="PORT_IOBUS" name-in-module="PORT" address-space="base" offset="0x60000000"/>
+        \\          </instance>
+        \\        </module>
+        \\        <module name="FUSES">
+        \\          <instance name="FUSES">
+        \\            <register-group name="OTP4_FUSES" name-in-module="OTP4_FUSES" address-space="fuses" offset="0x00806020"/>
+        \\            <register-group name="USER_FUSES" name-in-module="USER_FUSES" address-space="fuses" offset="0x00804000"/>
+        \\          </instance>
+        \\        </module>
+        \\      </peripherals>
+        \\    </device>
+        \\  </devices>
+        \\  <modules>
+        \\    <module name="PORT">
+        \\      <register-group name="GROUP" size="0x80">
+        \\        <register name="DIR" offset="0x0" size="4"/>
+        \\      </register-group>
+        \\      <register-group name="PORT">
+        \\        <register-group name="GROUP" name-in-module="GROUP" offset="0x00" size="0x80" count="2"/>
+        \\      </register-group>
+        \\    </module>
+        \\    <module name="FUSES">
+        \\      <register-group name="OTP4_FUSES">
+        \\        <register name="OTP4_WORD_0" offset="0x0" size="4"/>
+        \\      </register-group>
+        \\      <register-group name="USER_FUSES">
+        \\        <register name="USER_WORD_0" offset="0x0" size="4"/>
+        \\      </register-group>
+        \\    </module>
+        \\  </modules>
+        \\</avr-tools-device-file>
+        \\
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const doc = try xml.Doc.from_memory(text);
+    var db = try Database.create_from_doc(std.testing.allocator, .atdf, doc);
+    defer db.destroy();
+
+    const device_id = try db.get_device_id_by_name("ATSAMD21G18A") orelse return error.NoDevice;
+
+    // Two views of the same registers, each named after its register group.
+    const port = try db.get_device_peripheral_by_name(allocator, device_id, "PORT");
+    const iobus = try db.get_device_peripheral_by_name(allocator, device_id, "PORT_IOBUS");
+    try expectEqual(@as(u64, 0x41004400), port.offset_bytes);
+    try expectEqual(@as(u64, 0x60000000), iobus.offset_bytes);
+    try expectEqual(port.struct_id, iobus.struct_id);
+
+    // Blocks with their own registers.
+    const otp4 = try db.get_device_peripheral_by_name(allocator, device_id, "OTP4_FUSES");
+    const user = try db.get_device_peripheral_by_name(allocator, device_id, "USER_FUSES");
+    try expectEqual(@as(u64, 0x00806020), otp4.offset_bytes);
+    try expectEqual(@as(u64, 0x00804000), user.offset_bytes);
+    _ = try db.get_register_by_name(allocator, otp4.struct_id, "OTP4_WORD_0");
+    _ = try db.get_register_by_name(allocator, user.struct_id, "USER_WORD_0");
+}
+
 test "atdf.inlined register group with absolute offsets" {
     const text =
         \\<avr-tools-device-file>
@@ -1468,6 +1544,7 @@ test "atdf.interrupts with module-instance" {
         \\      <interrupts>
         \\        <interrupt index="1" module-instance="CRCSCAN" name="NMI"/>
         \\        <interrupt index="2" module-instance="BOD" name="VLM"/>
+        \\        <interrupt index="3" module-instance="SERCOM5" name="SERCOM5"/>
         \\      </interrupts>
         \\    </device>
         \\  </devices>
@@ -1486,6 +1563,9 @@ test "atdf.interrupts with module-instance" {
 
     const bod_vlm_id = try db.get_interrupt_by_name(device_id, "BOD_VLM") orelse return error.NoInterrupt;
     try expectEqual(@as(i32, 2), try db.get_interrupt_idx(bod_vlm_id));
+
+    const sercom5_id = try db.get_interrupt_by_name(device_id, "SERCOM5") orelse return error.NoInterrupt;
+    try expectEqual(@as(i32, 3), try db.get_interrupt_idx(sercom5_id));
 }
 
 test "atdf.interrupts with interrupt-groups" {

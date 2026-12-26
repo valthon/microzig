@@ -20,6 +20,7 @@
         .@"port/gigadevice/gd32" = .{ .path = "port/gigadevice/gd32", .lazy = true },
         .@"port/microchip/atmega" = .{ .path = "port/microchip/atmega", .lazy = true },
         .@"port/microchip/attiny" = .{ .path = "port/microchip/attiny", .lazy = true },
+        .@"port/microchip/samd21" = .{ .path = "port/microchip/samd21", .lazy = true },
         .@"port/microchip/samd51" = .{ .path = "port/microchip/samd51", .lazy = true },
         .@"port/nordic/nrf5x" = .{ .path = "port/nordic/nrf5x", .lazy = true },
         .@"port/nxp/lpc" = .{ .path = "port/nxp/lpc", .lazy = true },
@@ -58,6 +59,7 @@
         "port",
         // Include firmware build tools, not release-test fixtures whose symlinks
         // require extra privileges when fetching the package on Windows.
+        "tools/check_vector_table.zig",
         "tools/dfu",
         "tools/esp-image",
         "tools/flags",

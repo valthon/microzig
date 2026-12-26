@@ -21,13 +21,16 @@ pub fn build(b: *std.Build) !void {
 
     const test_step = b.step("test", "Run unit tests and check Cortex-M memory exports");
     test_step.dependOn(&run_unit_tests.step);
-    const stack_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cpus/cortex_m/stack_bounds.zig"),
-            .target = b.graph.host,
-        }),
-    });
-    test_step.dependOn(&b.addRunArtifact(stack_tests).step);
+    for ([_][]const u8{ "stack_bounds", "priority_word" }) |name| {
+        const tests = b.addTest(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("src/cpus/cortex_m/{s}.zig", .{name})),
+                .target = b.graph.host,
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 
     const mpu_tests = b.addTest(.{
         .name = "mpu-layout-tests",

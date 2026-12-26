@@ -1,5 +1,6 @@
 const microzig = @import("microzig");
 const mmio = microzig.mmio;
+const priority_word = @import("priority_word.zig");
 
 pub const scb_base_offset = 0x0d00;
 
@@ -164,5 +165,7 @@ pub const NestedVectorInterruptController = extern struct {
     /// priority of the corresponding interrupt. The processor implements only bits [7:6] of each
     /// field, bits [5:0] read as zero and ignore writes. This means writing 255 to a priority
     /// register saves value 192 to the register.
-    IPR: [32]u8,
+    ///
+    /// Four interrupts share each word. ARMv6-M has no byte or halfword access to these registers.
+    IPR: priority_word.Registers,
 };

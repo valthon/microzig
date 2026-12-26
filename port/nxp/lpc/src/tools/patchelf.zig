@@ -62,6 +62,8 @@ pub fn main(init: std.process.Init) !u8 {
             checksum -%= item;
         }
 
+        // UM10360 32.3.1.1: the checksum is the eighth word of the vector table.
+        try file_writer.seekTo(phdr.offset + (boot_sector_items - 1) * @sizeOf(u32));
         try file_writer.interface.writeInt(u32, checksum, .little);
     }
 

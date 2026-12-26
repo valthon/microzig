@@ -7,6 +7,7 @@ const example_dep_names: []const []const u8 = &.{
     "nxp/mcx",
     "nxp/lpc",
     "wch/ch32v",
+    "microchip/samd21",
     "microchip/samd51",
     //"microchip/atmega",
     //"microchip/attiny",

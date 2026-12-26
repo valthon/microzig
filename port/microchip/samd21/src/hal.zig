@@ -1,0 +1,30 @@
+const microzig = @import("microzig");
+const startup = @import("hal/startup.zig");
+
+pub const clocks = @import("hal/clocks.zig");
+pub const time = @import("hal/time.zig");
+pub const gpio = @import("hal/gpio.zig");
+pub const calibration = @import("hal/calibration.zig");
+pub const flash = @import("hal/flash.zig");
+pub const drivers = @import("hal/drivers.zig");
+
+pub const HAL_Options = struct {
+    clock: ?clocks.Config = null,
+    time_base: enum { systick, none } = .systick,
+};
+
+const uses_systick = microzig.options.hal.time_base == .systick;
+
+pub const default_interrupts: microzig.InterruptOptions = .{
+    .SysTick = if (uses_systick) .{ .c = time.interrupt } else null,
+};
+
+comptime {
+    _ = @import("hal/atomic.zig");
+    if (uses_systick and microzig.options.interrupts.SysTick != null)
+        @compileError("select microzig_options.hal.time_base = .none to install a SysTick handler");
+}
+
+pub fn init() void {
+    startup.run(clocks.StartupRegisters{}, clocks.config, uses_systick) catch |err| @panic(@errorName(err));
+}
