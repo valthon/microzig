@@ -38,6 +38,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/address_watch.zig"),
         .target = b.graph.host,
     }) });
+    const aes_probe_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/rail_aes_probe.zig"),
+        .target = b.graph.host,
+    }) });
     const reporter_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest_reporter.zig"),
         .target = b.graph.host,
@@ -54,6 +58,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(events_plan_tests).step);
     test_step.dependOn(&b.addRunArtifact(crypto_plan_tests).step);
     test_step.dependOn(&b.addRunArtifact(watch_tests).step);
+    test_step.dependOn(&b.addRunArtifact(aes_probe_tests).step);
 
     const measure_tests = b.addSystemCommand(&.{ "python3", "-B" });
     measure_tests.addFileArg(b.path("tools/test_rail_measure.py"));
@@ -92,7 +97,7 @@ pub fn build(b: *std.Build) void {
 
     add_radio_rejection_tests(b, mb, test_step);
 
-    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_engines_selftest" }) |name| {
+    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest" }) |name| {
         if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
         const radio = std.mem.startsWith(u8, name, "rail_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
