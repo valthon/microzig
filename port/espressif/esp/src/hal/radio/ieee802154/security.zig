@@ -113,7 +113,7 @@ pub fn mic_len(level: u3) usize {
 pub const Key = struct {
     id: KeyId = .{},
     value: [16]u8,
-    /// Next counter, shared by data and ACKs; 0xffffffff means exhausted.
+    /// Next counter; 0xffffffff means exhausted.
     /// Persist this across reboot BEFORE using the key again. Never reset on configure.
     next_counter: u32 = 0,
 
@@ -141,8 +141,8 @@ pub const Context = struct {
     peers: []const Peer = &.{},
     replay: []Replay,
     /// Receive policy for level 4 (ENC), the only level without a MIC. Off:
-    /// level-4 frames and ACKs are rejected with ImproperSecurityLevel and
-    /// get no enhanced ACK. On: they are decrypted and delivered as
+    /// level-4 frames and ACKs are rejected with ImproperSecurityLevel.
+    /// On: they are decrypted and delivered as
     /// `.decrypted_unauthenticated`, but their counter is checked read-only
     /// and never committed, since anyone can forge it; they get no replay
     /// protection of their own.

@@ -93,7 +93,7 @@ Sources:
   - Contract: by its `mret`, `mepc` and `mcause` (MPIL, MPP, MPIE) hold what they held at entry, or what a saved
     context holds for the context it returns to.
   - It sets `MIE` only after saving them.
-  - The RTOS naked handler (`rtos.zig:929`) is the only one in the tree; the RTOS is S31 phase 3, so it is "not ported"
+  - The RTOS naked handler (`rtos.zig:interrupt_handler`) is the only one in the tree; the RTOS is S31 phase 3, so it is "not ported"
     in phase 1.
 - **Preemption.** A line preempts only at a level strictly above the running one, so a handler is never re-entered at
   its own level.
@@ -168,7 +168,8 @@ Sources:
 
 ### Consumer trace
 
-Every user of priority, threshold, nesting or `mcause` in `port/`, `drivers/`, `modules/` and `examples/`.
+Every user of priority, threshold, nesting or `mcause` in `port/`, `drivers/`, `modules/` and `examples/` that is
+not specific to a chip with a CLIC.
 `drivers/` and `modules/` have none; `rtos.Priority` and `modules/freertos` `set_priority` are task priorities.
 
 | Consumer | Uses | Meaning on C3/C6/H2 | Under CLIC |
@@ -176,15 +177,15 @@ Every user of priority, threshold, nesting or `mcause` in `port/`, `drivers/`, `
 | `esp_riscv.zig:init_interrupts` | threshold `.zero`; every line `.lowest`, level type, disabled | clean state | same calls; line 22 written directly |
 | `esp_riscv.zig:_handle_interrupt` | `get_priority`, threshold raise to *p* + 1 when *p* < 15 | software nesting | hardware nesting; no threshold write, no literal 15 |
 | `esp_riscv.zig:unhandled` | `mcause.code` | line number | `current_line(frame)` |
-| `usb_serial_jtag.zig:caller_masked` (calls at 265, 2472, 2511, 2863, 3034) | `!MIE or threshold != .zero` | a pend would not be taken now | calls `interrupt.dispatch_masked()` (below) |
-| `usb_serial_jtag.zig:216`, `rtos.zig:258` | `set_priority(slot, dispatch_priority)` (`.lowest`) | lowest taken level | level 1, the lowest taken level |
-| `rtos.zig:929` naked handler, `rtos.zig:1713` `interrupt_identity` | entry contract; `mcause.code` | nesting identity | phase 3: the naked handler captures its own line before setting MIE, following the naked context contract above |
-| `radio.zig:194`, `radio/timer.zig:1920`, `radio/ieee802154.zig:208`, `radio/ble/controller.zig:800` | `.highest` | top priority | level 7 (radios are S31 phase 7) |
-| `radio/bluetooth_coex.zig:655`, `radio/ieee802154/portable_mac.zig:1063` | `get_priority == .highest` | check | unchanged; byte decode returns 7 |
-| `examples/.../systimer.zig:130,133` | threshold `.zero`, `.highest` | example setup | unchanged |
-| `examples/.../ieee802154_bench.zig:2361-2372` | `.highest`, `highest - 1` by backing int | C6/H2 bench | not built for the S31 |
-| `selftest_shared_regs.zig:186-203`, `selftest_timers.zig:203`, `selftest_gpio_irq.zig:196` | `.highest`, `.lowest` | C6/H2 self-tests | not built for the S31 |
-| `coex_ieee802154.zig:292` | raw `mcause` print | C6 diagnostics | not built for the S31 |
+| `usb_serial_jtag.zig:caller_masked` | `!MIE or threshold != .zero` | a pend would not be taken now | calls `interrupt.dispatch_masked()` (below) |
+| `usb_serial_jtag.zig`, the service handler's setup; `rtos.zig:init` | `set_priority(slot, dispatch_priority)` (`.lowest`) | lowest taken level | level 1, the lowest taken level |
+| `rtos.zig:interrupt_handler` (naked), `rtos.zig:interrupt_identity` | entry contract; `mcause.code` | nesting identity | phase 3: the naked handler captures its own line before setting MIE, following the naked context contract above |
+| `radio.zig:init_radio`, `radio/timer.zig:reserve`, `radio/ble/controller.zig:intr_alloc`, `radio/bluetooth_coex.zig:publish_irqs`, `radio/ieee802154/portable_mac.zig:acquire` | `.highest` | top priority | level 7 (radios are S31 phase 7) |
+| `radio/bluetooth_coex.zig:publish_irqs`, `radio/ieee802154/portable_mac.zig:acquire` | `get_priority == .highest` | check | unchanged; byte decode returns 7 |
+| `examples/.../systimer.zig:main` | threshold `.zero`, `.highest` | example setup | unchanged |
+| `examples/.../ieee802154_bench.zig:sfd` | `.highest`, `highest - 1` by backing int | C6/H2 bench | not built for the S31 |
+| `selftest_shared_regs.zig`, `selftest_timers.zig`, `selftest_gpio_irq.zig`, `selftest_rtos.zig`, `selftest_sleep.zig`, `selftest_usj_hold.zig`, `selftest_h2.zig`, `selftest_h2_i2c.zig` | `.highest`, `.lowest` | C3/C6/H2 self-tests | not built for the S31 |
+| `coex_ieee802154.zig:trap_handler`, `openthread_cli.zig`'s panic, `selftest_ieee802154_timed_ack.zig:radio_interrupted_last` | raw `mcause` | C6/H2 diagnostics | not built for the S31 |
 
 `dispatch_masked()` is true when an interrupt at `dispatch_priority` would not be taken in the current context:
 - C3/C6/H2: `!MIE or threshold != .zero`, unchanged. Inside `_handle_interrupt` the raised threshold makes it true.

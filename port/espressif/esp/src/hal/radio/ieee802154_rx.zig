@@ -30,7 +30,6 @@ pub const Events = struct {
     abort: ?u5 = null,
     done: bool = false,
     ack_done: bool = false,
-    ack_failed: bool = false,
 };
 
 /// The hardware adapter supplies time, event snapshots, RX_START, volatile
@@ -44,7 +43,6 @@ pub fn receive(io: anytype, timeout_us: u32) Error!Frame {
     var crc_seen = false;
     while (io.now() < deadline) {
         const events = io.poll();
-        if (events.ack_failed) return error.AckTransmitFailed;
         if (events.abort) |reason| {
             switch (reason) {
                 // SFD timeout, CRC, invalid length, filter failure, no RSS,
@@ -67,8 +65,10 @@ pub fn receive(io: anytype, timeout_us: u32) Error!Frame {
         if (received) {
             const len = io.load(0) & 0x7f;
             if (len < 5) return error.InvalidFrame;
-            const needs_ack = io.auto_ack() and io.load(1) & 0x20 != 0 and (io.load(2) & 0x30 <= 0x10 or (io.load(2) & 0x30 == 0x20 and io.enhanced_ack()));
-            if (needs_ack and events.done and io.load(2) & 0x30 <= 0x10) io.set_pending();
+            // The MAC answers versions 0 and 1 itself. Version 2 needs an
+            // enhanced ACK, which this driver does not send.
+            const needs_ack = io.auto_ack() and io.load(1) & 0x20 != 0 and io.load(2) & 0x30 <= 0x10;
+            if (needs_ack and events.done) io.set_pending();
             if (!needs_ack or ack_transmitted) {
                 var result: Frame = .{
                     .data = undefined,
@@ -94,7 +94,6 @@ const Mock = struct {
     starts: usize = 0,
     active: bool = false,
     ack_enabled: bool = false,
-    enhanced_enabled: bool = false,
     pending_writes: usize = 0,
     frame: [6]u8 = .{ 5, 1, 0, 42, 0xd6, 99 },
 
@@ -119,10 +118,6 @@ const Mock = struct {
 
     fn auto_ack(self: *Mock) bool {
         return self.ack_enabled;
-    }
-
-    fn enhanced_ack(self: *Mock) bool {
-        return self.enhanced_enabled;
     }
 
     fn set_pending(self: *Mock) void {
@@ -205,32 +200,11 @@ test "legacy auto-ACK still waits for completion and reports ACK-phase abort" {
     try std.testing.expectEqual(@as(usize, 1), failed.starts);
 }
 
-test "enhanced ACK completion and generator failure are handed to polling" {
-    const events = [_]Events{ .{ .done = true }, .{ .ack_done = true } };
-    var io: Mock = .{ .events = &events, .ack_enabled = true, .enhanced_enabled = true };
+test "a version 2 frame that asks for an ACK is delivered without one" {
+    const events = [_]Events{.{ .done = true }};
+    var io: Mock = .{ .events = &events, .ack_enabled = true };
     io.frame[1] |= 0x20;
     io.frame[2] = 0x20;
-    _ = try receive(&io, 4);
-    try std.testing.expectEqual(@as(usize, 2), io.index);
-    try std.testing.expectEqual(@as(usize, 0), io.pending_writes);
-    const failed = [_]Events{.{ .done = true, .ack_failed = true }};
-    io = .{ .events = &failed };
-    try std.testing.expectError(error.AckTransmitFailed, receive(&io, 4));
-}
-
-test "unsecured v2 reception alone cannot count as transmitted ACK" {
-    const events = [_]Events{.{ .done = true }};
-    var io: Mock = .{ .events = &events, .ack_enabled = true, .enhanced_enabled = true };
-    io.frame[1] = 0x21; // ACK request, security disabled.
-    io.frame[2] = 0x20;
-    try std.testing.expectError(error.Timeout, receive(&io, 4));
-    const completed = [_]Events{ .{ .done = true }, .{ .ack_done = true } };
-    io = .{ .events = &completed, .ack_enabled = true, .enhanced_enabled = true };
-    io.frame[1] = 0x21;
-    io.frame[2] = 0x20;
-    try std.testing.expect((try receive(&io, 4)).ack_transmitted);
-    io = .{ .events = &events, .ack_enabled = true, .enhanced_enabled = false };
-    io.frame[1] = 0x21;
-    io.frame[2] = 0x20;
     try std.testing.expect(!(try receive(&io, 4)).ack_transmitted);
+    try std.testing.expectEqual(@as(usize, 0), io.pending_writes);
 }

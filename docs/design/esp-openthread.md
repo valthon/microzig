@@ -78,13 +78,12 @@ and seals it, before it settles anything else (proposal 17):
 - Level 4 (encryption only), unknown or mute key, exhausted counter: deliver unACKed, as the
   `enhanced_ack` contract says.
 
-Then Resolve signals generation done, and the MAC times the ACK. This is how the legacy in-tree
-driver (`port/espressif/esp/src/hal/radio/ieee802154.zig:arm_enhanced_ack`, `configure_security`)
-and ESP-IDF v6.1.1 (`components/ieee802154/driver/esp_ieee802154_dev.c:isr_handle_rx_done`,
-`components/openthread/src/port/esp_openthread_radio.c:ot_radio_enh_ack_generator`) do it. The
+Then Resolve signals generation done, and the MAC times the ACK. This is how ESP-IDF v6.1.1
+(`components/ieee802154/driver/esp_ieee802154_dev.c:isr_handle_rx_done`,
+`components/openthread/src/port/esp_openthread_radio.c:ot_radio_enh_ack_generator`) does it. The
 shared builder appends Header Termination 2 to ESP ACKs carrying CSL or probing IEs. ESP peer
-matching also accepts the implicit end of a header-only ACK at the MIC boundary, as allowed by
-IEEE 802.15.4-2020 Table 7-6.
+matching also accepts the implicit end of a header-only ACK at the MIC boundary, as allowed by IEEE
+802.15.4-2020 Table 7-6.
 
 The ESP MAC times a version-2 ACK from the generation-done signal (esp-ieee802154.md table 5,
 "Immediate ACK and Pending"), so "ACK before crypto" from
@@ -96,8 +95,8 @@ reserves from a terminal to its service sample. `E` holds only while every maske
 image stays within the mask lengths `bench_sfd_service_latency` qualifies (table 5 below). The
 launch command's own masked section is outside that condition, because the receiver is off in it
 (table 5, "Launch-command work"). The masked section of an entropy read is an exception too: it has no
-limit, and a receiver can be armed only during a read that rejects its word (table 5, "Masked section
-of an entropy read"). `E` runs from END to the service sample, so it already contains the
+limit. A receiver can be armed only during a read that rejects its word, and that read is over before
+a frame can end (table 5, "Masked section of an entropy read"). `E` runs from END to the service sample, so it already contains the
 base budget's RX_DONE lag. It is a bound for the first sample of a masked service only; the END of a
 later sample is dated from the previous sample or recorded poll (proposal 17, "The age of the END").
 Before the notify, Resolve checks `age ≤ 192 µs − setup lead − guard`, where the age of the first
@@ -1415,7 +1414,7 @@ service. Two kinds of masked section can make it wait:
   masked sections are in flash, and with a cold cache one can take more than 32 µs. Beside a live receiver an
   application takes its random words from `entropy_fill`, which draws them while no frame can arrive. The
   masked section of such a draw is the exception: it has no limit, because no receiver is armed during a
-  read whose word counts (table 5).
+  read whose word counts, and no frame can end during one that rejects its word (table 5).
 - *The driver's own.* An END that is latched after a service's last sample waits for the unmask and the
   next entry. The way there, the *tail*, holds a settlement, a flush or a copy, and is longer than
   32 µs. `E` does not cover it. The last look does.
@@ -2088,10 +2087,9 @@ Rejected:
   an error from its AES hook instead of panicking.
 - `examples/shared/openthread_console.zig`: the command line that both examples put on their serial
   port.
-- Step 5 only: `port/espressif/esp/src/hal/radio/ieee802154.zig` loses the legacy secured-ACK path
-  (`arm_enhanced_ack`, the `enhanced_ack` branch of its event service and option); its
-  `configure_security` and `ieee802154/header.zig:seal_software` stay for its secured TX.
-  `examples/espressif/esp/src/selftest_ieee802154_sec.zig` loses its secured-ACK cases.
+- `port/espressif/esp/src/hal/radio/ieee802154.zig`: the legacy driver, which sends no enhanced ACK
+  and uses no interrupt. Its `configure_security` and `ieee802154/header.zig:seal_software` secure
+  its own TX, which `examples/espressif/esp/src/selftest_ieee802154_sec.zig` checks.
 
 ## Invariants
 
@@ -2328,7 +2326,7 @@ cost table that `portable_launch_costs.zig` keeps for each chip.
 | Masked section of an interrupt, a `poll` or a call that launches no TX, first sample to unmask | 448 µs: 252 for its own work and 196 for what falls due in it | the first part is the timed launch section below, which GAP-launch qualifies beside an active partner. By the emulation, with the margin, the slowest is a change of the source match, 240.7 µs (C6) and 236.7 µs (H2) with no window recorded. The second part is a window that ends while the next one, on another channel, is due: at most 187.3 and 195.7 µs more. The whole is then 428.0 and 432.4 µs. The mask starts up to 10 µs before the first sample. Sums of the slowest separate readings, `.service` to `.decision` and last sample to unmask: `poll` 192.3 µs (H2) and 207.0 µs (C6) with the FCS under the mask, a call 179.9 and 208.9 µs, with the margin at most 229.8 µs. The two parts need not come from one section, so each sum is an upper bound of what was read, and the second sample of a `poll` that arms RX is not in it | the latency of every other interrupt of the image |
 | Any masked section that launches an untimed TX, first sample to unmask: a `transmit`, or an interrupt, a `poll` or another call that finds a backoff slot or a retry without CSMA/CA due. Also a `transmit` that arms its backoff | 672 µs: 432 to the clock sample that arms the watchdog, 148 for the steps after it, 64 for the preparation lead and 28 from the command to the unmask. A CSL frame: 746 µs, with the two passes of 64 + 5 µs of the untimed command delay | margin rule on the first and the last part of a `transmit` in whose section an open window ends and the next one, on another channel, is due: 358.9 µs (C6) and 359.4 µs (H2), with the margin 394.8 and 395.4 µs; 22.1 and 21.8 µs, with it 24.3 and 24.0 µs. The other two are the rows below. A slot or a retry does some of the first part after the command; its two parts come to at most 254.6 and 280.2 µs together, within the 460 µs of the two. All of it is an estimate from the emulation, which GAP-mask settles. For a frame of full length at security level 3, sealed by the CPU, with a CSL IE, the whole section with the wait for its command comes to at most 549.1 µs (C6, one pass) and 653.1 µs (H2, two passes) with the margin when `transmit` launches at once, to 385.3 and 520.9 µs at a slot, and to 369.3 and 476.2 µs for a retry. A `transmit` that arms its backoff takes at most 468.2 and 474.1 µs | the latency of every other interrupt of the image, and nothing else (proposal 17, "The time under the mask") |
 | Foreground masked sections this design adds: `hal.aes.crypt` per OpenThread block (clock, reset, key load, one block), `hal.sha` per block. With them the driver's sections that take no sample, except those that begin with neither a live receiver nor an ACK of ours (Enable, Deinit after Disable) | 32 µs each | the mask length that `bench_sfd_service_latency` qualifies; GAP-mask reads them, the HAL's two from inside the mask: with the margin a block of AES takes 7.4 µs (C6) and 11.0 µs (H2), a block of SHA 9.7 and 14.6 µs. The driver's own, by the emulation and with the margin, take at most 14.0 µs (C6) and 8.9 µs (H2) | `E` and the post-ACK entry allowance. A section that is longer needs that bench extended to it before `E` is relied on. The driver's tails need no such bound: the last look covers an open one, the row above on `T` limits one in A, and the rest hold neither an END nor a terminal of ours (proposal 17, "Which tails matter") |
-| Masked section of an entropy read on either path (check, one word, check) | no limit. The whole read, of which the section is a part, takes at most 102.4 µs (C6) and 211.8 µs (H2) from the SAR source, 96.1 and 177.2 µs from the arm | measured with the flash cache empty; GAP-mask reads the section alone | the length of the mask, without a limit. No receiver is armed during a read whose word counts: the SAR source runs only with RF not held, and the arm is an energy detection. If the arm ends before the masked read, the interrupt can arm RX again. The read then rejects the word, so a receiver can be armed during a rejected read, whose section is shorter than an accepted one. A queued launch does not wait for an entropy read either, because the arm is admitted only if it ends before the stage (table 4). It delays the other interrupts of the image |
+| Masked section of an entropy read on either path (check, one word, check) | no limit. The whole read, of which the section is a part, takes at most 102.4 µs (C6) and 211.8 µs (H2) from the SAR source, 96.1 and 177.2 µs from the arm | measured with the flash cache empty; GAP-mask reads the section alone | the length of the mask, without a limit. No receiver is armed during a read whose word counts: the SAR source runs only with RF not held, and the arm is an energy detection. If the arm ends before the masked read, the interrupt can arm RX again. The read then rejects the word, so a receiver can be armed during a rejected read. No frame ends during it: the draw looks at the arm just before each read, so RX_START comes after that look, and the shortest frame that wants an ACK ends 416 µs after RX_START at the earliest (proposal 17, "Which tails matter"), when the whole read is over. This does not hold if a task or a long interrupt runs between the look and the masked section. The section then counts as one of the application's (proposal 17, "What `E` rests on"). A queued launch does not wait for an entropy read either, because the arm is admitted only if it ends before the stage (table 4). It delays the other interrupts of the image |
 | Launch-command work in Resolve: counter, CSL IE, engine setup and read-back, DMA copy and read-back; levels 1–3 CPU MIC over the frame; for a CSL launch, the masked wait for `T` | untimed: the untimed command delay below, up to 286 µs with a second pass. Timed: the stage lead without its service latency, up to 252 µs | the rows below; GAP-launch, GAP-mic | the length of the mask. No receiver is armed from the retirement to the command, so no received frame waits for service and `E` does not depend on this section. `bench_sfd_service_latency` need not cover it. The section delays every other interrupt of the image: a pair image's run shows whether the partner bears it (GAP-launch). `transmit_security` is cleared if a budget is exceeded, after step 3 for GAP-launch and after step 4 for GAP-mic |
 | Preparation lead | 64 µs for every frame | margin rule on the longest frame with a CSL IE at every security level. The CPU seal of levels 1–3 is slowest: 44.2 µs (C6 at 80 MHz) and 52.9 µs (H2), with the margin 58.2 µs. The MAC engine's levels take at most 22.4 µs. The rule alone would allow 60 µs; the 4 µs above it cost only that much masked wait or listening time for each launch | proposal 5; stage lead; untimed command delay |
 | Untimed command delay | 286 µs from the clock sample that arms the watchdog to the command: 148 for the steps before the first pass's sample, and two passes of 64 + 5 µs, the preparation lead and the command tolerance | margin rule on the steps, 129 µs at most, on the H2, a reading that also has the end of the retirement in it, so an upper bound. They are the event flush, the timer and the MAC configuration, all from RAM and after a retirement (proposal 5, "Watchdog"), so neither a pair image's cache misses nor its break recovery count here | the launch reserve of table 7; the backoff (proposal 5) |
@@ -2527,19 +2525,18 @@ Each is one PR, after this design's review.
    without which no enhanced ACK leaves in time; then the examples and the hardware run, GAP-rng and
    GAP-rxafter among them, and the flash threshold option if David accepts it. Gate for proposals 15
    to 17: `image_compare.sh` unchanged for every image without the opt-in, the one that links the
-   moved call table included. Proposal 17 changes no file that the nRF driver shares, so the nRF52840
-   images stay unchanged by it too. The clock read-site table of esp-ieee802154.md is updated to the
-   lines that move. Proposal 17 starts with GAP-enhack's `ack_dma_odd`, which decides the ACK buffer's
-   layout.
+   moved call table included. The step also changes two files that the nRF driver shares: proposal 17
+   lets `keys.zig` take the port's hashes, and the radio interface gains the `tx_at_lead_us` slot. So
+   the nRF52840 images with an 802.15.4 driver can change, and that driver's host tests are repeated.
+   The clock read-site table of esp-ieee802154.md is updated to the lines that move. Proposal 17 starts
+   with GAP-enhack's `ack_dma_odd`, which decides the ACK buffer's layout.
 5. **Retire the legacy secured-ACK path**, after step 4 has shown secured enhanced ACKs from the
-   portable driver on air (GAP-mic): `arm_enhanced_ack` and the `enhanced_ack` branch of the
-   legacy event service, its option, and the secured-ACK cases of `selftest_ieee802154_sec`. The
-   images that change are every image that installs the legacy driver's interrupt handler, since
-   the branch is reached by a run-time condition and every such image links it: the legacy
-   802.15.4 self-tests, `ieee802154_bench`, the `bench_*` examples and the coexistence examples on
-   the legacy driver; the PR lists them from a search for the handler. Gate: `image_compare.sh`
-   shows exactly that list changed and every other image unchanged; the legacy driver's host tests
-   pass; each changed image builds and its hardware self-test or bench run is repeated.
+   portable driver on air (GAP-mic): the ACK generator and its option, the interrupt handler that
+   only it needs, and the secured-ACK cases of `selftest_ieee802154_sec`. The images that change are
+   those that install the legacy driver's interrupt handler, which is `selftest_ieee802154_sec`
+   alone: the other 802.15.4 examples use the portable driver. Gate: `image_compare.sh` shows
+   exactly that image changed; the legacy driver's host tests pass; the self-test is repeated on
+   hardware.
 
 ## Prior art
 
@@ -2573,9 +2570,8 @@ Versions read: ESP-IDF v6.1.1, OpenThread v2026.12.0, Mbed TLS 3.6.8, ESPHome 20
   the SAR state or the entropy arm, because the RF lease alone brings no noise (GAP-rng).
 - **ESPHome 2026.11.3 `components/openthread`** (C++ under MIT): ESP-IDF's port in a task with a
   lock; enables Wi-Fi and 802.15.4 coexistence on the C6. Confirms the C6 Wi-Fi case is wanted.
-- **In this tree**: the legacy ESP driver's `arm_enhanced_ack`, `transmit_once` and
-  `header.seal_software` (secured ACK and TX, engine for levels 5–7 and software below; the
-  secured-ACK path is retired in step 5);
+- **In this tree**: the legacy ESP driver's `transmit_once` and `header.seal_software` (secured TX,
+  engine for levels 5–7 and software below);
   `port/nordic/nrf5x/src/hal/radio/ieee802154_enhanced.zig` (key slots, seal history, probing, to
   be shared); `drivers/src/ieee802154/ack.zig` and `ccm.zig` (ACK build, CSL phase,
   nonce); the portable driver on main and #169's coexistence adapter; `hal/nvs.zig` (considered
@@ -2972,7 +2968,7 @@ others:
   - sections that launch an untimed TX, against 672 µs: `transmit` without CSMA and with it, and the interrupt
     of the backoff slot that launches, each with a frame of full length at level 3, which the CPU seals. Each
     runs from idle RX, and with an open window that has ended while the next one, on another channel, is due;
-  - the foreground sections that this design adds, against 32 µs. An entropy read has no limit. The
+  - the foreground sections that this design adds, against 32 µs. An entropy read has no limit (table 5). The
     times of `hal.aes` and `hal.sha` come from inside their critical sections, by the HAL's timing hook, since
     a call also has work outside the mask.
 

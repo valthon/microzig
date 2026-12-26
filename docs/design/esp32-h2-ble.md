@@ -475,8 +475,8 @@ and leaves the filters and other masters alone. See IDF v6.1.1
 
 The H2 sources come from IDF v6.1.1 `soc/esp32h2/include/soc/interrupts.h`. Both chips use
 `interrupt29`, level type, highest priority, up to 8 slots. The rtos uses `interrupt31`. The
-802.15.4 drivers also claim `interrupt29`, which is one more reason `ble` with `ieee802154`
-stays rejected.
+portable 802.15.4 driver also claims `interrupt29`, which is one more reason `ble` with
+`ieee802154` stays rejected.
 
 ### H2 symbols and archives
 

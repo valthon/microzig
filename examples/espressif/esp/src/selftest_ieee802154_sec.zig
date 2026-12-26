@@ -23,7 +23,6 @@ pub const std_options = microzig.std_options(.{
 });
 pub const microzig_options: microzig.Options = .{
     .interrupts = .{
-        .interrupt29 = ieee.interrupt_handler,
         .interrupt30 = hal.radio.interrupt_handler,
         .interrupt31 = hal.rtos.interrupt_handler,
     },
@@ -35,9 +34,12 @@ comptime {
 }
 
 const pan: u16 = 0x3254;
-const checks = [_][]const u8{ "level1", "level2", "level3", "level4", "level5", "level6", "level7", "enhanced_ack", "legacy_ack", "tampered_mic", "replay" };
-// Vendor-specific header IE, one byte, then HT2. The ACK validator must accept it.
-const ack_ies = sec.hex("010fee803f");
+const checks = [_][]const u8{ "level1", "level2", "level3", "level4", "level5", "level6", "level7", "legacy_ack", "tampered_mic", "replay" };
+// The stages before legacy_ack send one version 2 frame at each level. They ask
+// for no ACK: the driver sends none for version 2.
+const legacy_ack = 7;
+const tampered_mic = 8;
+const replayed = 9;
 const Detection = struct { name: []const u8, us: u16, call: enum { energy_detect, cca } = .energy_detect };
 /// The calls that a board times without a peer.
 const detections = [_]Detection{
@@ -140,10 +142,6 @@ const Bench = struct {
         }
         std.log.info("stage={d} RX status={s} events=0x{x} abort={any} MIC={s}", .{ stage, if (err) |e| @errorName(e) else "received", self.device.last_events, self.device.last_rx_abort, mic });
         if (self.device.last_rx_wire) |f| dump(stage, "RX-wire", f.bytes());
-        if (self.device.last_ack_tx) |trace| {
-            std.log.info("stage={d} ACK-TX transmitted={} level={d} rx_counter={d} ack_counter={any} len={any} finish_reason={s} finish_events=0x{x} generation_error={s}", .{ stage, trace.transmitted(), trace.level, trace.received_counter, trace.ack_counter, trace.ack_len, if (trace.finish_reason) |r| @tagName(r) else "none", trace.finish_events, trace.generation_error orelse "none" });
-            if (trace.ack_len) |len| dump(stage, if (trace.level >= 5) "ACK-TX-DMA-hardware" else "ACK-TX-wire", self.device.ack_dma[1..][0..len]);
-        }
     }
 
     fn make_frame(self: *Bench, out: *[125]u8, kind: u8, stage: u8, level: u3, version: u2, ack: bool, broadcast: bool) !usize {
@@ -223,12 +221,12 @@ const Bench = struct {
                 continue;
             }
             var bytes: [125]u8 = undefined;
-            const level: u3 = if (index < 7) @intCast(index + 1) else if (index >= 9) 5 else 0;
-            var len = self.make_frame(&bytes, 'D', stage, level, if (index == 8) 1 else 2, index < 9, false) catch {
+            const level: u3 = if (index < legacy_ack) @intCast(index + 1) else if (index == legacy_ack) 0 else 5;
+            var len = self.make_frame(&bytes, 'D', stage, level, if (index == legacy_ack) 1 else 2, index == legacy_ack, false) catch {
                 self.report(stage, false);
                 continue;
             };
-            var wire = index >= 9;
+            const wire = index >= tampered_mic;
             if (wire) {
                 const h = hdr.parse(bytes[0..len]) catch {
                     self.report(stage, false);
@@ -248,10 +246,10 @@ const Bench = struct {
                     continue;
                 };
                 len += 4;
-                if (index == 9) bytes[len - 1] ^= 1;
+                if (index == tampered_mic) bytes[len - 1] ^= 1;
             }
             dump(stage, "TX-input", bytes[0..len]);
-            var ack_ok = index >= 9;
+            var ack_ok = index != legacy_ack;
             var delivered = false;
             var response_ok = false;
             while (now() < until and !delivered) {
@@ -265,10 +263,10 @@ const Bench = struct {
                 const tx_len: usize = self.device.tx_dma[0] - 2;
                 @memcpy(tx_copy[0..tx_len], self.device.tx_dma[1..][0..tx_len]);
                 if (tx) |result| {
-                    if (index < 9 and result == .ack_received) {
+                    if (result == .ack_received) {
                         if (self.device.last_ack) |a| {
                             const ah = hdr.parse(a.bytes()) catch continue;
-                            ack_ok = if (index == 8) ah.version < 2 else ah.version == 2 and (ah.auxiliary != null) == (level != 0) and a.data[1] & 2 != 0;
+                            ack_ok = ah.version < 2;
                         }
                     }
                 } else |err| std.log.info("stage={d} TX {s}", .{ stage, @errorName(err) });
@@ -283,7 +281,7 @@ const Bench = struct {
                         }
                         // For replay the same exact secured MPDU is sent a
                         // second time, after the responder accepted the seed.
-                        if (m.kind == 'Z' and index == 10) break;
+                        if (m.kind == 'Z' and index == replayed) break;
                     }
                 }
                 std.log.info("stage={d} TX status={s} events=0x{x} abort={any} attempts={d} ACK_check={s}", .{ stage, if (tx) |r| @tagName(r) else |e| @errorName(e), tx_events, tx_abort, self.device.last_tx_attempts, if (ack_error) |e| @errorName(e) else if (ack_wire != null) "passed" else "not_checked" });
@@ -291,10 +289,7 @@ const Bench = struct {
                 if (!wire) expected_tx(stage, bytes[0..len], tx_copy[0..tx_len]);
                 if (ack_wire) |a| {
                     dump(stage, "ACK-wire", a.bytes());
-                    const ah = hdr.parse(a.bytes()) catch continue;
-                    std.log.info("stage={d} ACK MIC={s}", .{ stage, if (ack_error) |e| (if (e == error.AuthenticationFailed) "failed" else "not_checked") else if (ah.auxiliary) |aux| (if (sec.mic_len(aux.level) == 0) "absent" else "passed") else "absent" });
                 }
-                wire = index >= 9;
             }
             std.log.info("stage={d} delivered={} response_ok={} ack_ok={}", .{ stage, delivered, response_ok, ack_ok });
             self.report(stage, delivered and response_ok and ack_ok);
@@ -321,7 +316,7 @@ const Bench = struct {
                     if (err == error.Timeout) timeout_reported = true;
                 }
                 if (stage) |s| {
-                    if (result == null and ((s == 9 and err == error.AuthenticationFailed) or (s == 10 and seeded and err == error.Replay))) result = true;
+                    if (result == null and ((s == tampered_mic and err == error.AuthenticationFailed) or (s == replayed and seeded and err == error.Replay))) result = true;
                 }
                 if (result) |ok| {
                     const s = stage.?;
@@ -352,15 +347,15 @@ const Bench = struct {
             } else if (kind == 'D' and stage == s) {
                 self.rx_diagnostic(s, null);
                 dump(s, "RX-plaintext", frame.bytes());
-                if (s == 10 and !seeded) {
+                if (s == replayed and !seeded) {
                     seeded = true;
                     self.send('Z', s);
                     continue;
                 }
                 if (result == null) {
-                    const expected: u3 = if (s < 7) @intCast(s + 1) else 0;
-                    const ack_sent = frame.ack_transmitted and (s == 8 or (if (self.device.last_ack_tx) |trace| trace.transmitted() else false));
-                    result = s < 9 and ack_sent and h.version == (if (s == 8) @as(u2, 1) else @as(u2, 2)) and (if (h.auxiliary) |a| a.level == expected else expected == 0);
+                    const expected: u3 = if (s < legacy_ack) @intCast(s + 1) else 0;
+                    const legacy = s == legacy_ack;
+                    result = s <= legacy_ack and frame.ack_transmitted == legacy and h.version == (if (legacy) @as(u2, 1) else @as(u2, 2)) and (if (h.auxiliary) |a| a.level == expected else expected == 0);
                 }
             }
             if (result) |ok| {
@@ -387,13 +382,13 @@ pub fn main() void {
     var bench: Bench = .{ .local = .{ mac[5], mac[4], mac[3], 0xfe, 0xff, mac[2], mac[1], mac[0] }, .deadline = now() + 45_000_000 };
     var keys = [_]sec.Key{.{ .id = key_id, .value = test_key }};
     var replay: [4]sec.Replay = @splat(.{});
-    // The level4 check exercises encryption-only delivery and ACKs, which a
-    // context rejects unless it opts in.
+    // The level4 check exercises encryption-only delivery, which a context
+    // rejects unless it opts in.
     var context: sec.Context = .{ .keys = &keys, .replay = &replay, .accept_unauthenticated = true };
     var heap = microzig.Allocator.init_with_heap(16384) catch |err| {
         fatal(err);
     };
-    bench.device.init(heap.allocator(), .{ .channel = 25, .pan_id = pan, .short_address = 0xfffe, .extended_address = bench.local, .tx_power = 10, .security = &context, .enhanced_ack = true, .ack_diagnostics = true, .ack_header_ies = &ack_ies, .tx = .{ .max_frame_retries = 0 } }) catch |err| {
+    bench.device.init(heap.allocator(), .{ .channel = 25, .pan_id = pan, .short_address = 0xfffe, .extended_address = bench.local, .tx_power = 10, .security = &context, .tx = .{ .max_frame_retries = 0 } }) catch |err| {
         fatal(err);
     };
     bench.time_detections();

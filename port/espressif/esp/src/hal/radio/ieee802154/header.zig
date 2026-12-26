@@ -1,10 +1,6 @@
 //! Addressing/PAN presence follows IEEE 802.15.4-2015 Table 7-2, also
 //! ESP-IDF v5.5.1 esp_ieee802154_frame.c:40–117. No PHR/FCS in these slices.
 const std = @import("std");
-test {
-    _ = @import("ack_diagnostics.zig");
-    _ = @import("ack_request.zig");
-}
 pub const security = @import("security.zig");
 pub const Error = security.Error;
 
@@ -156,9 +152,9 @@ pub fn sender(ctx: *security.Context, h: Header, fallback_pan: u16) Error![8]u8 
 }
 
 /// Complete levels 1–4 in software with the radio security engine disabled.
-/// `bytes` includes reserved MIC space, but excludes PHR/FCS. Both data and
-/// enhanced ACKs use this path: MIC-only authenticates the entire clear MPDU;
-/// M=0 applies CTR only to the payload (an ACK can have no payload at all).
+/// `bytes` includes reserved MIC space, but excludes PHR/FCS. MIC-only
+/// authenticates the entire clear MPDU; M=0 applies CTR only to the payload,
+/// which can be empty.
 /// Return false for levels 5–7, which the caller sends through the accelerator.
 pub fn seal_software(key: [16]u8, extended: [8]u8, bytes: []u8) Error!bool {
     const h = try parse(bytes);

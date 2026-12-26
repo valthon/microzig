@@ -1,10 +1,10 @@
 //! C6 TRM v1.2 §§19.4.2–19.4.3, Typical AES (CPU, no DMA).
-//! Private to enhanced-ACK generation, with interrupts masked by the caller.
+//! Private to the portable driver's enhanced ACKs, with interrupts masked by
+//! the caller.
 //! hal.aes masks interrupts for each block and sets the engine up again for the
 //! next one, so the ISR can use AES between two blocks of a task. DS/other
 //! direct crypto users must be idle.
 const microzig = @import("microzig");
-const system = @import("../../system.zig");
 const security = @import("security.zig");
 const words = @import("words.zig");
 const aes = microzig.chip.peripherals.AES;
@@ -17,39 +17,25 @@ inline fn fence() void {
 }
 
 pub const Cipher = struct {
-    /// PCR.AES_CONF as `init` left it, where AES is switched through PCR: on
-    /// the H2 and in the resident pair. The C6's `init` and `deinit` go
-    /// through `system` and leave this undefined. The caller's mask keeps other
-    /// writers out until then, and a read costs as much as some thirty
-    /// instructions.
+    /// PCR.AES_CONF as `init_resident` left it. The caller's mask keeps other
+    /// writers out until `deinit_resident`, and a read costs as much as some
+    /// thirty instructions.
     conf: @TypeOf(pcr.AES_CONF.read()),
 
-    pub fn init(key: *const [16]u8) Cipher {
-        return init_cipher(key, false);
-    }
-
+    /// For a caller that runs from internal RAM: like `deinit_resident`, it
+    /// writes the registers itself, because the functions of `system` are in
+    /// flash.
     pub fn init_resident(key: *const [16]u8) Cipher {
-        return init_cipher(key, true);
-    }
-
-    inline fn init_cipher(key: *const [16]u8, comptime resident: bool) Cipher {
         var self: Cipher = undefined;
-        if (is_h2 or resident) {
-            // ESP-IDF v6.1.1 aes_ll.h: the DS reset holds AES too.
-            pcr.DS_CONF.modify_one("DS_RST_EN", 0);
-            self.conf = pcr.AES_CONF.read();
-            self.conf.AES_CLK_EN = 1;
-            pcr.AES_CONF.write(self.conf);
-            self.conf.AES_RST_EN = 1;
-            pcr.AES_CONF.write(self.conf);
-            self.conf.AES_RST_EN = 0;
-            pcr.AES_CONF.write(self.conf);
-        } else {
-            system.enable_clocks_and_release_reset(.{ .crypto_aes = true });
-            // Same DS reset dependency as hal.aes / IDF aes_ll_reset_register.
-            system.peripheral_reset_clear(.{ .crypto_ds = true });
-            system.peripheral_reset(.{ .crypto_aes = true });
-        }
+        // ESP-IDF v6.1.1 aes_ll.h: the DS reset holds AES too.
+        pcr.DS_CONF.modify_one("DS_RST_EN", 0);
+        self.conf = pcr.AES_CONF.read();
+        self.conf.AES_CLK_EN = 1;
+        pcr.AES_CONF.write(self.conf);
+        self.conf.AES_RST_EN = 1;
+        pcr.AES_CONF.write(self.conf);
+        self.conf.AES_RST_EN = 0;
+        pcr.AES_CONF.write(self.conf);
         // Register writes are posted: wait for the reset release before the
         // first write to the accelerator.
         fence();
@@ -61,25 +47,15 @@ pub const Cipher = struct {
         return self;
     }
 
-    pub fn deinit(self: Cipher) void {
-        self.deinit_cipher(false);
-    }
-
     pub fn deinit_resident(self: Cipher) void {
-        self.deinit_cipher(true);
-    }
-
-    inline fn deinit_cipher(self: Cipher, comptime resident: bool) void {
         inline for (key_names) |name| @field(aes, name).raw = 0;
-        if (is_h2 or resident) {
-            fence();
-            var conf = self.conf;
-            conf.AES_RST_EN = 1;
-            pcr.AES_CONF.write(conf);
-            // The H2 stops AES in reset, the C6 leaves it running out of reset.
-            if (is_h2) conf.AES_CLK_EN = 0 else conf.AES_RST_EN = 0;
-            pcr.AES_CONF.write(conf);
-        } else system.peripheral_reset(.{ .crypto_aes = true });
+        fence();
+        var conf = self.conf;
+        conf.AES_RST_EN = 1;
+        pcr.AES_CONF.write(conf);
+        // The H2 stops AES in reset, the C6 leaves it running out of reset.
+        if (is_h2) conf.AES_CLK_EN = 0 else conf.AES_RST_EN = 0;
+        pcr.AES_CONF.write(conf);
     }
 
     /// Encrypt a block in place, first octet least significant as in TEXT_IN_0

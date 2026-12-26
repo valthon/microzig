@@ -1263,7 +1263,8 @@ Every call not listed uses its R or B cell of table 4.
 
 ### Refused scan pieces
 
-Status: implemented with host tests. The measurements below remain.
+Status: implemented with host tests, and measured beside a connected Wi-Fi station. The BLE pair remains
+to be measured.
 
 An energy scan runs as short detections
 ([Energy scans in pieces](esp-ieee802154.md#energy-scans-in-pieces)), and each one is a new request to the
@@ -1342,16 +1343,18 @@ the refusal's service and the restart's at the compare. The CPU share is at most
 park that settled a refusal itself leaves no hold, so its resume starts a piece at once. That is at
 most one piece for each refused park.
 
-**To be measured** (GAP-scan, beside a connected station with traffic, and in the BLE pair):
+**Measurements** (GAP-scan). `selftest_ieee802154_timed_rxafter_wifi` takes them beside a connected
+station with traffic. The BLE pair has no measurement yet:
 
 - the refused pieces of a scan, the share of its time that was measured, and scans with no piece at all,
   for 7, 20, 65 and 300 ms;
-- whether the arbiter can also end a running piece, and with which reason. Reason 26 takes the rule
-  above whenever it arrives. Reason 24 (ED_ABORT) ends the scan with Aborted; if the arbiter turns out to report its
-  breaks that way, reason 24 takes the rule above in coexistence images;
+- whether the arbiter can also end a running piece, and with which reason. Beside Wi-Fi it does, with
+  reason 26, which takes the rule above whenever it arrives. Reason 24 (ED_ABORT) ends the scan with
+  Aborted; if the arbiter reports its breaks for BLE that way, reason 24 takes the rule above in
+  coexistence images;
 - whether a piece can finish on time without having measured, while another radio holds the RF. Its level
   is then the noise floor, the scan can report done without a sample, and the documentation of the
-  example must say so;
+  example must say so. Beside Wi-Fi nothing shows it: every scan without a refusal heard the peer;
 - the scan's end. A scan with a refusal must not end before its end time − 1274 µs
   ([timing of a scan](esp-ieee802154.md#timing-of-a-scan));
 - `t_svc`, and what a scan costs the Wi-Fi link, against the same traffic without a scan.
@@ -3516,7 +3519,7 @@ proof. Its CPU traps take the ordinary trap log, which prints a single
 - GAP-recovery: the natural condition that clears C6 CCM status bit 18 is unknown. The register bench forces it.
 - GAP-count: the wrap and clear behavior of the C6 coexistence counters is undocumented, so they support diagnostics and not accounting.
 - GAP-load (#159): the interrupt load of RX coexistence breaks while Wi-Fi is active is unmeasured in qualification. The RX break hold bounds it by `t_svc` / (`rx_hold_us` + `t_svc`). Qualification records `t_svc` and the measured share.
-- GAP-scan: how often a scan's pieces are refused beside Wi-Fi or BLE, with which reason a running piece ends, and whether a piece can finish without having measured ([refused scan pieces](#refused-scan-pieces)).
+- GAP-scan: how often a scan's pieces are refused beside BLE, with which reason a running piece ends, and whether a piece can finish without having measured ([refused scan pieces](#refused-scan-pieces)).
 - GAP-downlink: whether an unexplained Wi-Fi echo is lost over the air or inside the vendor Wi-Fi library is unknown without an air capture. The control comparison bounds its rate, not its cause.
 - Whether the pinned blob sets CONNECTING again, or reports `StaDisconnected`, on every failed association cycle inside one connect call. A hardware trace that shows it allows a per-cycle liveness deadline of 23.92 s plus margin in place of 75 s.
 - Whether to hold the pause through DHCP. The HAL has no IP event today, so that needs a network interface hook.
