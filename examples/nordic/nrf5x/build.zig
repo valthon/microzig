@@ -61,6 +61,8 @@ pub fn build(b: *std.Build) void {
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
 
+    test_step.dependOn(&b.addRunArtifact(radio_plan_tests(b, mz_dep)).step);
+
     // Compile a freestanding application test with the normal MicroZig modules.
     const application = mb.add_firmware(.{
         .name = "nrf52832-application-test",
@@ -181,6 +183,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_timed_peer", .file = "src/selftest/ieee802154_timed_peer.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_rail_peer", .file = "src/selftest/ieee802154_rail_peer.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_events_peer", .file = "src/selftest/ieee802154_events_peer.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_mg24_peer", .file = "src/selftest/ieee802154_mg24_peer.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_coex", .file = "src/coex.zig", .with_ble = true },
@@ -265,6 +268,12 @@ pub fn build(b: *std.Build) void {
         if (std.mem.endsWith(u8, example.name, "ieee802154_events_peer")) {
             fw.exe.root_module.addImport("rail_events_plan", b.createModule(.{
                 .root_source_file = b.path("../../silabs/efr32/src/rail_events_plan.zig"),
+            }));
+        }
+        if (std.mem.endsWith(u8, example.name, "ieee802154_mg24_peer")) {
+            fw.exe.root_module.addImport("ieee802154_selftest_plan", b.createModule(.{
+                .root_source_file = b.path("../../silabs/efr32/src/ieee802154_selftest/plan.zig"),
+                .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
             }));
         }
         if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
@@ -365,6 +374,27 @@ const OwnershipCase = enum {
     timer0,
     rtc1,
 };
+
+/// Host tests of what this port's peer image shares with the EFR32MG24 self-test
+/// of the IEEE 802.15.4 driver.
+fn radio_plan_tests(b: *std.Build, mz_dep: *std.Build.Dependency) *std.Build.Step.Compile {
+    const config = b.addOptions();
+    config.addOption(bool, "asserts", true);
+    const drivers = b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/root.zig") });
+    drivers.addOptions("config", config);
+    return b.addTest(.{
+        .name = "ieee802154-selftest-plan",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("../../silabs/efr32/src/ieee802154_selftest/plan.zig"),
+            .target = b.graph.host,
+            .imports = &.{.{ .name = "microzig", .module = b.createModule(.{
+                .root_source_file = b.addWriteFiles().add("microzig.zig", "pub const drivers = @import(\"drivers\");"),
+                .imports = &.{.{ .name = "drivers", .module = drivers }},
+            }) }},
+        }),
+    });
+}
 
 fn add_ble_ownership_tests(
     b: *std.Build,

@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
         em2_debug,
     }, "sleep-variant", "Select an opt-in sleep_selftest image");
     const rail_msla = b.option(bool, "rail-msla", "Download closed libraries from Silicon Labs under their Master Software License Agreement") orelse false;
+    const selftest_part = b.option([]const u8, "selftest-part", "Run only this part of ieee802154_selftest, by its name in src/ieee802154_selftest/cases.zig") orelse "";
     const sdk_path = b.option([]const u8, "sdk_path", "Use an offline Simplicity SDK checkout for RAIL");
     const reset_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/boot_reset.zig"),
@@ -66,6 +67,7 @@ pub fn build(b: *std.Build) void {
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
+    test_step.dependOn(&b.addRunArtifact(radio_plan_tests(b, mz_dep, mb.ports.efr32.chips.efr32mg24b220f1536im48.dep)).step);
     const kv_trace = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/kv_flash_trace.zig"),
         .target = b.graph.host,
@@ -107,7 +109,7 @@ pub fn build(b: *std.Build) void {
 
     add_radio_rejection_tests(b, mb, test_step);
 
-    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link" }) |name| {
+    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest" }) |name| {
         if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
         const radio = std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
@@ -142,6 +144,11 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{.{ .name = "microzig", .module = firmware.core_mod }},
             }));
         }
+        if (std.mem.eql(u8, name, "ieee802154_selftest")) {
+            const options = b.addOptions();
+            options.addOption([]const u8, "part", selftest_part);
+            firmware.exe.root_module.addOptions("selftest_options", options);
+        }
         if (storage) {
             firmware.exe.link_emit_relocs = true;
             const check = b.addSystemCommand(&.{ "python3", "-B" });
@@ -154,6 +161,45 @@ pub fn build(b: *std.Build) void {
         });
         mb.install_firmware(firmware, .{});
     }
+}
+
+/// The IEEE 802.15.4 self-test with the driver on the simulated radio of the port,
+/// and without the rest of MicroZig.
+fn radio_plan_tests(b: *std.Build, mz_dep: *std.Build.Dependency, port: *std.Build.Dependency) *std.Build.Step.Compile {
+    const config = b.addOptions();
+    config.addOption(bool, "asserts", true);
+    const drivers = b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/root.zig") });
+    drivers.addOptions("config", config);
+
+    // The simulation is no part of the port's module, and shares its files.
+    const radio = b.addWriteFiles();
+    for ([_][]const u8{ "ieee802154.zig", "ieee802154_rules.zig", "ieee802154_fake_rail.zig", "rail_calls.zig" }) |name|
+        _ = radio.addCopyFile(port.path(b.fmt("src/hal/radio/{s}", .{name})), name);
+    const simulated = b.createModule(.{
+        .root_source_file = radio.add("simulated_radio.zig",
+            \\pub const fake = @import("ieee802154_fake_rail.zig");
+            \\pub const ieee802154 = @import("ieee802154.zig");
+            \\pub const rail_calls = @import("rail_calls.zig");
+        ),
+        .imports = &.{.{ .name = "radio_drivers", .module = drivers }},
+    });
+    return b.addTest(.{
+        .name = "ieee802154-selftest-plan",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ieee802154_selftest/tests.zig"),
+            .target = b.graph.host,
+            // Thousands of trials, with the checks of a safe build.
+            .optimize = .safe,
+            .imports = &.{
+                .{ .name = "simulated_radio", .module = simulated },
+                .{ .name = "microzig", .module = b.createModule(.{
+                    .root_source_file = b.addWriteFiles().add("microzig.zig", "pub const drivers = @import(\"drivers\");"),
+                    .imports = &.{.{ .name = "drivers", .module = drivers }},
+                }) },
+            },
+        }),
+    });
 }
 
 /// Options that an image with the radio must not have. Each fails to compile
