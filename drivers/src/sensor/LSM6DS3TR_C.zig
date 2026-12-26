@@ -100,6 +100,40 @@ fn slow_period_us(rate: u32) u64 {
     return std.math.divCeil(u64, 10_000_000_000, @as(u64, rate) * 9) catch unreachable;
 }
 
+// Estimate updates after which an establishment error of up to five ticks (the board's
+// largest step) has decayed below a tenth of a tick: 5 * (15/16)^64 < 0.1.
+const settle_updates = 64;
+
+fn period_tolerance(period: u32) u32 {
+    return 8 + period / 64;
+}
+
+fn project_tick(anchor: u24, intervals: u8, period_q8: u32) u24 {
+    const offset = (intervals * @as(u64, period_q8) + 128) / 256;
+    return anchor +% @as(u24, @truncate(offset));
+}
+
+fn slow_period_ticks(rate: u32) u32 {
+    return @intCast((slow_period_us(rate) + TimeSync.tick_us - 1) / TimeSync.tick_us);
+}
+
+fn tick_delta(tick: u24, reference: u24) i24 {
+    return @bitCast(tick -% reference);
+}
+
+fn near_carry(predicted: u24, tolerance: u32) bool {
+    const boundary = (predicted +% 128) & 0xffff00;
+    return @abs(tick_delta(predicted, boundary)) <= tolerance or
+        @abs(tick_delta(predicted, boundary -% 1)) <= tolerance;
+}
+
+comptime {
+    // DocID030071 Rev 3 §9.8, Table 41 (FIFO ODR). Establishment
+    // accepts at most one and a half slow-side periods at the slowest ODR.
+    const max_period = 3 * slow_period_ticks(rates[0]) / 2;
+    std.debug.assert(2 * period_tolerance(max_period) + 1 < 256);
+}
+
 const fifo_words = 2048;
 const frame_words = 9;
 const frame_bytes = frame_words * 2;
@@ -261,9 +295,30 @@ fn bus_us(bytes: u64, scl_hz: u32) u64 {
     return (bytes * 9_000_000 + scl_hz - 1) / scl_hz;
 }
 
+const FollowerSteps = struct {
+    min: u32 = std.math.maxInt(u32),
+    max: u32 = 0,
+
+    fn single(step: u32) FollowerSteps {
+        return .{ .min = step, .max = step };
+    }
+
+    fn include(self: *FollowerSteps, n1: u24, n2: u24, n3: ?u24) void {
+        const step: u32 = n2 -% n1;
+        self.min = @min(self.min, step);
+        self.max = @max(self.max, step);
+        if (n3) |tick| {
+            const next_step: u32 = tick -% n2;
+            self.min = @min(self.min, next_step);
+            self.max = @max(self.max, next_step);
+        }
+    }
+};
+
 fn StreamDevice(comptime decode_frames: u16) type {
     if (decode_frames == 0) @compileError("IMU decode storage must hold at least one frame");
     const batch_limit = @min(decode_frames, fifo_frames / 2);
+    const max_held_frames = 3;
 
     return struct {
         const Self = @This();
@@ -298,11 +353,13 @@ fn StreamDevice(comptime decode_frames: u16) type {
         };
         pub const ServiceReasons = std.enums.EnumArray(ServiceReason, u16);
 
+        const rejection_frames = @max(decode_frames, 1 + max_held_frames);
+
         pub const Rejection = struct {
             reason: ServiceReason,
             before: FifoStatus,
             after: FifoStatus,
-            raw: [decode_frames * frame_bytes]u8,
+            raw: [@as(usize, rejection_frames) * frame_bytes]u8,
             words: usize,
             index: usize = 0,
             previous: ?u24 = null,
@@ -310,6 +367,12 @@ fn StreamDevice(comptime decode_frames: u16) type {
             upper: u32 = 0,
         };
         const Last = struct { tick: u24, host: u64 };
+        const Anchor = struct {
+            tick: u24,
+            frames: u8 = 0,
+            // A projection from an uncorroborated anchor cannot bound an endpoint.
+            corroborated: bool,
+        };
         const Cadence = struct {
             ticks: u64 = 0,
             intervals: u64 = 0,
@@ -333,10 +396,10 @@ fn StreamDevice(comptime decode_frames: u16) type {
         /// Foreground diagnostics for the most recent lifecycle or service attempt.
         service_reasons: ServiceReasons = .initFill(0),
         rejection: ?Rejection = null,
-        retained_frames: [2][frame_bytes]u8 = undefined,
+        retained_frames: [max_held_frames][frame_bytes]u8 = undefined,
         retained_count: usize = 0,
         repaired_timestamps: u32 = 0,
-        ready_frames: [2]IMU.Frame = undefined,
+        ready_frames: [max_held_frames]IMU.Frame = undefined,
         ready_count: usize = 0,
         burst_before: FifoStatus = undefined,
         burst_after: FifoStatus = undefined,
@@ -353,7 +416,16 @@ fn StreamDevice(comptime decode_frames: u16) type {
         unknown_loss: bool = false,
         last: ?Last = null,
         previous_tick: ?u24 = null,
-        measured_period: ?u32 = null,
+        period_q8: ?u32 = null,
+        anchor: ?Anchor = null,
+        candidate: ?u24 = null,
+        establish: ?u32 = null,
+        misses: u8 = 0,
+        failed_pairs: u8 = 0,
+        /// Corroborated estimate updates since the period was set, saturating.
+        settled: u8 = 0,
+        /// The last published tick qualifies as a bounded loss-count endpoint.
+        last_bounded: bool = false,
         /// Minimum observed FIFO headroom in words since start.
         min_fifo_headroom_words: u16 = fifo_words,
         run_cadence: Cadence = .{},
@@ -550,6 +622,7 @@ fn StreamDevice(comptime decode_frames: u16) type {
             }
             self.config = cfg;
             self.applied = applied;
+            self.clear_period();
             return applied;
         }
 
@@ -634,13 +707,13 @@ fn StreamDevice(comptime decode_frames: u16) type {
                 self.settle_ticks = @intCast((settle + TimeSync.tick_us - 1) / TimeSync.tick_us);
                 self.last = null;
                 self.previous_tick = null;
-                self.measured_period = null;
                 self.gap = false;
                 self.unknown_loss = false;
                 self.min_fifo_headroom_words = fifo_words;
                 self.run_cadence = .{};
                 self.longest_cadence = .{};
             }
+            self.clear_period();
             self.phase = if (options.stream) .streaming else .sampling;
         }
 
@@ -803,12 +876,15 @@ fn StreamDevice(comptime decode_frames: u16) type {
         }
 
         fn reset_fifo(self: *Self, result: *IMU.Serviced, reason: ServiceReason) IMU.Error!void {
-            if (self.rejection == null and (reason == .cadence or reason == .pattern or reason == .overrun) and self.burst_words != 0) {
-                self.rejection = .{ .reason = reason, .before = self.burst_before, .after = self.burst_after, .raw = self.output, .words = self.burst_words };
+            if (self.rejection == null and (reason == .pattern or reason == .overrun) and self.burst_words != 0) {
+                self.rejection = .{ .reason = reason, .before = self.burst_before, .after = self.burst_after, .raw = undefined, .words = self.burst_words };
+                const bytes = self.burst_words * 2;
+                @memcpy(self.rejection.?.raw[0..bytes], self.output[0..bytes]);
             }
             self.record_reason(reason);
             self.mark_loss(result);
             self.previous_tick = null;
+            self.clear_prediction();
             self.retained_count = 0;
             errdefer self.record_reason(.fifo_reset_io);
             try self.write(&.{ 0x0a, 0 });
@@ -823,11 +899,136 @@ fn StreamDevice(comptime decode_frames: u16) type {
             result.lost_since_last = true;
         }
 
-        fn safe_period_ticks(self: *const Self) u32 {
-            return if (self.measured_period) |period|
-                @max(1, period -| 1)
-            else
-                @max(1, 40_000_000 / worst_rate_mhz(self.applied.?.rate_mhz));
+        fn clear_prediction(self: *Self) void {
+            self.anchor = null;
+            self.candidate = null;
+            self.establish = null;
+            self.misses = 0;
+            self.failed_pairs = 0;
+            self.run_cadence = .{};
+        }
+
+        fn clear_period(self: *Self) void {
+            self.period_q8 = null;
+            self.settled = 0;
+            self.clear_prediction();
+        }
+
+        fn anchor_at(self: *Self, tick: u24, corroborated: bool) void {
+            self.anchor = .{ .tick = tick, .corroborated = corroborated };
+            self.candidate = null;
+            self.establish = null;
+            self.misses = 0;
+            self.failed_pairs = 0;
+        }
+
+        fn add_cadence(self: *Self, intervals: u8, ticks: u32) void {
+            self.run_cadence.intervals += intervals;
+            self.run_cadence.ticks += ticks;
+            if (self.run_cadence.intervals > self.longest_cadence.intervals)
+                self.longest_cadence = self.run_cadence;
+        }
+
+        fn advance_without_corroboration(self: *Self, tick: u24) void {
+            if (self.anchor.?.frames >= 3) {
+                self.anchor_at(tick, false);
+                self.run_cadence = .{};
+            } else {
+                self.anchor.?.frames += 1;
+            }
+        }
+
+        fn accept_window_tick(self: *Self, tick: u24, step: ?u32, period: ?u32, bounded: bool) void {
+            if (self.anchor != null) {
+                self.anchor.?.frames += 1;
+                self.misses += 1;
+                self.run_cadence = .{};
+                if (self.misses == 2) self.clear_period();
+            } else if (period) |p| {
+                if (self.candidate) |candidate| {
+                    const predicted = project_tick(candidate, 1, self.period_q8.?);
+                    const tolerance = period_tolerance(p);
+                    if (@abs(tick_delta(tick, predicted)) <= (if (near_carry(predicted, tolerance)) 1 else tolerance)) {
+                        self.anchor_at(tick, bounded and self.last_bounded);
+                        self.add_cadence(1, tick -% candidate);
+                        return;
+                    }
+                    self.failed_pairs += 1;
+                    if (self.failed_pairs == 4) {
+                        self.clear_period();
+                        return;
+                    }
+                }
+                self.candidate = tick;
+            } else if (step) |s2| {
+                if (self.establish) |s1| {
+                    if (@abs(@as(i32, @intCast(s1)) - @as(i32, @intCast(s2))) <= 2) {
+                        self.period_q8 = (s1 + s2) * 128;
+                        self.settled = 0;
+                        self.anchor_at(tick, bounded and self.last_bounded);
+                        self.add_cadence(2, s1 + s2);
+                        return;
+                    }
+                }
+                self.establish = s2;
+            }
+        }
+
+        /// Whether ticks for a frame with no previous tick and its two followers fit the model,
+        /// with `intervals` sample periods between the frame and its first follower. The
+        /// followers' step must pass the ordinary window (`low`, `high`) and, with an estimate,
+        /// lie within `t` of it. The step `q` is the estimate, otherwise the followers' step.
+        fn reading_fits(n0: u24, n1: u24, n2: u24, intervals: u32, estimate: ?u32, low: u32, high: u32, reference_error: u32) bool {
+            const following: i64 = tick_delta(n2, n1);
+            if (following < low or following > high) return false;
+            const q: u32 = if (estimate) |p| step: {
+                if (@abs(following - p) > period_tolerance(p)) return false;
+                break :step p;
+            } else @intCast(following);
+            const span: i64 = tick_delta(n1, n0);
+            return @abs(span - @as(i64, intervals) * q) <= period_tolerance(q) + intervals * reference_error;
+        }
+
+        /// Bound the follower steps across both carry candidates for each fitting tear reading.
+        fn torn_follower_steps(n0: u24, n1: u24, n2: u24, n3: ?u24, estimate: ?u32, low: u32, high: u32, reference_error: u32) FollowerSteps {
+            var steps: FollowerSteps = .{};
+            for ([_]u24{ 0xff, 0x100 }) |offset| {
+                // With a third follower held, every step outside the reading's anomaly fits too.
+                const c1 = (n1 & 0xffff00) +% offset;
+                if (reading_fits(n0, c1, n2, 1, estimate, low, high, reference_error) and
+                    (n3 == null or reading_fits(c1, n2, n3.?, 1, estimate, low, high, reference_error)))
+                    steps.include(c1, n2, n3);
+                const c2 = (n2 & 0xffff00) +% offset;
+                if (reading_fits(n0, n1, c2, 1, estimate, low, high, reference_error) and
+                    (n3 == null or reading_fits(n1, c2, n3.?, 1, estimate, low, high, reference_error)))
+                    steps.include(n1, c2, n3);
+            }
+            return steps;
+        }
+
+        /// Whether whole frames can be missing before the first follower.
+        fn missing_first_reading(n0: u24, n1: u24, n2: u24, n3: ?u24, estimate: ?u32, low: u32, high: u32, reference_error: u32) bool {
+            const following: u32 = n2 -% n1;
+            const q = estimate orelse following;
+            const span = tick_delta(n1, n0);
+            if (q == 0 or span <= 0) return false;
+            // The misfit |span - k q| - k r has its minimum at one of the two whole
+            // numbers of steps nearest the span, because r < q.
+            const k: u32 = @as(u32, @intCast(span)) / q;
+            if (n3 != null and !reading_fits(n1, n2, n3.?, 1, estimate, low, high, reference_error)) return false;
+            for ([_]u32{ k, k + 1 }) |intervals| {
+                if (intervals >= 2 and reading_fits(n0, n1, n2, intervals, estimate, low, high, reference_error)) return true;
+            }
+            return false;
+        }
+
+        fn carry_candidate(tick: u24, predicted: u24, tolerance: u32) ?u24 {
+            const before = (tick & 0xffff00) +% 0xff;
+            const after = before +% 1;
+            const before_error = @abs(tick_delta(before, predicted));
+            const after_error = @abs(tick_delta(after, predicted));
+            if (@min(before_error, after_error) > tolerance) return null;
+            return if (before_error < after_error) before else after;
         }
 
         fn read_fifo(self: *Self, snapshot: FifoStatus, words: usize, result: *IMU.Serviced) IMU.Error!bool {
@@ -856,18 +1057,33 @@ fn StreamDevice(comptime decode_frames: u16) type {
             return true;
         }
 
-        fn loss_count(self: *const Self, tick: u24, host: u64) ?u32 {
+        fn loss_count(self: *const Self, tick: u24, host: u64, following: FollowerSteps) ?u32 {
             const last = self.last orelse return null;
             const cadence = self.longest_cadence;
-            if (self.unknown_loss or cadence.intervals == 0) return null;
+            if (self.unknown_loss or cadence.intervals == 0 or following.max == 0) return null;
             const elapsed = TimeSync.unwrap(last.tick, tick, host -| last.host) orelse return null;
             if (elapsed < 0) return null;
             const gap_ticks: u64 = @intCast(elapsed);
-            // With P = ticks / k, 2*gap_ticks/(k*P) + 2/P < 1/2
-            // reduces to 4*(gap_ticks+k) < ticks.
-            if (4 * (@as(u128, gap_ticks) + cadence.intervals) >= cadence.ticks) return null;
-            const scaled = @as(u128, gap_ticks) * cadence.intervals;
-            return @intCast((scaled + cadence.ticks / 2) / cadence.ticks -| 1);
+            // A count needs a current, settled estimate.
+            const q8 = self.period_q8 orelse return null;
+            if (self.settled < settle_updates) return null;
+            // Period band in 1/256 tick: the run mean and the current estimate, widened by
+            // the period allowance max(1 tick, P / 385) and the run's quantization (2/k).
+            const k = cadence.intervals;
+            const run_q8: u128 = (@as(u128, cadence.ticks) * 256 + k / 2) / k;
+            const margin: u128 = @max(256, q8 / 385) + (512 + k - 1) / k;
+            const lo_q8: u128 = @min(run_q8, q8) -| margin;
+            const hi_q8: u128 = @max(run_q8, q8) + margin;
+            if (lo_q8 == 0) return null;
+            if (@as(u64, following.min) * 256 < lo_q8 or @as(u64, following.max) * 256 > hi_q8) return null;
+            // Endpoint allowance: t at each end, t at the band's low end.
+            const ends: u128 = 2 * @as(u128, period_tolerance(@intCast(lo_q8 / 256)));
+            const g: u128 = gap_ticks;
+            if (g <= ends) return null;
+            const fewest = ((g - ends) * 256 + hi_q8 - 1) / hi_q8;
+            const most = ((g + ends) * 256) / lo_q8;
+            if (fewest != most or fewest == 0) return null;
+            return @intCast(fewest - 1);
         }
 
         fn retain(self: *Self, frames: []const [frame_bytes]u8) void {
@@ -876,16 +1092,36 @@ fn StreamDevice(comptime decode_frames: u16) type {
             self.retained_count = frames.len;
         }
 
+        fn record_cadence_rejection(self: *Self, candidates: []const [frame_bytes]u8, cursor: usize, lower: u32, upper: u32) void {
+            if (self.rejection != null) return;
+            // Keep the decision's raw frames in order. If they exceed the record,
+            // start it at the failing frame so its lookahead fits.
+            const first = if (candidates.len > rejection_frames) cursor else 0;
+            const end = @min(candidates.len, first + rejection_frames);
+            const bytes = std.mem.sliceAsBytes(candidates[first..end]);
+            self.rejection = .{
+                .reason = .cadence,
+                .before = self.burst_before,
+                .after = self.burst_after,
+                .raw = undefined,
+                .words = bytes.len / 2,
+                .index = cursor - first,
+                .previous = self.previous_tick,
+                .lower = lower,
+                .upper = upper,
+            };
+            @memcpy(self.rejection.?.raw[0..bytes.len], bytes);
+        }
+
         fn publish(self: *Self, out: []IMU.Frame, frames: usize, sync: *TimeSync, result: *IMU.Serviced) IMU.Error!bool {
-            var candidates: [decode_frames + 2][frame_bytes]u8 = undefined;
+            var candidates: [@as(usize, decode_frames) + max_held_frames][frame_bytes]u8 = undefined;
             const held = self.retained_count;
             @memcpy(candidates[0..held], self.retained_frames[0..held]);
             for (0..frames) |i| candidates[held + i] = self.output[i * frame_bytes ..][0..frame_bytes].*;
             self.retained_count = 0;
             const count = frames + held;
             var cursor: usize = 0;
-            while (cursor < count) : (cursor += 1) {
-                const index = cursor -| held;
+            frames: while (cursor < count) : (cursor += 1) {
                 const raw = &candidates[cursor];
                 const data = decode_frame(raw);
                 var tick = data.tick;
@@ -895,75 +1131,183 @@ fn StreamDevice(comptime decode_frames: u16) type {
                     self.record_reason(if (skip) .startup else .settling);
                     continue;
                 }
-                if (self.previous_tick) |previous| {
-                    var step: u32 = tick -% previous;
-                    const lower = self.safe_period_ticks();
-                    const upper = self.measured_period orelse @as(u32, @intCast(
-                        (slow_period_us(self.applied.?.rate_mhz) + TimeSync.tick_us - 1) / TimeSync.tick_us,
-                    ));
-                    if (2 * step < lower or 2 * step > 3 * upper) {
-                        if (cursor + 1 == count) {
-                            self.retain(candidates[cursor..count]);
-                            return true;
+                const period = if (self.period_q8) |q8| (q8 + 128) / 256 else null;
+                var bounded = false;
+                var post_gap_steps: FollowerSteps = .{};
+                classify: {
+                    if (self.anchor) |anchor| {
+                        const q8 = self.period_q8.?;
+                        const p = period.?;
+                        const tolerance = period_tolerance(p);
+                        const intervals = anchor.frames + 1;
+                        const predicted = project_tick(anchor.tick, intervals, q8);
+                        const deviation = @abs(tick_delta(tick, predicted));
+                        if (deviation <= tolerance) {
+                            if (deviation <= 1 or !near_carry(predicted, tolerance)) {
+                                const span = tick_delta(tick, anchor.tick);
+                                const step_q8 = @divTrunc(@as(i64, span) * 256, intervals);
+                                self.period_q8 = @intCast(@as(i64, q8) + @divTrunc(step_q8 - q8, 16));
+                                if (self.settled < settle_updates) self.settled += 1;
+                                self.add_cadence(intervals, @intCast(span));
+                                // A1 restores the reference for subsequent frames.
+                                bounded = anchor.corroborated;
+                                self.anchor_at(tick, true);
+                            } else {
+                                self.advance_without_corroboration(tick);
+                            }
+                            break :classify;
                         }
-                        const next = decode_frame(&candidates[cursor + 1]).tick;
-                        const span: u32 = next -% previous;
-                        const corrected = previous +% @as(u24, @intCast(span / 2));
-                        // A torn carry pairs the new zero low byte with the
-                        // upper bytes from before the carry. Either boundary tick
-                        // must fit both neighbours, including across 24-bit wrap.
-                        var carry_matches = false;
-                        for ([_]u24{ 0xff, 0x100 }) |offset| {
-                            const carry = tick +% offset;
-                            const before: u32 = carry -% previous;
-                            const after: u32 = next -% carry;
-                            if (2 * before >= lower and 2 * before <= 3 * upper and
-                                2 * after >= lower and 2 * after <= 3 * upper)
-                                carry_matches = true;
-                        }
-                        const candidate = tick & 0xff == 0 and carry_matches and
-                            2 * (span / 2) >= lower and
-                            2 * ((span + 1) / 2) <= 3 * upper;
-                        if (candidate and cursor + 2 == count) {
-                            self.retain(candidates[cursor..count]);
-                            return true;
-                        }
-                        const next_step: u32 = if (cursor + 2 < count)
-                            decode_frame(&candidates[cursor + 2]).tick -% next
-                        else
-                            0;
-                        // Only a torn-carry correction with independently corroborated
-                        // neighbours can be published.
-                        if (candidate and 2 * next_step >= lower and 2 * next_step <= 3 * upper) {
+                        if (carry_candidate(tick, predicted, tolerance)) |corrected| {
+                            for (1..3) |offset| {
+                                if (cursor + offset == count) {
+                                    self.retain(candidates[cursor..count]);
+                                    return true;
+                                }
+                                const following = decode_frame(&candidates[cursor + offset]).tick;
+                                const projected = project_tick(anchor.tick, intervals + @as(u8, @intCast(offset)), q8);
+                                if (@abs(tick_delta(following, projected)) > tolerance) {
+                                    self.record_cadence_rejection(candidates[0..count], cursor, p / 2, 3 * p / 2);
+                                    try self.reset_fifo(result, .cadence);
+                                    return false;
+                                }
+                            }
                             tick = corrected;
-                            step = tick -% previous;
+                            bounded = anchor.corroborated and anchor.frames < 3;
+                            self.advance_without_corroboration(tick);
                             self.repaired_timestamps +|= 1;
                             self.record_reason(.timestamp_repair);
-                        } else {
-                            if (self.rejection == null) {
-                                self.rejection = .{
-                                    .reason = .cadence,
-                                    .before = self.burst_before,
-                                    .after = self.burst_after,
-                                    .raw = self.output,
-                                    .words = self.burst_words,
-                                    .index = index,
-                                    .previous = previous,
-                                    .lower = lower,
-                                    .upper = upper,
-                                };
+                            break :classify;
+                        }
+                    }
+
+                    if (self.anchor == null) pre: {
+                        // Before an anchor, neighbouring frames give the reference.
+                        const known_step = period orelse self.establish;
+                        if (self.previous_tick) |previous| if (known_step) |step| {
+                            // A forward reference from the previous tick accepts the stored tick at once.
+                            const forward = previous +% @as(u24, @intCast(step));
+                            const tolerance = period_tolerance(step);
+                            const deviation = @abs(tick_delta(tick, forward));
+                            if (deviation <= tolerance) {
+                                bounded = self.last_bounded and (deviation <= 1 or !near_carry(forward, tolerance));
+                                break :pre;
                             }
+                        };
+                        const need: usize = if (known_step != null and self.previous_tick != null) 1 else 2;
+                        if (cursor + need >= count) {
+                            self.retain(candidates[cursor..count]);
+                            return true;
+                        }
+                        const n1 = decode_frame(&candidates[cursor + 1]).tick;
+                        const rate = self.applied.?.rate_mhz;
+                        const low_bound = if (period) |p| p / 2 else (40_000_000 / worst_rate_mhz(rate) + 1) / 2;
+                        const high_bound = 3 * (period orelse slow_period_ticks(rate)) / 2;
+                        var q: u32 = known_step orelse 0;
+                        const n2 = if (need == 2) decode_frame(&candidates[cursor + 2]).tick else 0;
+                        if (need == 2) {
+                            const following_step: u32 = n2 -% n1;
+                            if (following_step < low_bound or following_step > high_bound) {
+                                bounded = self.previous_tick == null and (period == null or self.settled >= settle_updates);
+                                break :pre;
+                            }
+                            if (period) |p| {
+                                if (@abs(@as(i64, following_step) - p) > period_tolerance(p)) {
+                                    bounded = self.previous_tick == null and (period == null or self.settled >= settle_updates);
+                                    break :pre;
+                                }
+                            } else q = following_step;
+                        }
+                        const tol = period_tolerance(q);
+                        const previous = self.previous_tick orelse {
+                            // XIAO nRF52840 Sense captures at 416 Hz showed step deviations
+                            // up to five ticks. Both sides of the comparison can carry them.
+                            const jitter = 5;
+                            const reference_error = jitter + if (period) |p| estimate: {
+                                // Use the loss-count period allowance, including rounding,
+                                // and cover the full establishment error until settled.
+                                const drift = (p + 384) / 385;
+                                const estimate_error = if (self.settled < settle_updates) @max(jitter, drift) else drift;
+                                break :estimate estimate_error + 1;
+                            } else jitter;
+                            const backward = n1 -% @as(u24, @intCast(q));
+                            const window = tol + reference_error;
+                            // Readings: all clean, this frame torn, a follower torn, or whole
+                            // frames missing before the first follower. Act only on what every
+                            // fitting reading says about this frame.
+                            const clean = @abs(tick_delta(tick, backward)) <= window;
+                            var torn = carry_candidate(tick, backward, window);
+                            var n3: ?u24 = null;
+                            var follower_steps = if (!clean or self.gap)
+                                torn_follower_steps(tick, n1, n2, n3, period, low_bound, high_bound, reference_error)
+                            else
+                                FollowerSteps{};
+                            var missing = !clean and (follower_steps.max == 0 or self.gap) and
+                                missing_first_reading(tick, n1, n2, n3, period, low_bound, high_bound, reference_error);
+                            var clean_reading = clean or follower_steps.max != 0 or missing;
+                            if (torn != null and !clean and clean_reading) {
+                                // Ambiguous: a third follower can rule out one of the readings.
+                                if (cursor + max_held_frames >= count) {
+                                    self.retain(candidates[cursor..count]);
+                                    return true;
+                                }
+                                n3 = decode_frame(&candidates[cursor + max_held_frames]).tick;
+                                const steady = reading_fits(n1, n2, n3.?, 1, period, low_bound, high_bound, reference_error);
+                                if (!steady) torn = null;
+                                follower_steps = torn_follower_steps(tick, n1, n2, n3, period, low_bound, high_bound, reference_error);
+                                missing = (follower_steps.max == 0 or self.gap) and
+                                    missing_first_reading(tick, n1, n2, n3, period, low_bound, high_bound, reference_error);
+                                clean_reading = follower_steps.max != 0 or missing;
+                            }
+                            if (clean or (torn == null and clean_reading)) {
+                                // With no torn reading the stored tick is the true tick.
+                                bounded = torn == null;
+                                // All-clean and whole-frame-gap readings use the stored followers.
+                                if (clean or missing) follower_steps.include(n1, n2, n3);
+                                post_gap_steps = follower_steps;
+                                break :pre;
+                            }
+                            if (torn) |corrected| if (!clean_reading) {
+                                tick = corrected;
+                                bounded = true;
+                                post_gap_steps.include(n1, n2, n3);
+                                self.repaired_timestamps +|= 1;
+                                self.record_reason(.timestamp_repair);
+                                break :pre;
+                            };
+                            self.record_cadence_rejection(candidates[0..count], cursor, low_bound, high_bound);
+                            self.mark_loss(result);
+                            self.unknown_loss = true;
+                            self.record_reason(.cadence);
+                            continue :frames;
+                        };
+
+                        // The span from the previous tick to the next frame does not depend on this frame.
+                        const span: u32 = n1 -% previous;
+                        if (@abs(@as(i64, span) - 2 * @as(i64, q)) > q / 4) break :pre;
+                        const midpoint = previous +% @as(u24, @intCast(span / 2));
+                        const deviation = @abs(tick_delta(tick, midpoint));
+                        if (deviation <= tol) {
+                            bounded = self.last_bounded and (deviation <= 1 or !near_carry(midpoint, tol));
+                            break :pre;
+                        }
+                        const corrected = carry_candidate(tick, midpoint, tol) orelse break :pre;
+                        tick = corrected;
+                        bounded = self.last_bounded;
+                        self.repaired_timestamps +|= 1;
+                        self.record_reason(.timestamp_repair);
+                    }
+                    const step = if (self.previous_tick) |previous| @as(u32, tick -% previous) else null;
+                    if (step) |delta| {
+                        const rate = self.applied.?.rate_mhz;
+                        const lower = if (period) |p| p / 2 else (40_000_000 / worst_rate_mhz(rate) + 1) / 2;
+                        const upper = 3 * (period orelse slow_period_ticks(rate)) / 2;
+                        if (delta < lower or delta > upper) {
+                            self.record_cadence_rejection(candidates[0..count], cursor, lower, upper);
                             try self.reset_fifo(result, .cadence);
                             return false;
                         }
                     }
-                    self.measured_period = @min(self.measured_period orelse step, step);
-                    self.run_cadence.ticks += step;
-                    self.run_cadence.intervals += 1;
-                    if (self.run_cadence.intervals > self.longest_cadence.intervals)
-                        self.longest_cadence = self.run_cadence;
-                } else {
-                    self.run_cadence = .{};
+                    self.accept_window_tick(tick, step, period, bounded);
                 }
                 self.previous_tick = tick;
                 self.settle_ticks = 0;
@@ -981,7 +1325,10 @@ fn StreamDevice(comptime decode_frames: u16) type {
                 }
                 host = @min(host, self.now());
                 if (self.pending_loss and (self.gap or self.last == null)) {
-                    const loss = self.loss_count(tick, host);
+                    const loss = if (bounded and self.last_bounded)
+                        self.loss_count(tick, host, post_gap_steps)
+                    else
+                        null;
                     result.lost_frames = if (result.lost_frames != null and loss != null)
                         result.lost_frames.? +| loss.?
                     else
@@ -1003,6 +1350,7 @@ fn StreamDevice(comptime decode_frames: u16) type {
                     result.more = true;
                 }
                 self.last = .{ .tick = tick, .host = host };
+                self.last_bounded = bounded;
                 sync.rejected_pairs = self.clock_sync.rejected_pairs;
                 self.clock_sync = sync.*;
                 self.gap = false;
@@ -1044,6 +1392,7 @@ fn StreamDevice(comptime decode_frames: u16) type {
                     self.mark_loss(result);
                     self.retained_count = 0;
                     self.previous_tick = null;
+                    self.clear_prediction();
                     // Realignment consumes one burst from the service budget.
                     consumed += 1;
                     continue;
@@ -1689,10 +2038,11 @@ test "LSM6DS3TR-C refreshes an expired time anchor without losing adjacent frame
     try imu.start(.{ .stream = true });
     bus.clock.elapse_time(200_000);
     bus.ticks = @intCast(dev.settle_ticks);
-    bus.words = 2 * frame_words;
     var out: [2]IMU.Frame = undefined;
-    try std.testing.expectEqual(@as(usize, 1), (try imu.service(&out)).frames);
-    const last = out[0].timestamp_us;
+    const startup = try serve_burst(&bus, imu, &out, 5);
+    try std.testing.expect(startup.published == 4 and !startup.lost and dev.retained_count == 0);
+    const last = startup.last_host;
+    const intervals = dev.longest_cadence.intervals;
 
     // Isolate host anchor expiry using the manually fed FIFO. The next chip
     // frame retains its adjacent tick even as the host clock advances.
@@ -1708,7 +2058,7 @@ test "LSM6DS3TR-C refreshes an expired time anchor without losing adjacent frame
     try std.testing.expectEqual(@as(usize, 2), recovered.frames);
     try std.testing.expectEqual(@as(?u32, 0), recovered.lost_frames);
     try std.testing.expect(!recovered.lost_since_last and !out[0].flags.gap_before and !out[1].flags.gap_before);
-    try std.testing.expectEqual(@as(u64, 2), dev.longest_cadence.intervals);
+    try std.testing.expectEqual(intervals + 2, dev.longest_cadence.intervals);
     try std.testing.expect(out[0].timestamp_us > last);
     try std.testing.expectEqual(@as(usize, 0), bus.resets);
 }
@@ -1726,20 +2076,17 @@ test "LSM6DS3TR-C decodes FIFO frames and rejects overwrite, pattern and time fa
     bus.clock.elapse_time(200_000);
     dev.settle_ticks = 0;
 
-    bus.words = 3 * frame_words;
     var out: [2]IMU.Frame = undefined;
-    const first = try imu.service(&out);
-    try std.testing.expectEqual(@as(usize, 1), first.frames);
-    try std.testing.expect(!first.lost_since_last and !first.drained);
-    try std.testing.expectEqual(@as(?u32, 0), first.lost_frames);
-    try std.testing.expect(!out[0].flags.gap_before);
-    try std.testing.expectEqual([3]i32{ 0x1234, -2, -32768 }, out[0].gyro);
-    try std.testing.expectEqual([3]i32{ 0x42, 0x4000, 32767 }, out[0].accel);
-    const first_host = out[0].timestamp_us;
+    const first = try serve_burst(&bus, imu, &out, 5);
+    try std.testing.expectEqual(@as(usize, 4), first.published);
+    try std.testing.expect(!first.lost and dev.retained_count == 0);
+    try std.testing.expectEqual(@as(?u32, 0), first.first_lost);
+    try std.testing.expect(!first.first.?.flags.gap_before);
+    try std.testing.expectEqual([3]i32{ 0x1234, -2, -32768 }, first.first.?.gyro);
+    try std.testing.expectEqual([3]i32{ 0x42, 0x4000, 32767 }, first.first.?.accel);
+    try std.testing.expectEqual(@as(u64, 9600), first.hosts[1] - first.hosts[0]);
     const second = try imu.service(&out);
-    try std.testing.expectEqual(@as(usize, 1), second.frames);
-    try std.testing.expect(second.drained and !out[0].flags.gap_before);
-    try std.testing.expectEqual(@as(u64, 9600), out[0].timestamp_us - first_host);
+    try std.testing.expect(second.frames == 0 and second.drained);
 
     bus.words = 2030;
     bus.transient_overrun_at = bus.status_reads + 3;
@@ -1759,8 +2106,8 @@ test "LSM6DS3TR-C decodes FIFO frames and rejects overwrite, pattern and time fa
     try std.testing.expectEqual(StreamDevice(8).ServiceReason.pattern, dev.rejection.?.reason);
     dev.rejection = null;
     bus.wrong_pattern = false;
-    bus.words = 2 * frame_words;
-    try std.testing.expectEqual(@as(usize, 1), (try imu.service(&out)).frames);
+    const after_pattern = try serve_burst(&bus, imu, &out, 4);
+    try std.testing.expect(after_pattern.published == 3 and dev.retained_count == 0);
     bus.ticks +%= 384;
     bus.words = 2 * frame_words;
     bus.wrong_tick = true;
@@ -1774,11 +2121,10 @@ test "LSM6DS3TR-C decodes FIFO frames and rejects overwrite, pattern and time fa
 
     bus.wrong_tick = false;
     bus.first_tick_override = 0xff0000;
-    bus.words = 2 * frame_words;
-    const recovered = try imu.service(&out);
-    try std.testing.expectEqual(@as(usize, 1), recovered.frames);
-    try std.testing.expect(out[0].flags.gap_before);
-    try std.testing.expectEqual(@as(?u32, 0), recovered.lost_frames);
+    const recovered = try serve_burst(&bus, imu, &out, 4);
+    try std.testing.expect(recovered.published >= 1);
+    try std.testing.expect(recovered.first.?.flags.gap_before);
+    try std.testing.expectEqual(@as(?u32, 0), recovered.first_lost);
 }
 
 test "LSM6DS3TR-C stop reconciles sources before and after power-down" {
@@ -1846,13 +2192,12 @@ test "LSM6DS3TR-C discarded startup and settling samples cannot seed cadence" {
     bus.clock.elapse_time(200_000);
     bus.first_tick_override = 0xff0000;
     bus.ticks = @intCast(dev.settle_ticks - 2 * 384);
-    bus.words = 3 * frame_words;
 
     var out: [3]IMU.Frame = undefined;
-    const result = try imu.service(&out);
-    try std.testing.expectEqual(@as(usize, 1), result.frames);
-    try std.testing.expect(!result.lost_since_last and !out[0].flags.gap_before);
-    try std.testing.expectEqual(@as(?u32, 0), result.lost_frames);
+    const result = try serve_burst(&bus, imu, &out, 5);
+    try std.testing.expectEqual(@as(usize, 1), result.published);
+    try std.testing.expect(!result.lost and !result.first.?.flags.gap_before);
+    try std.testing.expectEqual(@as(?u32, 0), result.first_lost);
     try std.testing.expectEqual(@as(u64, 0), dev.longest_cadence.intervals);
     try std.testing.expectEqual(@as(usize, 0), bus.resets);
 }
@@ -1915,10 +2260,9 @@ test "LSM6DS3TR-C reports a reset before the first valid frame without a gap" {
     try std.testing.expectEqual(@as(u16, 1), dev.service_reasons.get(.overrun));
     bus.clock.elapse_time(200_000);
     bus.ticks = @intCast(dev.settle_ticks);
-    bus.words = 2 * frame_words;
-    const first = try imu.service(&out);
-    try std.testing.expect(first.frames == 1 and !first.lost_since_last and first.lost_frames == 0);
-    try std.testing.expect(!out[0].flags.gap_before);
+    const first = try serve_burst(&bus, imu, &out, 4);
+    try std.testing.expect(first.published == 1 and !first.lost and first.first_lost == 0);
+    try std.testing.expect(!first.first.?.flags.gap_before);
 }
 
 test "LSM6DS3TR-C overrun before measured cadence reports unknown loss" {
@@ -1933,21 +2277,20 @@ test "LSM6DS3TR-C overrun before measured cadence reports unknown loss" {
     try imu.start(.{ .stream = true });
     bus.clock.elapse_time(200_000);
     bus.ticks = @intCast(dev.settle_ticks);
-    bus.words = 2 * frame_words;
     var out: [2]IMU.Frame = undefined;
-    try std.testing.expectEqual(@as(usize, 1), (try imu.service(&out)).frames);
+    try std.testing.expectEqual(@as(usize, 1), (try serve_burst(&bus, imu, &out, 4)).published);
     try std.testing.expectEqual(@as(u64, 0), dev.longest_cadence.intervals);
+    try std.testing.expect(dev.period_q8 == null);
     const last = dev.last.?;
 
     bus.clock.elapse_time(300 * 360 * TimeSync.tick_us);
     bus.words = fifo_words;
     try std.testing.expect((try imu.service(&out)).lost_since_last);
     bus.ticks = last.tick +% (300 * 360 - 384);
-    bus.words = 2 * frame_words;
-    const recovered = try imu.service(&out);
-    try std.testing.expectEqual(@as(usize, 1), recovered.frames);
-    try std.testing.expect(out[0].flags.gap_before);
-    try std.testing.expectEqual(@as(?u32, 0), recovered.lost_frames);
+    const recovered = try serve_burst(&bus, imu, &out, 4);
+    try std.testing.expectEqual(@as(usize, 1), recovered.published);
+    try std.testing.expect(recovered.first.?.flags.gap_before);
+    try std.testing.expectEqual(@as(?u32, 0), recovered.first_lost);
 }
 
 test "LSM6DS3TR-C validates independent event limits and preserves valid settings on deferred failure" {
@@ -1990,8 +2333,14 @@ test "LSM6DS3TR-C validates independent event limits and preserves valid setting
     try imu.start(.{ .stream = false });
 }
 
-test "LSM6DS3TR-C 400-period loss needs a sufficiently long 104 Hz cadence run" {
-    for ([_]bool{ false, true }) |long_run| {
+test "LSM6DS3TR-C 104 Hz loss counts depend on the period band and gap length" {
+    const Case = struct { long_run: bool, gap: u32, lost: ?u32 };
+    for ([_]Case{
+        .{ .long_run = false, .gap = 400, .lost = null },
+        .{ .long_run = true, .gap = 100, .lost = 99 },
+        .{ .long_run = true, .gap = 400, .lost = null },
+    }) |case| {
+        const long_run = case.long_run;
         var bus: FifoTestBus = .{ .fractional_index = 0 };
         var dev = LSM6DS3TR_C.Stream(100).create(.{
             .bus = bus.device(),
@@ -2011,20 +2360,27 @@ test "LSM6DS3TR-C 400-period loss needs a sufficiently long 104 Hz cadence run" 
             }
         } else {
             bus.fractional_index = 1;
-            bus.words = 3 * frame_words;
-            try std.testing.expectEqual(@as(usize, 2), (try imu.service(&out)).frames);
-            try std.testing.expectEqual(@as(u64, 384), dev.longest_cadence.ticks);
+            bus.words = 5 * frame_words;
+            try std.testing.expectEqual(@as(usize, 4), (try imu.service(&out)).frames);
+            try std.testing.expectEqual(@as(u64, 1154), dev.longest_cadence.ticks);
         }
         bus.clock.elapse_time(3_846_154);
-        // Realign one orphaned word, then deliver a frame 400 periods after
+        // Realign one orphaned word, then deliver a frame case.gap periods after
         // the last accepted frame. The gap is resolved in this same call.
-        bus.fractional_index.? += 399;
+        const last = dev.last.?;
+        const gap_ticks = (@as(u64, case.gap) * 40_000 + 52) / 104;
+        try std.testing.expectEqual(case.lost, dev.loss_count(
+            last.tick + @as(u24, @intCast(gap_ticks)),
+            last.host + gap_ticks * TimeSync.tick_us,
+            FollowerSteps.single(385),
+        ));
+        bus.fractional_index.? += case.gap - 1;
         bus.pattern = frame_words - 1;
-        bus.words = 2 * frame_words + 1;
+        bus.words = 4 * frame_words + 1;
         const recovered = try imu.service(&out);
-        try std.testing.expectEqual(@as(usize, 1), recovered.frames);
+        try std.testing.expectEqual(@as(usize, 3), recovered.frames);
         try std.testing.expect(recovered.lost_since_last and out[0].flags.gap_before);
-        try std.testing.expectEqual(if (long_run) @as(?u32, 399) else null, recovered.lost_frames);
+        try std.testing.expectEqual(case.lost, recovered.lost_frames);
 
         // Even with the long cadence, a gap already reported as unknown
         // stays unknown when a subsequent service attaches it to a frame.
@@ -2033,9 +2389,9 @@ test "LSM6DS3TR-C 400-period loss needs a sufficiently long 104 Hz cadence run" 
         const overrun = try imu.service(&out);
         try std.testing.expect(overrun.lost_since_last and overrun.lost_frames == null);
         bus.fractional_index.? += 398;
-        bus.words = 2 * frame_words;
+        bus.words = 4 * frame_words;
         const after_overrun = try imu.service(&out);
-        try std.testing.expectEqual(@as(usize, 1), after_overrun.frames);
+        try std.testing.expectEqual(@as(usize, 3), after_overrun.frames);
         try std.testing.expect(out[0].flags.gap_before);
         try std.testing.expectEqual(@as(?u32, 0), after_overrun.lost_frames);
     }
@@ -2043,10 +2399,7 @@ test "LSM6DS3TR-C 400-period loss needs a sufficiently long 104 Hz cadence run" 
 
 test "LSM6DS3TR-C returns accepted frames before a deferred service error" {
     for ([_]bool{ false, true }) |fail_final_status| {
-        var bus: FifoTestBus = .{
-            .fail_embedded_read = !fail_final_status,
-            .fail_status_at = if (fail_final_status) 4 else null,
-        };
+        var bus: FifoTestBus = .{};
         var dev = LSM6DS3TR_C.Stream(2).create(.{
             .bus = bus.device(),
             .address = @fromBackingInt(0x6a),
@@ -2057,9 +2410,13 @@ test "LSM6DS3TR-C returns accepted frames before a deferred service error" {
         try imu.start(.{ .stream = true });
         bus.clock.elapse_time(200_000);
         bus.ticks = @intCast(dev.settle_ticks);
-        bus.words = 2 * frame_words;
-
         var out: [2]IMU.Frame = undefined;
+        const reads_before = bus.status_reads;
+        const startup = try serve_burst(&bus, imu, &out, 5);
+        try std.testing.expect(startup.published == 4 and dev.retained_count == 0);
+        bus.fail_embedded_read = !fail_final_status;
+        bus.fail_status_at = if (fail_final_status) bus.status_reads + 4 - reads_before else null;
+        bus.words = frame_words;
         const partial = try imu.service(&out);
         try std.testing.expectEqual(@as(usize, 1), partial.frames);
         try std.testing.expect(partial.more and !partial.drained and !partial.lost_since_last);
@@ -2287,9 +2644,9 @@ test "LSM6DS3TR-C trailing loss is unknown after a valid frame prefix" {
         try imu.start(.{ .stream = true });
         bus.clock.elapse_time(200_000);
         bus.ticks = @intCast(dev.settle_ticks);
-        bus.words = 2 * frame_words;
         var out: [2]IMU.Frame = undefined;
-        try std.testing.expectEqual(@as(usize, 1), (try imu.service(&out)).frames);
+        const startup = try serve_burst(&bus, imu, &out, 5);
+        try std.testing.expect(startup.published == 4 and dev.retained_count == 0);
 
         if (fault_after_prefix) {
             // The second burst consumed its words but its validation read failed.
@@ -2307,6 +2664,68 @@ test "LSM6DS3TR-C trailing loss is unknown after a valid frame prefix" {
         try std.testing.expectEqual(@as(?u32, null), report.lost_frames);
         if (fault_after_prefix) try std.testing.expectError(error.Timeout, imu.service(&out));
     }
+}
+
+const Burst = struct { published: usize = 0, first: ?IMU.Frame = null, first_lost: ?u32 = 0, lost: bool = false, last_host: u64 = 0, hosts: [8]u64 = @splat(0) };
+
+fn serve_burst(bus: *FifoTestBus, imu: IMU, out: []IMU.Frame, frames: u16) !Burst {
+    bus.words = frames * frame_words;
+    var burst: Burst = .{};
+    var services: usize = 0;
+    var full = false;
+    // A full output can leave decoded frames retained, so serve again until one falls short.
+    while (bus.words != 0 or full) : (services += 1) {
+        try std.testing.expect(services < 8);
+        const result = try imu.service(out);
+        full = result.frames == out.len;
+        burst.lost = burst.lost or result.lost_since_last;
+        if (result.frames == 0) continue;
+        if (burst.first == null) {
+            burst.first = out[0];
+            burst.first_lost = result.lost_frames;
+        }
+        for (out[0..result.frames], burst.published..) |frame, index| {
+            if (index < burst.hosts.len) burst.hosts[index] = frame.timestamp_us;
+        }
+        burst.published += result.frames;
+        burst.last_host = out[result.frames - 1].timestamp_us;
+    }
+    return burst;
+}
+
+fn seed_settled_cadence(bus: *FifoTestBus, imu: IMU, first: u24, period: u24) !void {
+    var ticks: [72]u24 = undefined;
+    for (&ticks, 0..) |*tick, index| tick.* = first -% @as(u24, @intCast(ticks.len - index)) * period;
+    var out: [8]IMU.Frame = undefined;
+    var published: usize = 0;
+    var start: usize = 0;
+    while (start < ticks.len) : (start += 8) {
+        bus.replay = ticks[start..][0..8];
+        bus.words = 8 * frame_words;
+        const result = try imu.service(&out);
+        try std.testing.expect(!result.lost_since_last);
+        published += result.frames;
+    }
+    bus.replay = null;
+    try std.testing.expectEqual(ticks.len, published);
+}
+
+fn seed_fifo_cadence(bus: *FifoTestBus, imu: IMU, first: u24, period: u24) !void {
+    const prefix = [_]u24{ first -% (4 * period), first -% (3 * period), first -% (2 * period), first -% period };
+    bus.replay = &prefix;
+    defer bus.replay = null;
+    var out: [8]IMU.Frame = undefined;
+    // Serve the burst until every seed frame is published; a small batch takes several services.
+    bus.words = prefix.len * frame_words;
+    var published: usize = 0;
+    var services: usize = 0;
+    while (published < prefix.len) : (services += 1) {
+        try std.testing.expect(services < 8);
+        const result = try imu.service(&out);
+        try std.testing.expect(!result.lost_since_last);
+        published += result.frames;
+    }
+    try std.testing.expectEqual(prefix.len, published);
 }
 
 test "LSM6DS3TR-C repairs captured isolated timestamps and waits across bursts" {
@@ -2334,7 +2753,7 @@ test "LSM6DS3TR-C repairs captured isolated timestamps and waits across bursts" 
             bus.clock.elapse_time(@as(u64, ticks[7]) * 25 + 200_000);
             dev.skip_first = false;
             dev.settle_ticks = 0;
-            dev.measured_period = 373;
+            try seed_fifo_cadence(&bus, imu, ticks[0], 390);
             bus.replay_words = &raw_words;
             bus.words = @intCast(burst_frames * frame_words);
             var out: [8]IMU.Frame = undefined;
@@ -2351,31 +2770,25 @@ test "LSM6DS3TR-C repairs captured isolated timestamps and waits across bursts" 
                 try std.testing.expectEqual(@as(usize, 7), second.frames);
                 try std.testing.expect(!second.lost_since_last);
                 try std.testing.expectEqual(@as(?u32, 0), second.lost_frames);
-                try std.testing.expectEqual(@as(u64, (ticks[2] - ticks[0] - (ticks[2] - ticks[0]) / 2) * 25), out[1].timestamp_us - out[0].timestamp_us);
+                try std.testing.expectEqual(@as(u64, (ticks[2] - ticks[0] - 390) * 25), out[1].timestamp_us - out[0].timestamp_us);
             } else {
                 try std.testing.expectEqual(@as(usize, 8), first.frames);
                 try std.testing.expectEqual(@as(?u32, 0), first.lost_frames);
-                try std.testing.expectEqual(@as(u64, (ticks[2] - ticks[0]) / 2 * 25), out[1].timestamp_us - out[0].timestamp_us);
+                try std.testing.expectEqual(@as(u64, 390 * 25), out[1].timestamp_us - out[0].timestamp_us);
             }
             try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
-            try std.testing.expectEqual(@as(u64, ticks[7] - ticks[0]), dev.run_cadence.ticks);
-            try std.testing.expectEqual(@as(u64, 7), dev.run_cadence.intervals);
+            try std.testing.expectEqual(@as(u64, ticks[7] - ticks[0] + 1560), dev.run_cadence.ticks);
+            try std.testing.expectEqual(@as(u64, 11), dev.run_cadence.intervals);
             try std.testing.expect(dev.rejection == null);
-            try std.testing.expectEqual(@as(?u32, 373), dev.measured_period);
+            try std.testing.expectEqual(@as(u32, 390), (dev.period_q8.? + 128) / 256);
         }
     }
 }
 
-test "LSM6DS3TR-C rejects consecutive timestamp outliers" {
-    for ([_][4]u24{
-        .{ 5000, 5001, 5002, 6170 },
-        .{ 4725113, 4725249, 4725893, 4726283 }, // Nonzero low byte.
-        .{ 4725113, 0x481900, 4725893, 4726283 }, // Carry too far away.
-        .{ 5000, 6000, 5700, 6170 },
-        // Midpoint 0x481aff matches the torn frame's upper bytes, but the
-        // purported next frame fails cadence against its successor.
-        .{ 4725113, 4725248, 4725893, 4725894 },
-    }) |ticks| {
+test "LSM6DS3TR-C repairs the captured carry with a nonzero low byte" {
+    const ticks = [_]u24{ 9401453, 9401843, 9402233, 9402420, 9403014, 9403404, 9403794, 9404184 };
+    const prefix_frames = 3;
+    for ([_]usize{ 8, 4, 5 }) |burst_frames| {
         var bus: FifoTestBus = .{};
         var dev = LSM6DS3TR_C.Stream(8).create(.{
             .bus = bus.device(),
@@ -2385,22 +2798,90 @@ test "LSM6DS3TR-C rejects consecutive timestamp outliers" {
         try imu.init();
         _ = try imu.configure(.{ .rate_mhz = 104_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 8 });
         try imu.start(.{ .stream = true });
+        bus.clock.elapse_time(@as(u64, ticks[7]) * 25 + 200_000);
+        dev.skip_first = false;
+        dev.settle_ticks = 0;
+        try seed_fifo_cadence(&bus, imu, ticks[0], 390);
+        bus.replay = &ticks;
+        bus.words = @intCast(burst_frames * frame_words);
+        // Every service call needs capacity for the configured batch.
+        var storage: [ticks.len + prefix_frames]IMU.Frame = undefined;
+        const out = storage[0..ticks.len];
+        const first = try imu.service(out);
+        try std.testing.expectEqual(@as(?StreamDevice(8).ServiceReason, null), if (dev.rejection) |rejection| rejection.reason else null);
+        try std.testing.expect(!first.lost_since_last);
+        try std.testing.expectEqual(@as(?u32, 0), first.lost_frames);
+        if (burst_frames == 8) {
+            try std.testing.expectEqual(out.len, first.frames);
+        } else {
+            try std.testing.expectEqual(@as(usize, prefix_frames), first.frames);
+            try std.testing.expectEqual(burst_frames - first.frames, dev.retained_count);
+            try std.testing.expect(!first.drained);
+            try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+            const waiting = try imu.service(storage[prefix_frames..]);
+            try std.testing.expect(!waiting.drained and !waiting.more);
+            try std.testing.expectEqual(@as(usize, 0), waiting.frames);
+            bus.words = @intCast((ticks.len - burst_frames) * frame_words);
+            const second = try imu.service(storage[prefix_frames..]);
+            try std.testing.expectEqual(out.len - first.frames, second.frames);
+            try std.testing.expect(!second.lost_since_last);
+            try std.testing.expectEqual(@as(?u32, 0), second.lost_frames);
+        }
+        for (out) |frame| try std.testing.expect(!frame.flags.gap_before);
+        try std.testing.expectEqual(@as(u64, 390 * 25), out[3].timestamp_us - out[2].timestamp_us);
+        try std.testing.expectEqual(@as(u64, 391 * 25), out[4].timestamp_us - out[3].timestamp_us);
+        try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
+        try std.testing.expect(dev.rejection == null);
+        try std.testing.expectEqual(@as(u32, 390), (dev.period_q8.? + 128) / 256);
+    }
+}
+
+test "LSM6DS3TR-C rejects consecutive or uncorroborated timestamp outliers" {
+    const Case = struct { ticks: [4]u24, rate_mhz: u32 = 104_000, period: ?u32 = 389 };
+    for ([_]Case{
+        .{ .ticks = .{ 5000, 5001, 5002, 6170 } },
+        .{ .ticks = .{ 4725113, 0x481934, 4725893, 4726283 } }, // Wrong upper bytes for the carry.
+        .{ .ticks = .{ 5002, 5121, 5782, 6172 } }, // No carry boundary within tolerance of the prediction.
+        .{ .ticks = .{ 4725113, 0x481a01, 4726283, 4726673 } }, // Tear followed by a missing frame.
+        // Three periods reach the ordinary window's inclusive upper bound.
+        .{ .ticks = .{ 0x4819df, 0x481a01, 0x481c1f, 0x481cdf }, .rate_mhz = 208_000, .period = 192 },
+        // The previous carry fits the ordinary window at this rate.
+        .{ .ticks = .{ 0x4817fd, 0x481934, 0x481e01, 0x482103 }, .rate_mhz = 52_000, .period = 770 },
+        // A second outlier can look like a valid neighbour under the ordinary window.
+        .{ .ticks = .{ 0x481a9e, 0x481a34, 0x481b91, 0x481bc1 }, .rate_mhz = 416_000, .period = 97 },
+        .{ .ticks = .{ 5000, 6000, 5700, 6170 } },
+        // A carry candidate fits the prediction and the next frame, but the
+        // successor is off its predicted tick, so this is not a tear.
+        .{ .ticks = .{ 4725113, 4725248, 4725893, 4725894 } },
+    }) |case| {
+        var bus: FifoTestBus = .{};
+        var dev = LSM6DS3TR_C.Stream(8).create(.{
+            .bus = bus.device(),
+            .address = @fromBackingInt(0x6a),
+        }, bus.clock.clock_device(), null, 400_000, 144);
+        const imu = dev.imu();
+        try imu.init();
+        const applied = try imu.configure(.{ .rate_mhz = case.rate_mhz, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 8 });
+        try std.testing.expectEqual(case.rate_mhz, applied.rate_mhz);
+        try imu.start(.{ .stream = true });
         bus.clock.elapse_time(300_000);
         dev.skip_first = false;
         dev.settle_ticks = 0;
-        dev.measured_period = 373;
-        bus.replay = &ticks;
+        if (case.period) |period| try seed_fifo_cadence(&bus, imu, case.ticks[0], @intCast(period));
+        bus.replay = &case.ticks;
         bus.words = 4 * frame_words;
         var out: [8]IMU.Frame = undefined;
         const result = try imu.service(&out);
         try std.testing.expect(result.lost_since_last);
         try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
         try std.testing.expectEqual(StreamDevice(8).ServiceReason.cadence, dev.rejection.?.reason);
+        try std.testing.expectEqual(@as(usize, 1), dev.rejection.?.index);
     }
 }
 
-test "LSM6DS3TR-C repairs middle-byte carry and timestamp wrap" {
+test "LSM6DS3TR-C repairs low-byte carry, middle-byte carry and timestamp wrap" {
     for ([_][4]u24{
+        .{ 4725113, 4725249, 4725893, 4726283 },
         .{ 0x12fe7a, 0x12ff00, 0x130186, 0x13030c },
         .{ 0xfffe7a, 0xffff00, 0x000186, 0x00030c },
     }) |ticks| {
@@ -2416,7 +2897,7 @@ test "LSM6DS3TR-C repairs middle-byte carry and timestamp wrap" {
         bus.clock.elapse_time((@as(u64, ticks[0]) + 1170) * 25 + 200_000);
         dev.skip_first = false;
         dev.settle_ticks = 0;
-        dev.measured_period = 373;
+        try seed_fifo_cadence(&bus, imu, ticks[0], 390);
         bus.replay = &ticks;
         bus.words = 4 * frame_words;
         var out: [8]IMU.Frame = undefined;
@@ -2445,7 +2926,7 @@ test "LSM6DS3TR-C validated repair output drains without new FIFO data" {
         bus.clock.elapse_time(120_000_000);
         dev.skip_first = false;
         dev.settle_ticks = 0;
-        dev.measured_period = 373;
+        try seed_fifo_cadence(&bus, imu, 4725113, 390);
         bus.replay = &.{ 4725113, 4725248, 4725893, 4726283 };
         bus.words = 4 * frame_words;
         var storage: [2]IMU.Frame = undefined;
@@ -2545,4 +3026,1172 @@ test "LSM6DS3TR-C retained and fault-created accounting precedes zero-frame serv
         try std.testing.expectError(error.Timeout, imu.service(&out));
         try std.testing.expect(!dev.pending_loss and dev.dropped == 0);
     }
+}
+
+fn start_cadence_replay(bus: *FifoTestBus, rate_mhz: u32, end_tick: u24) !StreamDevice(8) {
+    var dev = StreamDevice(8).create(.{ .bus = bus.device(), .address = @fromBackingInt(0x6a) }, bus.clock.clock_device(), null, 400_000, 8 * frame_bytes);
+    const imu = dev.imu();
+    try imu.init();
+    _ = try imu.configure(.{ .rate_mhz = rate_mhz, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 8 });
+    try imu.start(.{ .stream = true });
+    bus.clock.elapse_time(@as(u64, end_tick) * TimeSync.tick_us + 200_000);
+    dev.skip_first = false;
+    dev.settle_ticks = 0;
+    return dev;
+}
+
+fn replay_cadence(bus: *FifoTestBus, imu: IMU, ticks: []const u24, out: []IMU.Frame) !IMU.Serviced {
+    bus.replay = ticks;
+    defer bus.replay = null;
+    bus.words = @intCast(ticks.len * frame_words);
+    return imu.service(out);
+}
+
+const TearSweep = struct {
+    rate: u32,
+    twice_period: u24,
+    later_carry: u24,
+
+    fn offset(self: TearSweep, frame: u24) u24 {
+        return (frame * self.twice_period + 1) / 2;
+    }
+};
+
+const tear_sweeps = [_]TearSweep{
+    .{ .rate = 104_000, .twice_period = 779, .later_carry = 23 },
+    .{ .rate = 52_000, .twice_period = 1539, .later_carry = 170 },
+    .{ .rate = 208_000, .twice_period = 385, .later_carry = 125 },
+    .{ .rate = 416_000, .twice_period = 193, .later_carry = 61 },
+};
+
+fn exercise_steady_tear(case: TearSweep, low: u8, split: usize) !void {
+    const carry: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, case.rate, carry + case.offset(case.later_carry + 2));
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    const before = [_]u24{ carry - case.offset(4), carry - case.offset(3), carry - case.offset(2), carry - case.offset(1) };
+    const seed = try replay_cadence(&bus, imu, &before, &out);
+    try std.testing.expectEqual(before.len, seed.frames);
+    try std.testing.expectEqual(before[3], dev.anchor.?.tick);
+    const first_host = out[3].timestamp_us;
+    const predicted = before[3] + @as(u24, @intCast((dev.period_q8.? + 128) / 256));
+    const tolerance = period_tolerance((dev.period_q8.? + 128) / 256);
+    const prediction_error = @abs(tick_delta(predicted, carry));
+    try std.testing.expect(prediction_error <= 1);
+
+    const torn = [_]u24{ (carry - 256) | low, carry + case.offset(1), carry + case.offset(2) };
+    const first = try replay_cadence(&bus, imu, torn[0..split], &out);
+    try std.testing.expect(!first.lost_since_last);
+    var published_host: u64 = undefined;
+    if (first.frames != 0) {
+        published_host = out[0].timestamp_us;
+    } else {
+        try std.testing.expectEqual(split, dev.retained_count);
+    }
+    if (split != torn.len) {
+        const second = try replay_cadence(&bus, imu, torn[split..], &out);
+        try std.testing.expect(!second.lost_since_last);
+        try std.testing.expectEqual(torn.len, first.frames + second.frames);
+        if (first.frames == 0) published_host = out[0].timestamp_us;
+    } else {
+        try std.testing.expectEqual(torn.len, first.frames);
+    }
+    const published = before[3] + @as(u24, @intCast((published_host - first_host) / TimeSync.tick_us));
+    try std.testing.expect(@abs(tick_delta(published, carry)) <= tolerance + prediction_error);
+    const repaired = @abs(tick_delta(torn[0], predicted)) > tolerance;
+    try std.testing.expectEqual(@as(u32, @intFromBool(repaired)), dev.repaired_timestamps);
+    if (!repaired) {
+        try std.testing.expectEqual(torn[0], published);
+        try std.testing.expect(@abs(tick_delta(published, predicted)) <= tolerance);
+    }
+
+    for (3..case.later_carry) |index| {
+        const good = try replay_cadence(&bus, imu, &.{carry + case.offset(@intCast(index))}, &out);
+        try std.testing.expectEqual(@as(usize, 1), good.frames);
+        try std.testing.expect(!good.lost_since_last);
+    }
+    const later = carry + case.offset(case.later_carry);
+    try std.testing.expectEqual(@as(u24, 255), later & 0xff);
+    const next_tear = [_]u24{
+        (later & 0xffff00) | (if (low == 0) @as(u24, 0x34) else 0),
+        carry + case.offset(case.later_carry + 1),
+        carry + case.offset(case.later_carry + 2),
+    };
+    const following = try replay_cadence(&bus, imu, &next_tear, &out);
+    try std.testing.expectEqual(next_tear.len, following.frames);
+    try std.testing.expect(!following.lost_since_last);
+    try std.testing.expectEqual(@as(u32, @intFromBool(repaired)) + 1, dev.repaired_timestamps);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+}
+
+test "LSM6DS3TR-C validates every torn low byte in whole and split steady cadence bursts" {
+    for (tear_sweeps) |case| {
+        for (0..256) |low| {
+            for ([_]usize{ 1, 2, 3 }) |split|
+                try exercise_steady_tear(case, @intCast(low), split);
+        }
+        const tolerance = period_tolerance((case.twice_period + 1) / 2);
+        for ([_]u32{ tolerance - 1, tolerance, tolerance + 1 }) |distance|
+            try exercise_steady_tear(case, @intCast(256 - distance), 3);
+    }
+}
+
+test "LSM6DS3TR-C keeps corroborating steady carry-zone cadence and gradual drift" {
+    for ([_]struct { rate: u32, hundredths: u32, ramp: u32 }{
+        .{ .rate = 52_000, .hundredths = 76800, .ramp = 0 },
+        .{ .rate = 52_000, .hundredths = 76802, .ramp = 0 },
+        .{ .rate = 104_000, .hundredths = 38750, .ramp = 0 },
+        .{ .rate = 104_000, .hundredths = 38750, .ramp = 387 },
+    }) |case| {
+        var bus: FifoTestBus = .{};
+        var dev = try start_cadence_replay(&bus, case.rate, 0x4000);
+        const imu = dev.imu();
+        const frames = 4096;
+        var position: u64 = 0x4000 * 100 * frames;
+        var out: [8]IMU.Frame = undefined;
+        for (0..frames) |index| {
+            const tick: u24 = @intCast(position / (100 * frames));
+            const host = @as(u64, tick) * TimeSync.tick_us + 200_000;
+            bus.clock.elapse_time(host -| dev.now());
+            const result = try replay_cadence(&bus, imu, &.{tick}, &out);
+            try std.testing.expectEqual(@as(usize, switch (index) {
+                0, 1 => 0,
+                2 => 1,
+                3 => 3,
+                else => 1,
+            }), result.frames);
+            try std.testing.expect(!result.lost_since_last);
+            if (index >= 3) {
+                try std.testing.expect(dev.period_q8 != null);
+                try std.testing.expect(dev.anchor.?.frames <= 4);
+            }
+            position += @as(u64, case.hundredths) * frames + case.ramp * index;
+        }
+        try std.testing.expectEqual(@as(u64, frames - 1), dev.longest_cadence.intervals);
+        try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+    }
+}
+
+test "LSM6DS3TR-C repairs an isolated carry tear during a 104 Hz period ramp" {
+    const frames = 24;
+    const scale = 100 * frames;
+    var position: u64 = 69_542 * scale + 70 * frames;
+    var ticks: [frames]u24 = undefined;
+    // Start at 383.75 ticks and shorten the period smoothly by about 1%.
+    for (&ticks, 0..) |*tick, index| {
+        tick.* = @intCast(position / scale);
+        position += 38_375 * frames - 383 * index;
+    }
+
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 104_000, ticks[0]);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    for (ticks[0 .. frames - 3], 0..) |tick, index| {
+        const host = @as(u64, tick) * TimeSync.tick_us + 200_000;
+        bus.clock.elapse_time(host -| dev.now());
+        const result = try replay_cadence(&bus, imu, &.{tick}, &out);
+        try std.testing.expectEqual(@as(usize, switch (index) {
+            0, 1 => 0,
+            2 => 1,
+            3 => 3,
+            else => 1,
+        }), result.frames);
+        try std.testing.expect(!result.lost_since_last);
+    }
+
+    // At the carry, the second successor (78328) is seven ticks from the
+    // Q8 projection (78335) and eight from the rounded-period projection.
+    try std.testing.expectEqual(@as(u24, 77_567), ticks[frames - 3]);
+    const torn = ticks[frames - 3] & 0xffff00;
+    const end_host = @as(u64, ticks[frames - 1]) * TimeSync.tick_us + 200_000;
+    bus.clock.elapse_time(end_host -| dev.now());
+    const result = try replay_cadence(&bus, imu, &.{ torn, ticks[frames - 2], ticks[frames - 1] }, &out);
+    try std.testing.expect(!result.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 3), result.frames);
+    try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+}
+
+test "LSM6DS3TR-C keeps the period but anchors again after reset or realignment" {
+    const carry: u24 = 0x10000;
+    const period: u24 = 768;
+    for ([_]bool{ false, true }) |realign| {
+        var bus: FifoTestBus = .{};
+        var dev = try start_cadence_replay(&bus, 52_000, carry + 8 * period);
+        const imu = dev.imu();
+        var out: [8]IMU.Frame = undefined;
+        try seed_fifo_cadence(&bus, imu, carry, period);
+        const q8 = dev.period_q8;
+        if (!realign) {
+            bus.words = fifo_words;
+            try std.testing.expect((try imu.service(&out)).lost_since_last);
+            try std.testing.expect(dev.anchor == null);
+            try std.testing.expectEqual(q8, dev.period_q8);
+        }
+
+        const torn = (carry - 256) | 0x34;
+        const ticks = if (realign)
+            [_]u24{ torn, carry + period, carry + 2 * period, carry + 3 * period }
+        else
+            [_]u24{ carry - period, torn, carry + period, carry + 2 * period };
+        bus.replay = &ticks;
+        bus.words = 4 * frame_words;
+        if (realign) {
+            bus.pattern = frame_words - 1;
+            bus.words += 1;
+        }
+        const first = try imu.service(&out);
+        bus.replay = null;
+        // After a reset the first frame is a startup discard; after realignment the last
+        // frame is left for the next service. Either way three frames publish.
+        try std.testing.expectEqual(@as(usize, 3), first.frames);
+        try std.testing.expectEqual(realign, first.lost_since_last);
+        try std.testing.expect(out[0].flags.gap_before);
+        try std.testing.expectEqual(q8, dev.period_q8);
+        try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
+        try std.testing.expectEqual(carry + 2 * period, dev.anchor.?.tick);
+        try std.testing.expectEqual(@as(usize, if (realign) 0 else 1), bus.resets);
+    }
+}
+
+test "LSM6DS3TR-C repairs from one frame past the anchor and preserves loss evidence" {
+    const carry: u24 = 0x10000;
+    const period: u24 = 768;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 52_000, carry + 18 * period);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    try seed_settled_cadence(&bus, imu, carry, period);
+    const neutral = try replay_cadence(&bus, imu, &.{carry - 2}, &out);
+    try std.testing.expect(neutral.frames == 1 and !neutral.lost_since_last);
+    try std.testing.expectEqual(@as(u8, 1), dev.anchor.?.frames);
+
+    // The 0xE0 tear is outside tolerance. A subsequent 0x00 tear also repairs.
+    for ([_]u24{ 0xe0, 0x00 }, [_]u24{ 1, 4 }) |low, index| {
+        const tick = carry + index * period;
+        const result = try replay_cadence(&bus, imu, &.{ (tick - 256) | low, tick + period, tick + 2 * period }, &out);
+        try std.testing.expect(result.frames == 3 and !result.lost_since_last);
+        try std.testing.expectEqual(tick + 2 * period, dev.anchor.?.tick);
+        try std.testing.expectEqual(@as(u32, period * 256), dev.period_q8.?);
+    }
+    try std.testing.expectEqual(@as(u32, 2), dev.repaired_timestamps);
+    const last = dev.last.?;
+    try std.testing.expectEqual(@as(?u32, 1), dev.loss_count(last.tick + 2 * period, last.host + 2 * period * TimeSync.tick_us, FollowerSteps.single(period)));
+    const cadence = dev.longest_cadence;
+
+    // The first two off-prediction frames pass the window. The next two
+    // provide lookahead and have unequal steps, so establishment is still pending.
+    const off = [_]u24{
+        last.tick + period + 30,
+        last.tick + 2 * period + 30,
+        last.tick + 3 * period + 60,
+        last.tick + 4 * period + 90 + 3,
+    };
+    const missed = try replay_cadence(&bus, imu, &off, &out);
+    try std.testing.expect(missed.frames + dev.retained_count == off.len and !missed.lost_since_last);
+    try std.testing.expect(dev.period_q8 == null and dev.anchor == null);
+    try std.testing.expectEqual(cadence, dev.longest_cadence);
+    const after_clear = dev.last.?;
+    try std.testing.expectEqual(@as(?u32, null), dev.loss_count(after_clear.tick + 2 * period, after_clear.host + 2 * period * TimeSync.tick_us, FollowerSteps.single(period)));
+}
+
+test "LSM6DS3TR-C reports a missing frame at every admitted stream rate" {
+    for (rates) |rate| {
+        var bus: FifoTestBus = .{};
+        var dev = StreamDevice(64).create(.{ .bus = bus.device(), .address = @fromBackingInt(0x6a) }, bus.clock.clock_device(), null, 400_000, 64 * frame_bytes);
+        const imu = dev.imu();
+        try imu.init();
+        const applied = imu.configure(.{ .rate_mhz = rate, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 64 });
+        // Even with no fixed transaction overhead these rates exceed the
+        // stream's half-bus bandwidth budget at 400 kHz.
+        if (rate >= 833_000) {
+            try std.testing.expectError(error.InvalidConfig, applied);
+            continue;
+        }
+        _ = try applied;
+        try imu.start(.{ .stream = true });
+        bus.clock.elapse_time(1_000_000);
+        dev.skip_first = false;
+        dev.settle_ticks = 0;
+        var out: [64]IMU.Frame = undefined;
+        const p: u24 = @intCast(40_000_000 / rate);
+        const ticks = [_]u24{ 4096, 4096 + p, 4096 + 2 * p, 4096 + 3 * p };
+        const seeded = try replay_cadence(&bus, imu, &ticks, &out);
+        try std.testing.expectEqual(ticks.len, seeded.frames);
+        try std.testing.expect(dev.anchor != null);
+        const result = try replay_cadence(&bus, imu, &.{ 4096 + 5 * p, 4096 + 6 * p, 4096 + 7 * p }, &out);
+        try std.testing.expect(result.lost_since_last and result.frames == 0);
+        try std.testing.expectEqual(StreamDevice(64).ServiceReason.cadence, dev.rejection.?.reason);
+        try std.testing.expectEqual(@as(u32, p / 2), dev.rejection.?.lower);
+        try std.testing.expectEqual(@as(u32, 3 * p / 2), dev.rejection.?.upper);
+        try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+    }
+}
+
+test "LSM6DS3TR-C tight 388/389 carry tear leaves cadence intact" {
+    var bus: FifoTestBus = .{};
+    const carry: u24 = 0x10000;
+    var dev = try start_cadence_replay(&bus, 104_000, carry + 3 * 389);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    const prefix = [_]u24{ carry - 1555, carry - 1166, carry - 777, carry - 389 };
+    const seeded = try replay_cadence(&bus, imu, &prefix, &out);
+    try std.testing.expectEqual(prefix.len, seeded.frames);
+    const period = dev.period_q8;
+    const anchor = dev.anchor;
+    const result = try replay_cadence(&bus, imu, &.{carry - 2}, &out);
+    try std.testing.expect(result.frames == 1 and !result.lost_since_last);
+    try std.testing.expectEqual(carry - 2, dev.previous_tick.?);
+    try std.testing.expectEqual(period, dev.period_q8);
+    try std.testing.expectEqual(anchor.?.tick, dev.anchor.?.tick);
+    try std.testing.expectEqual(@as(u8, 1), dev.anchor.?.frames);
+}
+
+test "LSM6DS3TR-C reports a missing frame at the end of a drain" {
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 104_000, 6170);
+    const imu = dev.imu();
+    try seed_fifo_cadence(&bus, imu, 5390, 390);
+
+    var out: [8]IMU.Frame = undefined;
+    const result = try replay_cadence(&bus, imu, &.{ 5780, 6170 }, &out);
+    try std.testing.expect(result.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 0), result.frames);
+    try std.testing.expectEqual(@as(usize, 0), dev.retained_count);
+    try std.testing.expectEqual(StreamDevice(8).ServiceReason.cadence, dev.rejection.?.reason);
+}
+
+test "LSM6DS3TR-C reports cadence loss when the available lookahead rules out repair" {
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 104_000, 4726283);
+    const imu = dev.imu();
+    try seed_fifo_cadence(&bus, imu, 4725503, 390);
+
+    var out: [8]IMU.Frame = undefined;
+    // The first following frame is one full period late.
+    const result = try replay_cadence(&bus, imu, &.{ 4725248, 4726283 }, &out);
+    try std.testing.expect(result.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 0), result.frames);
+    try std.testing.expectEqual(@as(usize, 0), dev.retained_count);
+    try std.testing.expectEqual(StreamDevice(8).ServiceReason.cadence, dev.rejection.?.reason);
+}
+
+test "LSM6DS3TR-C records the rejected retained timestamp with its lookahead" {
+    inline for ([_]u16{ 2, 8 }) |capacity| {
+        var bus: FifoTestBus = .{};
+        var dev = StreamDevice(capacity).create(.{ .bus = bus.device(), .address = @fromBackingInt(0x6a) }, bus.clock.clock_device(), null, 400_000, capacity * frame_bytes);
+        const imu = dev.imu();
+        try imu.init();
+        _ = try imu.configure(.{ .rate_mhz = 104_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = capacity });
+        try imu.start(.{ .stream = true });
+        bus.clock.elapse_time(400_000);
+        dev.skip_first = false;
+        dev.settle_ticks = 0;
+        try seed_fifo_cadence(&bus, imu, 4725503, 390);
+
+        var out: [8]IMU.Frame = undefined;
+        const ticks = [_]u24{ 4725248, 4725893, 4725894 };
+        const held = try replay_cadence(&bus, imu, ticks[0..2], &out);
+        try std.testing.expect(held.frames == 0 and !held.lost_since_last and !held.drained);
+        try std.testing.expectEqual(@as(usize, 2), dev.retained_count);
+        try std.testing.expect(dev.rejection == null);
+
+        const rejected = try replay_cadence(&bus, imu, ticks[2..], &out);
+        try std.testing.expect(rejected.frames == 0 and rejected.lost_since_last);
+        const record = dev.rejection.?;
+        try std.testing.expectEqual(StreamDevice(capacity).ServiceReason.cadence, record.reason);
+        try std.testing.expectEqual(@as(usize, 0), record.index);
+        try std.testing.expectEqual(@as(?u24, 4725113), record.previous);
+        try std.testing.expectEqual(@as(u32, 195), record.lower);
+        try std.testing.expectEqual(@as(u32, 585), record.upper);
+        try std.testing.expectEqual(@as(u16, frame_words), record.before.words);
+        try std.testing.expectEqual(@as(u16, 0), record.after.words);
+        try std.testing.expectEqual(ticks.len * frame_words, record.words);
+        for (ticks, 0..) |tick, index|
+            try std.testing.expectEqual(tick, decode_frame(record.raw[index * frame_bytes ..][0..frame_bytes]).tick);
+    }
+}
+
+test "LSM6DS3TR-C records the burst with a transfer integrity fault after retention" {
+    for ([_]bool{ false, true }) |overrun| {
+        var bus: FifoTestBus = .{};
+        var dev = try start_cadence_replay(&bus, 104_000, 4726673);
+        const imu = dev.imu();
+        try seed_fifo_cadence(&bus, imu, 4725503, 390);
+        var out: [8]IMU.Frame = undefined;
+        const held = try replay_cadence(&bus, imu, &.{ 4725248, 4725893 }, &out);
+        try std.testing.expect(held.frames == 0 and !held.lost_since_last);
+        try std.testing.expectEqual(@as(usize, 2), dev.retained_count);
+        dev.max_read_bytes = frame_bytes;
+        if (overrun) {
+            bus.transient_overrun_at = bus.status_reads + 3;
+        } else {
+            bus.wrong_pattern = true;
+        }
+        const rejected = try replay_cadence(&bus, imu, &.{ 4726283, 4726673 }, &out);
+        try std.testing.expect(rejected.frames == 0 and rejected.lost_since_last);
+        try std.testing.expectEqual(@as(usize, 0), dev.retained_count);
+        const record = dev.rejection.?;
+        try std.testing.expectEqual(if (overrun) StreamDevice(8).ServiceReason.overrun else .pattern, record.reason);
+        try std.testing.expectEqual(@as(usize, frame_words), record.words);
+        try std.testing.expectEqual(@as(u24, 4726283), decode_frame(record.raw[0..frame_bytes]).tick);
+    }
+}
+
+test "LSM6DS3TR-C indexes a new rejected frame after validated retained frames" {
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 104_000, 4727843);
+    const imu = dev.imu();
+    try seed_fifo_cadence(&bus, imu, 4725503, 390);
+    var out: [8]IMU.Frame = undefined;
+    const ticks = [_]u24{ 4725248, 4725893, 4726283, 4727063, 4727453, 4727843 };
+    const held = try replay_cadence(&bus, imu, ticks[0..2], &out);
+    try std.testing.expect(held.frames == 0 and !held.lost_since_last);
+    const rejected = try replay_cadence(&bus, imu, ticks[2..], &out);
+    try std.testing.expect(rejected.frames == 3 and rejected.lost_since_last);
+    try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
+    const record = dev.rejection.?;
+    try std.testing.expectEqual(StreamDevice(8).ServiceReason.cadence, record.reason);
+    try std.testing.expectEqual(@as(?u24, ticks[2]), record.previous);
+    try std.testing.expectEqual(@as(usize, 3), record.index);
+    try std.testing.expectEqual(@as(usize, ticks.len * frame_words), record.words);
+    for (ticks, 0..) |tick, index|
+        try std.testing.expectEqual(tick, decode_frame(record.raw[index * frame_bytes ..][0..frame_bytes]).tick);
+}
+
+test "LSM6DS3TR-C WANTED repairs a corroborated carry during cadence establishment" {
+    const ticks = [_]u24{ 0x481979, 0x481a00, 0x481c85, 0x481e0b };
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 104_000, ticks[3]);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+
+    const result = try replay_cadence(&bus, imu, &ticks, &out);
+    try std.testing.expectEqual(ticks.len, result.frames);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+    try std.testing.expect(!result.lost_since_last);
+    try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
+    try std.testing.expectEqual(@as(u64, (0x481aff - 0x481979) * TimeSync.tick_us), out[1].timestamp_us - out[0].timestamp_us);
+}
+
+test "LSM6DS3TR-C WANTED does not miscount loss after gradual cadence drift" {
+    const intervals = 2048;
+    const scale = 100 * intervals;
+    const start_period = 38_749;
+    const drift = 388;
+    var position: u64 = 69_542 * scale;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 104_000, @intCast(position / scale));
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+
+    for (0..intervals + 1) |index| {
+        const tick: u24 = @intCast(position / scale);
+        const host = @as(u64, tick) * TimeSync.tick_us + 200_000;
+        bus.clock.elapse_time(host -| dev.now());
+        const result = try replay_cadence(&bus, imu, &.{tick}, &out);
+        // The first frame waits for two followers and the second for two more.
+        try std.testing.expectEqual(@as(usize, switch (index) {
+            0, 1 => 0,
+            2 => 1,
+            3 => 3,
+            else => 1,
+        }), result.frames);
+        try std.testing.expect(!result.lost_since_last);
+        if (index < intervals) position += start_period * scale / 100 + drift * index;
+    }
+
+    // An orphaned word precedes the next complete frame. There are 119
+    // missing frames between it and the last frame before realignment.
+    const final_period = (start_period + drift) * intervals;
+    const resumed: u24 = @intCast((position + 120 * final_period) / scale);
+    const following: u24 = @intCast((position + 121 * final_period) / scale);
+    const second: u24 = @intCast((position + 122 * final_period) / scale);
+    const third: u24 = @intCast((position + 123 * final_period) / scale);
+    const host = @as(u64, third) * TimeSync.tick_us + 200_000;
+    bus.clock.elapse_time(host -| dev.now());
+    const last = dev.last.?;
+    try std.testing.expectEqual(@as(?u32, 119), dev.loss_count(
+        resumed,
+        last.host + @as(u64, resumed -% last.tick) * TimeSync.tick_us,
+        FollowerSteps.single(second - following),
+    ));
+    // The resumed frame has no predecessor and waits for two followers; realignment leaves
+    // the last complete frame for the next service.
+    bus.pattern = frame_words - 1;
+    bus.words = 4 * frame_words + 1;
+    bus.replay = &.{ resumed, following, second, third };
+    const result = try imu.service(&out);
+    try std.testing.expectEqual(@as(usize, 3), result.frames);
+    try std.testing.expect(result.lost_since_last and out[0].flags.gap_before);
+    // The first frame after realignment is away from a carry, so its stored tick bounds the gap.
+    try std.testing.expectEqual(@as(?u32, 119), result.lost_frames);
+}
+
+test "LSM6DS3TR-C RULE drops an ambiguous first frame without a reset" {
+    // 416 Hz before any period: the first frame is 192 ticks (two steps) before the reference
+    // its followers give. A tear at the carry and a clean frame followed by one missing frame
+    // both fit, so it is dropped with unknown loss and the followers carry on.
+    const carry: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 416_000, carry + 4 * 96);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    const ticks = [_]u24{ carry - 192, carry + 96, carry + 192, carry + 288 };
+    const result = try replay_cadence(&bus, imu, &ticks, &out);
+    try std.testing.expect(result.lost_since_last);
+    try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+    try std.testing.expectEqual(@as(usize, 1), result.frames);
+    try std.testing.expectEqual(@as(usize, 2), dev.retained_count);
+    try std.testing.expect(!result.drained);
+    // No frame was published before, so the first one carries no gap flag.
+    try std.testing.expect(!out[0].flags.gap_before);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+    try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+    try std.testing.expectEqual(@as(u16, 1), dev.service_reasons.get(.cadence));
+    try std.testing.expectEqual(carry + 96, dev.previous_tick.?);
+}
+
+test "LSM6DS3TR-C reports startup loss with a jittered following interval" {
+    const carry: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 416_000, carry + 4 * 96);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    // The frame at the carry is missing. The 101-tick following step puts the
+    // backward reference five ticks early and the one-missing projection ten early.
+    const ticks = [_]u24{ carry - 96, carry + 96, carry + 197, carry + 293 };
+    const result = try replay_cadence(&bus, imu, &ticks, &out);
+    try std.testing.expect(result.lost_since_last);
+    try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+    try std.testing.expectEqual(@as(usize, 1), result.frames);
+    try std.testing.expectEqual(carry + 96, dev.previous_tick.?);
+    try std.testing.expectEqual(@as(usize, 2), dev.retained_count);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+    try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+    try std.testing.expectEqual(@as(u16, 1), dev.service_reasons.get(.cadence));
+}
+
+test "LSM6DS3TR-C preserves a clean startup tick with a jittered following interval" {
+    const carry: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 416_000, carry + 4 * 96);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    // Consecutive 101- and 91-tick steps put the reference at the carry,
+    // ten ticks past the clean first sample.
+    const ticks = [_]u24{ carry - 10, carry + 91, carry + 182, carry + 278 };
+    const result = try replay_cadence(&bus, imu, &ticks, &out);
+    try std.testing.expect(!result.lost_since_last);
+    try std.testing.expect(result.frames >= 2);
+    try std.testing.expectEqual(@as(u64, 101 * TimeSync.tick_us), out[1].timestamp_us - out[0].timestamp_us);
+    try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+}
+
+test "LSM6DS3TR-C drops a startup frame before a gap with opposite step jitter" {
+    const carry: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 416_000, carry + 4 * 96);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    // The missing tick at carry - 10 leaves two 101-tick intervals, followed by 91.
+    const ticks = [_]u24{ carry - 111, carry + 91, carry + 182, carry + 278 };
+    const result = try replay_cadence(&bus, imu, &ticks, &out);
+    try std.testing.expect(result.lost_since_last);
+    try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+    try std.testing.expectEqual(@as(usize, 1), result.frames);
+    try std.testing.expectEqual(carry + 91, dev.previous_tick.?);
+    try std.testing.expectEqual(@as(usize, 2), dev.retained_count);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+    try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+    try std.testing.expectEqual(@as(u16, 1), dev.service_reasons.get(.cadence));
+}
+
+test "LSM6DS3TR-C repairs a torn startup frame outside the backward window" {
+    const carry: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 416_000, carry + 4 * 96);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    // The first tick tore from carry - 1. The 101-tick following step puts the backward
+    // reference at carry - 11, 29 ticks from the stored tick and 10 from carry - 1. No reading
+    // with a clean first frame fits, so the first frame is repaired.
+    const ticks = [_]u24{ carry - 40, carry + 90, carry + 191, carry + 287 };
+    const result = try replay_cadence(&bus, imu, &ticks, &out);
+    try std.testing.expect(!result.lost_since_last);
+    try std.testing.expect(result.frames >= 2);
+    try std.testing.expectEqual(@as(u64, 91 * TimeSync.tick_us), out[1].timestamp_us - out[0].timestamp_us);
+    try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+}
+
+test "LSM6DS3TR-C RULE repairs against the midpoint when the forward check fails" {
+    // After a FIFO reset the period is kept. The second frame is torn: the forward reference
+    // (previous tick plus the period) misses it, so it waits for one follower and is judged
+    // against the midpoint of its neighbours.
+    const carry: u24 = 0x10000;
+    const period: u24 = 768;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 52_000, carry + 8 * period);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    try seed_fifo_cadence(&bus, imu, carry - 4 * period, period);
+    bus.words = fifo_words;
+    try std.testing.expect((try imu.service(&out)).lost_since_last);
+    try std.testing.expect(dev.anchor == null and dev.period_q8 != null);
+    dev.skip_first = false;
+
+    const torn = (carry - 256) | 0x34;
+    // The first frame has no predecessor and waits for two followers.
+    const first = try replay_cadence(&bus, imu, &.{ carry - period, torn }, &out);
+    try std.testing.expectEqual(@as(usize, 0), first.frames);
+    try std.testing.expectEqual(@as(usize, 2), dev.retained_count);
+    const second = try replay_cadence(&bus, imu, &.{carry + period}, &out);
+    try std.testing.expect(!second.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 3), second.frames);
+    try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
+    try std.testing.expectEqual(carry + period, dev.previous_tick.?);
+    try std.testing.expectEqual(@as(u64, period * TimeSync.tick_us), out[2].timestamp_us - out[1].timestamp_us);
+    try std.testing.expectEqual(@as(usize, 1), bus.resets);
+}
+
+test "LSM6DS3TR-C RULE bounds the first tick after realignment when no tear reading fits" {
+    const carry: u24 = 0x20000;
+    const period: u24 = 768;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 52_000, carry + 20 * period);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    try seed_settled_cadence(&bus, imu, carry, period);
+    const before = try replay_cadence(&bus, imu, &.{carry}, &out);
+    try std.testing.expect(before.frames == 1 and !before.lost_since_last);
+    try std.testing.expect(dev.last_bounded);
+    // Ten frames are missing before an orphaned word and the next complete frames.
+    const resumed = carry + 11 * period;
+    const last = dev.last.?;
+    try std.testing.expectEqual(@as(?u32, 10), dev.loss_count(resumed, last.host + 11 * period * TimeSync.tick_us, FollowerSteps.single(period)));
+    bus.pattern = frame_words - 1;
+    bus.words = 4 * frame_words + 1;
+    bus.replay = &.{ resumed, resumed + period, resumed + 2 * period, resumed + 3 * period };
+    const result = try imu.service(&out);
+    try std.testing.expectEqual(@as(usize, 3), result.frames);
+    try std.testing.expect(result.lost_since_last and out[0].flags.gap_before);
+    try std.testing.expectEqual(@as(?u32, 10), result.lost_frames);
+}
+
+// ---- No-previous-tick replays from every review round on this path -----------------------
+
+fn noprev_start(bus: *FifoTestBus, rate: u32, ticks: []const u24) !struct { dev: StreamDevice(8), result: IMU.Serviced, out: [8]IMU.Frame } {
+    var dev = try start_cadence_replay(bus, rate, ticks[ticks.len - 1] + 4);
+    var out: [8]IMU.Frame = undefined;
+    const result = try replay_cadence(bus, dev.imu(), ticks, &out);
+    return .{ .dev = dev, .result = result, .out = out };
+}
+
+test "LSM6DS3TR-C NOPREV original: a jittered follower does not hide a missing frame" {
+    // 416 Hz, the frame at the carry is missing; a 101-tick follower step.
+    const b: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 416_000, &.{ b - 96, b + 96, b + 197, b + 293 });
+    try std.testing.expect(r.result.lost_since_last);
+    try std.testing.expectEqual(@as(?u32, null), r.result.lost_frames);
+    try std.testing.expectEqual(@as(u32, 0), r.dev.repaired_timestamps);
+}
+
+test "LSM6DS3TR-C NOPREV round 1: a clean first tick survives opposite step jitter" {
+    const b: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 416_000, &.{ b - 10, b + 91, b + 182, b + 278 });
+    try std.testing.expect(!r.result.lost_since_last);
+    try std.testing.expect(r.result.frames >= 2);
+    try std.testing.expectEqual(@as(u64, 101 * TimeSync.tick_us), r.out[1].timestamp_us - r.out[0].timestamp_us);
+    try std.testing.expectEqual(@as(u32, 0), r.dev.repaired_timestamps);
+}
+
+test "LSM6DS3TR-C NOPREV round 2a: opposite jitter across a gap does not hide it" {
+    const b: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 416_000, &.{ b - 111, b + 91, b + 182, b + 278 });
+    try std.testing.expect(r.result.lost_since_last);
+    try std.testing.expectEqual(@as(?u32, null), r.result.lost_frames);
+    try std.testing.expectEqual(@as(u32, 0), r.dev.repaired_timestamps);
+}
+
+test "LSM6DS3TR-C NOPREV round 2b: a torn first tick outside t is repaired" {
+    // Torn from carry - 1; the reference sits at carry - 11.
+    const b: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 416_000, &.{ b - 40, b + 90, b + 191, b + 287 });
+    try std.testing.expect(!r.result.lost_since_last);
+    try std.testing.expect(r.result.frames >= 2);
+    try std.testing.expectEqual(@as(u64, 91 * TimeSync.tick_us), r.out[1].timestamp_us - r.out[0].timestamp_us);
+    try std.testing.expectEqual(@as(u32, 1), r.dev.repaired_timestamps);
+}
+
+test "LSM6DS3TR-C NOPREV round 3 F1: a torn first follower costs no frame at 104 Hz" {
+    const b: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 104_000, &.{ b - 385, b - 200, b + 385, b + 770, b + 1155 });
+    try std.testing.expect(!r.result.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 5), r.result.frames);
+    try std.testing.expectEqual(@as(u32, 1), r.dev.repaired_timestamps);
+    for (1..5) |i| try std.testing.expectEqual(@as(u64, 385 * TimeSync.tick_us), r.out[i].timestamp_us - r.out[i - 1].timestamp_us);
+}
+
+test "LSM6DS3TR-C NOPREV round 3 F1: a torn first follower costs no frame at 416 Hz" {
+    const b: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 416_000, &.{ b - 96, b - 60, b + 96, b + 192, b + 288 });
+    try std.testing.expect(!r.result.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 5), r.result.frames);
+    try std.testing.expectEqual(@as(u32, 1), r.dev.repaired_timestamps);
+    for (1..5) |i| try std.testing.expectEqual(@as(u64, 96 * TimeSync.tick_us), r.out[i].timestamp_us - r.out[i - 1].timestamp_us);
+}
+
+test "LSM6DS3TR-C NOPREV round 3 N1: a torn first tick is repaired at 12.5 Hz" {
+    const b: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 12_500, &.{ b - 100, b + 3200, b + 6400, b + 9600 });
+    try std.testing.expect(!r.result.lost_since_last);
+    try std.testing.expect(r.result.frames >= 2);
+    try std.testing.expectEqual(@as(u64, 3200 * TimeSync.tick_us), r.out[1].timestamp_us - r.out[0].timestamp_us);
+    try std.testing.expectEqual(@as(u32, 1), r.dev.repaired_timestamps);
+}
+
+test "LSM6DS3TR-C NOPREV round 3: an all-clean start publishes every frame" {
+    const b: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 104_000, &.{ b - 385, b, b + 385, b + 770, b + 1155 });
+    try std.testing.expect(!r.result.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 5), r.result.frames);
+    try std.testing.expectEqual(@as(u32, 0), r.dev.repaired_timestamps);
+}
+
+test "LSM6DS3TR-C NOPREV a torn second follower does not make the first frame a repair" {
+    // 104 Hz with a 398-tick period: the second follower tore 28 ticks back from a carry, and
+    // the carry above the clean first frame is 28 ticks away, so a first-frame tear fits too.
+    // The third follower's step rules out the first-frame tear.
+    const c: u24 = 0x20000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 104_000, &.{ c - 796, c - 398, c - 28, c + 398, c + 796 });
+    try std.testing.expect(!r.result.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 5), r.result.frames);
+    try std.testing.expectEqual(@as(u32, 1), r.dev.repaired_timestamps);
+    for (1..5) |i| try std.testing.expectEqual(@as(u64, 398 * TimeSync.tick_us), r.out[i].timestamp_us - r.out[i - 1].timestamp_us);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+}
+
+test "LSM6DS3TR-C NOPREV an ambiguous first frame waits for a third follower" {
+    // The same stream delivered one frame short: the first frame and its two followers are
+    // held until the third follower arrives.
+    const c: u24 = 0x20000;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 104_000, c + 800);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    const first = try replay_cadence(&bus, imu, &.{ c - 796, c - 398, c - 28 }, &out);
+    try std.testing.expect(first.frames == 0 and !first.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 3), dev.retained_count);
+    const next = try replay_cadence(&bus, imu, &.{ c + 398, c + 796 }, &out);
+    try std.testing.expect(!next.lost_since_last);
+    try std.testing.expectEqual(@as(usize, 5), next.frames);
+    try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
+}
+
+test "LSM6DS3TR-C NOPREV a clean first frame before a gap is kept at 104 Hz" {
+    // A torn reading cannot reach two steps at 104 Hz, so the first frame is clean and the
+    // missing frame after it goes through the ordinary window.
+    const b: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    const r = try noprev_start(&bus, 104_000, &.{ b - 20, b + 750, b + 1135, b + 1520 });
+    try std.testing.expect(r.result.lost_since_last);
+    try std.testing.expectEqual(@as(u32, 0), r.dev.repaired_timestamps);
+    try std.testing.expectEqual(@as(usize, 1), bus.resets);
+    try std.testing.expectEqual(@as(usize, 1), r.result.frames);
+}
+
+fn noprev_realigned(seed: u24, resumed_ticks: [4]u24) !IMU.Serviced {
+    const period: u24 = 768;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 52_000, seed + 20 * period);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    try seed_settled_cadence(&bus, imu, seed, period);
+    const before = try replay_cadence(&bus, imu, &.{seed}, &out);
+    try std.testing.expect(before.frames == 1 and !before.lost_since_last and dev.last_bounded);
+    bus.pattern = frame_words - 1;
+    bus.words = 4 * frame_words + 1;
+    bus.replay = &resumed_ticks;
+    const result = try imu.service(&out);
+    try std.testing.expectEqual(@as(usize, 3), result.frames);
+    try std.testing.expect(result.lost_since_last and out[0].flags.gap_before);
+    return result;
+}
+
+test "LSM6DS3TR-C NOPREV round 3 F2: counts after realignment follow the tear reading" {
+    const period: u24 = 768;
+    const b: u24 = 0x20000;
+    // Ten frames are missing across the realignment in every case.
+    // Away from a carry: the stored tick is the true tick and bounds the count.
+    for ([_]u24{ b, b + 100 }) |seed| {
+        const resumed = seed + 11 * period;
+        const result = try noprev_realigned(seed, .{ resumed, resumed + period, resumed + 2 * period, resumed + 3 * period });
+        try std.testing.expectEqual(@as(?u32, 10), result.lost_frames);
+    }
+    // Three ticks below a carry a torn reading fits too: the stored tick is unbounded.
+    {
+        const seed = b - 3;
+        const resumed = seed + 11 * period;
+        const result = try noprev_realigned(seed, .{ resumed, resumed + period, resumed + 2 * period, resumed + 3 * period });
+        try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+    }
+    // A torn first frame is repaired to the carry and bounds the count.
+    {
+        const seed = b - 1;
+        const resumed = seed + 11 * period;
+        const torn = ((resumed + 1) & 0xffff00) -% 256 | 0x34;
+        const result = try noprev_realigned(seed, .{ torn, resumed + period, resumed + 2 * period, resumed + 3 * period });
+        try std.testing.expectEqual(@as(?u32, 10), result.lost_frames);
+    }
+}
+
+test "LSM6DS3TR-C 104 Hz realignment leaves loss unknown after a cadence ramp" {
+    const seed: u24 = 0x20028;
+    const period: u24 = 385;
+    const intervals = 100;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 104_000, seed);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    try seed_settled_cadence(&bus, imu, seed, period);
+    const before = try replay_cadence(&bus, imu, &.{seed}, &out);
+    try std.testing.expect(before.frames == 1 and !before.lost_since_last and dev.last_bounded);
+
+    // The period rises from 385 to 392.7 ticks over 100 intervals, with 99 missing frames.
+    // Accumulate in fractional ticks so the ramp's rounding agrees with the chip counter.
+    const scale = 10 * (intervals - 1);
+    var position: u32 = @as(u32, seed) * scale;
+    for (0..intervals) |i| position += period * scale + 77 * @as(u32, @intCast(i));
+    var ticks: [4]u24 = undefined;
+    for (&ticks) |*tick| {
+        tick.* = @intCast(position / scale);
+        position += 3927 * (scale / 10);
+    }
+    const host = @as(u64, ticks[3]) * TimeSync.tick_us + 200_000;
+    bus.clock.elapse_time(host -| dev.now());
+    bus.pattern = frame_words - 1;
+    bus.words = 4 * frame_words + 1;
+    bus.replay = &ticks;
+    const result = try imu.service(&out);
+    try std.testing.expectEqual(@as(usize, 3), result.frames);
+    try std.testing.expect(result.lost_since_last and out[0].flags.gap_before);
+    try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+}
+
+test "LSM6DS3TR-C 416 Hz ramp with a torn second follower leaves loss unknown" {
+    const seed: u24 = 0x200d4;
+    const period: u24 = 96;
+    const intervals = 32;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 416_000, seed);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    try seed_settled_cadence(&bus, imu, seed, period);
+    const before = try replay_cadence(&bus, imu, &.{seed}, &out);
+    try std.testing.expect(before.frames == 1 and !before.lost_since_last and dev.last_bounded);
+
+    // The period rises from 96 to 102 ticks over 32 intervals, with 31 missing frames.
+    // Accumulate in fractional ticks so the ramp's rounding agrees with the chip counter.
+    const scale = 10 * (intervals - 1);
+    var position: u32 = @as(u32, seed) * scale;
+    for (0..intervals) |i| position += period * scale + 60 * @as(u32, @intCast(i));
+    var ticks: [4]u24 = undefined;
+    for (&ticks) |*tick| {
+        tick.* = @intCast(position / scale);
+        position += 1020 * (scale / 10);
+    }
+    const host = @as(u64, ticks[3]) * TimeSync.tick_us + 200_000;
+    bus.clock.elapse_time(host -| dev.now());
+    bus.pattern = frame_words - 1;
+    bus.words = 4 * frame_words + 1;
+    // The second follower straddles a carry, making its stored interval look like 96 ticks.
+    try std.testing.expectEqual(@as(u24, 0), ticks[2] & 0xff);
+    ticks[2] -= 6;
+    bus.replay = &ticks;
+    const result = try imu.service(&out);
+    try std.testing.expectEqual(@as(usize, 3), result.frames);
+    try std.testing.expect(result.lost_since_last and out[0].flags.gap_before);
+    try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+}
+
+test "LSM6DS3TR-C NOPREV a torn first follower leaves the realignment count unknown" {
+    // The first frame's stored tick is bounded, but the torn follower leaves no
+    // corroborated post-gap interval in this service call.
+    const period: u24 = 768;
+    const seed: u24 = 0x20000;
+    const resumed = seed + 11 * period;
+    const torn = (resumed + period - 256) | 0x34;
+    const result = try noprev_realigned(seed, .{ resumed, torn, resumed + 2 * period, resumed + 3 * period });
+    try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+}
+
+test "LSM6DS3TR-C NOPREV drains three ready frames through one output slot" {
+    const carry: u24 = 0x10000;
+    const period: u24 = 400;
+    var bus: FifoTestBus = .{};
+    var dev = StreamDevice(8).create(.{ .bus = bus.device(), .address = @fromBackingInt(0x6a) }, bus.clock.clock_device(), null, 400_000, 8 * frame_bytes);
+    const imu = dev.imu();
+    try imu.init();
+    _ = try imu.configure(.{ .rate_mhz = 104_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 1 });
+    try imu.start(.{ .stream = true });
+    bus.clock.elapse_time(@as(u64, carry + 6 * period) * TimeSync.tick_us + 200_000);
+    dev.skip_first = false;
+    dev.settle_ticks = 0;
+
+    // The first tick tore from carry. The second follower's carry candidate
+    // also fits a reading until the third follower rules it out.
+    const ticks = [_]u24{ carry - 230, carry + period, carry + 2 * period, carry + 3 * period, carry + 4 * period };
+    var out: [1]IMU.Frame = undefined;
+    bus.replay = &ticks;
+    bus.words = ticks.len * frame_words;
+
+    for (1..4) |held| {
+        const result = try imu.service(&out);
+        try std.testing.expect(result.frames == 0 and !result.lost_since_last);
+        try std.testing.expectEqual(held, dev.retained_count);
+    }
+    const first = try imu.service(&out);
+    try std.testing.expect(first.frames == 1 and first.more and !first.lost_since_last);
+    var timestamp = out[0].timestamp_us;
+    for (0..3) |i| {
+        try std.testing.expectEqual(3 - i, dev.ready_count);
+        const next = try imu.service(&out);
+        try std.testing.expect(next.frames == 1 and !next.lost_since_last);
+        try std.testing.expect(out[0].timestamp_us > timestamp);
+        timestamp = out[0].timestamp_us;
+    }
+    try std.testing.expectEqual(@as(usize, 0), dev.ready_count);
+    const last = try imu.service(&out);
+    try std.testing.expect(last.frames == 1 and !last.lost_since_last);
+    try std.testing.expect(out[0].timestamp_us > timestamp);
+    try std.testing.expectEqual(@as(u32, 1), dev.repaired_timestamps);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+}
+
+test "LSM6DS3TR-C NOPREV leaves a stored tick unbounded when the estimate is unsettled" {
+    const carry: u24 = 0x10000;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 416_000, carry + 4 * 96);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    dev.period_q8 = 100 * 256;
+    dev.settled = 0;
+    // The first tick tore from carry. A true period of 95 can give a
+    // 90-tick follower step, which fails the unsettled estimate's tolerance.
+    const ticks = [_]u24{ carry - 256, carry + 90, carry + 180 };
+    const result = try replay_cadence(&bus, imu, &ticks, &out);
+    try std.testing.expectEqual(@as(usize, 1), result.frames);
+    try std.testing.expectEqual(ticks[0], dev.last.?.tick);
+    try std.testing.expect(!dev.last_bounded);
+}
+
+test "LSM6DS3TR-C review regression: cumulative follower jitter resets FIFO and reports loss" {
+    const carry: u24 = 0x10000;
+    for ([_]bool{ false, true }) |split| {
+        var bus: FifoTestBus = .{};
+        var dev = try start_cadence_replay(&bus, 416_000, carry + 202);
+        const imu = dev.imu();
+        var out: [8]IMU.Frame = undefined;
+        const seed = try replay_cadence(&bus, imu, &.{ carry - 384, carry - 288, carry - 192, carry - 96 }, &out);
+        try std.testing.expectEqual(@as(usize, 4), seed.frames);
+        try std.testing.expectEqual(carry - 96, dev.anchor.?.tick);
+        try std.testing.expectEqual(@as(u32, 96 * 256), dev.period_q8.?);
+
+        const burst = [_]u24{ carry - 256, carry + 101, carry + 202 };
+        if (split) {
+            const held = try replay_cadence(&bus, imu, burst[0..2], &out);
+            try std.testing.expect(!held.lost_since_last and !held.drained);
+            try std.testing.expectEqual(@as(usize, 0), held.frames);
+        }
+        const result = try replay_cadence(&bus, imu, burst[if (split) @as(usize, 2) else 0..], &out);
+        try std.testing.expect(result.lost_since_last);
+        try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+        try std.testing.expectEqual(@as(usize, 0), result.frames);
+        try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+        try std.testing.expectEqual(@as(usize, 1), bus.resets);
+    }
+}
+
+test "LSM6DS3TR-C review regression: carry with in-window raw step resets when follower projections fail" {
+    const carry: u24 = 0x10000;
+    for ([_]bool{ false, true }) |split| {
+        var bus: FifoTestBus = .{};
+        var dev = try start_cadence_replay(&bus, 416_000, carry + 202);
+        const imu = dev.imu();
+        var out: [8]IMU.Frame = undefined;
+        const seed = try replay_cadence(&bus, imu, &.{ carry - 384, carry - 288, carry - 192, carry - 96 }, &out);
+        try std.testing.expectEqual(@as(usize, 4), seed.frames);
+        try std.testing.expectEqual(carry - 96, dev.anchor.?.tick);
+        try std.testing.expectEqual(@as(u32, 96 * 256), dev.period_q8.?);
+
+        const burst = [_]u24{ carry - 20, carry + 101, carry + 202 };
+        if (split) {
+            const held = try replay_cadence(&bus, imu, burst[0..2], &out);
+            try std.testing.expect(!held.lost_since_last and !held.drained);
+            try std.testing.expectEqual(@as(usize, 0), held.frames);
+        }
+        const result = try replay_cadence(&bus, imu, burst[if (split) @as(usize, 2) else 0..], &out);
+        try std.testing.expect(result.lost_since_last);
+        try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+        try std.testing.expectEqual(@as(usize, 0), result.frames);
+        try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+        try std.testing.expectEqual(@as(usize, 1), bus.resets);
+        const record = dev.rejection orelse return error.MissingRejection;
+        try std.testing.expectEqual(StreamDevice(8).ServiceReason.cadence, record.reason);
+        try std.testing.expectEqual(@as(usize, 0), record.index);
+        try std.testing.expectEqual(burst.len * frame_words, record.words);
+        for (burst, 0..) |raw_tick, i|
+            try std.testing.expectEqual(raw_tick, decode_frame(record.raw[i * frame_bytes ..][0..frame_bytes]).tick);
+    }
+}
+
+test "LSM6DS3TR-C review regression: clean carry-zone outlier with failed lookahead resets" {
+    const carry: u24 = 0x10000;
+    const fourth = carry + 3 * 765 + 764;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 52_000, fourth + 2 * 768);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    const seed = try replay_cadence(&bus, imu, &.{ carry - 1540, carry - 770, carry, carry + 765 }, &out);
+    try std.testing.expectEqual(@as(usize, 4), seed.frames);
+    try std.testing.expectEqual(@as(u32, 770 * 256), dev.period_q8.?);
+
+    const result = try replay_cadence(&bus, imu, &.{ carry + 2 * 765, carry + 3 * 765, fourth, fourth + 768, fourth + 2 * 768 }, &out);
+    try std.testing.expectEqual(@as(u32, 0), dev.repaired_timestamps);
+    try std.testing.expect(result.frames == 2 and result.lost_since_last);
+    try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+    try std.testing.expectEqual(@as(usize, 1), bus.resets);
+    const record = dev.rejection orelse return error.MissingRejection;
+    try std.testing.expectEqual(@as(usize, 2), record.index);
+    try std.testing.expectEqual(fourth, decode_frame(record.raw[2 * frame_bytes ..][0..frame_bytes]).tick);
+}
+
+test "LSM6DS3TR-C review regression: carry-aligned cadence leaves loss counts unknown" {
+    const carry: u24 = 0x10000;
+    const step: u24 = 768;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 52_000, carry + step);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    const seed = try replay_cadence(&bus, imu, &.{ carry - 1540, carry - 770, carry, carry + step }, &out);
+    try std.testing.expectEqual(@as(usize, 4), seed.frames);
+    try std.testing.expectEqual(@as(u32, 770 * 256), dev.period_q8.?);
+
+    for (2..2 + 4 * settle_updates) |index| {
+        const tick = carry + @as(u24, @intCast(index)) * step;
+        const host = @as(u64, tick) * TimeSync.tick_us + 200_000;
+        bus.clock.elapse_time(host -| dev.now());
+        const result = try replay_cadence(&bus, imu, &.{tick}, &out);
+        try std.testing.expect(result.frames == 1 and !result.lost_since_last);
+    }
+    const last = dev.last.?;
+    try std.testing.expectEqual(@as(?u32, null), dev.loss_count(last.tick + 2 * step, last.host + 2 * step * TimeSync.tick_us, FollowerSteps.single(step)));
+    try std.testing.expectEqual(@as(u32, 770 * 256), dev.period_q8.?);
+    try std.testing.expectEqual(@as(u8, 0), dev.settled);
+}
+
+test "LSM6DS3TR-C review regression: torn re-anchor cannot move the estimate" {
+    const carry: u24 = 0x10000;
+    const step: u24 = 768;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 52_000, carry + 8 * step);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    const seed = try replay_cadence(&bus, imu, &.{ carry - 1540, carry - 770, carry, carry + step }, &out);
+    try std.testing.expectEqual(@as(usize, 4), seed.frames);
+    try std.testing.expectEqual(@as(u32, 770 * 256), dev.period_q8.?);
+
+    for (2..9) |index| {
+        const boundary = carry + @as(u24, @intCast(index)) * step;
+        const tick = if (index == 4) boundary - 10 else boundary;
+        const result = try replay_cadence(&bus, imu, &.{tick}, &out);
+        try std.testing.expect(result.frames == 1 and !result.lost_since_last);
+        if (index == 4) try std.testing.expectEqual(tick, dev.anchor.?.tick);
+        try std.testing.expectEqual(@as(u32, 770 * 256), dev.period_q8.?);
+        try std.testing.expectEqual(@as(u8, 0), dev.settled);
+    }
+}
+
+test "LSM6DS3TR-C records a dropped startup frame and its retained lookahead" {
+    const carry: u24 = 0x10000;
+    const ticks = [_]u24{ carry - 192, carry + 96, carry + 192, carry + 288 };
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 416_000, ticks[3]);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+
+    const held = try replay_cadence(&bus, imu, ticks[0..3], &out);
+    try std.testing.expect(held.frames == 0 and !held.lost_since_last and !held.drained);
+    try std.testing.expectEqual(@as(usize, 3), dev.retained_count);
+
+    const result = try replay_cadence(&bus, imu, ticks[3..], &out);
+    try std.testing.expect(result.lost_since_last);
+    try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+    try std.testing.expectEqual(@as(usize, 1), result.frames);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+
+    const record = dev.rejection orelse return error.MissingRejection;
+    try std.testing.expectEqual(StreamDevice(8).ServiceReason.cadence, record.reason);
+    try std.testing.expectEqual(@as(usize, 0), record.index);
+    try std.testing.expectEqual(@as(?u24, null), record.previous);
+    try std.testing.expectEqual(ticks.len * frame_words, record.words);
+    for (ticks, 0..) |raw_tick, i|
+        try std.testing.expectEqual(raw_tick, decode_frame(record.raw[i * frame_bytes ..][0..frame_bytes]).tick);
+}
+
+test "LSM6DS3TR-C an uncorroborated re-anchor cannot bound loss" {
+    const seed: u24 = 0x20000;
+    const period: u24 = 766;
+    var bus: FifoTestBus = .{};
+    var dev = try start_cadence_replay(&bus, 52_000, seed);
+    const imu = dev.imu();
+    var out: [8]IMU.Frame = undefined;
+    try seed_settled_cadence(&bus, imu, seed, period);
+    _ = try replay_cadence(&bus, imu, &.{seed}, &out);
+    const true_last = seed + 7 * 768;
+    const raw = [_]u24{
+        seed + 768,         seed + 2 * 768,     seed + 3 * 768, seed + 4 * 768 - 17,
+        seed + 5 * 768 - 1, seed + 6 * 768 - 1, true_last - 42,
+    };
+    const before = try replay_cadence(&bus, imu, raw[0..6], &out);
+    try std.testing.expectEqual(@as(usize, 6), before.frames);
+    try std.testing.expect(!before.lost_since_last);
+    const reanchor_corroborated = dev.anchor.?.corroborated;
+    const last_frame = try replay_cadence(&bus, imu, raw[6..], &out);
+    try std.testing.expectEqual(@as(usize, 1), last_frame.frames);
+    try std.testing.expect(!last_frame.lost_since_last);
+    try std.testing.expectEqual(true_last - 42, dev.last.?.tick);
+    const last_bounded = dev.last_bounded;
+    const restored = dev.anchor.?.corroborated;
+    const n: u24 = 155;
+    // Acquisition is continuous. Lose the FIFO records in transport, leaving
+    // one orphan word before the first complete frame that reaches the driver.
+    var acquired: [n + 3]u24 = undefined;
+    for (&acquired, 1..) |*tick, index| {
+        tick.* = true_last + @as(u24, @intCast(index)) * 768;
+    }
+    const ticks = acquired[n - 1 ..][0..4];
+    const host = @as(u64, ticks[3]) * TimeSync.tick_us + 200_000;
+    bus.clock.elapse_time(host -| dev.now());
+    bus.pattern = frame_words - 1;
+    bus.words = 4 * frame_words + 1;
+    bus.replay = ticks;
+    const result = try imu.service(&out);
+    try std.testing.expect(result.lost_since_last and out[0].flags.gap_before);
+    try std.testing.expectEqual(@as(usize, 3), result.frames);
+    try std.testing.expectEqual(@as(usize, 0), bus.resets);
+    try std.testing.expectEqual(@as(?u32, null), result.lost_frames);
+    try std.testing.expect(!reanchor_corroborated and !last_bounded and restored);
 }
