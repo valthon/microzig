@@ -14,10 +14,10 @@ base, in that order, before `main`. An image changes the clock or gives the time
 comptime option; it does not write its own startup. The first board is the Adafruit Circuit
 Playground Express, which boots through its UF2 bootloader.
 
-This doc covers what later drivers build on: the chip definition, startup, clocks, time, GPIO,
-internal flash and the memory layout of UF2 boards. Peripheral drivers that share a state machine
-with an ISR or with DMA (USB, SERCOM, DMAC, I2S, touch) get their own design: [DMAC](samd21-dmac.md)
-and [SERCOM](samd21-sercom.md) so far.
+This doc covers what later drivers build on: the chip definition, startup, clocks, time, GPIO, internal flash
+and the memory layout of UF2 boards. Peripheral drivers that share a state machine with an ISR or with DMA get
+their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one for each group of
+[devices on the board](#drivers-for-the-devices). USB has none yet.
 
 ## Code map
 
@@ -27,7 +27,8 @@ and [SERCOM](samd21-sercom.md) so far.
   per block.
 - `port/microchip/samd21/src/hal.zig:init`: the startup sequence. `HAL_Options`: its options.
 - `port/microchip/samd21/src/hal/clocks.zig:Config`: a clock choice. `main_hz`: the CPU, AHB and
-  APB rate, known at comptime. `enable_bus` and `disable_bus`: a peripheral's APB gate. `connect`
+  APB rate, known at comptime. `enable_bus` and `disable_bus`: a peripheral's APB gate. `open_bus`
+  also removes a write protection that an image inherited. `connect`
   and `disconnect`: a generic clock channel, named by its `CLKCTRL` ID. `hal/clock_channels.zig`: the
   record of the connected channels and the rules for them, apart from the registers.
 - `port/microchip/samd21/src/hal/time.zig`: `get_time_since_boot`, `get_ticks`, `Timeout`, `sleep_us`,
@@ -36,6 +37,11 @@ and [SERCOM](samd21-sercom.md) so far.
 - `port/microchip/samd21/src/hal/gpio.zig`, `hal/flash.zig`, `hal/drivers.zig`: pins, internal
   flash, and the adapters to the base driver interfaces.
 - `port/microchip/samd21/src/hal/dmac.zig`: DMA channels, described in [DMAC](samd21-dmac.md).
+- `port/microchip/samd21/src/hal/adc.zig`: analog readings, described in [ADC](samd21-adc.md).
+- `port/microchip/samd21/src/hal/eic.zig`: pin interrupts and pin events, described in
+  [external interrupts](samd21-eic.md).
+- `port/microchip/samd21/src/hal/infrared.zig`: the infrared LED and receiver, described in
+  [infrared](samd21-infrared.md).
 - `port/microchip/samd21/build.zig`: the chip and board targets, with the memory each may use.
 - `port/microchip/samd21/src/hal/atomic.zig`: the atomic library calls the compiler emits, since
   ARMv6-M has no exclusive access instructions. Portable drivers use them.
@@ -250,7 +256,7 @@ so this needs a foreign mask or a halt of that length. Drivers with such waits n
 `time_base = .systick`; with `.none` they do not compile.
 
 Alternatives considered: TC4 with TC5 is the only 32-bit timer pair on the 48-pin package, and the
-Circuit Playground Express needs both for infrared and for audio pacing. The RTC counts at most
+Circuit Playground Express needs TC5 for audio pacing. The RTC counts at most
 32 kHz and each read crosses clock domains. Both can become another `time_base` value if a
 board needs time to run in standby, where SysTick stops.
 
@@ -387,7 +393,7 @@ until the test overwrites it.
 | 2 MB SPI flash | PA16, PA20, PA21, select PB22 | SERCOM3 SPI, DMAC |
 | Microphone (PDM) | clock PA10, data PA08 | I2S receive, DMAC |
 | Speaker and its amplifier's shutdown | PA02, PA30 | DAC, DMAC paced by TC5 |
-| Infrared transmit, receive, proximity | PA23, PA12, PA04 | TC4 carrier, EIC with a timer, ADC |
+| Infrared transmit, receive, proximity | PA23, PA12, PA04 | TCC0 carrier and TCC1 envelope with DMAC; EIC, event system and TC3; ADC |
 | Light sensor, thermistor | PA11, PA09 | ADC |
 | Capacitive touch pads | the seven pads other than A0 | PTC |
 | Buttons, slide switch, red LED | PA28, PA14, PA15, PA17 | GPIO, or TCC2 for the LED |
@@ -406,10 +412,29 @@ The board also fixes these pin properties:
 
 Other pins are inputs without a pull after reset (DS 23.6.2.1).
 
-Three conflicts follow. The NeoPixels and I2C on the pads both use SERCOM5 and share it in time
-([SAMD21 SERCOM](samd21-sercom.md)). TC4 and TC5 belong to infrared and audio, which is why the time
-base does not use them. PA30 is also the debug clock, SWCLK: once an image drives the amplifier's
-shutdown pin, a debug probe can attach only under reset.
+Three conflicts follow. The NeoPixels and I2C on the pads both use SERCOM5 and share it in time ([SAMD21
+SERCOM](samd21-sercom.md)). TC5 belongs to audio, which is why the time base does not use the pair of TC4 and
+TC5; the owner of each timer is listed in [SAMD21 infrared](samd21-infrared.md#timers-of-this-port). PA30 is
+also the debug clock, SWCLK: once an image drives the amplifier's shutdown pin, a debug probe can attach only
+under reset.
+
+### Drivers for the devices
+
+`examples/microchip/samd21` has a self-test for each driver that works on this chip's hardware; it needs no wiring.
+Which of them have passed on a board, and what a board still has to show, is in their designs.
+
+| Driver | Serves | Needs |
+| --- | --- | --- |
+| `hal/adc.zig` ([ADC](samd21-adc.md)) | light sensor, thermistor, proximity sensor, analog pads | nothing |
+| `hal/eic.zig` ([external interrupts](samd21-eic.md)) | the accelerometer's interrupt pin, buttons, infrared receiver | nothing |
+| `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
+| `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
+
+These examples show the devices at work on the board:
+
+| Example | Shows |
+| --- | --- |
+| `infrared` | sending and receiving a frame, proximity |
 
 ## Evidence
 

@@ -56,6 +56,10 @@ pub const input = struct {
     };
 };
 
+pub const ir = struct {
+    pub const nec = @import("ir/nec.zig");
+};
+
 pub const led = struct {
     pub const ws2812 = @import("led/ws2812.zig");
 
@@ -286,6 +290,8 @@ test {
     _ = input.debounced_button;
     _ = input.rotary_encoder;
     _ = input.touch_pad;
+
+    _ = ir.nec;
 
     _ = sensor.ICM_20948;
     _ = sensor.LIS3DH;

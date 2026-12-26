@@ -86,6 +86,36 @@ fn set_bus(comptime bus: Bus, enabled: u1) void {
 
 var channels: clock_channels.Channels = .{};
 
+/// Opens the gate of a peripheral and removes a write protection. An image that started without a reset
+/// can inherit one (DS 11.6.2).
+pub fn open_bus(comptime bus: Bus) void {
+    {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        switch (bus) {
+            // Startup leaves the gate of PAC0 open.
+            .wdt, .rtc, .eic => clear_protection(p.PAC0, protection_bit(@TypeOf(p.PM.APBAMASK.read()), bus)),
+            .pac0, .pm, .sysctrl, .gclk, .pac1, .dsu, .nvmctrl, .port, .dmac, .usb, .hmatrix, .pac2 => @compileError("startup, or no driver, owns the protection of this bus"),
+            else => {
+                enable_bus(.pac2);
+                defer disable_bus(.pac2);
+                clear_protection(p.PAC2, protection_bit(@TypeOf(p.PM.APBCMASK.read()), bus));
+            },
+        }
+    }
+    enable_bus(bus);
+}
+
+/// A PAC has a peripheral at the same bit as the gates of its bridge (DS 11.6.2, 16.8.8, 16.8.10).
+fn protection_bit(comptime Gates: type, comptime bus: Bus) u32 {
+    const bit = comptime blk: {
+        const name = @tagName(bus);
+        var upper: [name.len]u8 = undefined;
+        break :blk @bitOffsetOf(Gates, std.ascii.upperString(&upper, name) ++ "_");
+    };
+    return 1 << bit;
+}
+
 /// Open the peripheral's APB gate first. Shared channels stay connected until
 /// the image has stopped all users (ER 1.5.1, DS 15.8.3).
 pub fn connect(channel: Channel, generator: Generator) Error!void {
