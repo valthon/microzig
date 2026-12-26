@@ -349,6 +349,12 @@ pub const State = struct {
         }
     }
 
+    /// A TX that the pause's Sleep ended asked for idle RX after it
+    /// (docs/design/esp-openthread.md proposal 15).
+    pub inline fn owe_idle(self: *State) void {
+        self.restore_idle = true;
+    }
+
     pub inline fn withdraw_idle(self: *State) void {
         self.restore_idle = false;
     }

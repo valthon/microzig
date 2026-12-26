@@ -68,6 +68,8 @@ pub const Stimulus = union(enum) {
 
 pub const Injection = struct { at: Point, stimulus: Stimulus };
 pub const Settings = mac.Settings;
+/// One OpenThread energy scan asks for at most 65,535 ms.
+const max_scan_us = if (enhanced) 65_535_000 else 65_535;
 pub const Setting = union(enum) {
     pan: u16,
     short: u16,
@@ -155,7 +157,7 @@ pub const Obligation = union(enum) {
     fence,
     arm_rx: u8,
     arm_tx: TxLaunch,
-    arm_measurement: struct { channel: u8, duration: u16, threshold: i8, cca: bool },
+    arm_measurement: struct { channel: u8, duration: u32, threshold: i8, cca: bool },
     watchdog: u64,
     slot: u64,
     window: u64,
@@ -226,6 +228,7 @@ const available_capabilities: Radio.Capabilities = .{
     .transmit_security = enhanced,
     .transmit_timing = enhanced,
     .receive_timing = enhanced,
+    .receive_after_transmit = enhanced,
     .energy_scan = true,
     .csma_backoff = true,
     .transmit_retries = true,
@@ -426,6 +429,12 @@ pub const Model = struct {
     launching: bool = false,
     launch_skew_ticks: u64 = 0,
     launch_latch: bool = false,
+    // esp-openthread.md proposal 15 (enhanced images only).
+    /// Test only the arms of receive windows for a stale intent.
+    window_arms_only: bool = false,
+    /// A stale arm that served no window was retired in this dispatch.
+    retired_other_arm: bool = false,
+    receive_after_applied: bool = false,
 
     pub fn phase(self: *const Model) Phase {
         return if (self.enabled) self.armed else .D;
@@ -481,6 +490,7 @@ pub const Model = struct {
         self.added = 0;
         self.wake_serviced = false;
         self.dispatch_fault = false;
+        self.retired_other_arm = false;
         self.script = script;
         self.cursor = 0;
         self.reach(.mask);
@@ -500,6 +510,7 @@ pub const Model = struct {
                 if (c.notify == null) self.pending = false;
             }
             if (!self.preflight(c, &reply)) {
+                self.supersede_receive_after(c);
                 if (!observes(c) and self.enabled) {
                     self.reach(.read);
                     var before_service = self.armed;
@@ -854,12 +865,50 @@ pub const Model = struct {
         return self.air.receiving or rx.stamp != null or rx.saved != null;
     }
 
-    /// A quiet window arm whose window is no longer the one to serve.
-    fn window_arm_stale(self: *const Model) bool {
+    /// A quiet arm that is not the one the continuation would start now.
+    fn arm_stale(self: *const Model) bool {
         const rx = self.reception orelse return false;
-        if (rx.origin != .window or self.owned()) return false;
+        if (self.owned() or self.sender != null or self.measure != null) return false;
+        if (self.window_arms_only and rx.origin != .window) return false;
+        if (self.window) |window| return rx.origin != .response or rx.channel != window.channel;
+        if (self.request != null or (self.settings.idle and self.idle_started))
+            return rx.origin != .ordinary or rx.channel != self.channel;
         const window = self.desired_window() orelse return true;
-        return window.channel != rx.channel;
+        return rx.origin != .window or rx.channel != window.channel;
+    }
+
+    fn retire_stale_arm(self: *Model) void {
+        if (self.reception.?.origin != .window) self.retired_other_arm = true;
+        _ = self.close(.quiet);
+    }
+
+    // ---- esp-openthread.md proposal 15 ----
+
+    /// The RX request of the TX that is queued or on the radio.
+    fn receive_after(self: *Model) ?*bool {
+        if (self.queued) |*queued| return &queued.sender.request.receive_after;
+        if (self.sender) |*sender| return &sender.request.receive_after;
+        return null;
+    }
+
+    fn supersede_receive_after(self: *Model, call: Call) void {
+        switch (call) {
+            .sleep, .disable, .deinit => {},
+            .setting => |setting| if (setting != .idle) return,
+            else => return,
+        }
+        if (self.receive_after()) |flag| flag.* = false;
+    }
+
+    /// The terminal turns idle RX on, on the channel of its TX.
+    fn apply_receive_after(self: *Model, sender: *const Sender, status: Radio.TxStatus) void {
+        if (!enhanced or !sender.request.receive_after or status == .aborted) return;
+        self.retire_window(false);
+        self.request = null;
+        self.channel = sender.config.channel;
+        self.idle_started = true;
+        self.settings.idle = true;
+        self.receive_after_applied = true;
     }
 
     fn cancel_windows(self: *Model) void {
@@ -880,9 +929,10 @@ pub const Model = struct {
 
     /// Q ends without a launch: nothing taken, nothing on air.
     fn finish_queued(self: *Model, status: Radio.TxStatus) void {
-        if (self.queued == null) return;
+        const queued = self.queued orelse return;
         self.queued = null;
         self.far_blocked = false;
+        self.apply_receive_after(&queued.sender, status);
         self.append(.{ .event = .{ .tx_done = .{ .status = status, .timestamp_us = 0 } }, .token = .tx });
     }
 
@@ -908,7 +958,7 @@ pub const Model = struct {
         };
         // Also with no window recorded: a frame can hold the arm past its
         // window's end (table 3, window end in Rw).
-        if (self.window_arm_stale()) _ = self.close(.quiet);
+        if (self.arm_stale()) self.retire_stale_arm();
     }
 
     /// The launch stage (proposal 6): retire the I, R or Rw owner, then the
@@ -1050,9 +1100,9 @@ pub const Model = struct {
             self.next = .{ .channel = request.channel, .start = request.start, .end = request.start +% request.duration };
             self.advance_windows();
         }
-        const stale = self.window_arm_stale();
+        const stale = self.arm_stale();
         if (stale) {
-            _ = self.close(.quiet);
+            self.retire_stale_arm();
             if (self.dispatch_fault) return error.Aborted;
         }
         if (stale or (self.armed == .I and self.reception == null and self.desired_window() != null)) {
@@ -1382,6 +1432,7 @@ pub const Model = struct {
             .token = .tx,
         });
         self.sender = null;
+        self.apply_receive_after(&tx, status);
         self.retry_after_retirement = false;
         self.exhausted = false;
         self.deadline = null;
@@ -1510,7 +1561,7 @@ pub const Model = struct {
         if (bits.contains(.peer_ack) and !reject_reason) if (self.air.peer) |candidate| {
             if (mac.peer_match(tx.header, candidate.bytes, candidate.crc and candidate.channel == tx.config.channel)) |ack| {
                 const can_resume = (!closing and !sealing) or purpose == .peer_timeout;
-                const opens_window = can_resume and !faulting and !self.settings.idle and ack.pending and !ack.security and tx.header.request == .known;
+                const opens_window = can_resume and !faulting and !self.settings.idle and !(enhanced and tx.request.receive_after) and ack.pending and !ack.security and tx.header.request == .known;
                 const channel = tx.config.channel;
                 self.emit(.fence);
                 self.tx_result(.acked, candidate.view(tx.stamp));
@@ -1766,6 +1817,7 @@ pub const Model = struct {
         if (!self.sticky.pending) self.sticky = .{ .pending = true, .reason = reason };
         self.sticky.count +|= 1;
         if (enhanced) {
+            if (self.receive_after()) |flag| flag.* = false;
             // Q ends `failed`, no counter taken; both windows end (table 3).
             self.finish_queued(.failed);
             self.cancel_windows();
@@ -2078,7 +2130,7 @@ pub const Model = struct {
             },
             .scan => |scan| {
                 try self.check_admission(.scan);
-                if (!valid_channel(scan.channel) or scan.duration == 0 or scan.duration > 65535) return error.InvalidArgument;
+                if (!valid_channel(scan.channel) or scan.duration == 0 or scan.duration > max_scan_us) return error.InvalidArgument;
                 try self.start_measure(.scan, scan.channel, scan.duration);
             },
             .cca => {
@@ -2227,6 +2279,8 @@ pub const Model = struct {
             return;
         }
         const previous = self.settings;
+        // A TX that the handoff ended may have turned the policy on.
+        if (setting != .idle) staged.idle = previous.idle;
         self.settings = staged;
         if (setting == .idle) {
             if (!setting.idle) {
@@ -2237,7 +2291,9 @@ pub const Model = struct {
         self.generation +%= 1;
         self.continue_rx();
         if (self.dispatch_fault) {
+            const idle = self.settings.idle;
             self.settings = previous;
+            if (setting != .idle) self.settings.idle = idle;
             self.generation -%= 1;
             if (setting.typed()) return error.Aborted;
         } else self.emit(.publish_settings);

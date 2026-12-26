@@ -13,7 +13,7 @@ const Features = struct {
 };
 
 pub fn build(b: *std.Build) void {
-    const fixture_profile = b.option(u8, "test_profile", "Isolate each Nordic host fixture module") orelse 0;
+    const fixture_profile = b.option(u8, "test_profile", "Isolate the modules of each port's host fixture") orelse 0;
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const features: Features = .{
@@ -27,6 +27,17 @@ pub fn build(b: *std.Build) void {
     };
 
     const upstream = b.dependencyLazy("openthread", .{}) catch return;
+    if (fixture_profile != 0) {
+        // The adapter alone, for a port's host tests over its own driver. The
+        // test adds `microzig` and implements the owner and the callbacks.
+        const adapter = b.addModule("radio_adapter", .{
+            .root_source_file = b.path("src/radio.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        configure_radio_adapter(b, adapter, translate_api(b, upstream, false, target, optimize).createModule(), upstream);
+    }
     const module = b.addModule("openthread", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -81,15 +92,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     _ = add_test_microzig(b, radio_tests.root_module, b.graph.host, optimize);
-    const host_c = tests.root_module.import_table.get("c").?;
-    radio_tests.root_module.addImport("c", host_c);
-    radio_tests.root_module.addImport("owner.zig", b.createModule(.{
-        .root_source_file = b.path("src/radio_test_owner.zig"),
-        .imports = &.{.{ .name = "c", .module = host_c }},
-    }));
-    radio_tests.root_module.addIncludePath(b.path("include"));
-    radio_tests.root_module.addIncludePath(upstream.path("include"));
-    add_abi(b, radio_tests.root_module);
+    configure_radio_adapter(b, radio_tests.root_module, tests.root_module.import_table.get("c").?, upstream);
     radio_tests.root_module.addCSourceFile(.{ .file = b.path("test/fatal.c") });
 
     const sim_tests = b.addTest(.{
@@ -285,13 +288,7 @@ fn configure_platform(
     options.addOption(bool, "p256_multiply", features.p256_multiply);
     module.addOptions("openthread_options", options);
 
-    const translate = b.addTranslateC(.{
-        .root_source_file = b.path(if (features.role == .rcp) "include/microzig-openthread-rcp.h" else "include/microzig-openthread.h"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = false,
-    });
-    translate.addIncludePath(upstream.path("include"));
+    const translate = translate_api(b, upstream, features.role == .rcp, target, optimize);
     module.addImport("c", translate.createModule());
 
     module.link_libc = !freestanding;
@@ -304,6 +301,35 @@ fn configure_platform(
     module.addIncludePath(b.path("include"));
     for ([_][]const u8{ "include", "src", "src/include", "src/core" }) |path|
         module.addIncludePath(upstream.path(path));
+}
+
+fn translate_api(
+    b: *std.Build,
+    upstream: *std.Build.Dependency,
+    rcp: bool,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) *std.Build.Step.TranslateC {
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path(if (rcp) "include/microzig-openthread-rcp.h" else "include/microzig-openthread.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    translate.addIncludePath(upstream.path("include"));
+    return translate;
+}
+
+/// `src/radio.zig` with the tests' owner instead of a node's.
+fn configure_radio_adapter(b: *std.Build, module: *std.Build.Module, c: *std.Build.Module, upstream: *std.Build.Dependency) void {
+    module.addImport("c", c);
+    module.addImport("owner.zig", b.createModule(.{
+        .root_source_file = b.path("src/radio_test_owner.zig"),
+        .imports = &.{.{ .name = "c", .module = c }},
+    }));
+    module.addIncludePath(b.path("include"));
+    module.addIncludePath(upstream.path("include"));
+    add_abi(b, module);
 }
 
 fn configure_rcp(

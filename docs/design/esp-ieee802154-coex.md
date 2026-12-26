@@ -821,7 +821,7 @@ Resolve never waits on a software grant or extends an admitted deadline for a gr
 | D | MAC isolated or quarantined. Keep common ref while installed. | Init, Disable or base fault rules | Enable acquires the shared lease and enrolls status before arm | FG publishes lifecycle. Resolve seals and isolates |
 | I | MAC quiet with TX/RX IDLE after retirement | Enable, Sleep or a settled operation without continuation | Base admission or teardown | Resolve sets IDLE only with no live producer. FG owns lifecycle |
 | R | Reserved data RX (including response window) at LOW when armed, IDLE while unarmed | Base Receive or continuation | Grant loss settles old arm and resumes only a live continuation, or base exit. A live reason 7 break resumes after an [RX break hold](#rx-break-hold) | Resolve owns old arm and rearm. FG chooses request |
-| B | LOW while listening on TX channel, IDLE with no producer | Base backoff or peer ACK retry | Base slot assessment or ACK handoff. RX grant loss preserves slot and deadline. A live reason 7 break listens again after an RX break hold | Resolve |
+| B | LOW while listening on TX channel, IDLE with no producer | Base backoff or peer ACK retry | Base slot assessment or ACK handoff. RX grant loss preserves slot and deadline. A live reason 7 break listens again after an [RX break hold](#rx-break-hold). If it ends the frame that held back an exhausted backoff, the TX terminal is published first and the hold runs in R | Resolve |
 | A | MAC immediate legacy or enhanced ACK at ACK MIDDLE, data slot pinned | Base eligible RX END | ACK terminal or classified loss, then verify retirement before rearm or close | Resolve |
 | C | Chained CCA→TX at TX/RX MIDDLE ([fair time-sharing](#fair-time-sharing-with-a-connected-station)) | Base quiet slot or immediate CCA | Base assessment or TX start, or TX break terminates admitted TX | Resolve |
 | T | Direct or chained TX at MIDDLE | Base launch or proven chained start | Base TX DONE/control close or TX break | Resolve |
@@ -869,9 +869,9 @@ An unexplained live mismatch faults. Snapshot and clear through the base executo
 | TX_ABORT / TX_COEX_BREAK (18) | Stale | Stale | Fault on live arm | Fault on live arm | Fault on live arm | Break TX | Break TX | Fault if still attributed to live W | Fault | Record K break. No recursive hook | W1C old break before entering K; W1C K evidence only after its own retirement |
 | TX_ABORT / RX_ACK_COEX_BREAK (7) | Stale | Stale | Fault | Fault | Fault | Peer loss after TX_DONE, otherwise fault | Peer loss after TX_DONE, otherwise fault | Peer loss | Fault | Fault: peer ACK producer must be off | W1C with rejected companion ACK evidence; clear before next attempt |
 | RX_ABORT / ordinary reject (2–6, 8, 9) | Stale | Stale | Apply base reject precedence and retain RX for unambiguous rejects | Apply base reject precedence under the existing backoff deadline | Base own-ACK rules | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: data RX must be off | W1C after base co-latch settlement |
-| RX_ABORT / COEX_BREAK (7) | Stale | Stale | Retire the interrupted RX arm, hold RX for `rx_hold_us` ([RX break hold](#rx-break-hold)), then issue RX_START at LOW for the request or response still eligible | Retire, hold, then restart at LOW under the existing backoff deadline | Preserve saved result and apply base successor checks. The ACK goes on to its own terminal or deadline, also where a handoff waits for it | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: data RX must be off | W1C after reconciling companion latches and before restart |
+| RX_ABORT / COEX_BREAK (7) | Stale | Stale | Retire the interrupted RX arm, hold RX for `rx_hold_us` ([RX break hold](#rx-break-hold)), then issue RX_START at LOW for the request or response still eligible | Retire, hold, then restart at LOW under the existing backoff deadline. With the backoff exhausted: retire, publish `channel_access_failure`, then hold as in R if RX intent survives | Preserve saved result and apply base successor checks. The ACK goes on to its own terminal or deadline, also where a handoff waits for it | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: data RX must be off | W1C after reconciling companion latches and before restart |
 | RX_ABORT / TX_ACK_COEX_BREAK (18) | Stale | Stale | Own ACK loss only after accepted END | Own ACK loss only after accepted END | Publish saved frame with both ACK flags clear | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: own ACK must be off | W1C after saving disposition; clear before rearm |
-| RX_ABORT / ED_COEX_REJECT (26) | Stale | Stale | Fault | Fault | Fault | Fault on RX-side reason; kept distinct from chained CCA_BUSY/FAILED | Fault | Fault | Aborted; suppress ED_DONE | Fault: ED must be off | W1C after saving terminal; clear before next measurement |
+| RX_ABORT / ED_COEX_REJECT (26) | Stale | Stale | Fault | Fault | Fault | Fault on RX-side reason; kept distinct from chained CCA_BUSY/FAILED | Fault | Fault | Aborted for the whole measurement, whenever in M it arrives; suppress ED_DONE; no retry | Fault: ED must be off | W1C after saving terminal; clear before next measurement |
 | PTI change at arm boundary | No writes to isolated MAC | Apply IDLE | LOW before RX_START; IDLE when retired and quiet, including an RX break hold | LOW before RX_START; IDLE between arms, including an RX break hold | ACK MIDDLE preprogrammed before RX so auto-ACK can launch at END | MIDDLE before CCA_TX_START | MIDDLE before direct TX_START; keep C scene through chained start | Keep TX/RX MIDDLE and ACK MIDDLE through autonomous turnaround | LOW before ED_START | Hook may overwrite the word. Resolve restores bit 8 and verifies defined bits before retirement | Synchronous configuration, no latch. Reapply after MAC reset and before first arm |
 | MAC TIMER1 compare, role `rx_hold` | Stale | Stale | Replaces the base R cell for this role: restart RX at LOW per [Hold events](#hold-events) | Replaces the base B cell for this role: restart at LOW under the backoff deadline | Stale: retired before any producer arm | Stale | Stale | Stale | Stale | Stale | Settle TIMER0 first. Stop and clear before RX_START |
 | Coex latch at FG handoff | No off-MAC access | Pre-arm stale clear | Reconcile loss/END before retune and again after verified STOP | Reconcile before charging slot or committing Close | Finish owed ACK or resolve its loss under the original deadline | Settle break, CCA and sender evidence before Close result | Settle break and sender evidence before Close result | Settle peer evidence before Close result; suppress retry on Close | Settle reject before Close result | Verify K retirement and drain K evidence before Close or rearm | Consume old snapshot once; after verified retirement clear remaining stale bits before successor |
@@ -1163,6 +1163,21 @@ T, W, M or K (their cells are unchanged) and breaks found in the final
 STOP snapshot of Close. If no RX intent survives the retirement, the
 phase goes to I with no hold.
 
+The hold belongs to the break, not to the operation around it. It also
+applies when the break ends a TX: a frame owns the B arm, the backoff is
+exhausted behind it, and a live reason 7 break ends that frame. No
+producer has used the radio since the break, so an immediate RX_START
+would draw the next one like any other. Resolve publishes the TX terminal
+first, which can set idle RX on the TX channel (`receive_after`,
+[ESP OpenThread](esp-openthread.md) proposal 15), and then holds for the
+RX intent that is left, in R. The terminal does not wait for the hold. A
+queued timed TX that ends without a launch leaves a running or owed hold
+as it is.
+
+A producer that ends by itself is the other case. Its admission, backoff
+slot or launch stage retired the earlier hold, it then used the radio, and
+no RX arm has broken since. Its continuation starts RX with no hold.
+
 PTI is IDLE through the hold under the existing R and B rule for an
 unarmed MAC. With no 802.15.4 request, the arbiter has nothing to break.
 ACK MIDDLE stays preprogrammed. The restart writes LOW before RX_START,
@@ -1177,8 +1192,8 @@ The hold is a sub-state of R and B. It adds no public phase.
 
 | Phase | Hardware doing | Entered by | Left by | Transition owner |
 | --- | --- | --- | --- | --- |
-| R, holding | MAC quiet, TX/RX PTI IDLE, TIMER1 armed with `rx_hold`. A response window's TIMER0 cutoff stays armed | Live reason 7 break of the current R arm with RX intent surviving | Hold compare (restart at LOW), admitted TX, CCA or ED, Close, park, fault, or response expiry leaving no RX intent | Resolve |
-| B, holding | MAC quiet, TX/RX PTI IDLE, TIMER1 armed with `rx_hold`, TIMER0 backoff slot armed | Live reason 7 break of the B listening arm | Hold compare (restart at LOW under the backoff deadline), slot assessment, Close, park or fault | Resolve |
+| R, holding | MAC quiet, TX/RX PTI IDLE, TIMER1 armed with `rx_hold`. A response window's TIMER0 cutoff stays armed | Live reason 7 break of the current R arm, or of a B arm whose exhausted backoff ends the TX in the same service, with RX intent surviving | Hold compare (restart at LOW), admitted TX, CCA or ED, Close, park, fault, or response expiry leaving no RX intent | Resolve |
+| B, holding | MAC quiet, TX/RX PTI IDLE, TIMER1 armed with `rx_hold`, TIMER0 backoff slot armed | Live reason 7 break of the B listening arm, unless the backoff is exhausted | Hold compare (restart at LOW under the backoff deadline), slot assessment, Close, park or fault | Resolve |
 
 #### Hold ownership
 
@@ -1200,7 +1215,7 @@ is stale if the TIMER0 row retired the hold.
 | TIMER1 compare, role `rx_hold`, matching generation | Restart RX at LOW for the eligible request, response or idle intent, retuning first if the channel changed | Restart at LOW under the existing backoff deadline | Stop and clear the compare before RX_START (base rule) |
 | TIMER1 compare with a stale generation | Stale | Stale | Clear and discard |
 | TIMER0 response cutoff | Apply base expiry and promotion. Keep the hold if RX intent survives. Otherwise retire the hold and enter I | Not applicable | Base |
-| TIMER0 backoff slot | Not applicable | Retire the hold, then run the base slot assessment. That producer arms its own terminal role. Its continuation listens again with no new hold | Stop and clear the hold compare before the assessment arms TIMER1 |
+| TIMER0 backoff slot | Not applicable | Retire the hold, then run the base slot assessment. That producer arms its own terminal role. When it ends by itself, also with a TX terminal, its continuation listens again with no new hold. If a frame owns the arm at the slot instead, no producer starts, and a live reason 7 break that ends the frame owes a new hold: in B while the backoff has a slot left, in R after the terminal of an exhausted one | Stop and clear the hold compare before the assessment arms TIMER1 |
 | RX, ACK or ED latch, or reason 7 | Stale under the base retired-arm rule. An unexplained live latch faults | Same | Base |
 | Retirement of another TIMER1 role | Never touches `rx_hold`. Code that retires a producer's terminal wait checks the role first | Same | None |
 | Hold compare latched at FG handoff (transmit, energy_scan, cca, receive, settings or Close while the compare is pending) | Settle any TIMER0 compare first as above. A producer admission or Close retires the hold and discards the latched compare as stale. A receive or settings call publishes its intent, then the compare restarts RX with it | Close retires the hold and discards the compare. Other calls return Busy or publish as in the entry table, and the compare then restarts RX | Consume the compare once under the executor mask before the handoff completes |
@@ -1212,7 +1227,7 @@ is stale if the TIMER0 row retired the hold.
 | Call | R, holding | B, holding |
 | --- | --- | --- |
 | receive | Resolve renewal. The restart applies it. No RX_START before the compare | Busy (base) |
-| transmit, energy_scan, cca | Resolve quiet handoff. Retire the hold, then, if admitted, arm the admitted phase at its table 1 scene: C or T MIDDLE, B LOW (IDLE with no producer), M LOW. Its continuation listens again with no new hold | Busy (base) |
+| transmit, energy_scan, cca | Resolve quiet handoff. Retire the hold, then, if admitted, arm the admitted phase at its table 1 scene: C or T MIDDLE, B LOW (IDLE with no producer), M LOW. When that producer ends by itself, its continuation listens again with no new hold. A B arm that breaks later owes one as any arm does, also at the terminal of an exhausted backoff | Busy (base) |
 | sleep, disable, Radio.deinit | Close. Retire the hold with no restart and apply IDLE | Same |
 | rssi | Base result for a missing live settled RX sample | Same |
 | settings, `set_rx_on_when_idle` | Publish for the restart. If idle RX turns off with no explicit request, retire the hold and enter I | Publish for the restart |
@@ -1240,6 +1255,7 @@ Every call not listed uses its R or B cell of table 4.
 | IEEE 802.15.4-2020 `macAckWaitDuration`, CSMA-CA and retransmission rules | The deaf interval of a hold (hold, service, RX ramp and rearm) is shorter than a retrying sender's minimum attempt spacing | `coex/rx_break_hold_bounds` |
 | IEEE §§7.3.4, 7.5.6.3 | A hold leaves the response cutoff unchanged. Expiry during a hold follows base expiry and promotion | `coex/rx_break_hold_window_expiry` |
 | IEEE unslotted CSMA-CA backoff | A hold leaves the backoff slot unchanged. When one snapshot holds the hold compare and the slot, the slot assessment runs first and retires the hold | `coex/rx_break_hold_backoff` |
+| `IEEE802154_Radio.zig`, `TxRequest.receive_after`; one TX terminal | A break that ends the frame behind which a backoff was exhausted publishes the terminal at once and starts idle RX on the TX channel at the hold's compare, not before. With no RX intent left the phase is I, with no hold. A reason 7 break in A before the terminal owes no hold | `coex/rx_break_hold_receive_after` |
 | Portable receive contract | A hold restarts the latest eligible intent. Admitted producers, the backoff slot, Close, park and fault retire it. Retiring another role never retires it. A stale compare is discarded | `coex/rx_break_hold_restart_and_retire` |
 | C6 RX path deafness | Reason 7 stays enabled in every R and B arm, including the arm a hold restarts | `coex/rx_break_reason7_enabled` |
 
@@ -1591,7 +1607,10 @@ directly from admission. The public wrapper's RF cleanup defer runs
 outside the mask for ordinary client calls. The admission path hands
 any cleanup obligation to its task after unmask. Restore only if policy and requested idle RX
 were active before Sleep retired the request and the base reducer has
-accepted neither client Sleep nor an idle-RX-off request. Use the ordinary starvation and poll continuation
+accepted neither client Sleep nor an idle-RX-off request. A TX with
+`receive_after` that this Sleep ends other than `aborted` or by a fault counts as
+that policy and request, on the TX channel ([ESP OpenThread](esp-openthread.md)
+proposal 15). Use the ordinary starvation and poll continuation
 if RX storage is exhausted. A canceled explicit or deferred Receive is
 never rearmed. The next client Receive is a fresh request.
 

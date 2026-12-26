@@ -70,6 +70,12 @@ const no_rx_end: RxEndArg = if (recording) .{} else {};
 pub const enhanced = enhanced_mac.enabled;
 const keys = enhanced_mac.codec.keys;
 
+/// The longest energy scan. With the enhanced MAC, the longest that OpenThread's
+/// `otPlatRadioEnergyScan` can ask for (esp-openthread.md proposal 16).
+pub const max_scan_us = if (enhanced) std.math.maxInt(u16) * std.time.us_per_ms else Radio.max_portable_scan_us;
+/// A measurement's duration, in microseconds.
+pub const Duration = if (enhanced) u32 else u16;
+
 pub const Phase = enum { D, I, R, B, A, C, T, W, M };
 pub const Read = enum { service, decision, guard, ack, final, startup };
 pub const Settlement = enum { live, drain, stopped, uncertain };
@@ -356,6 +362,9 @@ pub const Tx = struct {
     timed: if (enhanced) ?u64 else bool = if (enhanced) null else false,
     entropy: u32 = 1,
     security: if (enhanced) keys.TxPlan else void = if (enhanced) .{} else {},
+    /// The terminal turns idle RX on, on `channel` (esp-openthread.md
+    /// proposal 15). Superseding calls clear it before the terminal.
+    receive_after: if (enhanced) bool else void = if (enhanced) false else {},
 };
 
 pub const Call = union(enum) {
@@ -439,7 +448,7 @@ pub const Action = union(enum) {
     pending_bit: bool,
     notify_enhanced_ack,
     tx_start: TxLaunch,
-    ed_start: struct { channel: u8, duration: u16, threshold: i8, cca: bool },
+    ed_start: struct { channel: u8, duration: Duration, threshold: i8, cca: bool },
     timer_stop: Timer,
     timer_arm: struct { timer: Timer, generation: u32, delay: u32 },
     pend_wake,
@@ -550,7 +559,7 @@ const Transmission = struct {
 };
 const Measurement = struct {
     channel: u8,
-    duration: u16,
+    duration: Duration,
     threshold: i8,
     operation: Operation,
     projection: Radio.State,
@@ -754,6 +763,9 @@ pub const Timed = struct {
     far_blocked: bool = false,
     /// The association pause holds: windows open no RX until its release.
     hold_windows: bool = false,
+    /// A TX that the pause's own Sleep ended asked for idle RX after it. The
+    /// pause restores that at its release (esp-openthread.md proposal 15).
+    idle_owed: bool = false,
     /// The CPU clock and the build keep the timed operations' budgets. Only
     /// `Radio.init` decides that (portable_qualification.zig).
     offered: bool = false,
@@ -846,6 +858,7 @@ pub const State = struct {
         .src_match = true,
         .transmit_timing = enhanced,
         .receive_timing = enhanced,
+        .receive_after_transmit = enhanced,
     };
 
     /// The lifecycle an opt-out image selects: `Lifecycle` or `ExtendedLifecycle`.
@@ -1744,12 +1757,51 @@ pub const State = struct {
             else => null,
         };
         out.add(.{ .publish_result = .tx_done });
+        const receive_after = if (comptime enhanced) receive_after_channel(&tx.request, status) else {};
         self.tx = null;
         self.retry_transmit = false;
         self.backoff_exhausted = false;
         self.finish_wait(out);
         self.timer_stop(out, .continuation);
         self.phase = .I;
+        if (comptime enhanced) if (receive_after) |channel| self.apply_receive_after(out, channel);
+    }
+
+    /// The channel of idle RX after a TX that ends with `status`, or null.
+    /// The caller of an aborted TX decides what its radio does next.
+    inline fn receive_after_channel(request: *const Tx, status: Radio.TxStatus) ?u8 {
+        return if (request.receive_after and status != .aborted) request.channel else null;
+    }
+
+    /// `receive(channel)` and `set_rx_on_when_idle(true)` at a TX terminal
+    /// (esp-openthread.md proposal 15). The settlement's continuation
+    /// starts the RX. While the association pause retires the TX nothing may
+    /// listen, so idle RX is owed to its release instead.
+    fn apply_receive_after(self: *State, out: *Actions, channel: u8) linksection(".iram1.esp154") void {
+        const timed = &self.extension().timed;
+        self.retire_window(out, false);
+        self.explicit = null;
+        self.channel = channel;
+        if (timed.hold_windows) timed.idle_owed = true else self.idle_requested = true;
+        // A setter in progress already copied the policy into its candidate.
+        for (&self.generations) |*generation| generation.idle = true;
+    }
+
+    /// The RX request of the TX that is queued or on the radio.
+    fn clear_receive_after(self: *State) linksection(".iram1.esp154") void {
+        if (self.tx) |*tx| tx.request.receive_after = false;
+        if (self.extension().timed.queued) |*queued| queued.request.receive_after = false;
+    }
+
+    /// Whether `call` answers for the RX after the TX itself. The association
+    /// pause's own Sleep does not: its release restores that RX.
+    fn supersedes_receive_after(self: *const State, call: *const Call) bool {
+        return switch (call.*) {
+            .sleep => !self.extension().timed.hold_windows,
+            .disable, .deinit => true,
+            .setting => |setting| setting == .idle,
+            else => false,
+        };
     }
 
     /// The result of a timed C or T that a skew stop or a park ended
@@ -1782,7 +1834,8 @@ pub const State = struct {
     fn finish_queued(self: *State, out: *Actions, status: Radio.TxStatus) linksection(".iram1.esp154") void {
         if (comptime !enhanced) return;
         const timed = &self.extension().timed;
-        if (timed.queued == null) return;
+        const queued = if (timed.queued) |*queued| queued else return;
+        const receive_after = receive_after_channel(&queued.request, status);
         timed.queued = null;
         timed.far_blocked = false;
         const result = self.queue.terminal(.tx, null);
@@ -1792,6 +1845,7 @@ pub const State = struct {
         result.tx_done.sent_header = self.extension().security_results.header();
         out.add(.{ .publish_result = .tx_done });
         self.wake = true;
+        if (receive_after) |channel| self.apply_receive_after(out, channel);
     }
 
     fn cancel_windows(self: *State) linksection(".iram1.esp154") void {
@@ -1874,13 +1928,16 @@ pub const State = struct {
         return enhanced and self.extension().timed.queued != null;
     }
 
-    /// A quiet window arm whose window is no longer the one to serve.
-    fn window_arm_stale(self: *const State) linksection(".iram1.esp154") bool {
+    /// A quiet arm that is not the one `resume_rx` would start now.
+    fn arm_stale(self: *const State) linksection(".iram1.esp154") bool {
         if (comptime !enhanced) return false;
-        const data = self.data orelse return false;
-        if (data.origin != .window or data.owned) return false;
+        const data = if (self.data) |*data| data else return false;
+        if (data.owned or self.tx != null or self.measurement != null) return false;
+        if (self.response) |channel| return data.origin != .response or data.channel != channel;
+        if (self.explicit) |request| return data.origin != .ordinary or data.channel != request.channel;
+        if (self.idle_requested and self.idle_enabled()) return data.origin != .ordinary or data.channel != self.channel;
         const window = self.desired_window() orelse return true;
-        return window.channel != data.channel;
+        return data.origin != .window or data.channel != window.channel;
     }
 
     /// The current window listens now. It does not while a frame of an ended
@@ -1905,7 +1962,7 @@ pub const State = struct {
         if (self.phase == .D or parked(executor)) return;
         // A frame can hold a window arm past that window's end and record.
         if (timed.queued == null and timed.current == null and timed.next == null and timed.armed == null and
-            !self.window_arm_stale()) return;
+            !self.arm_stale()) return;
         const now = executor.clock();
         // A clock fault is published by the flush; it ends Q and both windows.
         if (clock_fault_pending(executor)) return self.flush(executor, out);
@@ -1926,7 +1983,7 @@ pub const State = struct {
                 return self.launch_stage(executor, out);
             }
         };
-        if (self.window_arm_stale()) {
+        if (self.arm_stale()) {
             if (self.handoff(executor, out, .quiet) == .fault) return;
         }
         self.sync_deadline(out);
@@ -2095,7 +2152,7 @@ pub const State = struct {
         }
         // A park records the window only; restore opens it if still due.
         if (!parked(executor)) {
-            const stale = self.window_arm_stale();
+            const stale = self.arm_stale();
             if (stale and self.handoff(executor, out, .quiet) == .fault) return error.Aborted;
             // Only where the continuation would otherwise choose I (proposal 7).
             if (stale or (self.phase == .I and self.data == null and self.desired_window() != null)) {
@@ -2290,8 +2347,8 @@ pub const State = struct {
             if (comptime enhanced) out.clear_security = true;
             if (wait == 0) return self.finish_tx(out, .sent, null);
             self.phase = .W;
-            // The MAC starts its ACK wait after TX, independently of launch
-            // latency. Use TX_DONE service as the watchdog's upper bound.
+            // The frame has ended, so the ACK has its whole wait from here. The
+            // MAC's own timeout can come later than this deadline.
             if (!stopped and !bits.peer_ack and !peer_reason and deferred_fault.* == null) {
                 self.timer_arm(out, .terminal, .peer, wait + 320);
             }
@@ -2328,7 +2385,8 @@ pub const State = struct {
                     const sent = self.tx_bytes(tx.request.len);
                     if (wire.match_ack(sent, frame.bytes, evidence.crc_good)) {
                         const can_resume = mode == .live or (parking_enabled and close == .park) or (mode == .stopped and close == .peer_timeout);
-                        const response = can_resume and deferred_fault.* == null and !self.settings().idle and wire.pending_response(sent, frame.bytes);
+                        const response = can_resume and deferred_fault.* == null and !self.settings().idle and
+                            !(enhanced and tx.request.receive_after) and wire.pending_response(sent, frame.bytes);
                         const channel = tx.config.channel;
                         self.finish_tx(out, .acked, &frame);
                         if (!stopped and evidence.peer_active == null)
@@ -2480,6 +2538,7 @@ pub const State = struct {
         self.timer_stop(out, .continuation);
         self.timer_stop(out, .terminal);
         if (comptime enhanced) {
+            self.clear_receive_after();
             // Q ends `failed` with no counter taken; both windows end.
             self.finish_queued(out, .failed);
             self.cancel_windows();
@@ -3553,7 +3612,7 @@ pub const State = struct {
         // cutoff leaves no time to close here: the radio deadline does it.
         if (comptime enhanced) {
             self.finish_late_after_park(&out);
-            if (self.window_arm_stale()) {
+            if (self.arm_stale()) {
                 self.extension().timed.armed = self.now;
                 out.add(.{ .timed = .{ .deadline_arm = self.now } });
             } else self.sync_deadline(&out);
@@ -3967,6 +4026,7 @@ pub const State = struct {
             }
             return .{ .failure = error.Busy };
         }
+        if (comptime enhanced) if (input) |call| if (self.supersedes_receive_after(call)) self.clear_receive_after();
         // A hold compare latched before a call is consumed here. Its restart
         // waits for the call: admission and Close discard it, and receive or
         // settings publish their intent before it.
@@ -4233,7 +4293,7 @@ pub const State = struct {
                 const prior = self.logical_state();
                 const ed = input.* == .scan;
                 const duration = if (ed) input.scan.duration else timing.cca_us;
-                if ((ed and !wire.channel_valid(input.scan.channel)) or duration == 0 or duration > 65535)
+                if ((ed and !wire.channel_valid(input.scan.channel)) or duration == 0 or duration > max_scan_us)
                     return error.InvalidArgument;
                 const operation: Operation = if (ed) .scan else .cca;
                 try self.admission(executor, out, operation, 1);
@@ -5393,6 +5453,145 @@ test "coex/rx_break_hold_backoff" {
             try std.testing.expectEqual(Phase.C, state.phase);
         }
     }
+}
+
+test "coex/rx_break_hold_receive_after" {
+    if (!enhanced or !parking_enabled) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    // The backoff ends behind a frame that owns its arm, and a break ends
+    // that frame: the TX ends with it, and the hold delays the RX after it.
+    for ([_]bool{ false, true }) |superseded| {
+        var state: State = .{ .installed = true, .phase = .I };
+        state.generations[0].idle = false;
+        var mac: TestMac = .{};
+        try exhaust_backoff(&state, &mac);
+        if (superseded) {
+            var event: ?Radio.Event = null;
+            try equal(Reply.ok, state.dispatch(&mac, &.{ .setting = .{ .idle = false } }, &event));
+            mac.service = .{ .bits = .{ .rx_abort = true }, .rx_reason = 7 };
+            const starts = mac.rx_starts;
+            state.dispatch_interrupt(&mac);
+            try equal(@as(?Radio.TxStatus, .channel_access_failure), timed_result(&state, &mac));
+            try equal(Phase.I, state.phase);
+            try equal(@as(?Role, null), hold_compare(&state).role);
+            try std.testing.expect(!state.settings().idle);
+            try equal(starts, mac.rx_starts);
+            continue;
+        }
+        const compare = try hold_break(&state, &mac);
+        try equal(@as(?Radio.TxStatus, .channel_access_failure), timed_result(&state, &mac));
+        try expect_held_idle(&state, &mac, compare);
+    }
+    // A break while the frame's ACK is on the air owes no hold: RX starts
+    // once the ACK ends.
+    {
+        var state: State = .{ .installed = true, .phase = .I };
+        state.generations[0] = .{ .idle = false, .filter = .{ .pan = 0x1234, .short = 1 } };
+        var mac: TestMac = .{};
+        try exhaust_backoff(&state, &mac);
+        timed_rx_frame(&state, &mac, &.{ 0x61, 0x88, 7, 0x34, 0x12, 1, 0, 3, 0, 'Q' });
+        try equal(Phase.A, state.phase);
+        const starts = mac.rx_starts;
+        mac.service = .{ .bits = .{ .rx_abort = true }, .rx_reason = 7, .quiescent = false };
+        state.dispatch_interrupt(&mac);
+        try equal(Phase.A, state.phase);
+        try std.testing.expect(state.tx != null);
+        mac.service = .{ .bits = .{ .our_ack = true }, .quiescent = true };
+        state.dispatch_interrupt(&mac);
+        try equal(@as(?Radio.TxStatus, .channel_access_failure), timed_result(&state, &mac));
+        try equal(Phase.R, state.phase);
+        try std.testing.expect(hold_compare(&state).role != .rx_hold);
+        try equal(starts + 1, mac.rx_starts);
+        try equal(@as(?u8, 12), mac.last_rx_channel);
+    }
+    // A queued TX whose far stage an owner held past it is missed with no
+    // launch stage: while a hold runs, or in the service that finds the break.
+    // A launch stage retires the hold with the arm, and RX starts at once.
+    const Missed = enum { hold_runs, break_in_service, launch_stage };
+    for (std.enums.values(Missed)) |missed| {
+        errdefer std.debug.print("{s}\n", .{@tagName(missed)});
+        var state = qualified_state();
+        var mac: TestMac = .{};
+        try hold_listener(&state, &mac, false);
+        const at = mac.now + timed_direct_offset + timed_lead + 200;
+        try equal(Reply.ok, try receive_after_tx(&state, &mac, .{ .cca = false, .timed = at }));
+        state.extension().timed.far_blocked = missed != .launch_stage;
+        var compare: Compare = undefined;
+        if (missed != .break_in_service) compare = try hold_break(&state, &mac);
+        try std.testing.expect(state.extension().timed.queued != null);
+        const starts = mac.rx_starts;
+        mac.now = at - timed_direct_offset;
+        if (missed == .break_in_service) {
+            compare = try hold_break(&state, &mac);
+        } else {
+            mac.service = .{};
+            state.dispatch_interrupt(&mac);
+        }
+        try equal(@as(?Radio.TxStatus, .missed), timed_result(&state, &mac));
+        if (missed != .launch_stage) {
+            try equal(starts, mac.rx_starts);
+            try expect_held_idle(&state, &mac, compare);
+        } else {
+            try equal(starts + 1, mac.rx_starts);
+            try equal(@as(?u8, 12), mac.last_rx_channel);
+            try std.testing.expect(hold_compare(&state).role != .rx_hold);
+        }
+    }
+}
+
+/// The hold still runs to `compare`, and idle RX then starts on channel 12.
+fn expect_held_idle(state: *State, mac: *TestMac, compare: Compare) !void {
+    const equal = std.testing.expectEqual;
+    try equal(Phase.R, state.phase);
+    try equal(compare, hold_compare(state));
+    try std.testing.expect(state.settings().idle and state.explicit == null);
+    const starts = mac.rx_starts;
+    mac.now = compare.target - 1;
+    mac.service = .{};
+    state.dispatch_interrupt(mac);
+    try equal(starts, mac.rx_starts);
+    hold_fire(state, mac, compare.target, compare.generation);
+    try equal(starts + 1, mac.rx_starts);
+    try equal(@as(?u8, 12), mac.last_rx_channel);
+    try std.testing.expect(state.data.?.origin == .ordinary);
+}
+
+const ReceiveAfterTx = struct { ack: bool = false, cca: bool, backoffs: u8 = 0, timed: ?u64 = null };
+
+/// Submit a TX on channel 12 with `receive_after`.
+fn receive_after_tx(state: *State, mac: *TestMac, options: ReceiveAfterTx) !Reply {
+    var event: ?Radio.Event = null;
+    var frame = timed_frame;
+    if (options.ack) frame[0] |= 0x20;
+    const len = try state.stage_tx(&frame);
+    return state.dispatch(mac, &.{ .tx = .{
+        .len = len,
+        .channel = 12,
+        .cca = options.cca,
+        .max_backoffs = options.backoffs,
+        .retries = 0,
+        .timed = options.timed,
+        .receive_after = true,
+    } }, &event);
+}
+
+/// A backoff that found the channel busy at every slot with its own frame,
+/// which still owns the arm.
+fn exhaust_backoff(state: *State, mac: *TestMac) !void {
+    try std.testing.expectEqual(Reply.ok, try receive_after_tx(state, mac, .{ .cca = true, .backoffs = 1 }));
+    try std.testing.expectEqual(Phase.B, state.phase);
+    mac.now = 10;
+    mac.service = .{ .bits = .{ .rx_sfd = true }, .rx_owned = true };
+    state.dispatch_interrupt(mac);
+    try std.testing.expect(state.rx_owner());
+    while (!state.backoff_exhausted) {
+        const slot = state.timers[@backingInt(Timer.continuation)];
+        try std.testing.expectEqual(Role.slot, slot.role.?);
+        mac.now = slot.target;
+        mac.service = .{ .rx_owned = true };
+        state.dispatch_interrupt(mac);
+    }
+    try std.testing.expect(state.tx != null and state.rx_owner());
 }
 
 test "coex/rx_break_hold_bounds" {
@@ -8955,11 +9154,13 @@ test "without the qualified CPU clock or build timed operations are Unsupported 
         try equal(@as(u32, 0), mac.timed_launches);
         const reported = state.dispatch(&mac, &.capabilities, &event).capabilities;
         try std.testing.expect(!reported.transmit_timing and !reported.receive_timing);
-        try std.testing.expect(reported.enhanced_ack and reported.transmit_security);
+        try std.testing.expect(reported.enhanced_ack and reported.transmit_security and reported.receive_after_transmit);
         if (phase != .I and phase != .R) continue;
-        const len = try state.stage_tx(&timed_frame);
-        try equal(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } }, &event));
+        try equal(Reply.ok, try receive_after_tx(&state, &mac, .{ .cca = false }));
         try equal(Phase.T, state.phase);
+        mac.service = .{ .bits = .{ .tx_end = true } };
+        state.dispatch_interrupt(&mac);
+        try equal(@as(?u8, 12), armed_channel(&state));
     }
     // At the qualified clock and build both are reported.
     try equal(State.capabilities, qualified_state().reported_capabilities());
@@ -9831,6 +10032,195 @@ test "step 3 a park keeps Q and ends a timed T missed" {
     _ = try state.park(&mac, mac.now + 10_000);
     try std.testing.expect(!mac.launch_routed);
     try equal(@as(?Radio.TxStatus, .missed), timed_result(&state, &mac));
+}
+
+/// How a settlement ends a TX with `receive_after` that is already on the
+/// radio, queued, or done but not yet serviced.
+const SettledTx = enum {
+    sent,
+    acked,
+    no_ack,
+    aborted,
+
+    fn start(self: SettledTx, state: *State, mac: *TestMac) !void {
+        const wants_ack = self == .acked or self == .no_ack;
+        try std.testing.expectEqual(Reply.ok, try receive_after_tx(state, mac, .{ .ack = wants_ack, .cca = false }));
+        if (wants_ack) {
+            mac.service = .{ .bits = .{ .tx_end = true }, .quiescent = false };
+            state.dispatch_interrupt(mac);
+            try std.testing.expectEqual(Phase.W, state.phase);
+        } else try std.testing.expectEqual(Phase.T, state.phase);
+        switch (self) {
+            .sent => mac.final = .{ .bits = .{ .tx_end = true } },
+            .acked => {
+                state.queue.bytes(state.tx.?.peer_slot.?)[0..6].* = .{ 5, 2, 0, 7, 0, 0 };
+                mac.final = .{ .bits = .{ .peer_ack = true } };
+            },
+            .no_ack, .aborted => {},
+        }
+    }
+
+    fn status(self: SettledTx) Radio.TxStatus {
+        return switch (self) {
+            .sent => .sent,
+            .acked => .acked,
+            .no_ack => .no_ack,
+            .aborted => .aborted,
+        };
+    }
+};
+
+fn armed_channel(state: *const State) ?u8 {
+    return if (state.data) |data| data.channel else null;
+}
+
+test "a park keeps receive after a TX, and its restore starts the RX of one that it ended" {
+    if (!enhanced or !parking_enabled) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    var event: ?Radio.Event = null;
+    for (std.enums.values(SettledTx)) |end| for ([_]bool{ false, true }) |idle| {
+        errdefer std.debug.print("{s}, idle {}\n", .{ @tagName(end), idle });
+        var state = qualified_state();
+        state.generations[0].idle = idle;
+        var mac: TestMac = .{ .now = 100 };
+        if (idle) try equal(Reply.ok, state.dispatch(&mac, &.{ .receive = 15 }, &event));
+        try end.start(&state, &mac);
+        _ = try state.park(&mac, mac.now + 10_000);
+        try equal(@as(?Radio.TxStatus, end.status()), timed_result(&state, &mac));
+        try equal(@as(?u8, null), armed_channel(&state));
+        try equal(idle or end != .aborted, state.settings().idle);
+        try state.resume_park(&mac);
+        const wanted: ?u8 = if (end != .aborted) 12 else if (idle) 15 else null;
+        try equal(wanted, armed_channel(&state));
+    };
+    // Q keeps its request through the park, and calls refused there leave it.
+    for ([_]bool{ false, true }) |late| {
+        errdefer std.debug.print("late {}\n", .{late});
+        var state = window_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        const at = 20_000;
+        try equal(Reply.ok, try receive_after_tx(&state, &mac, .{ .cca = false, .timed = at }));
+        _ = try state.park(&mac, mac.now + 10_000);
+        for ([_]Call{ .sleep, .{ .setting = .{ .idle = false } } }) |call|
+            try equal(Reply{ .failure = error.Busy }, state.dispatch(&mac, &call, &event));
+        mac.now = at - timed_direct_offset - @as(u64, if (late) timed_margin - 1 else timed_lead);
+        try state.resume_park(&mac);
+        state.dispatch_interrupt(&mac);
+        if (!late) {
+            try equal(Phase.T, state.phase);
+            mac.service = .{ .bits = .{ .tx_end = true } };
+            state.dispatch_interrupt(&mac);
+        }
+        try equal(@as(?u8, 12), armed_channel(&state));
+        try equal(@as(?Radio.TxStatus, if (late) .missed else .sent), timed_result(&state, &mac));
+    }
+}
+
+test "association_pause/receive after a TX that the pause's Sleep ended starts at the release" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const association = @import("../association_episode.zig");
+    const Client = enum { none, sleep, idle_off };
+    for (std.enums.values(SettledTx)) |end| for ([_]bool{ false, true }) |idle| for (std.enums.values(Client)) |client| {
+        errdefer std.debug.print("{s}, idle {}, client {s}\n", .{ @tagName(end), idle, @tagName(client) });
+        var state = qualified_state();
+        state.generations[0].idle = idle;
+        var mac: TestMac = .{ .now = 100 };
+        var event: ?Radio.Event = null;
+        if (idle) try equal(Reply.ok, state.dispatch(&mac, &.{ .receive = 15 }, &event));
+        try end.start(&state, &mac);
+        const starts = mac.rx_starts;
+
+        var pause: association.State = .{};
+        pause.install();
+        pause.set(101);
+        try std.testing.expect(pause.claim(102, true, state.settings().idle and state.idle_requested));
+        const timed = &state.extension().timed;
+        timed.hold_windows = true;
+        try equal(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+        try equal(end != .aborted, timed.idle_owed);
+        if (timed.idle_owed) pause.owe_idle();
+        pause.quiet(103);
+        // Nothing listens while the pause holds, whatever it owes.
+        try equal(Phase.I, state.phase);
+        try std.testing.expect(!state.idle_requested);
+        try equal(@as(?Radio.TxStatus, end.status()), timed_result(&state, &mac));
+        state.dispatch_interrupt(&mac);
+        try equal(starts, mac.rx_starts);
+        switch (client) {
+            .none => {},
+            .sleep => try equal(Reply.ok, state.dispatch_association_locked(&mac, .sleep, &pause, true)),
+            .idle_off => try equal(Reply.ok, state.dispatch_association_locked(&mac, .{ .setting = .{ .idle = false } }, &pause, true)),
+        }
+
+        pause.stop(104);
+        const release = pause.release_due(105).?;
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .enable = true }, &event));
+        if (pause.restore_idle) try equal(Reply.ok, state.dispatch(&mac, &.{ .setting = .{ .idle = true } }, &event));
+        pause.finish(release, 106);
+        const wanted: ?u8 = if (client != .none) null else if (end != .aborted) 12 else if (idle) 15 else null;
+        try equal(wanted, armed_channel(&state));
+    };
+    // A queued TX ends aborted and owes nothing.
+    var state = window_state();
+    var mac: TestMac = .{ .now = 10_000 };
+    var event: ?Radio.Event = null;
+    try equal(Reply.ok, try receive_after_tx(&state, &mac, .{ .cca = false, .timed = 50_000 }));
+    state.extension().timed.hold_windows = true;
+    try equal(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+    try equal(@as(?Radio.TxStatus, .aborted), timed_result(&state, &mac));
+    try std.testing.expect(!state.extension().timed.idle_owed and !state.settings().idle);
+}
+
+test "receive after a TX that fails without a fault" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const Failure = enum { seal_refused, security_abort, coex_break };
+    for (std.enums.values(Failure)) |failure| {
+        if (failure == .coex_break and !parking_enabled) continue;
+        errdefer std.debug.print("{s}\n", .{@tagName(failure)});
+        var state = window_state();
+        try state.extension().security.keys.install(&step2_keys);
+        var mac: TestMac = .{ .now = 10, .seal_failure = failure == .seal_refused };
+        var event: ?Radio.Event = null;
+        var frame = timed_secured_frame;
+        const len = try state.stage_tx(&frame);
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .tx = .{
+            .len = len,
+            .channel = 12,
+            .cca = false,
+            .max_backoffs = 0,
+            .retries = 1,
+            .security = try keys.TxPlan.prepare(&frame, .assign_counter),
+            .receive_after = true,
+        } }, &event));
+        if (failure != .seal_refused) {
+            const aborted: Evidence = .{ .bits = .{ .tx_abort = true }, .tx_reason = if (failure == .coex_break) 18 else 19, .tx_security_reason = 4 };
+            mac.service = aborted;
+            if (failure == .coex_break) mac.final = aborted;
+            state.dispatch_interrupt(&mac);
+        }
+        // The recovery of a break has ended before RX starts.
+        try equal(@as(u32, @intFromBool(failure == .coex_break)), mac.recovery_count);
+        try equal(@as(?u8, 12), armed_channel(&state));
+        try equal(@as(u32, 1), mac.rx_starts);
+        try equal(@as(?Radio.TxStatus, .failed), timed_result(&state, &mac));
+    }
+}
+
+test "a setter in progress keeps the idle policy that receive after a TX turned on" {
+    if (!enhanced) return error.SkipZigTest;
+    var state = window_state();
+    var mac: TestMac = .{};
+    try exhaust_backoff(&state, &mac);
+    // The setter's own handoff finds the frame gone.
+    state.data.?.owned = false;
+    var out: Actions = .{};
+    try state.update_settings(&mac, &out, .{ .promiscuous = true });
+    try std.testing.expectEqual(@as(?Radio.TxStatus, .channel_access_failure), timed_result(&state, &mac));
+    try std.testing.expect(state.settings().idle and state.settings().filter.promiscuous);
+    try std.testing.expectEqual(@as(?u8, 12), armed_channel(&state));
+    try std.testing.expectEqual(state.settings_index, state.data.?.settings_pin);
 }
 
 test "step 3 receive_at in a park arms the comparator with its interrupt off until restore" {

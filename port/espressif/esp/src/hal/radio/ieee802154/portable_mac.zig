@@ -133,11 +133,28 @@ pub const LaunchBench = struct {
     record: ?Record = null,
     /// TX_ABORT_STATUS of the first TX abort since it was last taken.
     tx_abort: ?u8 = null,
+    /// The first RX abort in a measurement since it was last taken.
+    scan_abort: ?ScanAbort = null,
+    /// The last measurement.
+    scan: ?Scan = null,
     /// Here, not in the executor: a further field there would move others in
     /// the self-test's image.
     probe: if (launch_probe) LaunchProbe else void = if (launch_probe) .{} else {},
 
     pub const Held = launch_waits.Held;
+
+    pub const ScanAbort = struct {
+        /// RX_ABORT_STATUS.
+        reason: u8,
+        at_us: u64,
+    };
+
+    pub const Scan = struct {
+        /// Just before the start command.
+        started_us: u64,
+        /// The driver's first sample of the MAC with the end event in it.
+        ended_us: ?u64 = null,
+    };
 
     /// Reads of TIMER0's count while it runs: `clocks[i]` and `clocks[i + 1]`
     /// are the ticks around `values[i]`.
@@ -180,6 +197,7 @@ pub const LaunchProbe = struct {
     latch: [2]u32 = .{ 0, 0 },
     configuring: u32 = 0,
     open: ?Open = null,
+    receive: ?Receive = null,
     untimed: ?Untimed = null,
 
     /// CPU cycle counts. A point that the launch did not reach keeps an
@@ -237,6 +255,14 @@ pub const LaunchProbe = struct {
         /// of its raw ticks.
         latch: [2]u32,
         ticks: u32,
+        /// RX_START is issued.
+        start: u32,
+    };
+
+    /// The start of RX that is not a receive window's.
+    pub const Receive = struct {
+        interrupt: bool,
+        entry: u32,
         /// RX_START is issued.
         start: u32,
     };
@@ -827,6 +853,11 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             }
             if (launch_bench and bits.tx_abort and self.launch_bench_state.tx_abort == null)
                 self.launch_bench_state.tx_abort = tx.TX_ABORT_STATUS;
+            if (launch_bench and bits.rx_abort and state.phase == .M and self.launch_bench_state.scan_abort == null)
+                self.launch_bench_state.scan_abort = .{ .reason = rx.RX_ABORT_STATUS, .at_us = now };
+            if (launch_bench and bits.ed_end and state.phase == .M) if (self.launch_bench_state.scan) |*scan| {
+                if (scan.ended_us == null) scan.ended_us = now;
+            };
             const settled = self.read_rssi and (!pair_enabled or !bits.rx_abort or rx.RX_ABORT_STATUS != 7) and
                 (state.phase == .R or state.phase == .B) and
                 rssi_ready(process, now -% self.rx_started_at);
@@ -872,6 +903,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 .peak = @as(i8, @bitCast(ed.ED_RSS)) +| self.rssi_offset,
                 .clear = ed.CCA_BUSY == 0,
             };
+        }
+
+        pub inline fn bench_energy_level(self: *const Self) i8 {
+            return @as(i8, @bitCast(mac.ED_SCAN_CFG.read().ED_RSS)) +| self.rssi_offset;
         }
 
         pub inline fn is_parked(self: *const Self) bool {
@@ -1244,6 +1279,16 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             };
         }
 
+        /// The first other RX start since the record was taken.
+        inline fn sample_receive(self: *Self) void {
+            const probe = &self.launch_bench_state.probe;
+            if (probe.receive == null) probe.receive = .{
+                .interrupt = probe.marks.interrupt,
+                .entry = probe.marks.at(.entry),
+                .start = bench_cycles(),
+            };
+        }
+
         inline fn begin_close(self: *Self, quiet: bool) void {
             const probe = &self.launch_bench_state.probe;
             probe.closing = quiet and probe.close == null;
@@ -1501,7 +1546,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                             continue;
                         }
                     }
-                    if (launch_probe and state.window_arm()) self.sample_open();
+                    if (launch_probe) if (state.window_arm()) self.sample_open() else self.sample_receive();
                     command(.rx_start);
                     if (instrumented and self.bench.inspect_rssi and self.bench.early_rssi == null) {
                         const process = mac.TXRX_STATUS.read();
@@ -1617,6 +1662,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     if (comptime core.entropy_enabled) if (state.measurement.?.entropy) |*arm| {
                         arm.started = self.clock();
                     };
+                    if (launch_bench) self.launch_bench_state.scan = .{ .started_us = self.clock() };
                     if (self.clock_fault) continue;
                     command(.ed_start);
                     if (inactive) |lower| {
@@ -2009,7 +2055,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             return if (mac.TXRX_STATUS.read().ED_PROC == 0) before else null;
         }
 
-        fn inspect_assessment(self: *Self, duration_us: u16, inactive: u64, chained: bool) linksection(".iram1.esp154") void {
+        fn inspect_assessment(self: *Self, duration_us: core.Duration, inactive: u64, chained: bool) linksection(".iram1.esp154") void {
             // ESP-IDF v6.1.1 C6/H2 ieee802154_reg.h exposes ED_PROC and
             // ED_TRIGGER_TX_PROC separately. The latter tracks the chain;
             // its edges are diagnostic and do not define the CCA window.

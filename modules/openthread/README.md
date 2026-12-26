@@ -74,6 +74,11 @@ On a POSIX host, run `zig build test` with OpenThread assertions enabled and
 `zig build test -Doptimize=ReleaseFast` with them disabled. Run
 `zig build check` for the freestanding ReleaseSmall link checks.
 
+`src/radio_requirements.zig` lists what the radio adapter needs of a driver. A
+port's host tests can check their driver against it, and can run the adapter
+over the driver with the `radio_adapter` module, which the package adds when
+`test_profile` is not zero. `port/espressif/esp` does both.
+
 ## Distribution
 
 OpenThread v2026.12.0 is licensed under BSD-3-Clause. Its Mbed TLS 3.6.8

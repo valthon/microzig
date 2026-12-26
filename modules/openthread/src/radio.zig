@@ -6,6 +6,7 @@ const drivers = @import("microzig").drivers;
 const Radio = drivers.base.IEEE802154_Radio;
 const abi = @import("radio_frame.zig");
 const owner = @import("owner.zig");
+const requirements = @import("radio_requirements.zig");
 
 const Instance = *c.otInstance;
 fn adapter_from(instance: Instance) *Adapter {
@@ -15,35 +16,6 @@ fn adapter_from(instance: Instance) *Adapter {
 const invalid_rssi = c.OT_RADIO_RSSI_INVALID;
 const channel_mask: u32 = 0x07ff_f800;
 const staging_us = 10_000;
-const required = Radio.Capabilities{
-    .ack_timeout = true,
-    .csma_backoff = true,
-    .sleep_to_tx = true,
-    .rx_on_when_idle = true,
-    .src_match = true,
-    .enhanced_ack = true,
-    .transmit_security = true,
-    .transmit_timing = true,
-    .receive_timing = true,
-    .receive_after_transmit = true,
-};
-/// Optional in the radio interface, but a node calls them.
-const required_calls = .{
-    "receive_at",
-    "set_rx_on_when_idle",
-    "set_src_match_enabled",
-    "add_src_match",
-    "remove_src_match",
-    "clear_src_match",
-    "set_mac_keys",
-    "raise_frame_counter",
-    "set_csl",
-    "set_csl_sample_time",
-    "clock_accuracy",
-    "tx_at_lateness_us",
-    "set_ack_probing",
-    "set_accept_unaddressed",
-};
 
 pub const FatalCause = enum { radio, store, counters_exhausted, entropy, assertion, reset_request };
 
@@ -98,14 +70,7 @@ pub const Adapter = struct {
     };
 
     pub fn init(self: *Adapter, radio: Radio, fatal: *const fn (FatalCause) noreturn) Radio.Error!void {
-        const mask: u16 = @bitCast(required);
-        const caps = radio.capabilities();
-        if (@as(u16, @bitCast(caps)) & mask != mask) return error.Unsupported;
-        inline for (required_calls) |name| {
-            if (@field(radio.vtable, name) == null) return error.Unsupported;
-        }
-        if (caps.energy_scan and radio.vtable.energy_scan == null or
-            caps.alternate_short_address and radio.vtable.set_alternate_short_address == null) return error.Unsupported;
+        try requirements.check(radio);
         self.* = .{ .radio = radio, .fatal = fatal, .tx_frame = .{ .psdu = &self.tx_psdu } };
         self.shadow.sources = .initBuffer(&self.shadow.source_buffer);
         radio.set_notify(.{ .context = self, .call = notify });
