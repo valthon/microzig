@@ -125,7 +125,7 @@ pub const Serviced = struct {
     dropped_events: u16, // repeats of a queued event that found its slot full
     more: bool, // service again before waiting, including for a deferred error
     drained: bool, // every whole frame the last FIFO level read showed was returned,
-    // and none waits for an anchor, output space or a corroborating neighbour
+    // and none waits for an anchor, output space or following frames for validation
     lost_since_last: bool, // this call reports a loss of stream data
     // Settling samples are excluded. A later frame may carry `gap_before`.
 };
