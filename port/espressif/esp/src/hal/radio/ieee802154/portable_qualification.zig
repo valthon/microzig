@@ -39,6 +39,7 @@ pub fn untimed(comptime table: Radio.VTable) Radio.VTable {
     result.set_csl = null;
     result.set_csl_sample_time = null;
     result.tx_at_lateness_us = null;
+    result.tx_at_lead_us = null;
     return result;
 }
 
@@ -83,7 +84,7 @@ test "a coexistence or fault record image offers timed operations only to the la
     }
 }
 
-test "the untimed vtable lacks the four timed calls and keeps the rest" {
+test "the untimed vtable lacks the timed calls and keeps the rest" {
     const Calls = struct {
         fn receive_at(_: *anyopaque, _: u8, _: u64, _: u32) Radio.Error!void {}
         fn raise_frame_counter(_: *anyopaque, _: u32) void {}
@@ -97,5 +98,6 @@ test "the untimed vtable lacks the four timed calls and keeps the rest" {
     };
     try expect(stripped.receive_at == null and stripped.set_csl == null);
     try expect(stripped.set_csl_sample_time == null and stripped.tx_at_lateness_us == null);
+    try expect(stripped.tx_at_lead_us == null);
     try expect(stripped.raise_frame_counter != null);
 }

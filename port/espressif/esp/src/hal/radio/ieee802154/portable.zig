@@ -1638,10 +1638,15 @@ const Table = calls.Table(Radio, struct {
     pub const mask = mask_driver;
     pub const sensitivity_dbm = variant.sensitivity_dbm;
     pub const clock_accuracy = option.clock_accuracy;
+    pub const tx_at_lead_us = enhanced_mac.tx_at_lead_us(variant.is_h2);
     pub const effective_power = variant.effective_power;
 
     pub inline fn entropy(self: *Radio) u32 {
         return if (comptime core.enhanced) Backoffs.seed(self) else variant.entropy();
+    }
+
+    pub fn sha256(input: []const u8, digest: *[32]u8) error{Timeout}!void {
+        microzig.hal.sha.hash(.sha256, input, digest) catch return error.Timeout;
     }
 
     pub inline fn owns(self: *const Radio) bool {

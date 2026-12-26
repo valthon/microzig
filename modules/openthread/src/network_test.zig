@@ -574,6 +574,32 @@ test "CSL delivers queued echo with secured enhanced ACKs and no child poll" {
     try network.audit();
 }
 
+test "a CSL parent hands each frame over by the lead that its radio declares" {
+    var devices: [2]Device = undefined;
+    var network: Network = undefined;
+    network.init(&devices, 14);
+    defer network.deinit();
+    const leader = &devices[0];
+    const child = &devices[1];
+    // More than OpenThread allows of its own accord (kCslRequestAhead).
+    leader.radio.tx_at_lead_us = 3_000;
+    try network.form(leader);
+    try attach(&network, child, false);
+    {
+        const scope = child.node.enter();
+        defer scope.leave();
+        try ok(c.otLinkSetCslPeriod(child.node.instance, 160_000));
+        try ok(c.otLinkSetCslTimeout(child.node.instance, 30));
+    }
+    try network.run(5 * second);
+    try std.testing.expect(c.otLinkIsCslEnabled(child.node.instance));
+    const since = network.medium.frames().len;
+    try network.ping(leader, child, 16);
+    try std.testing.expectEqual(0, count_frames(&network, child, since, .poll));
+    try std.testing.expect(count_frames(&network, leader, since, .timed_tx) > 0);
+    try network.audit();
+}
+
 test "CSL reaches the child when the parent launches every timed TX late by its declared bound" {
     var devices: [2]Device = undefined;
     var network: Network = undefined;

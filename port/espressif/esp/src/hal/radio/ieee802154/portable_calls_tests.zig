@@ -4,6 +4,7 @@ const std = @import("std");
 const Interface = @import("drivers").base.IEEE802154_Radio;
 const requirements = @import("openthread_radio_requirements");
 const core = @import("portable_core.zig");
+const enhanced_mac = @import("portable_enhanced.zig");
 const host = @import("portable_host_radio.zig");
 const HostRadio = host.HostRadio;
 
@@ -23,6 +24,21 @@ test "the driver declares what the OpenThread adapter requires" {
     try radio.init(host.qualified_cpu_hz / 2);
     try std.testing.expectError(error.Unsupported, requirements.check(radio.interface()));
     try expect(radio.interface().capabilities().receive_after_transmit);
+}
+
+test "the declared lead leaves the launch stage its lead once the admission is over" {
+    if (!core.enhanced) return;
+    for ([_]u64{ enhanced_mac.timed_admission_us - 1, enhanced_mac.timed_admission_us }, [_]bool{ true, false }) |spent, waiting| {
+        var radio: HostRadio = undefined;
+        try radio.init(host.qualified_cpu_hz);
+        const interface = radio.interface();
+        try interface.enable();
+        const target = interface.now_us() + try interface.tx_at_lead_us();
+        radio.mac.now += spent;
+        // With CCA, whose launch offset is the longer.
+        try interface.transmit(&.{ .bytes = &.{ 0x41, 0x88, 1, 0xff, 0xff, 0xff, 0xff, 0, 0 }, .channel = 11, .max_frame_retries = 0, .tx_at_us = target });
+        try expect_equal(waiting, radio.mac.state.extension().timed.queued != null);
+    }
 }
 
 fn translate(request: *const Interface.TxRequest) !core.Tx {
@@ -180,4 +196,27 @@ test "each backoff seed follows from the words of Enable and the clock" {
         try expect(later.next(1_000) != same.next(1_001));
         for (seen[0..i]) |earlier| try expect(word.* != earlier);
     }
+}
+
+test "a secured frame's payload digest comes from the accelerator, or from software if that times out" {
+    if (!core.enhanced) return;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const header = [_]u8{ 0x69, 0xa8, 7, 0x34, 0x12, 1, 0, 2, 0, 0x0d, 1, 0, 0, 0, 1 };
+    const mic_len = 4;
+    var bytes: [Interface.max_frame_len]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @truncate(i *% 37 +% 11);
+    @memcpy(bytes[0..header.len], &header);
+    defer host.accelerator = .{};
+    // Every payload length, among them both sides of a 64-byte block's end.
+    for (header.len + mic_len..bytes.len + 1) |len| for ([_]bool{ false, true }) |fails| {
+        host.accelerator = .{ .fails = fails };
+        const tx = try translate(&.{ .bytes = bytes[0..len], .channel = 11, .security = .assign_counter });
+        var expected: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(bytes[header.len .. len - mic_len], &expected, .{});
+        try std.testing.expectEqualSlices(u8, &expected, &tx.security.payload_digest);
+        try expect_equal(1, host.accelerator.runs);
+    };
+    host.accelerator = .{};
+    _ = try translate(&.{ .bytes = &bytes, .channel = 11 });
+    try expect_equal(0, host.accelerator.runs);
 }

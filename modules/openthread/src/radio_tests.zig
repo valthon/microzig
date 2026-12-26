@@ -1296,6 +1296,21 @@ test "CSL uncertainty adds the launch lateness in whole 10 us units and saturate
     }
 }
 
+test "the bus latency is the radio's lead for a timed TX, or zero if it declares none" {
+    var self: Test = .{};
+    try enter(&self, .sleep);
+    try expect_equal(@as(u32, 0), plat.otPlatRadioGetBusLatency(self.instance()));
+    const Lead = struct {
+        fn us(_: *anyopaque) u16 {
+            return 1_700;
+        }
+    };
+    var vtable = Script.vtable;
+    vtable.tx_at_lead_us = Lead.us;
+    self.adapter.radio.vtable = &vtable;
+    try expect_equal(@as(u32, 1_700), plat.otPlatRadioGetBusLatency(self.instance()));
+}
+
 test "a disabled radio rejects an invalid power or CCA threshold" {
     var self: Test = .{};
     try enter(&self, .disabled);

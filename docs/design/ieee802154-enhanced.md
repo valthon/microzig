@@ -154,6 +154,33 @@ unit with the ESP's 10 µs, and nothing on the nRF52840:
   `mCslUncertainty`, which `otThreadGetParentInfo` returns and the NCP's parent-info property
   sends (`ncp_base_mtd.cpp`).
 
+### 7. A driver declares how early it wants a timed TX
+
+A stack has to call `transmit` some time before `tx_at_us`: the driver checks and copies the frame,
+queues it, and prepares the launch before the launch command itself. A driver that needs more than a
+stack would allow of its own accord declares the time with `tx_at_lead_us`, from the call to
+`tx_at_us`, for the longest secured frame and with cold instruction caches. The stack adds the time
+for its own work before the call. The ESP32-C6 and H2 run part of `transmit` from flash through a
+cache and declare the sum of their admission, stage lead and launch offset
+([esp-openthread.md](esp-openthread.md) table 5, "Request lead").
+
+The OpenThread adapter returns it from `otPlatRadioGetBusLatency`, or zero without the slot.
+OpenThread's CSL transmitter adds that value to `kCslRequestAhead`, 2 ms, when the instance is made
+(`csl_tx_scheduler.cpp`), and has no other user of it. `radio.h` describes the latency of a bus
+between the MAC and the radio and says to return zero when both are on one chip. The adapter departs
+from that wording, not from the purpose, which is to have the frame at the radio in time. A CSL
+transmitter is part of an FTD only, so a child is not affected. Nor is an RCP: the CSL transmitter is
+in its host, which has the latency of its own bus. The nRF52840 driver leaves the slot null.
+
+The cost is that a parent commits to a frame that much earlier, and that the radio refuses other TX
+from the call to the launch; it keeps receiving. The slot is optional in the interface and not among
+the adapter's required calls: without it a frame can only be late and end `missed`, never go out at a
+wrong time.
+
+Rejected: a package option of `modules/openthread`, which would leave every user to find a number
+that the driver knows; a larger `OPENTHREAD_CONFIG_MAC_CSL_REQUEST_AHEAD_US`, one value for every
+radio that the package is built for; `Capabilities`, which holds only flags.
+
 ## Interface
 
 ```zig
@@ -225,6 +252,8 @@ clock_accuracy: fn (*anyopaque) ClockAccuracy,
 /// to a timed SFD. The error in `uncertainty_10us` is apart. Never early.
 /// Zero is on the tick. Present exactly when `transmit_timing` is reported.
 tx_at_lateness_us: fn (*anyopaque) u16,
+/// How long before `tx_at_us` the driver wants the call to `transmit`.
+tx_at_lead_us: fn (*anyopaque) u16,
 /// No metrics removes the peer. NoSpace, NotFound.
 set_ack_probing: fn (*anyopaque, Peer, LinkMetrics) Error!void,
 set_alternate_short_address: fn (*anyopaque, ?u16) void,
@@ -440,7 +469,7 @@ A blank cell is as in ieee802154.md.
 | `receive_at` | InvalidState | run | record | record | record | record | record | record | record |
 | `set_mac_keys`, `raise_frame_counter`, `set_csl`, `set_csl_sample_time`, `set_ack_probing` | run | run | run | run; the ACK on air keeps its key | run | run | run; the attempt on air keeps its key | run | run |
 | `set_alternate_short_address`, `set_accept_unaddressed` | as `set_short_address` in every phase | | | | | | | | |
-| `clock_accuracy`, `tx_at_lateness_us` | run | run | run | run | run | run | run | run | run |
+| `clock_accuracy`, `tx_at_lateness_us`, `tx_at_lead_us` | run | run | run | run | run | run | run | run | run |
 | `receive`, `energy_scan`, `cca`, untimed `transmit` | | | | | | Busy | | | |
 | `rssi` | | | | | | as `rx` | | | |
 | `sleep` | | | ends an open window | | | abort the TX | | | |
@@ -518,6 +547,7 @@ IEEE means IEEE 802.15.4-2015, the edition Thread builds on. Each rule is a pure
 | `UpdateCslSampleTime` | `set_csl_sample_time`, extended to 64 bits |
 | `GetCslAccuracy` | `clock_accuracy().ppm` |
 | `GetCslUncertainty` | `clock_accuracy().uncertainty_10us` plus `tx_at_lateness_us` rounded up to 10 µs units, saturating at 255, a conservative addition ([Decision 6](#6-a-timed-launch-may-be-late-by-a-bound-its-driver-declares)). The RCP's `RCP_CSL_UNCERTAINTY` property calls the same function (`ncp_base.cpp`). OpenThread reads the value in the CSL Clock Accuracy TLV it sends to children, in this device's own CSL receive window (`sub_mac_csl_receiver.cpp`, `DetermineWindow`), and, through a child, in `CalcParentCslMetric` and the parent info (`router.cpp`) |
+| `GetBusLatency` | `tx_at_lead_us`, or 0 without it ([Decision 7](#7-a-driver-declares-how-early-it-wants-a-timed-tx)) |
 | `ConfigureEnhAckProbing` | `set_ack_probing`; addresses reversed |
 | `SetAlternateShortAddress` | `set_alternate_short_address`; 0xfffe is null |
 
@@ -572,7 +602,7 @@ reserves what any TX does, and a window reserves nothing until it hears a frame.
 | --- | --- |
 | Host, pure | every row of table 6; IEEE Annex C vectors; parsers fuzzed against truncation |
 | Host, driver | every cell of tables 3 and 4 on the register fixture the driver's tests already use; counter order and uniqueness over random interleavings of TX, retry, ACK and rotation |
-| Host, OpenThread | the test changes in the consumer trace, among them a parent whose simulated radio launches late by its declared `tx_at_lateness_us` still reaching its CSL child (`network_test.zig`) |
+| Host, OpenThread | the test changes in the consumer trace, among them a parent whose simulated radio launches late by its declared `tx_at_lateness_us` still reaching its CSL child, and one whose radio misses every frame that comes later than its declared `tx_at_lead_us` (`network_test.zig`) |
 | Build | every image without the radio unchanged (`scripts/image_compare.sh`, radio mode lists the rest); one example with the option on |
 | Hardware | two boards, one of them not running our code where that is possible |
 

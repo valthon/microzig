@@ -366,6 +366,17 @@ pub fn timed_launch_offset_us(comptime h2: bool, chained: bool) u32 {
     return (if (h2) h2_launch_offset else c6_launch_offset).of(chained);
 }
 
+/// The call to `transmit` until the frame is queued, with nothing of it in the
+/// cache and the flash read as the bootloader set it (esp-openthread.md table 5,
+/// "Timed admission").
+pub const timed_admission_us = 892;
+
+/// The radio interface's `tx_at_lead_us`: admission, stage lead and the longer
+/// launch offset. Null without the enhanced option.
+pub fn tx_at_lead_us(comptime h2: bool) ?u16 {
+    return if (enabled) timed_admission_us + timed_stage_lead_us + timed_launch_offset_us(h2, true) else null;
+}
+
 /// The timed-launch self-test: the image root declares
 /// `esp_ieee802154_launch_bench`.
 pub const launch_bench = !is_test and enabled and @hasDecl(@import("root"), "esp_ieee802154_launch_bench") and @import("root").esp_ieee802154_launch_bench;

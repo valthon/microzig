@@ -1237,6 +1237,14 @@ pub export fn otPlatRadioGetCslUncertainty(instance: Instance) u8 {
     return @intCast(@min(std.math.maxInt(u8), accuracy.uncertainty_10us + lateness_10us));
 }
 
+/// OpenThread hands a CSL frame over kCslRequestAhead before its time, for its
+/// own work, plus this. There is no bus to the radio here, but the driver needs
+/// time to queue and launch the frame in the same way. The CSL transmitter is
+/// the only reader in a node; it reads the value when the instance is made.
+pub export fn otPlatRadioGetBusLatency(instance: Instance) u32 {
+    return adapter_from(instance).radio.tx_at_lead_us() catch 0;
+}
+
 pub export fn otPlatRadioConfigureEnhAckProbing(
     instance: Instance,
     metrics: abi.LinkMetrics,

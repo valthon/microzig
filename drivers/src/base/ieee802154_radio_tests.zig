@@ -309,19 +309,26 @@ test "missing optional entries return Unsupported, including void hooks" {
     try std.testing.expectError(error.Unsupported, no_scan.cca());
 }
 
-test "a timed launch's lateness bound is Unsupported without the slot and forwarded with it" {
+test "a timed launch's lateness bound and lead are Unsupported without the slots and forwarded with them" {
     var fake: Fake = .{};
     try std.testing.expectError(error.Unsupported, fake.radio().tx_at_lateness_us());
+    try std.testing.expectError(error.Unsupported, fake.radio().tx_at_lead_us());
     const Bound = struct {
         fn lateness(ptr: *anyopaque) u16 {
             return Fake.get(ptr).lateness_us;
         }
+
+        fn lead(_: *anyopaque) u16 {
+            return 1_700;
+        }
     };
     var vtable = Fake.vtable;
     vtable.tx_at_lateness_us = Bound.lateness;
+    vtable.tx_at_lead_us = Bound.lead;
     fake.lateness_us = 3;
     const timed: Radio = .{ .ptr = &fake, .vtable = &vtable };
     try std.testing.expectEqual(@as(u16, 3), try timed.tx_at_lateness_us());
+    try std.testing.expectEqual(@as(u16, 1_700), try timed.tx_at_lead_us());
 }
 
 test "blocking wrappers consume completions and forward or drop interleaved events" {

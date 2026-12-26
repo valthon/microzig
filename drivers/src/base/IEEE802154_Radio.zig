@@ -149,7 +149,8 @@ pub const TxRequest = struct {
     max_frame_retries: u8 = 3,
     /// End of SFD at the antenna on the now_us clock. Ignore backoffs and
     /// run one CCA if csma_ca. Retries must be zero and a time more than
-    /// 2^31 us ahead is InvalidArgument. Past or too-near times end as missed.
+    /// 2^31 us ahead is InvalidArgument. Past or too-near times end as missed;
+    /// `tx_at_lead_us` says what is near enough to risk it.
     /// The launch is never early and at most `tx_at_lateness_us` late, and the
     /// SFD is off by that and `ClockAccuracy.uncertainty_10us` at most. A launch
     /// the driver finds past its bound is stopped: missed if nothing went on air,
@@ -437,6 +438,10 @@ pub const VTable = struct {
     /// to a timed SFD. The error in `uncertainty_10us` is apart. Never early.
     /// Zero is on the tick. Present exactly when `transmit_timing` is reported.
     tx_at_lateness_us: ?*const fn (*anyopaque) u16 = null,
+    /// How long before `tx_at_us` the driver wants the call to `transmit`, so that
+    /// it makes the launch with cold instruction caches. The caller's own work
+    /// before the call is apart. Null if the driver declares no such time.
+    tx_at_lead_us: ?*const fn (*anyopaque) u16 = null,
     /// No metrics removes the peer. Returns NoSpace or NotFound for table errors.
     set_ack_probing: ?*const fn (*anyopaque, Peer, LinkMetrics) Error!void = null,
     /// Uses the same settings snapshot as set_short_address. Null removes it.
@@ -628,6 +633,11 @@ pub fn clock_accuracy(self: IEEE802154_Radio) Error!ClockAccuracy {
 
 pub fn tx_at_lateness_us(self: IEEE802154_Radio) Error!u16 {
     const call = self.vtable.tx_at_lateness_us orelse return error.Unsupported;
+    return call(self.ptr);
+}
+
+pub fn tx_at_lead_us(self: IEEE802154_Radio) Error!u16 {
+    const call = self.vtable.tx_at_lead_us orelse return error.Unsupported;
     return call(self.ptr);
 }
 

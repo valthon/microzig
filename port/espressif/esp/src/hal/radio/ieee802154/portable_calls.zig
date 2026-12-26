@@ -26,7 +26,8 @@ pub fn as_sample(reply: core.Reply) Interface.Error!i8 {
 /// `Handle` runs a reducer call: `dispatch`, `observe`, `transmit`, `poll` and
 /// `rssi`. `Platform` supplies what the chip and the image choose: the
 /// lifecycle slots `enable` and `disable`, `mask`, `owns`, `state`,
-/// `sensitivity_dbm`, `clock_accuracy`, `effective_power` and `entropy`.
+/// `sensitivity_dbm`, `clock_accuracy`, `tx_at_lead_us`, `effective_power`,
+/// `entropy` and, for the enhanced option, `sha256`.
 pub fn Table(comptime Handle: type, comptime Platform: type) type {
     return struct {
         /// Stage the frame and translate the request into `call`. The caller has found the
@@ -37,7 +38,7 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
         pub inline fn stage_tx(self: *Handle, request: *const Interface.TxRequest, call: *core.Call) Interface.Error!void {
             const copied: ?u8 = Platform.state(self).copy_tx(request.bytes) catch null;
             const len = copied orelse 255;
-            const security = if (comptime core.enhanced) try enhanced_mac.codec.keys.TxPlan.prepare(request.bytes, request.security) else {};
+            const security = if (comptime core.enhanced) try keys.TxPlan.prepare_hashed(request.bytes, request.security, payload_digest) else {};
             const csma_entropy = if (copied != null and request.csma_ca and request.max_csma_backoffs != 0)
                 Platform.entropy(self)
             else
@@ -55,6 +56,13 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
                 .resend = if (core.enhanced) security.hash_header(&Platform.state(self).extension().security, request.bytes) else {},
                 .receive_after = if (core.enhanced) request.receive_after else {},
             } };
+        }
+
+        /// The digest that the seal history keeps of a secured payload. The software
+        /// hash runs from flash, and a cold cache makes it by far the longest
+        /// step of `stage_tx`.
+        fn payload_digest(payload: []const u8, digest: *keys.PayloadDigest) void {
+            Platform.sha256(payload, digest) catch std.crypto.hash.sha2.Sha256.hash(payload, digest, .{});
         }
 
         fn from(ptr: *anyopaque) *Handle {
@@ -128,6 +136,7 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
             .set_csl_sample_time = if (core.enhanced) Slots.set_csl_sample_time else null,
             .clock_accuracy = if (core.enhanced) Slots.clock_accuracy else null,
             .tx_at_lateness_us = if (enhanced_mac.tx_at_lateness_us != null) Slots.tx_at_lateness_us else null,
+            .tx_at_lead_us = if (Platform.tx_at_lead_us != null) Slots.tx_at_lead_us else null,
             .set_ack_probing = if (core.enhanced) Slots.set_ack_probing else null,
             .set_accept_unaddressed = if (core.enhanced) Slots.set_accept_unaddressed else null,
             .receive_at = if (core.enhanced) Slots.receive_at else null,
@@ -211,6 +220,10 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
 
             fn tx_at_lateness_us(_: *anyopaque) u16 {
                 return enhanced_mac.tx_at_lateness_us.?;
+            }
+
+            fn tx_at_lead_us(_: *anyopaque) u16 {
+                return Platform.tx_at_lead_us.?;
             }
 
             fn set_ack_probing(ptr: *anyopaque, peer: Interface.Peer, metrics: Interface.LinkMetrics) Interface.Error!void {

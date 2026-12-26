@@ -2,14 +2,19 @@
 //! register fixture, for host tests that go through the radio interface.
 const Interface = @import("drivers").base.IEEE802154_Radio;
 const as_void = @import("portable_lifecycle.zig").as_void;
+const std = @import("std");
 const calls = @import("portable_calls.zig");
 const core = @import("portable_core.zig");
+const enhanced_mac = @import("portable_enhanced.zig");
 const fixture = @import("portable_fixture.zig");
 const qualification = @import("portable_qualification.zig");
 const reference = @import("reference_model.zig");
 
 const is_h2 = @import("portable-host-options").is_h2;
 pub const qualified_cpu_hz = if (is_h2) 96_000_000 else 80_000_000;
+/// The accelerator of `HostRadio`: how often it ran, and whether it times out.
+pub const Accelerator = struct { runs: usize = 0, fails: bool = false };
+pub var accelerator: Accelerator = .{};
 const image: qualification.Image = .{ .is_h2 = is_h2, .mode = .small, .coexistence = false };
 
 pub const HostRadio = struct {
@@ -130,6 +135,7 @@ pub const HostRadio = struct {
 
         pub const sensitivity_dbm: i8 = -106;
         pub const clock_accuracy: Interface.ClockAccuracy = .{ .ppm = 50, .uncertainty_10us = 50 };
+        pub const tx_at_lead_us = enhanced_mac.tx_at_lead_us(is_h2);
 
         /// A power step of 1 dB, so that a test sees the translation.
         pub fn effective_power(dbm: i8) i8 {
@@ -138,6 +144,16 @@ pub const HostRadio = struct {
 
         pub fn entropy(_: *HostRadio) u32 {
             return 0x5a5a_a5a5;
+        }
+
+        pub fn sha256(input: []const u8, digest: *[32]u8) error{Timeout}!void {
+            accelerator.runs += 1;
+            if (accelerator.fails) {
+                // What a caller must not keep.
+                digest.* = @splat(0xa5);
+                return error.Timeout;
+            }
+            std.crypto.hash.sha2.Sha256.hash(input, digest, .{});
         }
     });
 };
