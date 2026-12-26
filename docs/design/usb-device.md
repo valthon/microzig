@@ -58,6 +58,10 @@ own OUT endpoints being open. An optional IN-open callback can run before other 
 open or a later class's runtime exists.
 
 Return null from `class_request` to refuse SETUP, an empty slice to accept, or a nonempty IN reply.
+Core answers standard GET_STATUS and GET_INTERFACE to an interface itself. Other standard
+interface requests, such as HID's GET_DESCRIPTOR and SET_INTERFACE, reach `class_request`. Core
+does not track alternate settings: a class that declares an alternate setting other than 0 for
+its interface answers SET_INTERFACE and GET_INTERFACE for it.
 Keep replies stable until copied or abandoned. A class that consumes control-write payloads
 declares both `class_data` and its length bound, `class_data_len` (one without the other is a
 compile error). A class that ignores accepted payloads omits both; on a port with
@@ -161,6 +165,7 @@ USBFS and USBHS leave EP0 OUT able to ACK a retried control-read status packet a
 | USB 2.0 §9.2.7 and §8.5.3.4 in the header of `core/src/core/usb/ControlRequest.zig` | Stall an unsupported control request. |
 | USB 2.0 §9.4.6 in `core/src/core/usb.zig:DeviceController` | Software SET_ADDRESS requires an OUT request with zero index, zero length, and a seven-bit address. Apply the address on status IN completion. |
 | USB 2.0 §9.4.2, §9.4.7 and §9.1.1.5 in `core/src/core/usb.zig:DeviceController` | GET_CONFIGURATION returns the selected descriptor's value or zero. SET_CONFIGURATION accepts zero and the advertised value. The port reopens data endpoints at DATA0 on each selection. |
+| USB 2.0 §9.4, §9.4.4 and §9.4.5 in `core/src/core/usb.zig:DeviceController.process_interface_setup` | For an interface of the active configuration, GET_STATUS returns two zero bytes and GET_INTERFACE returns alternate setting 0. In the Address state, for an interface the configuration lacks, or with a nonzero wValue or the wrong wLength, both are a request error. GET_INTERFACE to an interface that declares an alternate setting other than 0 goes to its class. |
 | USB 2.0 §5.8.3 in `port/wch/ch32v/src/hals/usbhs.zig:Polled.device_capabilities` | Report 64 bytes for bulk endpoints in full-speed mode and 512 bytes when high speed is selected. |
 | USB 2.0 §5.8.3 in `core/src/core/usb/drivers/CDC.zig:Runtime` | CDC uses a ZLP when a full bulk packet completes and no further data has been queued. |
 | [HID 1.11](https://www.usb.org/sites/default/files/hid1_11.pdf) §§7.2.1–7.2.6 and Appendices B.1 and F | The built-in boot keyboard starts in report protocol and uses the same input and LED layout in both protocols. It supports protocol and idle readback, unnumbered input/output report reads, and complete one-byte LED writes. |
@@ -1209,6 +1214,7 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 `port/wch/ch32v/build.zig:build` runs `usb-hal-tests`.
 
 - **`core/`** exercises configuration with `core/src/core/usb.zig` tests "completions and interface requests without a configuration reach no driver", "reconfiguration and deconfiguration close the old endpoints before reuse", "SET_CONFIGURATION with the current value opens the endpoints again" and "GET_CONFIGURATION returns the selected configuration, or 0 without one".
+- **`core/`** checks standard interface requests in `core/src/core/usb.zig` with "interface GET_STATUS and GET_INTERFACE answer for each interface of the configuration", "other standard interface requests still reach the class driver" and "the driver of an interface with alternate settings answers GET_INTERFACE".
 - **`core/`** exercises EP0 replacement in `core/src/core/usb.zig` with "a new setup request drops the rest of an abandoned control read", "a new setup request drops a control write whose data had not all arrived" and "a bus reset drops a control write whose data had not all arrived".
 - **`core/`** checks software SET_ADDRESS status timing, abandonment, and the rejection of malformed requests at a nonzero address in `core/src/core/usb.zig`.
 - **`core/`** checks EP0 IN and STALL in `core/src/core/usb.zig` with "a control read that ends on a packet boundary short of wLength ends with a zero-length packet" and "software EP0 stalls unhandled requests and clears the decision at SETUP".
