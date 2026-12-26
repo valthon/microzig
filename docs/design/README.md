@@ -119,6 +119,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [RP2xxx sleep, dormant and POWMAN low power](rp2xxx-low-power.md) | RP2040/RP2350 sleep and dormant entry, clock restore, wake sources, POWMAN P1 restart and wake reason |
 | [WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN](ch32v-peripherals.md) | CH32V20x/V30x HAL drivers, family differences, USBD and CAN sharing |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
+| [STM32WLE5 port and the Wio-E5 Development Kit](stm32wle5.md) | clocks, time base, serial ports, watchdog, board wiring, flashing and recovery |
 | [EFR32MG24 port and the XIAO MG24](efr32mg24.md) | chip and board, bus security, startup, clocks, time base, flashing and recovery, phases of the port (design) |
 | [EFR32MG24 peripheral drivers](efr32mg24-peripherals.md) | LDMA, UART, SPI, I²C, TIMER, PWM, IADC, watchdog, and internal flash for the key-value store |
 | [EFR32 radio](efr32-radio.md) | RAIL and its licences, library download, IEEE 802.15.4 driver plan, Bluetooth LE option, radio trial (design) |

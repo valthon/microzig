@@ -20,14 +20,16 @@ pub const ConfigError = error{
 
 // 100Khz for now
 const timing_spec_standard = .{
-    .t_low = 4.7,
-    .t_high = 4.0,
+    // The specification asks for 4.7 and 4.0. These keep both, and the clock at or below 100 kHz,
+    // on a bus with instant edges and with an oscillator that runs 8 % fast, the most that DS13105
+    // Table 63 allows.
+    .t_low = 6.5,
+    .t_high = 4.35,
     .t_rise = 1.0,
-    .t_fall = 0.3,
-    .t_su_dat = 0.25,
-    .t_max_vd_ack = 3.45,
-    .t_min_vd_ack = 0.01,
-    .t_max_af = 0.26,
+    // 0.3, and 8 % of it.
+    .t_fall = 0.33,
+    // 0.25, and 8 % of its sum with the rise time.
+    .t_su_dat = 0.35,
     .t_min_af = 0.05,
 };
 
@@ -44,18 +46,33 @@ const I2C = struct {
     regs: *volatile I2C_Peripherals,
     timingr: TIMINGR.underlying_type,
 
-    fn compute_presc(comptime instance: I2C_Type) ConfigError!struct { f32, u4 } {
+    fn compute_timing(device_clock_hz: u32) ConfigError!TIMINGR.underlying_type {
+        // A target may set up data only 250 ns before the clock edge. A slower kernel clock then
+        // samples the previous bit (ES0506 2.7.1).
+        if (device_clock_hz < 4_000_000) return ConfigError.PCLKUnderflow;
+        const t_presc, const presc = try compute_presc(device_clock_hz);
+        const t_kernel = 1_000_000.0 / @as(f32, @floatFromInt(device_clock_hz));
+        return .{
+            .PRESC = presc,
+            .SCLDEL = try compute_setup_time(t_presc),
+            .SDADEL = try compute_hold_time(t_presc, t_kernel),
+            .SCLL = try compute_low_time(t_presc, t_kernel),
+            .SCLH = try compute_high_time(t_presc, t_kernel),
+        };
+    }
+
+    fn compute_presc(device_clock_hz: u32) ConfigError!struct { f32, u4 } {
         // Let first see if we need to prescale.
         // 100Khz = 10us period ~ 5us for SCLL/SCLH
-        const device_clock = @as(f32, @floatFromInt(hal.rcc.get_clock(enums.to_peripheral(instance))));
+        const device_clock = @as(f32, @floatFromInt(device_clock_hz));
         const t_sckl = 1_000_000.0 / device_clock;
 
         if (t_sckl > 0.1) {
             return .{ t_sckl, 0 };
         }
 
-        // t_presc = 0.1us accomonddate for most timing register
-        const ideal_presc = @as(u32, @intFromFloat(@round(0.1 / t_sckl))) - 1;
+        // At least 0.1 us, or the setup time does not fit into its four bits.
+        const ideal_presc = @as(u32, @intFromFloat(@ceil(0.0999 / t_sckl))) - 1;
 
         if (ideal_presc > 15) {
             std.log.info("i2cclk frequency is too high in other to set prescal", .{});
@@ -67,44 +84,42 @@ const I2C = struct {
         return .{ t_presc, presc };
     }
 
-    fn compute_hold_time(t_presc: f32) ConfigError!u4 {
-        const real_sdadel = (timing_spec_standard.t_fall + timing_spec_standard.t_min_vd_ack - timing_spec_standard.t_max_af) / t_presc;
+    /// RM0461 32.4.5, "I2C timings": SDA has to hold until SCL has fallen on every target.
+    fn compute_hold_time(t_presc: f32, t_kernel: f32) ConfigError!u4 {
+        const real_sdadel = @ceil((timing_spec_standard.t_fall - timing_spec_standard.t_min_af - 3 * t_kernel) / t_presc);
         if (real_sdadel > 15.0) {
             std.log.info("Hold time is too short consider lowering the i2cclk frequency", .{});
             return ConfigError.PCLKOverflow;
         }
-        const sdadel = @as(u4, @intFromFloat(@round(real_sdadel)));
-        // TODO check fi max value is less the 1 and return an error
-        return if (sdadel == 0) 1 else sdadel;
+        return @intFromFloat(@max(real_sdadel, 1));
     }
 
     fn compute_setup_time(t_presc: f32) ConfigError!u4 {
-        const real_scdel = (timing_spec_standard.t_rise + timing_spec_standard.t_su_dat) / t_presc;
-        if (real_scdel > 15.0) {
+        const real_scldel = @ceil((timing_spec_standard.t_rise + timing_spec_standard.t_su_dat) / t_presc) - 1;
+        if (real_scldel > 15.0) {
             std.log.info("Setup time is too short consider lowering the i2cclk frequency", .{});
             return ConfigError.PCLKOverflow;
         }
-        const scdel = @as(u4, @intFromFloat(@round(real_scdel)));
-        // TODO check fi max value is less the 1 and return an error
-        return if (scdel == 0) 1 else scdel;
+        return @intFromFloat(real_scldel);
     }
 
-    fn compute_low_time(t_presc: f32) ConfigError!u8 {
-        const real_scll = ((timing_spec_standard.t_low - timing_spec_standard.t_min_af - 2 * t_presc) / t_presc) - 1;
-        if (real_scll > 256.0) {
+    /// RM0316 §28.4.9, I2C master mode: the filter and two kernel clocks add to the programmed time.
+    fn compute_low_time(t_presc: f32, t_kernel: f32) ConfigError!u8 {
+        const real_scll = @ceil((timing_spec_standard.t_low - timing_spec_standard.t_min_af - 2 * t_kernel) / t_presc) - 1;
+        if (real_scll > 255.0) {
             std.log.info("Clock low time is too short consider lowering the i2cclk frequency", .{});
             return ConfigError.PCLKOverflow;
         }
-        return @as(u8, @intFromFloat(@round(real_scll)));
+        return @intFromFloat(@max(real_scll, 0));
     }
 
-    fn compute_high_time(t_presc: f32) ConfigError!u8 {
-        const real_sclh = ((timing_spec_standard.t_high - timing_spec_standard.t_min_af - 2 * t_presc) / t_presc) - 1;
-        if (real_sclh > 256.0) {
+    fn compute_high_time(t_presc: f32, t_kernel: f32) ConfigError!u8 {
+        const real_sclh = @ceil((timing_spec_standard.t_high - timing_spec_standard.t_min_af - 2 * t_kernel) / t_presc) - 1;
+        if (real_sclh > 255.0) {
             std.log.info("Clock high time is too short consider lowering the i2cclk frequency", .{});
             return ConfigError.PCLKOverflow;
         }
-        return @as(u8, @intFromFloat(@round(real_sclh)));
+        return @intFromFloat(@max(real_sclh, 0));
     }
 
     fn prepare(i2c: *const I2C) I2C_Error!void {
@@ -189,20 +204,7 @@ const I2C = struct {
     /// and remove the need of FPU.
     pub fn init(comptime instance: I2C_Type) ConfigError!I2C {
         hal.rcc.enable_clock(enums.to_peripheral(instance));
-        const t_presc, const presc = try compute_presc(instance);
-        const scdel = try compute_setup_time(t_presc);
-        const sdadel = try compute_hold_time(t_presc);
-        const scll = try compute_low_time(t_presc);
-        const sclh = try compute_high_time(t_presc);
-
-        const timingr: TIMINGR.underlying_type = .{
-            .PRESC = presc,
-            .SCLDEL = scdel,
-            .SDADEL = sdadel,
-            .SCLL = scll,
-            .SCLH = sclh,
-        };
-
+        const timingr = try compute_timing(hal.rcc.get_clock(enums.to_peripheral(instance)));
         return .{ .regs = enums.get_regs(I2C_Peripherals, instance), .timingr = timingr };
     }
 };
@@ -282,12 +284,14 @@ const Phase = enum { rx, last_rx, tx, restart, stop };
 fn spurious_controller_berr(comptime chip_name: []const u8) bool {
     // STM32F303: ES0246 §2.5.7 (x6/x8), ES0204 §2.5.7 (xB/xC),
     // and ES0261 §2.6.6 (xD/xE). STM32L471/475/476/486: ES0250 §2.20.4.
+    // STM32WLE4/WLE5: ES0506 §2.7.2.
     // BERR can assert spuriously and does not stop a controller transfer.
     return std.mem.startsWith(u8, chip_name, "STM32F303") or
         std.mem.startsWith(u8, chip_name, "STM32L471") or
         std.mem.startsWith(u8, chip_name, "STM32L475") or
         std.mem.startsWith(u8, chip_name, "STM32L476") or
-        std.mem.startsWith(u8, chip_name, "STM32L486");
+        std.mem.startsWith(u8, chip_name, "STM32L486") or
+        std.mem.startsWith(u8, chip_name, "STM32WLE");
 }
 
 // RM0316 §28.4.9 and RM0351 §39.4.9, I2C master mode. NACK can suppress
@@ -504,7 +508,7 @@ test "I2C v2 waits past BERR and still handles terminal flags on affected parts"
         }
     };
 
-    inline for (.{ "STM32F303VC", "STM32L476VG" }) |chip_name| {
+    inline for (.{ "STM32F303VC", "STM32L476VG", "STM32WLE5JC" }) |chip_name| {
         const cases = [_]struct { Phase, Status }{
             .{ .rx, std.mem.zeroInit(Status, .{ .RXNE = 1 }) },
             .{ .last_rx, std.mem.zeroInit(Status, .{ .RXNE = 1, .STOPF = 1 }) },
@@ -608,4 +612,31 @@ test "I2C v2 waits for delayed STOP before resetting or times out" {
         try std.testing.expectEqual(@as(u64, if (bus.start_pending) 0 else 1_000 * bus.reads), Bus.clock_us);
         try std.testing.expect(bus.enabled);
     }
+}
+
+test "I2C v2 keeps the standard-mode limits at any kernel clock" {
+    for ([_]u32{ 4_000_000, 8_000_000, 16_000_000, 24_000_000, 32_000_000, 36_000_000, 48_000_000, 80_000_000 }) |hz| {
+        const timing = try I2C.compute_timing(hz);
+        // The oscillator may be off by a few percent.
+        for ([_]f64{ 0.92, 1.0, 1.08 }) |drift| {
+            const t_kernel = 1e9 / (@as(f64, @floatFromInt(hz)) * drift);
+            const t_presc = t_kernel * @as(f64, @floatFromInt(@as(u32, timing.PRESC) + 1));
+            // The shortest filter delay and two kernel clocks, with edges that take no time.
+            const sync = 50 + 2 * t_kernel;
+            const low = sync + t_presc * @as(f64, @floatFromInt(@as(u32, timing.SCLL) + 1));
+            const high = sync + t_presc * @as(f64, @floatFromInt(@as(u32, timing.SCLH) + 1));
+            try std.testing.expect(low >= 4_700);
+            try std.testing.expect(high >= 4_000);
+            try std.testing.expect(low + high >= 10_000);
+            try std.testing.expect(low + high < 12_500);
+
+            // RM0461 32.4.5: the bounds on SDADEL and SCLDEL, with the filter's 50 to 260 ns.
+            const hold = t_presc * @as(f64, @floatFromInt(timing.SDADEL));
+            try std.testing.expect(hold >= 300 - 50 - 3 * t_kernel);
+            try std.testing.expect(hold <= 3_450 - 1_000 - 260 - 4 * t_kernel);
+            const setup = t_presc * @as(f64, @floatFromInt(@as(u32, timing.SCLDEL) + 1));
+            try std.testing.expect(setup >= 1_000 + 250);
+        }
+    }
+    try std.testing.expectError(error.PCLKUnderflow, I2C.compute_timing(2_000_000));
 }

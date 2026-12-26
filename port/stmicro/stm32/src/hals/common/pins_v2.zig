@@ -128,9 +128,10 @@ const GPIO_Pin = struct {
         }
     }
 
-    fn mask_2bit(_gpio: GPIO_Pin) u32 {
-        const pin: u4 = @backingInt(_gpio.pin);
-        return @as(u32, 0b11) << (pin << 1);
+    /// Replaces the pin's field in a register with two bits per pin.
+    fn write_field(gpio: GPIO_Pin, register: anytype, value: u2) void {
+        const shift = @as(u5, @backingInt(gpio.pin)) * 2;
+        register.write_raw((register.raw & ~(@as(u32, 0b11) << shift)) | @as(u32, value) << shift);
     }
 
     fn mask(_gpio: GPIO_Pin) u32 {
@@ -149,27 +150,15 @@ const GPIO_Pin = struct {
     }
 
     inline fn set_bias(_gpio: GPIO_Pin, bias: PUPDR) void {
-        const port = _gpio.get_port();
-        const pin: u4 = @backingInt(_gpio.pin);
-        const modMask: u32 = _gpio.mask_2bit();
-
-        port.PUPDR.write_raw((port.PUPDR.raw & ~modMask) | @as(u32, @backingInt(bias)) << (pin << 1));
+        _gpio.write_field(&_gpio.get_port().PUPDR, @backingInt(bias));
     }
 
     inline fn set_speed(_gpio: GPIO_Pin, speed: OSPEEDR) void {
-        const port = _gpio.get_port();
-        const pin: u5 = @backingInt(_gpio.pin);
-        const modMask: u32 = _gpio.mask_2bit();
-
-        port.OSPEEDR.write_raw((port.OSPEEDR.raw & ~modMask) | @as(u32, @backingInt(speed)) << (pin << 1));
+        _gpio.write_field(&_gpio.get_port().OSPEEDR, @backingInt(speed));
     }
 
     inline fn set_moder(_gpio: GPIO_Pin, moder: MODER) void {
-        const port = _gpio.get_port();
-        const pin: u5 = @backingInt(_gpio.pin);
-        const modMask: u32 = _gpio.mask_2bit();
-
-        port.MODER.write_raw((port.MODER.raw & ~modMask) | @as(u32, @backingInt(moder)) << (pin << 1));
+        _gpio.write_field(&_gpio.get_port().MODER, @backingInt(moder));
     }
 
     inline fn set_output_type(_gpio: GPIO_Pin, otype: OT) void {
@@ -457,3 +446,13 @@ pub const GlobalConfiguration = struct {
         return ret;
     }
 };
+
+test "GPIO v2 changes only the mode of its own pin" {
+    var port = std.mem.zeroes(gpio_v2.GPIO);
+    for (std.enums.values(Pin), 0..) |pin, index| {
+        port.MODER.raw = 0xFFFFFFFF;
+        const gpio: GPIO_Pin = .{ .pin = pin, .port = @fromBackingInt(0) };
+        gpio.write_field(&port.MODER, @backingInt(MODER.Output));
+        try std.testing.expectEqual(~(@as(u32, 0b10) << @intCast(2 * index)), port.MODER.raw);
+    }
+}
