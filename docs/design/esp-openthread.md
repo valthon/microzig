@@ -986,10 +986,34 @@ Thread on a C6 gets, with OpenThread v2026.12.0's defaults (`src/core/config/mac
 and tells the software filter to admit destinationless data and command frames from any source PAN
 without ACKing them. The filter still checks a destination PAN when present. This software setting
 is independent of `set_pan_coordinator`, whose own-PAN rule still applies when
-`set_accept_unaddressed` is off. Step 2 advertises `enhanced_ack` with the enhanced opt-in. Step 4
-measures whether the hardware admits these frames and clears the bit if GAP-filter fails.
+`set_accept_unaddressed` is off. Step 2 advertises `enhanced_ack` with the enhanced opt-in.
 `alternate_short_address` is reported false, so the call stays null; ESP-IDF has no alternate short
 address either.
+
+`PAN_COORDINATOR` alone is not enough on the ESP32-H2. With it, the MAC drops every version 2 frame
+that names no source PAN, also those addressed to this device, and all frames of a CSL child are of
+that kind. The H2 driver therefore sets `FILTER_ENHANCE` in the same register whenever it sets
+`PAN_COORDINATOR`, for `set_pan_coordinator` too. The MAC then admits these frames, and with them
+version 2 frames without a destination from other PANs. The software filter judges every frame that
+the MAC passes, so `set_pan_coordinator` still delivers those of its own PAN only. The C6 keeps the
+bit clear. Espressif does not document the bit, and ESP-IDF never sets it: the rule rests on
+measurement.
+
+Software cannot get back what the MAC drops. With these settings both chips pass data and command
+frames without a destination address of versions 0 and 2 whose source PAN is the radio's own. Of those
+from another PAN they pass version 2 and drop version 0. Not measured, from either PAN: version 1,
+version 2 frames without a PAN ID field, and beacons from another PAN. The limit is the chips', and the
+contract allows it ([ieee802154-enhanced.md](ieee802154-enhanced.md), `set_accept_unaddressed`). It
+clears no capability, and the driver keeps offering the setting: OpenThread requires it, and the
+frames that OpenThread builds with a destination address name the destination PAN too.
+
+The two filters matter for ACKs. An enhanced ACK goes out only when the driver orders it, after the
+software filter, so a refused version 2 frame gets none. The MAC answers versions 0 and 1 by its own
+filter. `selftest_ieee802154_filter` checks both on air: its peer sends frames that ask for an ACK to
+other PANs and addresses and must get none.
+
+Rejected: leaving `PAN_COORDINATOR` off and filtering in software alone. The MAC then drops
+destinationless version 0 frames before the software sees them.
 
 ### 14. Opt-in and examples
 
@@ -2461,7 +2485,7 @@ Each is one PR, after this design's review.
    (it changes the nRF52840 images built with `ieee802154_enhanced`: the Thread example and the
    enhanced self-test, whose host tests and hardware runs are repeated), `set_accept_unaddressed`,
    and `enhanced_ack` and `transmit_security` true with `ieee802154_enhanced`. Step 3 measures
-   GAP-launch, step 4 GAP-filter and GAP-enhack, and each clears the corresponding capability if
+   GAP-launch, step 4 GAP-enhack, and each clears the corresponding capability if
    qualification fails. The entropy arm and `entropy_fill` compile with `rng_sar_entropy` alone, which the host
    tests cover. Step 2 also adds the H2 portable RF hold and release and removes its build guard
    and source-check exemption. The legacy driver is unchanged. Gate: `image_compare.sh` unchanged
@@ -2923,7 +2947,9 @@ others:
   allowance is too small, never that a smaller one is enough. The CSL phase error of untimed TX and
   of ACKs is checked against the declared uncertainty, without the launch lateness that
   `tx_at_lateness_us` declares.
-- GAP-filter: destinationless data and command frames from a foreign PAN reach Resolve.
+- GAP-filter: destinationless data and command frames reach Resolve, from this PAN in versions 0 and 2
+  and from a foreign PAN in version 2 only. The chip's own filter drops the foreign version 0 frames
+  (proposal 13).
 - GAP-erase: radio service during a settings erase, with and without the threshold change.
 - GAP-timeshare (C6 with a Wi-Fi station connected): whether a sleepy child's downlink survives
   the quick-poll cadence (about 100 ms, near the 102.4 ms period) through the Wi-Fi slot, and

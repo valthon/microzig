@@ -2499,6 +2499,7 @@ inline fn auto_ack(tx: bool, rx: bool) void {
 }
 
 const RxConfig = @FieldType(core.Action, "configure_rx");
+const RxControl = @import("portable_rx_control.zig").Control;
 
 inline fn configure_rx(config: RxConfig) void {
     const filter = config.filter;
@@ -2512,24 +2513,8 @@ inline fn configure_rx(config: RxConfig) void {
     mac.CTRL_CFG.modify(rx_control(config));
 }
 
-inline fn rx_control(config: RxConfig) struct {
-    HW_AUTO_ACK_TX_EN: u1,
-    HW_ENHANCE_ACK_TX_EN: u1,
-    HW_AUTO_ACK_RX_EN: u1 = 0,
-    PAN_COORDINATOR: u1,
-    PROMISCUOUS_MODE: u1,
-    AUTOPEND_ENHANCE: u1 = 0,
-    MAC_INF0_ENABLE: u1 = 1,
-    MAC_INF1_ENABLE: u1 = 0,
-    MAC_INF2_ENABLE: u1 = 0,
-    MAC_INF3_ENABLE: u1 = 0,
-} {
-    return .{
-        .HW_AUTO_ACK_TX_EN = @intFromBool(config.auto_ack),
-        .HW_ENHANCE_ACK_TX_EN = @intFromBool(config.auto_ack),
-        .PAN_COORDINATOR = @intFromBool(config.filter.coordinator),
-        .PROMISCUOUS_MODE = @intFromBool(config.filter.promiscuous),
-    };
+inline fn rx_control(config: RxConfig) RxControl {
+    return .init(variant.is_h2, config.auto_ack, config.filter);
 }
 
 inline fn verify_rx(executor: anytype, config: RxConfig) bool {

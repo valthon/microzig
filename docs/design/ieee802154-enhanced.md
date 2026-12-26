@@ -228,7 +228,8 @@ tx_at_lateness_us: fn (*anyopaque) u16,
 /// No metrics removes the peer. NoSpace, NotFound.
 set_ack_probing: fn (*anyopaque, Peer, LinkMetrics) Error!void,
 set_alternate_short_address: fn (*anyopaque, ?u16) void,
-/// Thread's filter: frames without a destination address, any source PAN.
+/// Thread's filter: frames without a destination address. The driver checks no
+/// source PAN, but a radio's own filter may drop frames of another PAN.
 set_accept_unaddressed: fn (*anyopaque, bool) void,
 ```
 
@@ -311,6 +312,11 @@ not: data and command frames without a destination address are accepted and not 
 PAN is checked, a beacon's included. A destination PAN that is present must match. A switch of its own
 leaves `set_pan_coordinator`, the IEEE rule, as it is for other stacks. OpenThread sets it once, before
 the radio is enabled.
+A driver has to deliver the data and command frames without a destination address that come from the
+radio's own PAN. A radio that filters in hardware may drop frames from another PAN before its driver
+sees them, beacons included. The ESP chips drop some forms; [esp-openthread.md](esp-openthread.md)
+proposal 13 lists them, and the forms that are not measured. The nRF52840 driver filters in software
+and delivers all of them.
 
 **Keys and the rest.** Keys, counters, CSL and probing may be set in any state, disabled included.
 They survive `disable` and faults, and `deinit` wipes them.

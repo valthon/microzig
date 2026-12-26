@@ -1,6 +1,6 @@
 # ESP32-C6/H2 IEEE 802.15.4 radio
 
-Covers: drivers/src/base/IEEE802154_Radio.zig, drivers/src/base/ieee802154_radio_tests.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/analog/esp32_c6.zig, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/system/esp32_c6.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, examples/espressif/esp/src/selftest_ieee802154.zig, examples/espressif/esp/src/selftest_ieee802154_sec.zig, examples/espressif/esp/src/selftest_ieee802154_iface.zig, examples/espressif/esp/src/ieee802154_bench.zig, examples/espressif/esp/src/zigbee_fault_log.zig, examples/espressif/esp/build.zig
+Covers: drivers/src/base/IEEE802154_Radio.zig, drivers/src/base/ieee802154_radio_tests.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/analog/esp32_c6.zig, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/system/esp32_c6.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, examples/espressif/esp/src/selftest_ieee802154.zig, examples/espressif/esp/src/selftest_ieee802154_sec.zig, examples/espressif/esp/src/selftest_ieee802154_iface.zig, examples/espressif/esp/src/selftest_ieee802154_filter.zig, examples/espressif/esp/src/ieee802154_bench.zig, examples/espressif/esp/src/zigbee_fault_log.zig, examples/espressif/esp/build.zig
 
 ## Purpose
 
@@ -363,12 +363,13 @@ all hardware gates below. A failed gate reopens the design.
   energy scans longer than 65,535 µs (proposal 16 there). Without the option that bit is false and the
   interface refuses `receive_after` as Unsupported. In every build a scan runs as
   [short detections](#energy-scans-in-pieces). `set_accept_unaddressed` enables the MAC's PAN coordinator filter and
-  applies the Thread address rule in software.
+  applies the Thread address rule in software to the frames that this filter passes (proposal 13 there).
 - Source match uses 16 short and 16 extended entries. Add is idempotent, full is NoSpace, and
   removing a missing entry is NotFound. Clear by kind. Set Pending for an eligible possible Data
   Request from a matching source. With matching disabled, use the shared conservative Pending
   policy. Override legacy Pending with `ACK_FRAME_PENDING_EN` and encode Pending in the v2 ACK.
-  Use `PAN_COORDINATOR` to admit destinationless same-PAN frames without ACK.
+  Use `PAN_COORDINATOR` to admit destinationless same-PAN frames without ACK. The H2 sets
+  `FILTER_ENHANCE` with it, see [ESP OpenThread](esp-openthread.md#13-address-filter).
 - `bad_fcs_delivery` is false. Vendor `esp_ieee802154_dev.c:ieee802154_rx_frame_info_update` shows
   RSSI/LQI in place of FCS. Recompute the exact received CRC only for CRC-good frames. Without
   `ieee802154_enhanced`, timed TX and RX are false: reject `tx_at_us` with Unsupported, and the
@@ -1863,7 +1864,8 @@ Use the v5.5.1 equivalents to verify the actual blob ABI on C6.
 - **ACKs.** Use IDF turnaround, legacy Pending override and v2 generation notification.
   The source-match hook uses positive matching rather than IDF's inverse Zigbee mode. MAC ACK
   timeout governs RX eligibility. TIMER1 bounds waits for missing terminals.
-- **Filtering and measurements.** Use the IDF single-PAN hardware filter and PAN coordinator bit.
+- **Filtering and measurements.** Use the IDF single-PAN hardware filter and PAN coordinator bit,
+  and on the H2 a filter bit that IDF leaves clear.
   nRF filters in software and retains FCS. The portable scan selects `IEEE802154_ED_SAMPLE_MAX`
   rather than IDF's default average, and runs as short detections where IDF programs one for the
   whole duration ([pieces](#energy-scans-in-pieces)). IDF timed operations use TIMER0/TIMER1 ETM launches.

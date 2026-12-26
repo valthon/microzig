@@ -442,9 +442,11 @@ pub const VTable = struct {
     /// Uses the same settings snapshot as set_short_address. Null removes it.
     set_alternate_short_address: ?*const fn (*anyopaque, ?u16) void = null,
     /// Thread's address filter. Accept data and command frames without a destination
-    /// address, never ACKing them, and check no frame's source PAN, beacons included.
-    /// A destination PAN that is present must still match. Off by default, independent
-    /// of set_pan_coordinator, and in the same settings snapshot as set_short_address.
+    /// address, never ACKing them. The driver checks no frame's source PAN, beacons
+    /// included, but a radio that filters in hardware may drop frames of another PAN
+    /// before the driver sees them. A destination PAN that is present must still match.
+    /// Off by default, independent of set_pan_coordinator, and in the same settings
+    /// snapshot as set_short_address.
     set_accept_unaddressed: ?*const fn (*anyopaque, bool) void = null,
 };
 

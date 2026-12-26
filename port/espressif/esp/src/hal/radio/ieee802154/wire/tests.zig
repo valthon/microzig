@@ -152,6 +152,75 @@ test "wire/ack_eligibility rejects unassigned, broadcast and beacon requests" {
     try equal(frame.Ack.legacy, frame.receive(with_extended, &extended, true).ack);
 }
 
+test "the software filter alone decides every form that the open MAC filter lets through" {
+    const enhanced = @import("../portable_enhanced.zig").enabled;
+    const reference = @import("../reference_frame.zig");
+    const extended = [8]u8{ 1, 0, 0, 0, 0, 0, 0, 2 };
+    const peer_extended = [8]u8{ 3, 0, 0, 0, 0, 0, 0, 2 };
+    const auxiliary = [6]u8{ 0x0d, 1, 0, 0, 0, 1 };
+    const csl_ies = [8]u8{ 0x04, 0x0d, 0xe8, 0x03, 0x35, 0x0c, 0x80, 0x3f };
+    const vendor_ies = [8]u8{ 0x04, 0, 0x5e, 0, 0, 0, 0x80, 0x3f };
+    const secured = [5]u8{ 4, 0xa1, 0xa2, 0xa3, 0xa4 };
+    const Form = struct { bytes: []const u8, for_us: enum { yes, coordinator, unaddressed, no }, ack: frame.Ack = .none };
+    const secured_ack: frame.Ack = if (enhanced) .enhanced else .none;
+    const forms = [_]Form{
+        // Addressed to us, version 0, 1 and 2. All but one name no source PAN.
+        .{ .for_us = .yes, .ack = .legacy, .bytes = &.{ 0x61, 0x88, 7, 0x34, 0x12, 1, 0, 3, 0, 0xda } },
+        .{ .for_us = .yes, .ack = .legacy, .bytes = &.{ 0x61, 0x98, 7, 0x34, 0x12, 1, 0, 3, 0, 0xda } },
+        .{ .for_us = .yes, .ack = .enhanced, .bytes = &.{ 0x61, 0xa8, 7, 0x34, 0x12, 1, 0, 3, 0, 0xda } },
+        .{ .for_us = .yes, .ack = .enhanced, .bytes = &([_]u8{ 0x61, 0xaa, 7, 0x34, 0x12, 1, 0, 3, 0 } ++ vendor_ies ++ .{0xda}) },
+        .{ .for_us = .yes, .ack = secured_ack, .bytes = &([_]u8{ 0x69, 0xa8, 7, 0x34, 0x12, 1, 0, 3, 0 } ++ auxiliary ++ secured) },
+        .{ .for_us = .yes, .ack = secured_ack, .bytes = &([_]u8{ 0x69, 0xaa, 7, 0x34, 0x12, 1, 0, 3, 0 } ++ auxiliary ++ csl_ies ++ secured) },
+        .{ .for_us = .yes, .ack = secured_ack, .bytes = &([_]u8{ 0x6b, 0xaa, 7, 0x34, 0x12, 1, 0, 3, 0 } ++ auxiliary ++ csl_ies ++ secured) },
+        .{ .for_us = .yes, .ack = .enhanced, .bytes = &.{ 0x21, 0xa8, 7, 0x34, 0x12, 1, 0, 0x34, 0x12, 3, 0, 0xda } },
+        .{ .for_us = .yes, .ack = .enhanced, .bytes = &([_]u8{ 0x61, 0xe8, 7, 0x34, 0x12, 1, 0 } ++ peer_extended ++ .{0xda}) },
+        .{ .for_us = .yes, .ack = .enhanced, .bytes = &([_]u8{ 0x21, 0xec, 7, 0x34, 0x12 } ++ extended ++ peer_extended ++ .{0xda}) },
+        .{ .for_us = .yes, .ack = .enhanced, .bytes = &([_]u8{ 0x61, 0xec, 7 } ++ extended ++ peer_extended ++ .{0xda}) },
+        .{ .for_us = .yes, .bytes = &.{ 0x41, 0xa8, 7, 0x34, 0x12, 0xff, 0xff, 3, 0, 0xda } },
+        // No destination: ours by the source PAN, then another PAN's.
+        .{ .for_us = .coordinator, .bytes = &.{ 0x21, 0x80, 7, 0x34, 0x12, 3, 0, 0xda } },
+        .{ .for_us = .coordinator, .bytes = &.{ 0x21, 0xa0, 7, 0x34, 0x12, 3, 0, 0xda } },
+        .{ .for_us = .unaddressed, .bytes = &.{ 0x21, 0x80, 7, 0x78, 0x56, 3, 0, 0xda } },
+        .{ .for_us = .unaddressed, .bytes = &.{ 0x21, 0xa0, 7, 0x78, 0x56, 3, 0, 0xda } },
+        // Addressed to another PAN or device.
+        .{ .for_us = .no, .bytes = &.{ 0x61, 0x98, 7, 0x78, 0x56, 1, 0, 3, 0, 0xda } },
+        .{ .for_us = .no, .bytes = &.{ 0x61, 0x98, 7, 0x34, 0x12, 5, 0, 3, 0, 0xda } },
+        .{ .for_us = .no, .bytes = &.{ 0x61, 0xa8, 7, 0x78, 0x56, 1, 0, 3, 0, 0xda } },
+        .{ .for_us = .no, .bytes = &.{ 0x61, 0xa8, 7, 0x34, 0x12, 5, 0, 3, 0, 0xda } },
+        .{ .for_us = .no, .bytes = &.{ 0x41, 0xa8, 7, 0x78, 0x56, 0xff, 0xff, 3, 0, 0xda } },
+        .{ .for_us = .no, .bytes = &([_]u8{ 0x61, 0xec, 7 } ++ peer_extended ++ extended ++ .{0xda}) },
+        .{ .for_us = .no, .bytes = &([_]u8{ 0x69, 0xaa, 7, 0x78, 0x56, 1, 0, 3, 0 } ++ auxiliary ++ csl_ies ++ secured) },
+        .{ .for_us = .no, .bytes = &.{ 0x61, 0x20, 7, 0x78, 0x56, 0xda } },
+    };
+    for ([_]enum { off, coordinator, unaddressed }{ .off, .coordinator, .unaddressed }) |setting| {
+        if (setting == .unaddressed and !enhanced) continue;
+        const settings: frame.Filter = .{
+            .pan = 0x1234,
+            .short = 1,
+            .extended = extended,
+            .coordinator = setting == .coordinator,
+            .accept_unaddressed = if (enhanced) setting == .unaddressed else {},
+        };
+        for (forms) |form| {
+            const deliver = switch (form.for_us) {
+                .yes => true,
+                .coordinator => setting != .off,
+                .unaddressed => setting == .unaddressed,
+                .no => false,
+            };
+            try equal(frame.Reception{ .deliver = deliver, .ack = form.ack }, frame.receive(settings, form.bytes, true));
+            const model = reference.receive(&.{
+                .pan = settings.pan,
+                .short = settings.short,
+                .extended = settings.extended,
+                .coordinator = settings.coordinator,
+                .accept_unaddressed = setting == .unaddressed,
+            }, form.bytes, true);
+            try equal(deliver, model.accepted);
+        }
+    }
+}
+
 test "step 2 enhanced address filter ignores source PAN for destinationless data and commands" {
     if (!@import("../portable_enhanced.zig").enabled) return error.SkipZigTest;
     const reference = @import("../reference_frame.zig");
