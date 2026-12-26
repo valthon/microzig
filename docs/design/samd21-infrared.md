@@ -1,6 +1,6 @@
 # SAMD21 infrared
 
-Covers: port/microchip/samd21/src/hal/infrared.zig, drivers/src/ir/nec.zig, examples/microchip/samd21/src/ir_self_test.zig
+Covers: port/microchip/samd21/src/hal/infrared.zig, port/microchip/samd21/src/hal/events.zig, drivers/src/ir/nec.zig, examples/microchip/samd21/src/ir_self_test.zig
 
 Citations are those of [`samd21.md`](samd21.md): "DS" is the data sheet DS40001882L, "ER" the silicon
 errata DS80000760M, both for device variant A. Times are at the nominal 48 MHz unless said otherwise.
@@ -162,9 +162,9 @@ The receiver module gives a low level while it sees the carrier. The path to the
 - The EIC line is an event line of [`samd21-eic.md`](samd21-eic.md). The event is active while the pin is low,
   that is, during a mark.
 - The event system's channel is asynchronous, which needs no clock (DS 24.6.2.5.1) and is the only mode a TC
-  works with (ER 1.17.2). `USER` is written before `CHANNEL` (DS 24.6.2.3). This driver is the only user of
-  the event system in this port, so it uses channel 0 and there is no separate driver; the second user
-  brings one.
+  works with (ER 1.17.2). `USER` is written before `CHANNEL` (DS 24.6.2.3). The driver has
+  event channel 0. The other user of the event system is the [DMAC](samd21-dmac.md#rings), and
+  `hal/events.zig` says who has which channel.
 - TC3 has event action `PWP`: `CC0` holds the mark, `CC1` the period from one mark to the next, and the
   counter starts again with each mark (DS 30.6.2.7.2). With a prescaler of 16 a tick is a third of a
   microsecond and the counter wraps after 21.8 ms.
