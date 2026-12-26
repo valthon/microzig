@@ -56,7 +56,7 @@ test "lines span reads and handle batched commands and CRLF" {
     try std.testing.expectEqual(expected.len, count);
 }
 
-test "drop an oversized line and clears partial input at disconnect" {
+test "drop an oversized line and clear partial input at disconnect" {
     var lines: Lines = .{};
     for (0..Lines.capacity + 1) |_| try std.testing.expect(lines.push('x') == null);
     for ("uf2\n") |byte| try std.testing.expect(lines.push(byte) == null);

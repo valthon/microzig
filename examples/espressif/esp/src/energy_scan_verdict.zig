@@ -1,6 +1,7 @@
 //! Bounds and verdicts for the energy scans of the portable IEEE 802.15.4 driver
-//! (docs/design/esp-ieee802154.md, "Timing of a scan" and "Bench: GAP-scan"). Times
-//! are in microseconds.
+//! (docs/design/esp-ieee802154.md, "Timing of a scan" and "Bench: GAP-scan"), and
+//! for the single energy detections of the legacy driver. Times are in
+//! microseconds.
 const std = @import("std");
 const Interval = @import("bench_timing_verdict.zig").Interval;
 const Verdict = @import("timed_launch_verdict.zig").Verdict;
@@ -27,6 +28,15 @@ pub const refused_record_early_us = refused_early_us + 2 * service_us;
 /// How long after its end time the driver may serve a scan's end.
 pub const late_us = occupancy_us + service_us;
 
+const symbol_us = 16;
+/// The legacy driver's own work before and after a detection.
+const detection_software_us = 60;
+/// How much longer than asked a call of the legacy driver may take: the rounding
+/// to a whole symbol, the receiver's ramp and the driver's work. It is short
+/// enough that microseconds written as symbols, which make even 15 us last 240 us,
+/// never pass.
+const detection_over_us = symbol_us + ramp_us + detection_software_us;
+
 /// The mean time from one piece's start to the next.
 const start_to_start_us = 1_200;
 /// The CPU time that a scan may take.
@@ -38,6 +48,18 @@ pub const End = enum { in_time, early, late };
 pub fn judge_end(after_end_us: i64, allowed_early_us: u32) End {
     if (after_end_us < -@as(i64, allowed_early_us)) return .early;
     return if (after_end_us > late_us) .late else .in_time;
+}
+
+/// The longest that a call of the legacy driver may take.
+pub fn detection_limit_us(asked_us: u32) u32 {
+    return asked_us + detection_over_us;
+}
+
+/// `shortest_us`: the shortest of several calls of the legacy driver that asked for
+/// `asked_us`. An interrupt can only lengthen a call.
+pub fn judge_detection(asked_us: u32, shortest_us: u32) End {
+    if (shortest_us < asked_us) return .early;
+    return if (shortest_us > detection_limit_us(asked_us)) .late else .in_time;
 }
 
 /// The mean time from one start to the next, from the first and the last of
@@ -204,6 +226,22 @@ test "a scan's end is held to its end time" {
         .{ -1_402, refused_record_early_us, .in_time },
         .{ -1_403, refused_record_early_us, .early },
     }) |case| try expectEqual(case[2], judge_end(case[0], case[1]));
+}
+
+test "a detection lasts as long as asked, and not as many symbols" {
+    for ([_]struct { u32, u32, End }{
+        .{ 15, 14, .early },
+        .{ 15, 15, .in_time },
+        .{ 15, 237, .in_time },
+        .{ 15, 238, .late },
+        .{ 65_535, 65_534, .early },
+        .{ 65_535, 65_535 + detection_over_us, .in_time },
+        .{ 65_535, 65_536 + detection_over_us, .late },
+    }) |case| try expectEqual(case[2], judge_detection(case[0], case[1]));
+    // Microseconds written as symbols, and a CCA of 8 us where 8 symbols are due.
+    for ([_]u32{ 15, 128, 1_000, 10_000, 65_535 }) |us|
+        try expectEqual(.late, judge_detection(us, us * symbol_us));
+    try expectEqual(.early, judge_detection(8 * symbol_us, symbol_us));
 }
 
 test "a scan's load is its pace and the CPU time that it takes" {

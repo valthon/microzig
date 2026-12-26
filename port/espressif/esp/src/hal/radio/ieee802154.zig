@@ -324,17 +324,18 @@ pub const Radio = struct {
         return frames.tx.wait_for_completion(&io, ack, self.config.tx.completion_wait_symbols(frame_version));
     }
 
-    /// Average RSSI (dBm) plus CCA decision. Duration is microseconds; like
-    /// IDF's LL API it is bounded to u16. Standalone CCA uses eight us.
+    /// Average RSSI (dBm) plus CCA decision. The duration in microseconds is
+    /// rounded up to whole 16 us symbols.
     pub fn energy_detect(self: *Radio, duration_us: u16) Error!Energy {
         try self.check();
         if (duration_us == 0) return error.InvalidDuration;
+        const measure = frames.detection(duration_us);
         configure_mac(self.config);
         clear_events(Event.all);
-        mac.ED_SCAN_DURATION.modify(.{ .ED_SCAN_DURATION = duration_us });
+        mac.ED_SCAN_DURATION.modify(.{ .ED_SCAN_DURATION = measure.symbols });
         command(.ed_start);
         defer self.stop();
-        const deadline = now() + @as(u64, duration_us) + 10_000;
+        const deadline = now() + measure.timeout_us;
         while (now() < deadline) {
             const events = mac.EVENT_STATUS.read().EVENT_STATUS;
             clear_events(events);
@@ -348,8 +349,9 @@ pub const Radio = struct {
         return error.Timeout;
     }
 
+    /// Measures for eight symbols, as the CCA before a transmission does.
     pub fn cca(self: *Radio) Error!bool {
-        return !(try self.energy_detect(8)).busy;
+        return !(try self.energy_detect(frames.timing.cca_us)).busy;
     }
 
     fn stop(self: *Radio) void {

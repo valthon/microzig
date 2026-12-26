@@ -371,7 +371,7 @@ Other results identify their boards and runs below; dates are included where rec
 | `radio` (Wi-Fi station)                       | yes | yes | `tcp_server`, `selftest_wifi_*` (image boot)       | see "Wi-Fi station and RTOS" | see "Wi-Fi station and RTOS" |
 | `radio.espnow` (ESP-NOW, polling) | yes | yes | `selftest_espnow`, two boards, same image, no AP; expected `DONE pass=9 fail=0` | 6/6 runs with a C6 peer, `DONE pass=9 fail=0` (2026-11-23) | 11/11 runs on Super Mini ESP32-C6 and XIAO ESP32-C6 (2026-11-23); see "ESP-NOW (C3 and C6)" |
 | `radio.ieee802154` (raw MAC, polling)          | no  | yes | `selftest_ieee802154` (image boot, H2 peer, no wiring) | n/a    | 4/4, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 alone and 3 runs with both (2026-11-20) |
-| `radio.ieee802154` frame security (levels 1–7), enhanced ACKs | no | yes | `selftest_ieee802154_sec` (image boot, two C6 boards, no wiring); expected `DONE pass=11 fail=0` | n/a | 11/11 on both Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs booted together and 2 with an 8 s stagger (each board first once); ESP32-H2 (ESP-IDF v5.5.1) received the version-2 enhanced ACK (`Rx ack 20 bytes`) |
+| `radio.ieee802154` frame security (levels 1–7), enhanced ACKs | no | yes | `selftest_ieee802154_sec` (image boot, two C6 boards, no wiring); every check passes and `DONE` reports `fail=0` on both | n/a | before the energy detection checks: 11/11 on both Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs booted together and 2 with an 8 s stagger (each board first once); ESP32-H2 (ESP-IDF v5.5.1) received the version-2 enhanced ACK (`Rx ack 20 bytes`) |
 | `rtos`                                        | yes | yes | `rtos`: expected `DONE pass=6 fail=0`, five ordered items + empty-queue timeout | 6/6, 3 runs (24ebc5d1) | 6/6, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (24ebc5d1) |
 | `systimer`                                    | yes | yes | `systimer`: expected `DONE pass=4 fail=0`, four IRQs + three 1 s intervals, TIMG0 reference, +/-100 us | 4/4, 3 runs (2026-11-20) | 4/4, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (2026-11-20) |
 | custom CPU/APB clocks                         | yes | yes | `custom_clock_config`: expected `DONE pass=3 fail=0`, CPU/APB register readback at 20 MHz + 100 ms ROM busy delay vs systimer, +/-100 us | 3/3, 3 runs (2026-11-20) | 3/3, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (2026-11-20) |
@@ -865,11 +865,12 @@ software wait and a 108-symbol hardware floor.
 Latched completion events are consumed before declaring a software timeout, including
 when the calling task resumes after the ACK deadline.
 `energy_detect` averages
-RSSI over 1–65535 us, and `cca` samples for 8 us.
+RSSI over 1–65535 us, rounded up to whole 16 us symbols, and `cca` samples for
+eight symbols (128 us).
 
 The C6 public TRM v1.2 does not document the radio MAC register protocol.
 IDF v5.5.1's [raw driver, lines 876–890](https://github.com/espressif/esp-idf/blob/v5.5.1/components/ieee802154/driver/esp_ieee802154_dev.c#L876-L890)
-issues one hardware CCA_TX_START (8 us CCA) or TX_START; its
+issues one hardware CCA_TX_START (8-symbol CCA) or TX_START; its
 [abort handling, lines 613–635](https://github.com/espressif/esp-idf/blob/v5.5.1/components/ieee802154/driver/esp_ieee802154_dev.c#L613-L635)
 reports missing ACK or busy CCA to the upper layer. The
 [OpenThread adapter, lines 354–362](https://github.com/espressif/esp-idf/blob/v5.5.1/components/openthread/src/port/esp_openthread_radio.c#L354-L362)
@@ -1420,13 +1421,16 @@ within 10 s; channel 25, PAN 0x3254, public test key c0…cf, identifier mode
 1/index 1. Discovery uses full extended addresses, and their numeric order
 assigns roles (`ROLE coordinator` or `ROLE responder`). No H2 or wiring is
 needed. Its context sets `accept_unauthenticated` for the level-4 check.
-Eleven PASS/FAIL lines cover delivery/decryption at levels 1–7,
-enhanced ACKs (secured when data is secured) with header IEs, legacy unsecured
+Before it looks for its peer, each board times `energy_detect` and `cca` with the
+CPU's cycle counter. A call must last at least as long as asked, and at most
+222 us longer: one 16 us symbol of rounding, the receiver's 146 us ramp and 60 us
+for the driver. These checks need no second board. The PASS/FAIL lines after them
+cover delivery/decryption at levels 1–7, enhanced ACKs (secured when data is secured) with header IEs, legacy unsecured
 ACKs, tampered MIC rejection, and replay rejection. The responder's level 1–7,
 `enhanced_ack` and `legacy_ack` checks require an ACK actually transmitted
 (`Frame.ack_transmitted`, and for enhanced ACKs `Ack.transmitted()`) as well as
 the expected received security level; RX_DONE alone cannot pass them. Both
-boards emit `SELFTEST ieee802154_sec DONE pass=11 fail=0` on success, within a
+boards emit `SELFTEST ieee802154_sec DONE` with `fail=0` on success, within a
 45 s deadline after each boot (55 s from the first boot with a 10 s stagger).
 Per-stage diagnostics print TX input/DMA bytes, software-derived expected wire
 output, raw RX/ACK bytes (including MIC), decrypted data, auxiliary
@@ -1468,9 +1472,10 @@ below. Give `tx` one number per octet, such as `tx 0x41 0xd8`:
    `finish_events` containing ACK_TX_DONE (bit 2), then `enhanced_ack: PASS`.
    The remaining self-test checks are not exercised by this run and report FAIL.
 
-Evidence: on hardware, image boot, `selftest_ieee802154_sec` passed 11/11 on
-both the Super Mini ESP32-C6 and the XIAO ESP32-C6 in 3 runs booted together
-and 2 runs with boots staggered by 8 s (each board booting first once). With
+Evidence: on hardware, image boot, `selftest_ieee802154_sec`, then without the
+energy detection checks, passed 11/11 on both the Super Mini ESP32-C6 and the
+XIAO ESP32-C6 in 3 runs booted together and 2 runs with boots staggered by 8 s
+(each board booting first once). With
 the procedure above, an ESP32-H2 (ESP-IDF v5.5.1) received the C6's version-2
 enhanced ACK, with its destination address (`Rx ack 20 bytes`). With another
 extended address set, it reported `Failure reason: 3`.
