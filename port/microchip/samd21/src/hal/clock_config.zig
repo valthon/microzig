@@ -7,6 +7,12 @@ pub const Config = struct {
         return if (config.source == .osc8m) 8_000_000 else 48_000_000;
     }
 
+    /// The slow end of the oscillator's tolerance.
+    pub fn minimum_hz(config: Config) u32 {
+        // DS Tables 37-52 and 37-57.
+        return if (config.source == .osc8m) 7_800_000 else 45_000_000;
+    }
+
     pub fn maximum_hz(config: Config) u32 {
         // DS Tables 37-52 and 37-57.
         return if (config.source == .osc8m) 8_160_000 else 49_000_000;
@@ -45,6 +51,14 @@ test "flash timing table edges" {
     try expect(@as(?u2, null), table_wait_states(48_000_001, 2700));
     try expect(@as(?u2, null), table_wait_states(8_000_000, 1619));
     try expect(@as(?u2, null), table_wait_states(8_000_000, 3631));
+}
+
+test "the range of each oscillator contains its nominal rate" {
+    const expect = @import("std").testing.expect;
+    for ([_]Config{ .{}, .{ .source = .osc8m } }) |config| {
+        try expect(config.minimum_hz() < config.nominal_hz());
+        try expect(config.maximum_hz() > config.nominal_hz());
+    }
 }
 
 test "a 32 kHz source takes dividers up to 32" {

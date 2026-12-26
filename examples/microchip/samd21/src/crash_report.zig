@@ -48,9 +48,9 @@ const Record = extern struct {
 /// `test_magic` starts the test's own record. A test that has not entered a step is in step 0.
 pub fn start(region: hal.flash.Region, test_magic: u32) bool {
     const reset_cause = p.PM.RCAUSE.raw;
-    const crashed = p.PM.RCAUSE.read().WDT != 0 and trace.magic == Trace.valid;
+    const after_crash = crashed();
     trace.magic = 0;
-    if (crashed) {
+    if (after_crash) {
         store(region, reset_cause);
         return true;
     }
@@ -65,6 +65,11 @@ pub fn start(region: hal.flash.Region, test_magic: u32) bool {
     };
     trace.magic = Trace.valid;
     return false;
+}
+
+/// Whether the previous run hung or panicked. Until `start`.
+pub fn crashed() bool {
+    return p.PM.RCAUSE.read().WDT != 0 and trace.magic == Trace.valid;
 }
 
 fn start_watchdog() hal.clocks.Error!void {
@@ -118,6 +123,16 @@ pub fn panic(message: []const u8, return_address: ?usize) noreturn {
     // DS 18.6.2.4. Any value but the key resets at once.
     wdt.CLEAR.write_raw(0);
     while (true) {}
+}
+
+/// Puts `note` in front of the text that `start` stores if the previous run `crashed`. For what a test does about that
+/// run before it calls `start`.
+pub fn annotate(note: []const u8) void {
+    var i: usize = text_length;
+    while (i > 0) {
+        i -= 1;
+        trace.text[i] = if (i < note.len) note[i] else trace.text[i - note.len];
+    }
 }
 
 fn set_text(text: []const u8) void {

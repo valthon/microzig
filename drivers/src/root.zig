@@ -243,6 +243,8 @@ pub const net = struct {
 pub const storage = struct {
     pub const sd_card = @import("storage/sd_card.zig");
     pub const SD_Card = sd_card.SD_Card;
+    pub const spi_nor = @import("storage/spi_nor.zig");
+    pub const SPI_NOR = spi_nor.SPI_NOR;
 };
 
 pub const kv_store = @import("kv_store.zig");
@@ -316,6 +318,7 @@ test {
     _ = DateTime;
     _ = kv_store;
     _ = storage.sd_card;
+    _ = storage.spi_nor;
     _ = net.frame_checksum;
     _ = net.phy_c22;
 

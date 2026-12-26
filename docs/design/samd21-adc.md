@@ -113,8 +113,9 @@ No interrupt is enabled.
 | --- | --- | --- |
 | Light sensor, thermistor, proximity | PA11, PA09, PA04 | not used for anything else. A sequence of `read` calls in the foreground |
 | Proximity | PA04 | two readings, without the infrared LED and during the carrier of a short [`Transmitter.send`](samd21-infrared.md#light-for-the-proximity-sensor). The sensor ignores steady light |
-| Analog pads | A1 to A7 | the same pins are PTC lines and serial pins. A pad has one user at a time, and the image decides which. |
+| Analog pads | A1 to A7 | the same pins are PTC lines and serial pins. A pad has one user at a time, and the image decides which. The touch driver sets function B as well, so a pad can go from one to the other without a step between |
 | Audio output | PA02 | the DAC and `AIN0` share function B. The ADC reads the DAC through its internal input instead |
+| PTC | none | it has its own converter (DS Figure 36-2). See [`samd21-touch.md`](samd21-touch.md) |
 
 ### Timing budget
 

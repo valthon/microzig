@@ -15,6 +15,7 @@ pub const Config = clock.Config;
 pub const config: Config = microzig.options.hal.clock orelse
     if (microzig.config.has_board and @hasDecl(microzig.board, "clock")) microzig.board.clock else .{};
 pub const main_hz = config.nominal_hz();
+pub const min_hz = config.minimum_hz();
 pub const max_hz = config.maximum_hz();
 pub const flash_wait_states = clock.wait_states(main_hz, config.min_supply_mv);
 
