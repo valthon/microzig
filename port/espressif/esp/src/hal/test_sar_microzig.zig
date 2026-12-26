@@ -10,6 +10,10 @@ pub const interrupt = struct {
     } {
         return .{};
     }
+
+    pub fn critical_sections(comptime _: anytype) type {
+        return interrupt;
+    }
 };
 
 const Register = enum {

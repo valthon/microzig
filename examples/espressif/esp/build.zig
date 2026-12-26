@@ -174,6 +174,7 @@ pub fn build(b: *std.Build) void {
         "src/bench_cca_occupied.zig",
         "src/bench_timing_verdict.zig",
         "src/energy_scan_verdict.zig",
+        "src/rng_rank.zig",
         "src/timed_launch_verdict.zig",
         "src/timed_rxafter_verdict.zig",
         "src/usj_hold_loss.zig",
@@ -240,6 +241,7 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "src/ieee802154_longest_frame.zig",
         "src/timed_ack_verdict.zig",
+        "src/timed_gaps_verdict.zig",
         "src/timed_rxafter_exchange_test.zig",
     }) |path| {
         const frame_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -1428,7 +1430,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_ieee802154_iface", .file = "src/selftest_ieee802154_iface.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_filter", .file = "src/selftest_ieee802154_filter.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_backoff", .file = "src/selftest_ieee802154_backoff.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ieee802154_rng", .file = "src/selftest_ieee802154_rng.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_timed", .file = "src/selftest_ieee802154_timed.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ieee802154_timed_gaps", .file = "src/selftest_ieee802154_timed_gaps.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_timed_measure", .file = "src/selftest_ieee802154_timed_measure.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_timed_measure_160", .file = "src/selftest_ieee802154_timed_measure_160.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_timed_measure_ble", .file = "src/selftest_ieee802154_timed_measure_coex.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
@@ -2012,7 +2016,8 @@ pub fn build(b: *std.Build) void {
                 fw.exe.root_module.addOptions("nvs_test_options", options);
             }
 
-            if (std.mem.eql(u8, example.name, "selftest_flash")) {
+            const is_flash_test = std.mem.eql(u8, example.name, "selftest_flash");
+            if (is_flash_test or std.mem.eql(u8, example.name, "selftest_ieee802154_timed_gaps")) {
                 const options = b.addOptions();
                 const table_offset = if (target_enum == .esp32_h2)
                     h2_flash_test_table_offset orelse flash_test_table_offset
@@ -2021,8 +2026,10 @@ pub fn build(b: *std.Build) void {
                 options.addOption(?u32, "table_offset", table_offset);
                 fw.exe.root_module.addOptions("flash_test_options", options);
                 fw.exe.root_module.addAnonymousImport("flash_test_partition_table", .{ .root_source_file = flash_table_file });
-                const filename = b.fmt("firmware/{s}_selftest_flash_partitions.bin", .{target_desc.prefix});
-                b.getInstallStep().dependOn(&b.addInstallFile(flash_table_file, filename).step);
+                if (is_flash_test) {
+                    const filename = b.fmt("firmware/{s}_selftest_flash_partitions.bin", .{target_desc.prefix});
+                    b.getInstallStep().dependOn(&b.addInstallFile(flash_table_file, filename).step);
+                }
             }
 
             if (std.mem.eql(u8, example.name, "selftest_sleep_h2_timer") and target_enum == .esp32_h2) {

@@ -1014,6 +1014,15 @@ pub const Radio = struct {
         hooks.check_age = if (age_us) |us| @as(u52, us) * 16 else null;
     }
 
+    /// Send ACKs that the check would withhold. The driver relies on no answer
+    /// to what the MAC does with them.
+    pub fn bench_force_ack(self: *Radio, forced: bool) void {
+        const hooks = self.ack_bench();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        hooks.force = forced;
+    }
+
     /// Send ACKs from a word-aligned address instead of the driver's odd one.
     pub fn bench_align_ack(self: *Radio, aligned: bool) void {
         const hooks = self.ack_bench();

@@ -493,8 +493,8 @@ ends a hold.
 | [portable.zig:540](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L540) Bench owed-ACK park stimulus | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
 | [portable.zig:553](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L553) Park settlement entry | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
 | [portable.zig:847](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L847) Bench foreground SFD bracket | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable.zig:1439](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1439) Foreground RNG word check | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable.zig:1448](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1448) Foreground entropy time | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable.zig:1448](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1448) Foreground RNG word check | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable.zig:1457](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1457) Foreground entropy time | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
 | [portable_coex_recovery.zig:39](../../port/espressif/esp/src/hal/radio/ieee802154/portable_coex_recovery.zig#L39) K overrun probe baseline | Public SYSTIMER | C1, raw progress distinguishes overrun | C2 for a clock fault | Retire K before probing | C5 for a clock fault |
 | [portable_coex_recovery.zig:43](../../port/espressif/esp/src/hal/radio/ieee802154/portable_coex_recovery.zig#L43) K overrun probe progress | Public SYSTIMER | C1, raw progress distinguishes overrun | C2 for a clock fault | Retire K before probing | C5 for a clock fault |
 | [portable_core.zig:236](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L236) Recovery baseline | Raw SYSTIMER | Timeout, backward step or no advance by bound | C2 on failed Enable | C3 blocks acquisition | C5 rebase on advance |

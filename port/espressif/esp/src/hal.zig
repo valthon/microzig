@@ -58,6 +58,7 @@ pub const rng = if (is_p4) clic_unported("rng") else if (is_s31) struct {
     pub const sar_entropy = rng_impl.sar_entropy;
     pub const sar_entropy_ready = rng_impl.sar_entropy_ready;
     pub const random_u32_checked = rng_impl.random_u32_checked;
+    pub const CriticalSectionSite = rng_impl.CriticalSectionSite;
 };
 pub const rmt = if (compatibility.chip == .esp32_s31) @import("hal/rmt/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("rmt") else @import("hal/rmt.zig");
 pub const rom = if (compatibility.has_clic) clic_unported("rom") else @import("hal/rom.zig");
