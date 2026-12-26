@@ -9,6 +9,7 @@ const assessment = @import("portable_assessment.zig");
 const core = @import("portable_core.zig");
 const timing = @import("portable_timing.zig");
 const enhanced_mac = @import("portable_enhanced.zig");
+const ack_first = @import("portable_ack_first.zig");
 const launch_waits = @import("portable_launch_waits.zig");
 const scan_bench = @import("portable_scan_bench.zig");
 const security = @import("security.zig");
@@ -121,6 +122,11 @@ pub const launch_bench = enhanced_mac.launch_bench;
 /// The timed-launch measurement, on top of the self-test's bench.
 pub const launch_probe = launch_bench and enhanced_mac.launch_probe;
 
+/// The ACK step's self-test, on top of the timed-launch self-test's bench: the
+/// image root declares `esp_ieee802154_ack_bench`.
+pub const ack_bench = launch_bench and @hasDecl(root, "esp_ieee802154_ack_bench") and root.esp_ieee802154_ack_bench;
+pub const AckBench = @import("portable_ack_bench.zig");
+
 pub const TickSpan = launch_waits.TickSpan;
 
 pub const LaunchBench = struct {
@@ -138,6 +144,8 @@ pub const LaunchBench = struct {
     /// Here, not in the executor: a further field there would move others in
     /// the self-test's image.
     probe: if (launch_probe) LaunchProbe else void = if (launch_probe) .{} else {},
+    /// Here for the same reason.
+    ack: if (ack_bench) AckBench.Bench else void = if (ack_bench) .{} else {},
 
     pub const Held = launch_waits.Held;
 
@@ -394,12 +402,25 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         /// The radio deadline had passed when its post-arm comparison ran:
         /// hold the software wake until Resolve clears the deadline.
         deadline_due: if (core.enhanced) bool else void = if (core.enhanced) false else {},
-        /// The comparator is armed. Isolation turns its interrupt enable off
-        /// and keeps its work enable, so a target passed in a park stays
-        /// latched; acquisition turns the interrupt back on. An arm made in
-        /// a park leaves the interrupt enable to that acquisition.
-        deadline_armed: if (core.enhanced) bool else void = if (core.enhanced) false else {},
+        extended: Extended = .{},
         launch_bench_state: if (launch_bench) LaunchBench else void = if (launch_bench) .{} else {},
+
+        const Extended = if (core.enhanced) struct {
+            /// The comparator is armed. Isolation turns its interrupt enable off
+            /// and keeps its work enable, so a target passed in a park stays
+            /// latched; acquisition turns the interrupt back on. An arm made in
+            /// a park leaves the interrupt enable to that acquisition.
+            deadline_armed: bool = false,
+            samples: ack_first.Samples = .{},
+            backoffs: enhanced_mac.Backoffs = .{},
+        } else struct {};
+
+        /// The caller holds the mask, and has not sampled the latches since
+        /// it took it.
+        pub inline fn begin_service(self: *Self) void {
+            if (core.enhanced) self.extended.samples.begin_service();
+            if (ack_bench) self.launch_bench_state.ack.begin(self);
+        }
 
         pub inline fn calibrated_rssi(self: *const Self, raw: i8) i8 {
             return @import("portable_rx_metrics.zig").rssi(variant.is_h2, raw, self.rssi_offset);
@@ -731,6 +752,11 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             return @truncate(@backingInt(self.public_clock.last.?));
         }
 
+        /// The last clock read that succeeded.
+        pub inline fn raw_ticks(self: *const Self) ack_first.Ticks {
+            return @backingInt(self.public_clock.last.?);
+        }
+
         pub fn latch_clock_fault(self: *Self) linksection(".iram1.esp154") void {
             if (self.clock_fault) return;
             self.clock_fault = true;
@@ -756,6 +782,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 .arm = state.arm,
                 .failure = if (self.clock_fault) .clock_stalled else if (self.startup_fault) .interrupt_isolation else null,
             };
+            if (ack_bench) self.launch_bench_state.ack.before_sample(self, state, kind);
             // Establish retirement before sampling the latches. A busy sample
             // keeps the producer pinned even if it finishes during this read.
             // Read abort reasons after their latches, including in the guard.
@@ -769,11 +796,15 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             const guard_rx = if (kind == .guard) mac.RX_STATUS.read().RX_STATE else null;
             const process = mac.TXRX_STATUS.read();
             const quiescent = stopped(process);
+            if (ack_bench) self.launch_bench_state.ack.at_latches(self);
             const snapshot = event_register.sample_latches(mac, self, fence);
             const latched = snapshot.raw;
             const rx = snapshot.rx;
             const tx = snapshot.tx;
             const now = snapshot.now;
+            // A failed clock read leaves an older time behind, which is safe.
+            const date = if (comptime !core.enhanced) {} else if (self.clock_fault) 0 else self.extended.samples.take(self.raw_ticks());
+            if (ack_bench) self.launch_bench_state.ack.after_sample(self, state, kind, self.raw_ticks(), date);
             if (launch_probe) self.sample_close(kind, guard_rx orelse rx.RX_STATE, @bitCast(process), latched);
             if (bench_diagnostics) self.coexistence.diagnostics.mac_sample = .{
                 @bitCast(process), latched, @bitCast(rx), @bitCast(tx),
@@ -859,7 +890,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 .arm = state.arm,
                 .bits = bits,
                 .rx_reason = if (bits.rx_abort) rx.RX_ABORT_STATUS else 0,
-                .tx_security_reason = if (comptime core.enhanced) tx.TX_SEC_ERROR_CODE else {},
+                .extended = if (comptime core.enhanced) .{
+                    .tx_security_reason = tx.TX_SEC_ERROR_CODE,
+                    .date = date,
+                } else .{},
                 .tx_reason = if (injected_break) 18 else if (bits.tx_abort) tx.TX_ABORT_STATUS else 0,
                 .rx_owned = rx_owned,
                 .rx_receiving = rx.RX_STATE > receive_sfd,
@@ -965,10 +999,15 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         }
 
         pub fn wait_park_progress(self: *Self, deadline: u64) linksection(".iram1.esp154") void {
-            while (!self.reached(deadline)) {
-                const events: Events = @bitCast(mac.EVENT_STATUS.read().EVENT_STATUS);
-                if (events.rx_end or events.own_ack or events.rx_abort) return;
-            }
+            ack_first.wait_park_progress(self, deadline);
+        }
+
+        pub inline fn record_poll(self: *Self) void {
+            if (core.enhanced) self.extended.samples.record(self.raw_ticks());
+        }
+
+        pub inline fn poll_latches(_: *Self) Events {
+            return @bitCast(mac.EVENT_STATUS.read().EVENT_STATUS);
         }
 
         pub fn park_retired(self: *Self) linksection(".iram1.esp154") bool {
@@ -1054,8 +1093,11 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         pub fn wait_ack(self: *Self, state: *core.State, deadline: u64) linksection(".iram1.esp154") core.Evidence {
             // The lifecycle caller holds the same mask as normal service. The
             // live sequencer continues and we service its terminal in that mask.
+            var first = ack_bench;
             while (true) {
                 const events = self.visible_events(mac.EVENT_STATUS.read().EVENT_STATUS);
+                if (ack_bench and first) self.launch_bench_state.ack.note_wait_ack(self);
+                if (ack_bench) first = false;
                 if (events.own_ack or events.rx_abort or events.watchdog or self.reached(deadline))
                     return self.read(state, .ack);
             }
@@ -1106,7 +1148,92 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             }
             // ESP-IDF v6.1.1 esp_ieee802154_sec.c and ieee802154_common_ll.h.
             // SEC_PAYLOAD_OFFSET counts octets from the MAC header, after PHR.
-            return security_registers.program(self, key, extended, @intCast(payload));
+            return self.program_security(key, extended, @intCast(payload));
+        }
+
+        pub inline fn program_security(self: *Self, key: *const [16]u8, extended: [8]u8, payload: u7) bool {
+            return security_registers.program(self, key, extended, payload);
+        }
+
+        // The writes of the ACK step (portable_ack_first.zig), which precede
+        // the batch of the settlement that they belong to.
+
+        pub inline fn load_ack_cipher(_: *Self, key: *const [16]u8) ack_aes.Cipher {
+            return ack_aes.Cipher.init_resident(key);
+        }
+
+        /// `dma` is the PHR. Clears the latches that the MAC set for `sampled`.
+        pub inline fn hand_over_ack(self: *Self, dma: *const u8, sampled: core.Bits) void {
+            const address = if (ack_bench) self.launch_bench_state.ack.ack_dma(dma) else dma;
+            mac.TXDMA_ADDR.write(.{ .TXDMA_ADDR = @intFromPtr(address) });
+            var events = @call(.always_inline, Events.encode, .{sampled});
+            events.deadline = false;
+            events.watchdog = false;
+            acknowledge(events);
+            fence();
+        }
+
+        /// The time that decides an ACK. Null once the clock has failed.
+        pub inline fn ack_clock(self: *Self) ?ack_first.Ticks {
+            if (instrumented) {
+                self.bench_delay(self.bench.ack_write_delay_us);
+                if (self.clock_fault) return null;
+            }
+            const now = self.read_clock_ticks() catch {
+                self.latch_clock_fault();
+                return null;
+            };
+            return if (ack_bench) self.launch_bench_state.ack.check(self, now) else now;
+        }
+
+        pub inline fn notify_ack(self: *Self, sequence: u32) void {
+            self.enhanced_ack = true;
+            mac.ENHANCE_ACK_CFG.write(.{ .TX_ENH_ACK_GENERATE_DONE_NOTIFY = 1 });
+            if (instrumented) self.trace_ack_step(.enhanced_notify, sequence);
+        }
+
+        pub inline fn write_ack_pending(self: *Self, pending: bool, sequence: u32) void {
+            mac.ACK_FRAME_PENDING_EN.modify(.{ .ACK_FRAME_PENDING_EN = @intFromBool(pending) });
+            if (instrumented) self.trace_ack_step(.legacy_pending, sequence);
+        }
+
+        pub inline fn mark_ack(self: *Self, state: *const core.State, comptime point: ack_first.Mark) void {
+            if (ack_bench) self.launch_bench_state.ack.mark(self, state, point);
+        }
+
+        /// The caller is about to give the mask up.
+        pub inline fn end_service(self: *Self, state: *const core.State, comptime exit: AckBench.Exit) void {
+            if (ack_bench) self.launch_bench_state.ack.before_look(self, state, exit);
+            if (comptime core.enhanced) self.extended.samples.look(self, state);
+            if (ack_bench) self.launch_bench_state.ack.after_look(self, state);
+        }
+
+        pub inline fn bench_raw_ticks(self: *Self) ?ack_first.Ticks {
+            return self.read_clock_ticks() catch null;
+        }
+
+        /// The time at `cycles`, just before this. It is not early.
+        pub inline fn bench_ticks_at(_: *Self, cycles: u32) ?ack_first.Ticks {
+            var latch: [2]u32 = undefined;
+            const ticks = @import("../../systimer_read.zig").try_read(ProbedCounter{ .latch = &latch }) catch return null;
+            return ticks -% (latch[0] -% cycles) / bench_cycles_per_tick;
+        }
+
+        /// Of the CPU clock that `Radio.init` requires for timed TX.
+        pub const bench_cycles_per_tick: u32 = if (variant.is_h2) 6 else 5;
+
+        pub inline fn bench_cycle_count(_: *const Self) u32 {
+            return cycle_count();
+        }
+
+        /// The driver settles for a shared radio reset.
+        pub inline fn bench_parking(self: *const Self) bool {
+            return pair_enabled and self.park_deadline() != null;
+        }
+
+        fn trace_ack_step(self: *Self, point: TracePoint, sequence: u32) linksection(".iram1.esp154") void {
+            const dsn: u13 = if (sequence == ack_first.absent) 0 else @intCast(sequence + 1);
+            self.trace_raw(point, self.clock(), mac.TX_STATUS.read().TX_STATE, mac.TXRX_STATUS.read().TX_PROC, dsn, 0, 0);
         }
 
         pub inline fn write_security_word(_: *Self, comptime word: security_registers.Word, value: u32) void {
@@ -1446,7 +1573,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             if (core.deadline_arm_enables_interrupt(self))
                 @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, true });
             @call(.always_inline, systimer.Alarm.set_enabled, .{ deadline_alarm, true });
-            self.deadline_armed = true;
+            self.extended.deadline_armed = true;
             const after = self.clock();
             if (self.clock_fault) return self.disarm_deadline();
             if (@as(i64, @bitCast(after -% at)) >= 0) {
@@ -1461,7 +1588,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             @call(.always_inline, systimer.Alarm.set_enabled, .{ deadline_alarm, false });
             @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, false });
             @call(.always_inline, systimer.Alarm.clear_interrupt, .{deadline_alarm});
-            self.deadline_armed = false;
+            self.extended.deadline_armed = false;
             if (self.deadline_due) {
                 self.deadline_due = false;
                 self.update_wake();
@@ -1506,8 +1633,9 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     .RXDMA_ADDR = @intFromPtr(state.queue.bytes(index)),
                 }),
                 .install_tx_dma => mac.TXDMA_ADDR.write(.{ .TXDMA_ADDR = @intFromPtr(&state.tx_dma) }),
-                .install_own_ack_dma => {
-                    if (!core.enhanced and instrumented and self.bench.longest_ack) pad_ack(&state.outgoing_ack);
+                // With the opt-in, the ACK step has made these three writes.
+                .install_own_ack_dma => if (comptime !core.enhanced) {
+                    if (instrumented and self.bench.longest_ack) pad_ack(&state.outgoing_ack);
                     mac.TXDMA_ADDR.write(.{ .TXDMA_ADDR = @intFromPtr(&state.outgoing_ack) });
                 },
                 .fence => fence(),
@@ -1560,7 +1688,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                         self.trace(.stop_command, after, mac.TX_STATUS.read().TX_STATE, mac.TXRX_STATUS.read().TX_PROC);
                     } else self.issue_stop(stop.issued_at);
                 },
-                .pending_bit => |pending| {
+                .pending_bit => |pending| if (comptime !core.enhanced) {
                     if (pair_enabled and self.startup_fault) continue;
                     if (instrumented) {
                         self.bench_delay(self.bench.ack_write_delay_us);
@@ -1569,18 +1697,11 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     mac.ACK_FRAME_PENDING_EN.modify(.{ .ACK_FRAME_PENDING_EN = @intFromBool(pending) });
                     if (instrumented) self.trace_ack_write(state, .legacy_pending);
                 },
-                .notify_enhanced_ack => {
+                .notify_enhanced_ack => if (comptime !core.enhanced) {
                     if (pair_enabled and self.startup_fault) continue;
                     if (instrumented) {
                         self.bench_delay(self.bench.ack_write_delay_us);
                         if (self.clock_fault) continue;
-                    }
-                    if (comptime core.enhanced) {
-                        if (!state.prepare_ack(self) or !enhanced_mac.ack_on_time(variant.is_h2, state.now, self.clock()) or self.clock_fault) {
-                            // The reducer clears the engine and reads it back.
-                            state.extension().security_results.ack_withheld = true;
-                            continue;
-                        }
                     }
                     self.enhanced_ack = true;
                     mac.ENHANCE_ACK_CFG.write(.{ .TX_ENH_ACK_GENERATE_DONE_NOTIFY = 1 });
@@ -1755,7 +1876,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 @call(.always_inline, systimer.Alarm.set_unit, .{ deadline_alarm, .unit0 });
                 @call(.always_inline, systimer.Alarm.set_mode, .{ deadline_alarm, .target });
                 @call(.always_inline, irq.map, .{ deadline_alarm.interrupt_source(), slot });
-                if (self.deadline_armed)
+                if (self.extended.deadline_armed)
                     @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, true });
             }
             self.owns_route = true;
@@ -2154,7 +2275,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             }
         }
 
-        fn reached(self: *Self, target: u64) linksection(".iram1.esp154") bool {
+        pub fn reached(self: *Self, target: u64) linksection(".iram1.esp154") bool {
             const now = self.clock();
             return self.clock_fault or @as(i64, @bitCast(now -% target)) >= 0;
         }

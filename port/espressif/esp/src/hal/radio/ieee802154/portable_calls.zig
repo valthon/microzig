@@ -12,6 +12,8 @@ const core = @import("portable_core.zig");
 const enhanced_mac = @import("portable_enhanced.zig");
 const qualification = @import("portable_qualification.zig");
 const as_void = @import("portable_lifecycle.zig").as_void;
+const ack_first = @import("portable_ack_first.zig");
+const keys = enhanced_mac.codec.keys;
 
 pub fn as_sample(reply: core.Reply) Interface.Error!i8 {
     return switch (reply) {
@@ -37,7 +39,7 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
             const len = copied orelse 255;
             const security = if (comptime core.enhanced) try enhanced_mac.codec.keys.TxPlan.prepare(request.bytes, request.security) else {};
             const csma_entropy = if (copied != null and request.csma_ca and request.max_csma_backoffs != 0)
-                Platform.entropy()
+                Platform.entropy(self)
             else
                 1;
             call.* = .{ .tx = .{
@@ -50,6 +52,7 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
                 .power = if (request.tx_power) |dbm| Platform.effective_power(dbm) else null,
                 .entropy = csma_entropy,
                 .security = security,
+                .resend = if (core.enhanced) security.hash_header(&Platform.state(self).extension().security, request.bytes) else {},
                 .receive_after = if (core.enhanced) request.receive_after else {},
             } };
         }
@@ -145,34 +148,61 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
                 _ = from(ptr).dispatch(.{ .setting = .{ .coordinator = .{ .enabled = enabled, .accept_unaddressed = true } } });
             }
 
-            fn set_mac_keys(ptr: *anyopaque, keys: *const Interface.MacKeys) Interface.Error!void {
-                const cs = Platform.mask();
-                defer cs.leave();
+            fn set_mac_keys(ptr: *anyopaque, incoming: *const Interface.MacKeys) Interface.Error!void {
                 const self = from(ptr);
                 if (!Platform.owns(self)) return error.InvalidState;
-                try Platform.state(self).extension().security.keys.install(keys);
+                var next = Platform.state(self).extension().security.keys;
+                defer next.wipe();
+                try next.install(incoming);
+                @call(core.masked_call, publish_keys, .{ self, &next });
+            }
+
+            fn publish_keys(self: *Handle, next: *keys.Keys) linksection(core.masked_text("portable_calls.publish_keys")) void {
+                const cs = Platform.mask();
+                defer cs.leave();
+                Platform.state(self).extension().publish_keys(next);
             }
 
             fn raise_frame_counter(ptr: *anyopaque, counter: u32) void {
+                const self = from(ptr);
+                if (Platform.owns(self)) @call(core.masked_call, raise_masked, .{ self, counter });
+            }
+
+            fn raise_masked(self: *Handle, counter: u32) linksection(core.masked_text("portable_calls.raise_masked")) void {
                 const cs = Platform.mask();
                 defer cs.leave();
-                const self = from(ptr);
-                if (Platform.owns(self)) Platform.state(self).extension().security.keys.raise(counter);
+                Platform.state(self).extension().security.keys.raise(counter);
             }
 
             fn set_csl(ptr: *anyopaque, csl: ?Interface.Csl) Interface.Error!void {
-                const cs = Platform.mask();
-                defer cs.leave();
                 const self = from(ptr);
                 if (!Platform.owns(self)) return error.InvalidState;
-                Platform.state(self).extension().security.csl = if (csl != null and csl.?.period != 0) csl else null;
+                var next: keys.State = .{ .probes = Platform.state(self).extension().security.probes };
+                next.csl = if (csl != null and csl.?.period != 0) csl else null;
+                set_peers(self, &next);
+            }
+
+            fn set_peers(self: *Handle, next: *const keys.State) void {
+                var peers: ack_first.Peers = .{};
+                peers.rebuild(next);
+                @call(core.masked_call, publish_peers, .{ self, next, &peers });
+            }
+
+            fn publish_peers(self: *Handle, next: *const keys.State, peers: *const ack_first.Peers) linksection(core.masked_text("portable_calls.publish_peers")) void {
+                const cs = Platform.mask();
+                defer cs.leave();
+                Platform.state(self).extension().publish_peers(next, peers);
             }
 
             fn set_csl_sample_time(ptr: *anyopaque, sample: u64) void {
+                const self = from(ptr);
+                if (Platform.owns(self)) @call(core.masked_call, set_sample_masked, .{ self, sample });
+            }
+
+            fn set_sample_masked(self: *Handle, sample: u64) linksection(core.masked_text("portable_calls.set_sample_masked")) void {
                 const cs = Platform.mask();
                 defer cs.leave();
-                const self = from(ptr);
-                if (Platform.owns(self)) Platform.state(self).extension().security.sample_us = sample;
+                Platform.state(self).extension().security.sample_us = sample;
             }
 
             fn clock_accuracy(_: *anyopaque) Interface.ClockAccuracy {
@@ -184,11 +214,12 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
             }
 
             fn set_ack_probing(ptr: *anyopaque, peer: Interface.Peer, metrics: Interface.LinkMetrics) Interface.Error!void {
-                const cs = Platform.mask();
-                defer cs.leave();
                 const self = from(ptr);
                 if (!Platform.owns(self)) return error.InvalidState;
-                try Platform.state(self).extension().security.set_probe(peer, metrics);
+                const installed = &Platform.state(self).extension().security;
+                var next: keys.State = .{ .csl = installed.csl, .probes = installed.probes };
+                try next.set_probe(peer, metrics);
+                set_peers(self, &next);
             }
 
             fn capabilities(ptr: *anyopaque) Interface.Capabilities {
@@ -222,6 +253,7 @@ pub fn Table(comptime Handle: type, comptime Platform: type) type {
                 return from(ptr).observe(.fault_pending).fault;
             }
             fn notify(ptr: *anyopaque, hook: ?Interface.Notify) void {
+                if (comptime core.enhanced) enhanced_mac.check_notify(hook);
                 _ = from(ptr).dispatch(.{ .notify = hook });
             }
             fn promiscuous(ptr: *anyopaque) bool {

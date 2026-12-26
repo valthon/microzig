@@ -64,15 +64,7 @@ pub fn label() []const u8 {
     };
 }
 
-/// What a coexistence image's other protocol does during the measurement.
-pub const Load = enum {
-    /// It has not been started.
-    none,
-    /// It runs and sends nothing.
-    idle,
-    active,
-};
-var load: Load = .none;
+var load: timed.Load = .none;
 
 fn set_override(value: verdict.Override) void {
     override = value;
@@ -98,7 +90,7 @@ pub fn measure(s: *Session, limits: verdict.Limits) void {
 }
 
 fn measure_loads(s: *Session, limits: verdict.Limits) void {
-    for (std.enums.values(Load)) |value| {
+    for (std.enums.values(timed.Load)) |value| {
         root.partner.enter(value) catch |err| {
             s.abandoned("partner_start", err);
             break;

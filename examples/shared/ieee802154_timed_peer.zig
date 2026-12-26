@@ -1,7 +1,12 @@
-//! Air protocol between the ESP timed 802.15.4 self-test (the DUT) and its
+//! Air protocol between the ESP timed 802.15.4 self-tests (the DUT) and their
 //! nRF52840 reference. The DUT sends a plan of frames and energy scans; the
 //! peer runs it, logs what it sent, heard and scanned, and returns the log on
 //! request. Plan and log times count from the end of the plan command's SFD.
+//!
+//! A plan can also send frames that the DUT has written, its templates, and the
+//! peer returns the bytes of every ACK and DUT frame in its log. It does not
+//! judge them, and needs no key. An ACK that its driver would not match, such as
+//! one without a sequence number, it can still hear and log.
 const std = @import("std");
 
 pub const channel = 25;
@@ -19,8 +24,11 @@ pub const reference_len = header_len + 1;
 pub const max_steps = 6;
 pub const log_capacity = 64;
 pub const entries_per_frame = 14;
+pub const template_slots = 4;
+/// Bytes of a template that its command carries. The rest is a pattern.
+pub const max_prefix_len = 48;
 
-pub const Op = enum(u8) { plan = 'P', query = 'Q', entries = 'E', finish = 'F', reference = 'R', launch = 'D', _ };
+pub const Op = enum(u8) { plan = 'P', query = 'Q', entries = 'E', finish = 'F', reference = 'R', launch = 'D', template = 'T', fetch = 'C', capture = 'B', _ };
 
 pub const Step = struct {
     kind: enum(u8) { send, scan } = .send,
@@ -33,6 +41,10 @@ pub const Step = struct {
     /// Frame length without the FCS.
     len: u8 = reference_len,
     ack: bool = false,
+    /// Send this template instead of a reference frame. It has its own length
+    /// and its own ACK request. With `ack`, log every ACK on air after it as
+    /// `overheard`, for a template whose ACK the peer's driver does not wait for.
+    template: ?u8 = null,
     /// Scan length.
     duration_us: u16 = 0,
     /// A frame's TX power. Null: the peer's own. Sent in the place of a scan's
@@ -68,6 +80,8 @@ pub const Kind = enum(u8) {
     send_failed,
     heard,
     scan,
+    /// An ACK on air after the template with this sequence number.
+    overheard,
     _,
 };
 
@@ -82,7 +96,56 @@ pub const Entry = struct {
     const size = 7;
 };
 
+/// A frame that the DUT writes for the peer to send. The peer sets its sequence
+/// number and nothing else. A frame that suppresses it has it in the last octet.
+pub const Template = struct {
+    slot: u8,
+    /// Frame length without the FCS.
+    len: u8,
+    prefix: [max_prefix_len]u8 = undefined,
+    prefix_len: u8,
+
+    pub fn init(slot: u8, len: u8, prefix: []const u8) Template {
+        var template: Template = .{ .slot = slot, .len = len, .prefix_len = @intCast(prefix.len) };
+        @memcpy(template.prefix[0..prefix.len], prefix);
+        return template;
+    }
+
+    /// The frame with this sequence number.
+    pub fn write(self: *const Template, out: *[max_frame_len]u8, sequence: u8) []const u8 {
+        for (out, 0..) |*byte, i| byte.* = @truncate(i);
+        @memcpy(out[0..self.prefix_len], self.prefix[0..self.prefix_len]);
+        const suppressed = out[1] & 0x31 == 0x21;
+        out[if (suppressed) self.len - 1 else 2] = sequence;
+        return out[0..self.len];
+    }
+
+    fn is_valid(self: *const Template) bool {
+        return self.slot < template_slots and self.len >= 3 and self.len <= max_frame_len and self.prefix_len <= self.len;
+    }
+};
+
+/// Part of the frame that belongs to a log entry: the ACK that an `acked` entry
+/// got or an `overheard` one means, or the DUT frame that a `heard` one means.
+pub const Capture = struct {
+    token: u8,
+    index: u8,
+    /// Of the whole frame, without the FCS. Zero if there is none.
+    total: u8,
+    offset: u8,
+    /// End of the captured frame's SFD.
+    at_us: u32,
+    bytes: [chunk]u8 = undefined,
+    len: u8 = 0,
+
+    pub const chunk = 100;
+    const fixed_len = 8;
+};
+
 pub const Command = union(enum) {
+    template: Template,
+    /// Read a `Capture` of the log entry at `index`.
+    fetch: struct { token: u8, index: u8, offset: u8 },
     plan: Plan,
     query: struct { token: u8, first: u8 },
     /// `undecided`: checks whose measurement did not resolve their limit.
@@ -120,6 +183,8 @@ pub fn encode_command(out: *[max_frame_len]u8, sequence: u8, command: *const Com
         .plan => .plan,
         .query => .query,
         .finish => .finish,
+        .template => .template,
+        .fetch => .fetch,
     });
     const body = out[header_len..];
     switch (command.*) {
@@ -127,7 +192,7 @@ pub fn encode_command(out: *[max_frame_len]u8, sequence: u8, command: *const Com
             body[0..2].* = .{ plan.token, plan.len };
             for (plan.steps[0..plan.len], 0..) |step, i| {
                 const raw = body[2 + i * Step.size ..][0..Step.size];
-                raw[0..6].* = .{ @backingInt(step.kind), step.sequence, step.count, step.channel, step.len, @intFromBool(step.ack) };
+                raw[0..6].* = .{ @backingInt(step.kind), step.sequence, step.count, step.channel, step.len, @as(u8, @intFromBool(step.ack)) | (if (step.template) |slot| slot + 1 else 0) << 1 };
                 std.mem.writeInt(u32, raw[6..10], step.delay_us, .little);
                 std.mem.writeInt(u32, raw[10..14], step.spacing_us, .little);
                 const power: u16 = if (step.power_dbm) |dbm| 0x100 | @as(u16, @as(u8, @bitCast(dbm))) else 0;
@@ -144,6 +209,15 @@ pub fn encode_command(out: *[max_frame_len]u8, sequence: u8, command: *const Com
             std.mem.writeInt(u16, body[2..4], totals.failed, .little);
             std.mem.writeInt(u16, body[4..6], totals.undecided, .little);
             return out[0 .. header_len + 6];
+        },
+        .template => |*template| {
+            body[0..3].* = .{ template.slot, template.len, template.prefix_len };
+            @memcpy(body[3..][0..template.prefix_len], template.prefix[0..template.prefix_len]);
+            return out[0 .. header_len + 3 + @as(usize, template.prefix_len)];
+        },
+        .fetch => |fetch| {
+            body[0..3].* = .{ fetch.token, fetch.index, fetch.offset };
+            return out[0 .. header_len + 3];
         },
     }
 }
@@ -170,7 +244,8 @@ pub fn decode_command(bytes: []const u8) ?Command {
                     .count = raw[2],
                     .channel = raw[3],
                     .len = raw[4],
-                    .ack = raw[5] != 0,
+                    .ack = raw[5] & 1 != 0,
+                    .template = if (raw[5] >> 1 == 0) null else (raw[5] >> 1) - 1,
                     .delay_us = std.mem.readInt(u32, raw[6..10], .little),
                     .spacing_us = std.mem.readInt(u32, raw[10..14], .little),
                 };
@@ -182,6 +257,7 @@ pub fn decode_command(bytes: []const u8) ?Command {
                     .scan => step.duration_us = last,
                 }
                 if (step.count == 0 or step.len < reference_len or step.len > max_frame_len) return null;
+                if (step.template) |slot| if (slot >= template_slots) return null;
             }
             return .{ .plan = plan };
         },
@@ -191,6 +267,12 @@ pub fn decode_command(bytes: []const u8) ?Command {
             .failed = std.mem.readInt(u16, body[2..4], .little),
             .undecided = std.mem.readInt(u16, body[4..6], .little),
         } } else null,
+        .template => {
+            if (body.len < 3 or body[2] > max_prefix_len or body.len != 3 + @as(usize, body[2])) return null;
+            const template: Template = .init(body[0], body[1], body[3..]);
+            return if (template.is_valid()) .{ .template = template } else null;
+        },
+        .fetch => return if (body.len == 3) .{ .fetch = .{ .token = body[0], .index = body[1], .offset = body[2] } } else null,
         else => return null,
     }
 }
@@ -230,6 +312,30 @@ pub fn decode_entries(bytes: []const u8) ?Entries {
     return result;
 }
 
+/// The part of `frame` from `offset` on that fits.
+pub fn encode_capture(out: *[max_frame_len]u8, sequence: u8, token: u8, index: u8, at_us: u32, frame: []const u8, offset: u8) []const u8 {
+    write_header(out, peer, dut, sequence, true, .capture);
+    const start = @min(offset, frame.len);
+    const bytes = frame[start..@min(frame.len, start + Capture.chunk)];
+    const body = out[header_len..];
+    body[0..4].* = .{ token, index, @intCast(frame.len), @intCast(start) };
+    std.mem.writeInt(u32, body[4..8], at_us, .little);
+    @memcpy(body[Capture.fixed_len..][0..bytes.len], bytes);
+    return out[0 .. header_len + Capture.fixed_len + bytes.len];
+}
+
+pub fn decode_capture(bytes: []const u8) ?Capture {
+    if (operation(bytes, peer) != .capture) return null;
+    const body = bytes[header_len..];
+    if (body.len < Capture.fixed_len) return null;
+    const part = body[Capture.fixed_len..];
+    const total, const offset = .{ body[2], body[3] };
+    if (part.len > Capture.chunk or total > max_frame_len or offset + part.len > total) return null;
+    var result: Capture = .{ .token = body[0], .index = body[1], .total = total, .offset = offset, .at_us = std.mem.readInt(u32, body[4..8], .little), .len = @intCast(part.len) };
+    @memcpy(result.bytes[0..part.len], part);
+    return result;
+}
+
 /// A frame the peer sends for a plan. One that asks for an ACK is addressed
 /// to the DUT, the others are broadcast.
 pub fn encode_reference(out: *[max_frame_len]u8, sequence: u8, token: u8, len: u8, ack: bool) []const u8 {
@@ -265,7 +371,7 @@ pub fn dut_sequence(bytes: []const u8) ?u8 {
     if (bytes.len < 9 or bytes[0] & 0x07 != 1) return null;
     if (std.mem.readInt(u16, bytes[3..5], .little) != pan or std.mem.readInt(u16, bytes[7..9], .little) != dut) return null;
     if (operation(bytes, dut)) |op| switch (op) {
-        .plan, .query, .finish => return null,
+        .plan, .query, .finish, .template, .fetch => return null,
         else => {},
     };
     return bytes[2];
@@ -305,6 +411,9 @@ pub const peer_suite = "ieee802154_timed_peer";
 /// launch lead, and short enough that a new plan soon replaces an old one.
 pub const queue_lead_us = 3_000;
 const report_period_us = 2_000_000;
+/// From a frame's SFD to after the longest ACK of the longest frame, and before
+/// the ESP board asks for the log.
+const overhear_us = 8_000;
 
 /// The peer: runs the DUT's plans on `Radio`, the 802.15.4 radio interface or
 /// a host model with its calls.
@@ -319,8 +428,14 @@ pub fn Peer(comptime Radio: type) type {
         token: u8 = 0,
         log: [log_capacity]Entry = undefined,
         logged: u8 = 0,
+        /// The frame that belongs to the log entry at the same index.
+        captures: [log_capacity]Captured = undefined,
+        templates: [template_slots]?Template = @splat(null),
         busy: Busy = .none,
-        query: ?u8 = null,
+        /// ACKs on air until then belong to the template with this sequence number.
+        /// The radio is promiscuous and sends no ACK meanwhile.
+        overhearing: ?struct { sequence: u8, until: u64 } = null,
+        query: ?Query = null,
         sequence: u8 = 0,
         failures: u32 = 0,
         totals: ?@FieldType(Command, "finish") = null,
@@ -329,6 +444,23 @@ pub fn Peer(comptime Radio: type) type {
         line: [160]u8 = undefined,
         len: usize = 0,
         written: usize = 0,
+
+        const Query = union(enum) {
+            entries: u8,
+            capture: struct { index: u8, offset: u8 },
+        };
+
+        const Captured = struct {
+            at_us: u32 = 0,
+            len: u8 = 0,
+            bytes: [max_frame_len]u8 = undefined,
+
+            fn set(self: *Captured, at_us: u32, bytes: []const u8) void {
+                self.at_us = at_us;
+                self.len = @intCast(bytes.len);
+                @memcpy(self.bytes[0..bytes.len], bytes);
+            }
+        };
 
         const Busy = union(enum) {
             none,
@@ -361,14 +493,15 @@ pub fn Peer(comptime Radio: type) type {
                             else => .send_failed,
                         };
                         // Without its SFD capture the frame is no reference.
-                        self.record(sent.token, if (sent.sfd == null) .send_failed else kind, sent.sequence, sent.sfd orelse self.epoch, 0);
+                        const captured = self.record(sent.token, if (sent.sfd == null) .send_failed else kind, sent.sequence, sent.sfd orelse self.epoch, 0);
+                        if (captured) |capture| if (done.ack) |ack| if (ack.timestamp_us) |at| capture.set(self.since_epoch(at), ack.bytes);
                     }
                     try self.listen();
                 },
                 .energy_scan_done => |peak| {
                     if (self.busy == .scan) {
                         const scan = self.busy.scan;
-                        self.record(scan.token, .scan, scan.sequence, scan.start, peak);
+                        _ = self.record(scan.token, .scan, scan.sequence, scan.start, peak);
                     }
                     try self.listen();
                 },
@@ -380,27 +513,46 @@ pub fn Peer(comptime Radio: type) type {
                 .rx_error, .cca_done => {},
             };
             if (self.busy != .none) return;
-            if (self.query) |first| return self.reply(first);
+            if (self.query) |query| return self.reply(query);
             const schedule = if (self.schedule) |*schedule| schedule else return;
+            const now = self.radio.now_us();
             const action = schedule.next() orelse {
+                if (self.overhearing) |overhearing| if (now < overhearing.until) return;
+                self.stop_overhearing();
                 self.schedule = null;
                 return;
             };
             const at = self.epoch + action.at_us;
-            const now = self.radio.now_us();
             switch (action.step.kind) {
                 .send => {
                     if (now + queue_lead_us < at) return;
                     var buffer: [max_frame_len]u8 = undefined;
-                    const bytes = encode_reference(&buffer, action.sequence, self.token, action.step.len, action.step.ack);
-                    try self.radio.transmit(&.{
+                    const bytes = if (action.step.template) |slot| bytes: {
+                        const template = self.templates[slot] orelse {
+                            _ = self.record(self.token, .send_failed, action.sequence, at, 0);
+                            schedule.advance();
+                            return;
+                        };
+                        if (action.step.ack) {
+                            self.radio.set_promiscuous(true);
+                            self.overhearing = .{ .sequence = action.sequence, .until = at + overhear_us };
+                        }
+                        break :bytes template.write(&buffer, action.sequence);
+                    } else encode_reference(&buffer, action.sequence, self.token, action.step.len, action.step.ack);
+                    self.radio.transmit(&.{
                         .bytes = bytes,
                         .channel = action.step.channel,
                         .csma_ca = false,
                         .max_frame_retries = 0,
                         .tx_power = action.step.power_dbm,
                         .tx_at_us = at,
-                    });
+                    }) catch |err| {
+                        if (err != error.InvalidFrame) return err;
+                        // A template that this driver does not send.
+                        _ = self.record(self.token, .send_failed, action.sequence, at, 0);
+                        schedule.advance();
+                        return;
+                    };
                     schedule.advance();
                     self.busy = .{ .send = .{ .token = self.token, .sequence = action.sequence } };
                 },
@@ -416,6 +568,11 @@ pub fn Peer(comptime Radio: type) type {
         fn listen(self: *Self) !void {
             self.busy = .none;
             try self.radio.receive(channel);
+        }
+
+        fn stop_overhearing(self: *Self) void {
+            if (self.overhearing != null) self.radio.set_promiscuous(false);
+            self.overhearing = null;
         }
 
         fn received(self: *Self, rx: anytype) void {
@@ -435,26 +592,49 @@ pub fn Peer(comptime Radio: type) type {
                     self.token = plan.token;
                     self.logged = 0;
                     self.query = null;
+                    self.stop_overhearing();
                 },
                 .query => |query| if (query.token == self.token) {
-                    self.query = query.first;
+                    self.query = .{ .entries = query.first };
                 },
                 .finish => |totals| self.totals = totals,
+                .template => |template| self.templates[template.slot] = template,
+                .fetch => |fetch| if (fetch.token == self.token and fetch.index < self.logged) {
+                    self.query = .{ .capture = .{ .index = fetch.index, .offset = fetch.offset } };
+                },
             } else if (dut_sequence(rx.bytes)) |sequence| {
-                self.record(self.token, .heard, sequence, stamp, rx.rssi);
+                if (self.record(self.token, .heard, sequence, stamp, rx.rssi)) |capture| capture.set(self.since_epoch(stamp), rx.bytes);
+            } else if (self.overhearing) |overhearing| {
+                if (rx.bytes.len < 2 or rx.bytes[0] & 0x07 != 2) return;
+                if (self.record(self.token, .overheard, overhearing.sequence, stamp, rx.rssi)) |capture| capture.set(self.since_epoch(stamp), rx.bytes);
             }
         }
 
-        fn record(self: *Self, token: u8, kind: Kind, sequence: u8, at: u64, dbm: i8) void {
-            if (token != self.token or self.logged == self.log.len) return;
-            self.log[self.logged] = .{ .kind = kind, .sequence = sequence, .at_us = @truncate(at -% self.epoch), .dbm = dbm };
-            self.logged += 1;
+        fn since_epoch(self: *const Self, at: u64) u32 {
+            return @truncate(at -% self.epoch);
         }
 
-        fn reply(self: *Self, first: u8) !void {
+        /// The new entry's place for a frame, empty. Null if there is no entry.
+        fn record(self: *Self, token: u8, kind: Kind, sequence: u8, at: u64, dbm: i8) ?*Captured {
+            if (token != self.token or self.logged == self.log.len) return null;
+            self.log[self.logged] = .{ .kind = kind, .sequence = sequence, .at_us = self.since_epoch(at), .dbm = dbm };
+            const capture = &self.captures[self.logged];
+            capture.at_us = 0;
+            capture.len = 0;
+            self.logged += 1;
+            return capture;
+        }
+
+        fn reply(self: *Self, query: Query) !void {
             self.sequence +%= 1;
             var buffer: [max_frame_len]u8 = undefined;
-            const bytes = encode_entries(&buffer, self.sequence, self.token, self.log[0..self.logged], first);
+            const bytes = switch (query) {
+                .entries => |first| encode_entries(&buffer, self.sequence, self.token, self.log[0..self.logged], first),
+                .capture => |part| bytes: {
+                    const capture = &self.captures[part.index];
+                    break :bytes encode_capture(&buffer, self.sequence, self.token, part.index, capture.at_us, capture.bytes[0..capture.len], part.offset);
+                },
+            };
             try self.radio.transmit(&.{ .bytes = bytes, .channel = channel, .csma_ca = false });
             self.busy = .reply;
             self.query = null;
@@ -490,6 +670,8 @@ test "commands survive encoding and foreign frames decode to nothing" {
         .{ .kind = .scan, .sequence = 0x40, .count = 3, .delay_us = 100_000, .spacing_us = 5_000, .channel = second_channel, .duration_us = 3_000 },
         .{ .sequence = 9, .delay_us = 1 << 20, .len = 40, .ack = true },
         .{ .sequence = 10, .delay_us = 1 << 19, .power_dbm = -20 },
+        .{ .sequence = 11, .delay_us = 1, .template = 0 },
+        .{ .sequence = 12, .delay_us = 1, .template = template_slots - 1, .ack = true },
     };
     var buffer: [max_frame_len]u8 = undefined;
     const plan: Command = .{ .plan = .init(0xa5, &steps) };
@@ -515,6 +697,65 @@ test "a full plan fits one frame" {
     var buffer: [max_frame_len]u8 = undefined;
     const steps: [max_steps]Step = @splat(.{ .sequence = 1, .delay_us = 1 });
     try expect(encode_command(&buffer, 0, &.{ .plan = .init(1, &steps) }).len <= max_frame_len);
+}
+
+test "a template reaches the peer and is the same frame on both sides" {
+    var buffer: [max_frame_len]u8 = undefined;
+    const prefix: [max_prefix_len]u8 = @splat(0xee);
+    for ([_]Template{ .init(0, 3, &.{ 1, 2 }), .init(template_slots - 1, max_frame_len, &prefix) }) |template| {
+        const bytes = encode_command(&buffer, 9, &.{ .template = template });
+        try expectEqual(null, dut_sequence(bytes));
+        try expectEqual(null, decode_command(bytes[0 .. bytes.len - 1]));
+        const decoded = decode_command(bytes).?.template;
+        try expectEqual(template.slot, decoded.slot);
+        var sent: [max_frame_len]u8 = undefined;
+        var expected: [max_frame_len]u8 = undefined;
+        try std.testing.expectEqualSlices(u8, template.write(&expected, 0x55), decoded.write(&sent, 0x55));
+        try expectEqual(template.len, decoded.write(&sent, 0x55).len);
+        try expectEqual(0x55, sent[2]);
+    }
+    // Version 2 without a sequence number.
+    const suppressed: Template = .init(0, 20, &.{ 0x61, 0xa9, 0x34, 0x12 });
+    var sent: [max_frame_len]u8 = undefined;
+    try expectEqual(0x34, suppressed.write(&sent, 0x55)[2]);
+    try expectEqual(0x55, sent[19]);
+    for ([_]Template{ .init(template_slots, 20, &.{1}), .init(0, 2, &.{1}), .init(0, max_frame_len + 1, &.{1}), .init(0, 4, &.{ 1, 2, 3, 4, 5 }) }) |template|
+        try expectEqual(null, decode_command(encode_command(&buffer, 9, &.{ .template = template })));
+    const plan: Plan = .init(1, &.{.{ .sequence = 1, .delay_us = 1, .template = template_slots }});
+    try expectEqual(null, decode_command(encode_command(&buffer, 9, &.{ .plan = plan })));
+}
+
+test "a captured frame of any length comes back in parts" {
+    var frame: [max_frame_len]u8 = undefined;
+    for (&frame, 0..) |*byte, i| byte.* = @truncate(i * 7);
+    var buffer: [max_frame_len]u8 = undefined;
+    for ([_]usize{ 0, 1, Capture.chunk, Capture.chunk + 1, max_frame_len }) |len| {
+        var copy: [max_frame_len]u8 = undefined;
+        var filled: u8 = 0;
+        while (true) {
+            const bytes = encode_capture(&buffer, 1, 8, 63, 123_456, frame[0..len], filled);
+            try expect(bytes.len <= max_frame_len);
+            const part = decode_capture(bytes).?;
+            try expectEqual(8, part.token);
+            try expectEqual(63, part.index);
+            try expectEqual(123_456, part.at_us);
+            try expectEqual(len, part.total);
+            try expectEqual(filled, part.offset);
+            @memcpy(copy[filled..][0..part.len], part.bytes[0..part.len]);
+            filled += part.len;
+            if (filled == part.total) break;
+            try expect(part.len != 0);
+        }
+        try std.testing.expectEqualSlices(u8, frame[0..len], copy[0..filled]);
+    }
+    // A part past the frame's end is empty, and one that claims more is no part.
+    const past = encode_capture(&buffer, 1, 8, 0, 0, frame[0..10], 200);
+    try expectEqual(0, decode_capture(past).?.len);
+    const bytes = encode_capture(&buffer, 1, 8, 0, 0, frame[0..10], 0);
+    buffer[header_len + 2] = 9;
+    try expectEqual(null, decode_capture(bytes));
+    const fetch = decode_command(encode_command(&buffer, 4, &.{ .fetch = .{ .token = 1, .index = 2, .offset = 100 } })).?.fetch;
+    try expectEqual(100, fetch.offset);
 }
 
 test "the log pages through frames" {

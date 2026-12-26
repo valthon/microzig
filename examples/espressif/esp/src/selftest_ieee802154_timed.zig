@@ -46,9 +46,18 @@ const suite = if (measuring or gaps) root.suite else "ieee802154_timed";
 
 /// The suite's name in a result line. A measuring image adds the override
 /// that was in force.
-fn label() []const u8 {
+pub fn label() []const u8 {
     return if (measuring) root.label() else suite;
 }
+
+/// What a coexistence image's other protocol does during a measurement.
+pub const Load = enum {
+    /// It has not been started.
+    none,
+    /// It runs and sends nothing.
+    idle,
+    active,
+};
 
 pub const channel = protocol.channel;
 pub const step_us = verdict.step_us;
@@ -110,9 +119,12 @@ pub fn main() void {
 fn run() !void {
     if (@hasDecl(root, "prepare_radio")) try root.prepare_radio();
     heap = try bench.microzig.Allocator.init_with_heap(main_stack_len);
+    // The driver takes its memory from here. Without enough the start fails.
+    print("RESULT {s} start heap_free={d}", .{ label(), heap.free_heap() });
     defer retire(&session);
     errdefer bench.report_failure(suite, &device, false);
     session.radio = try bench.open(&device, heap.allocator(), protocol.dut);
+    print("RESULT {s} opened heap_free={d}", .{ label(), heap.free_heap() });
     const s = &session;
     s.radio.set_extended_address(extended);
     try s.radio.set_mac_keys(&.{
@@ -171,9 +183,12 @@ noinline fn idle_usable(s: *Session) !bool {
     return idle.usable();
 }
 
+/// Also after a start that failed, when `s.radio` has no value: the driver
+/// itself takes these calls in any state.
 fn retire(s: *Session) void {
-    s.radio.disable() catch |err| s.abandoned("disable", err);
-    while (bench.poll_with_fault_log(s.radio)) |_| {}
+    const radio = device.ieee802154_radio();
+    radio.disable() catch |err| s.abandoned("disable", err);
+    while (bench.poll_with_fault_log(radio)) |_| {}
     device.deinit() catch |err| s.abandoned("deinit", err);
 }
 
@@ -195,6 +210,8 @@ pub const Session = struct {
     page: ?protocol.Entries = null,
     /// Log pages delivered, repeats included.
     pages: u32 = 0,
+    /// The last part of a captured frame, for an image that asks for one.
+    part: if (gaps) ?protocol.Capture else void = if (gaps) null else {},
 
     log: [protocol.log_capacity]protocol.Entry = undefined,
     logged: usize = 0,
@@ -234,7 +251,12 @@ pub const Session = struct {
     }
 
     pub fn poll(self: *Session) !void {
-        while (bench.poll_with_fault_log(self.radio)) |event| switch (event) {
+        while (bench.poll_with_fault_log(self.radio)) |event| try self.handle(event);
+    }
+
+    /// Before the next `poll`, which takes the frame's buffer back.
+    pub fn handle(self: *Session, event: Radio.Event) !void {
+        switch (event) {
             .rx => |rx| {
                 if (protocol.decode_entries(rx.bytes)) |entries| {
                     self.page = entries;
@@ -243,7 +265,9 @@ pub const Session = struct {
                     if (self.heard == self.references.len) return error.TooManyFrames;
                     self.references[self.heard] = .{ .sequence = sequence, .ack_sent = rx.ack_sent, .at_us = rx.timestamp_us };
                     self.heard += 1;
-                } else if (gaps) root.receive_frame(rx);
+                } else if (gaps) {
+                    if (protocol.decode_capture(rx.bytes)) |part| self.part = part else root.receive_frame(rx);
+                }
             },
             .rx_error => |err| if (err == .aborted) {
                 self.aborted += 1;
@@ -255,7 +279,7 @@ pub const Session = struct {
             },
             .fault => return error.HardwareFault,
             else => {},
-        };
+        }
     }
 
     pub fn wait_until(self: *Session, at_us: u64) !void {
@@ -313,7 +337,7 @@ pub const Session = struct {
     }
 
     /// Null without an ACK.
-    fn command(self: *Session, value: *const protocol.Command, commands: *verdict.Unanswered) !?Tx {
+    pub fn command(self: *Session, value: *const protocol.Command, commands: *verdict.Unanswered) !?Tx {
         var buffer: [protocol.max_frame_len]u8 = undefined;
         self.sequence +%= 1;
         const bytes = protocol.encode_command(&buffer, self.sequence, value);

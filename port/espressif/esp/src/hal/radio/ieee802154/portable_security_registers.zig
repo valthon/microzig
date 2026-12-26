@@ -14,7 +14,7 @@ const address_words = [_]Word{ .SEC_EXTEND_ADDRESS0, .SEC_EXTEND_ADDRESS1 };
 
 pub const Control = struct { enabled: bool, payload: u7 };
 
-pub fn program(bus: anytype, key: *const [16]u8, extended: [8]u8, payload: u7) bool {
+pub fn program(bus: anytype, key: *const [16]u8, extended: [8]u8, payload: u7) linksection(".iram1.esp154") bool {
     inline for (key_words, 0..) |reg, i|
         bus.write_security_word(reg, words.load(key[i * 4 ..][0..4]));
     inline for (address_words, 0..) |reg, i|

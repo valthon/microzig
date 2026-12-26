@@ -258,6 +258,9 @@ const Worker = struct {
         if (!running) return .stop;
         pending = false;
         if (clock_failed) fatal.panic("association pause deadline clock failed");
+        const incumbent = Radio.pause_incumbent_locked();
+        if (incumbent) |mac| mac.pause_begin_service_locked();
+        defer if (incumbent) |mac| mac.pause_end_service_locked();
         if (state.status.phase != .fault_cleanup) service_locked();
         if (state.status.phase == .fault_cleanup) return .{ .cleanup = pinned.? };
         return .idle;
@@ -328,6 +331,21 @@ const TestRadio = struct {
     sleeps: usize = 0,
     resumes: usize = 0,
     restored_idle: ?bool = null,
+    /// Services that the worker started, in all and before each sampling call.
+    services: usize = 0,
+    sampled_in: [2]?usize = .{ null, null },
+    ended_after: [3]usize = @splat(0),
+    /// How long Sleep takes.
+    sleep_us: u64 = 0,
+
+    pub fn pause_begin_service_locked(self: *TestRadio) void {
+        self.services += 1;
+    }
+
+    /// What the worker had done when its service ended.
+    pub fn pause_end_service_locked(self: *TestRadio) void {
+        self.ended_after = .{ self.services, self.sleeps, self.resumes };
+    }
 
     fn pause_incumbent_locked() ?*TestRadio {
         return incumbent;
@@ -345,6 +363,8 @@ const TestRadio = struct {
 
     fn pause_sleep_locked(self: *TestRadio) void {
         self.sleeps += 1;
+        self.sampled_in[0] = self.services;
+        if (self.sleep_us != 0) TestWorker.set_time(live_clock() + self.sleep_us);
     }
 
     const pause_can_owe_idle = true;
@@ -355,6 +375,7 @@ const TestRadio = struct {
 
     fn pause_resume_locked(self: *TestRadio, idle: bool) void {
         self.resumes += 1;
+        self.sampled_in[1] = self.services;
         self.restored_idle = idle;
     }
 
@@ -590,4 +611,23 @@ test "a pause restores idle RX that a TX ended by its Sleep asked for" {
         try t.expectEqual(@as(usize, 1), worker.mac.resumes);
         try t.expectEqual(@as(?bool, (idle or owes_idle) and !client_sleeps), worker.mac.restored_idle);
     };
+}
+
+test "the worker's Sleep and resume in one turn share one service" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+
+    var worker: TestWorker = .{ .mac = .{ .sleep_us = episode.hold_us } };
+    worker.init();
+    defer worker.deinit();
+    TestWorker.set_time(100);
+    _ = connect_requested_locked(true, false).?;
+    // The episode ends while its Sleep runs, so the same turn resumes.
+    try TestWorker.step();
+    try t.expectEqual(@as(usize, 1), worker.mac.resumes);
+    try t.expectEqual([2]?usize{ 1, 1 }, worker.mac.sampled_in);
+    // And its end comes after both.
+    try t.expectEqual([3]usize{ 1, 1, 1 }, worker.mac.ended_after);
 }

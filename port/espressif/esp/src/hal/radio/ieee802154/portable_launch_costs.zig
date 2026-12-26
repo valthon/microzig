@@ -39,7 +39,7 @@ pub const Chip = struct {
         return count * ticks_per_us * chip.cycles_per_tick;
     }
 
-    fn ns(chip: *const Chip, cycles: u64) u64 {
+    pub fn ns(chip: *const Chip, cycles: u64) u64 {
         return std.math.divCeil(u64, cycles * std.time.ns_per_us, chip.us(1)) catch unreachable;
     }
 };
@@ -218,7 +218,7 @@ test "a measuring executor's skew limit replaces the driver's and its marks foll
 }
 
 /// The margin rule of esp-openthread.md table 5 for the driver's own steps.
-fn with_margin(cost_ns: u64) u64 {
+pub fn with_margin(cost_ns: u64) u64 {
     return cost_ns * 11 / 10;
 }
 

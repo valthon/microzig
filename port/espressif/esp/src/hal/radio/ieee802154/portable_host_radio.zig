@@ -36,6 +36,7 @@ pub const HostRadio = struct {
         const wakes = self.mac.wake_count;
         self.begin(script);
         self.mac.state.dispatch_interrupt(&self.mac);
+        self.mac.end_service(&self.mac.state, .call);
         self.deliver_wake(wakes);
     }
 
@@ -45,6 +46,7 @@ pub const HostRadio = struct {
             self.mac.latched.wake = true;
             self.begin(&.{});
             self.mac.state.dispatch_interrupt(&self.mac);
+            self.mac.end_service(&self.mac.state, .call);
         }
         if (self.mac.wake_count != before) if (self.notify) |notify| notify.call(notify.context);
     }
@@ -53,6 +55,7 @@ pub const HostRadio = struct {
         self.mac.trace_len = 0;
         self.mac.cursor = 0;
         self.mac.script = script;
+        self.mac.begin_service();
     }
 
     fn settle(self: *HostRadio, call: *const core.Call, event: *?Interface.Event) core.Reply {
@@ -64,6 +67,7 @@ pub const HostRadio = struct {
         const wakes = self.mac.wake_count;
         defer self.deliver_wake(wakes);
         self.begin(&.{});
+        defer self.mac.end_service(&self.mac.state, .call);
         return self.mac.state.dispatch(&self.mac, call, event);
     }
 
@@ -72,7 +76,10 @@ pub const HostRadio = struct {
         return self.settle(&call, &unused);
     }
 
-    pub const observe = dispatch;
+    pub fn observe(self: *HostRadio, call: core.Call) core.Reply {
+        if (comptime !core.enhanced) return self.dispatch(call);
+        return self.mac.state.observe(&self.mac, call);
+    }
 
     pub fn transmit(self: *HostRadio, request: *const Interface.TxRequest) Interface.Error!void {
         if (self.mac.state.phase == .D) return error.InvalidState;
@@ -85,6 +92,8 @@ pub const HostRadio = struct {
     pub fn poll(self: *HostRadio, mode: Interface.PollMode) ?Interface.Event {
         var event: ?Interface.Event = null;
         _ = self.settle(&.{ .poll = mode }, &event);
+        // As `Radio.poll`.
+        if (comptime core.enhanced) core.State.fill_fcs(&event);
         return event;
     }
 
@@ -127,7 +136,7 @@ pub const HostRadio = struct {
             return dbm - 1;
         }
 
-        pub fn entropy() u32 {
+        pub fn entropy(_: *HostRadio) u32 {
             return 0x5a5a_a5a5;
         }
     });

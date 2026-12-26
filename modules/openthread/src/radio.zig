@@ -8,6 +8,8 @@ const abi = @import("radio_frame.zig");
 const owner = @import("owner.zig");
 const requirements = @import("radio_requirements.zig");
 
+const root = @import("root");
+
 const Instance = *c.otInstance;
 fn adapter_from(instance: Instance) *Adapter {
     return @ptrCast(@alignCast(owner.adapter_from(instance)));
@@ -73,7 +75,7 @@ pub const Adapter = struct {
         try requirements.check(radio);
         self.* = .{ .radio = radio, .fatal = fatal, .tx_frame = .{ .psdu = &self.tx_psdu } };
         self.shadow.sources = .initBuffer(&self.shadow.source_buffer);
-        radio.set_notify(.{ .context = self, .call = notify });
+        radio.set_notify(.{ .context = self, .call = WakeCallback.notify });
     }
 
     pub fn deinit(self: *Adapter) error{Busy}!void {
@@ -82,7 +84,19 @@ pub const Adapter = struct {
         self.discard();
     }
 
-    fn notify(context: ?*anyopaque) void {
+    /// The ESP driver with the opt-in calls it under its mask and takes only
+    /// one in RAM.
+    const WakeCallback = if (@hasDecl(root, "ieee802154_enhanced") and root.ieee802154_enhanced) struct {
+        fn notify(context: ?*anyopaque) linksection(".ram_text") void {
+            signal(context);
+        }
+    } else struct {
+        fn notify(context: ?*anyopaque) void {
+            signal(context);
+        }
+    };
+
+    inline fn signal(context: ?*anyopaque) void {
         const self: *Adapter = @ptrCast(@alignCast(context.?));
         self.wake.store(true, .release);
     }

@@ -29,16 +29,20 @@ pub fn Adapter(comptime Device: type, comptime Platform: type) type {
             return public_enable(enable_checked(self));
         }
 
-        pub fn check_route(self: *Device) error{ Busy, RouteOccupied }!void {
+        pub fn check_route(self: *Device) linksection(core.masked_text("portable_lifecycle.check_route")) error{ Busy, RouteOccupied }!void {
             if (Platform.route_busy(self))
                 return if (Platform.routed(self)) error.Busy else error.RouteOccupied;
         }
 
         pub fn enable_checked(self: *Device) EnableError!void {
+            // The mask below is taken from flash. Only a receiver that is off gets there.
+            if (comptime core.enhanced) if (self.state.phase != .D) return @call(core.masked_call, enable_running, .{self});
             {
                 const cs = Platform.mask();
                 defer cs.leave();
                 if (!self.state.installed) return error.InvalidState;
+                self.executor.begin_service();
+                defer self.executor.end_service(&self.state, .call);
                 if (self.state.phase != .D) return dispatch_locked(self, .{ .enable = true });
                 if (self.state.quarantined) return error.HardwareFault;
                 try check_route(self);
@@ -55,7 +59,18 @@ pub fn Adapter(comptime Device: type, comptime Platform: type) type {
             const cs = Platform.mask();
             defer cs.leave();
             try check_route(self);
+            self.executor.begin_service();
+            defer self.executor.end_service(&self.state, .call);
             Platform.configure_mac(self);
+            return dispatch_locked(self, .{ .enable = true });
+        }
+
+        /// An Enable of a MAC that is on already.
+        fn enable_running(self: *Device) linksection(core.masked_text("portable_lifecycle.enable_running")) EnableError!void {
+            const cs = Platform.mask();
+            defer cs.leave();
+            self.executor.begin_service();
+            defer self.executor.end_service(&self.state, .call);
             return dispatch_locked(self, .{ .enable = true });
         }
 
@@ -84,17 +99,31 @@ pub fn Adapter(comptime Device: type, comptime Platform: type) type {
         pub fn disable(ptr: *anyopaque) Interface.Error!void {
             const self: *Device = @ptrCast(@alignCast(ptr));
             defer release_idle_rf(self);
+            return @call(core.masked_call, disable_masked, .{self});
+        }
+
+        fn disable_masked(self: *Device) linksection(core.masked_text("portable_lifecycle.disable_masked")) Interface.Error!void {
             const cs = Platform.mask();
             defer cs.leave();
+            self.executor.begin_service();
+            defer self.executor.end_service(&self.state, .call);
             return dispatch_locked(self, .disable);
         }
 
-        fn dispatch_locked(self: *Device, call: core.Call) Interface.Error!void {
+        fn dispatch_locked(self: *Device, call: core.Call) linksection(core.masked_text("portable_lifecycle.dispatch_locked")) Interface.Error!void {
             var unused: ?Interface.Event = null;
             return as_void(self.state.dispatch(&self.executor, &call, &unused));
         }
 
+        fn keeps_rf(self: *Device) linksection(core.masked_text("portable_lifecycle.keeps_rf")) bool {
+            const cs = Platform.mask();
+            defer cs.leave();
+            return Platform.routed(self) or self.state.quarantined;
+        }
+
         pub fn release_idle_rf(self: *Device) void {
+            // Every call ends here, and the mask below is taken from flash.
+            if (comptime core.enhanced) if (@call(core.masked_call, keeps_rf, .{self})) return;
             const isolated = blk: {
                 const cs = Platform.mask();
                 defer cs.leave();
@@ -108,7 +137,7 @@ pub fn Adapter(comptime Device: type, comptime Platform: type) type {
     };
 }
 
-pub fn as_void(reply: core.Reply) Interface.Error!void {
+pub fn as_void(reply: core.Reply) linksection(core.masked_text("portable_lifecycle.as_void")) Interface.Error!void {
     return switch (reply) {
         .ok => {},
         .failure => |err| err,

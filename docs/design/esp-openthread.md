@@ -64,9 +64,9 @@ coexistence, and the H2's APM setting that esp-ieee802154.md handles (H2 TRM v1.
 
 ### 2. Enhanced ACK built in Resolve, sealed by the MAC security engine
 
-At RX_DONE of an eligible version-2 frame, Resolve builds the ACK with the shared
+At RX_DONE of an eligible version-2 frame, Resolve builds the ACK by the rules of the shared
 `drivers/src/ieee802154/ack.zig` (header, CSL IE, probing IE), takes the counter from the key slot,
-and seals it:
+and seals it, before it settles anything else (proposal 17):
 
 - Levels 5–7 (encrypt and authenticate, the levels Thread uses for MAC frames): program the MAC
   security engine (`SEC_CTRL`, `SEC_KEY0..3`, `SEC_EXTEND_ADDRESS0..1`), which encrypts and adds the
@@ -95,8 +95,11 @@ the same 64 µs post-ACK ISR entry allowance (`ack_stop_irq_entry_budget_us`) th
 reserves from a terminal to its service sample. `E` holds only while every masked section in the
 image stays within the mask lengths `bench_sfd_service_latency` qualifies (table 5 below). The
 launch command's own masked section is outside that condition, because the receiver is off in it
-(table 5, "Launch-command work"). `E` runs from END to the service sample, so it already contains the base budget's RX_DONE lag. Before
-the notify, Resolve checks `(now − service sample) + E ≤ 192 µs − setup lead − guard`: the base
+(table 5, "Launch-command work"). `E` runs from END to the service sample, so it already contains the
+base budget's RX_DONE lag. It is a bound for the first sample of a masked service only; the END of a
+later sample is dated from the previous sample or recorded poll (proposal 17, "The age of the END").
+Before the notify, Resolve checks `age ≤ 192 µs − setup lead − guard`, where the age of the first
+sample's END is `(now − service sample) + E`: the base
 immediate-ACK budget with its RX_DONE lag term replaced by `E`, not subtracted a second time; the
 right-hand side is `B`. Past it, the notify is withheld, the frame is
 delivered with `ack_sent` false, and a counter already taken is still reported in
@@ -109,7 +112,8 @@ The engine's own refusal is reachable once it is on: RX_ABORT reason 19
 (`ENHACK_SECURITY_ERROR`, `ieee802154_common_ll.h`) means the ACK did not go out. The frame is
 delivered with `ack_sent` false and the counter reported as spent (table 3). The portable driver
 faults on this reason without a matching enhanced ACK obligation. When RX_DONE and reason 19 are
-co-latched, the accepted frame settles unACKed before any notify or counter take.
+co-latched, the accepted frame settles unACKed, with no notify and no counter taken: the ACK step of
+proposal 17 does not run on such a sample.
 
 ### 3. Key slots, seal history and probing move to `drivers/`
 
@@ -150,15 +154,19 @@ The engine takes the level, key-id mode and counter-suppression flag from the fr
 security header, not from a register: `security_ctrl` holds only `tx_security_en` and
 `security_offset` (ESP-IDF v6.1.1 `soc/esp32c6/register/soc/ieee802154_struct.h`, same fields on
 the H2). Resolve reads back the registers as written (key, address, enable and offset, all
-read-write in the C6 SVD). With `ieee802154_enhanced` enabled, TX, CCA→TX, retries and
-software-built enhanced ACKs prepare the intended bytes outside DMA. The same staging helper copies them, fences and compares every
+read-write in the C6 SVD). With `ieee802154_enhanced` enabled, TX, CCA→TX and retries prepare the
+intended bytes outside DMA. A staging helper copies them, fences and compares every
 byte in the DMA buffer, including the length, auxiliary security header, CSL phase and
 period, CPU-written MIC and FCS placeholders. A mismatch ends TX as `failed` before the
-command, with the counter returned under proposal 3's rule. For an enhanced ACK, a mismatch
-withholds Notify and the reserved ACK counter stays spent.
+command, with the counter returned under proposal 3's rule. An enhanced ACK is not staged: it is
+built in its DMA buffer, so there is no copy to compare, and only the engine's registers are read
+back (proposal 17).
 
-Every clear of `tx_security_en` is read back: before sealing, after a refused TX or withheld
-ACK, at TX and ACK retirement, when RX retires, at MAC configuration and acquisition, in the
+The engine is off whenever a receiver is armed, and Resolve relies on that only where a read shows
+it. A TX clears `tx_security_en` before it seals. The ACK step clears nothing: at levels 5–7 it
+writes the whole register set and reads it back, and for every other ACK it reads once that the
+engine is off; an engine found on withholds the ACK. Every clear of `tx_security_en` is read back:
+before a TX is sealed, after a refused TX or withheld ACK, at TX and ACK retirement, when RX retires, at MAC configuration and acquisition, in the
 coexistence break hook, and in the Deinit wipe. An engine that still reads enabled could seal or
 decrypt the next frame, so a failed clear faults the radio with `producer_revocation` (Deinit
 returns HardwareFault, the break hook reports failure, and startup reports a fault) and nothing
@@ -236,10 +244,10 @@ launch reserve that covers them (table 7). A reserve is a bound only if its step
 clock sample that it counts from comes directly before the launch, after two things that can take
 longer than any reading shows:
 
-- code in flash. `transmit` runs its checks and its admission from flash. A cache miss costs a flash
-  read, and other flash users, such as a Wi-Fi scan in a pair image, decide how many there are. The
-  launch of a submitted TX therefore starts in a function of its own in RAM (`State.start_tx`), which
-  takes the sample first;
+- code in flash. `transmit` runs its checks from flash, and without `ieee802154_enhanced` its
+  admission too. A cache miss costs a flash read, and other flash users, such as a Wi-Fi scan in a pair
+  image, decide how many there are. The launch of a submitted TX therefore starts in a function of its
+  own in RAM (`State.start_tx`), which takes the sample first;
 - the retirement of the previous owner: its settlement, and in a pair image the recovery of a
   coexistence break.
 
@@ -249,8 +257,9 @@ MAC ended the ACK wait itself and is already idle, the retry starts in the servi
 and counts from the clock sample of that service. The rest of its settlement is then part of the
 steps. That is short and runs from RAM. Rejected: a longer reserve,
 sized for a miss on every line, since that time follows from the compiler's layout, the flash mode
-and the other users of the flash bus; and RAM for the whole `transmit` path, which has no time
-budget.
+and the other users of the flash bus; and RAM for the part of `transmit` ahead of its mask, which has no
+time budget. With the opt-in the part under the mask is in RAM for proposal 17's limits ("What `E`
+rests on").
 
 Host test: `an untimed TX counts its launch reserve from the end of the retirement before it`. The
 placement check roots `State.start_tx` ([esp-ram-placement.md](esp-ram-placement.md), `--esp154`).
@@ -632,7 +641,8 @@ One SYSTIMER comparator (C6 TRM v1.2 §13.4.2, H2 TRM v1.2 §12.4.2) in target m
 radio clock, wakes the earliest live radio deadline: the timed TX far stage, the next window
 boundary. A target already passed alarms at once (C6 TRM v1.2 §13.4.2, table 13.4-2), and Resolve
 also compares against the running counter after arming, as the nRF driver does with CC1, so a
-deadline that passes during setup is serviced, not waited for.
+deadline that passes during setup is serviced, not waited for. During an ACK of ours nothing is armed: the
+service that finds its terminal does it (proposal 17, "The radio deadline in A").
 
 - **Alarm.** `pub const ieee802154_deadline_alarm` in the image root, default `alarm2` when the
   root does not declare it. Like `ieee802154_enhanced`, a root declaration keeps the default HAL
@@ -1220,12 +1230,730 @@ tests use it:
 Rejected: the check only in the example's image, where a missing bit is an error at run time that no
 build finds; copying the lists into the port, which goes stale silently.
 
+### 17. The enhanced ACK before everything else
+
+An ACK that waits for the settlement of its frame is always late: the settlement, the copy of the
+frame, its publication and the timers take most of the time that `B` leaves after the entry
+allowance `E`, before the build has begun. So with `ieee802154_enhanced` the service answers first and
+settles afterwards. The limit does not move: a notify past `B` can put the ACK on air late, and the
+check of proposal 2 stays the last word on every ACK.
+
+**The ACK step.** `settle` begins with it, after `Executor.read` has sampled the latches and before
+anything else changes. It is one function, it writes no action into the batch, and it runs on the
+executor directly. In order:
+
+1. *Admission.* A pure test over the sample and the reducer's state (the table below). If it fails,
+   the step ends with the outcome `none` and nothing has changed.
+2. *One parse* of the frame where it lies in `rx_dma`. It gives offsets and lengths, copies nothing,
+   and accepts exactly what `wire.parse` accepts. Every later user takes this result: the filter, the
+   ACK rule, the source match, the build, and `finish_data`, which no longer decodes, parses or
+   matches again.
+3. *Filter and ACK rule* of `wire.receive` for a frame that wants an ACK, against the arm's pinned
+   settings: data or command, ACK requested, this PAN, the broadcast PAN or no destination PAN, this
+   station's address, and a sequence number or a source. Any other frame ends the step, and the
+   settlement decides its delivery. The coordinator and `accept_unaddressed` rules belong there: they
+   only concern beacons and frames without a destination address, which are never ACKed.
+4. *Source match* with the pinned generation: the pending decision. A legacy ACK is sent by the MAC
+   without software, so for a version-0 or version-1 frame the step writes the pending bit here and
+   ends. The write needs `B` as the notify does (esp-ieee802154.md table 5, "Immediate ACK and
+   Pending"). This is the only writer of the bit in these images; `.pending_bit` leaves the batch
+   ("Who writes what", below).
+5. *Launch rule.* `ack_cut` as in proposal 6: in the launch stage, or if the longest ACK would not end
+   before the far stage of a queued TX, the ACK is not built.
+6. *Key.* The slot by key identifier; level 4, an unknown or mute key and an exhausted counter end the
+   step as `unanswered`, with no counter taken.
+7. *Build in place.* The header, the CSL IE with its phase from the service sample, the probing IE from
+   the frame's calibrated RSSI and LQI, and Header Termination 2 go straight into the ACK's DMA
+   buffer.
+8. *Counter.* Taken from the slot only after the build, which cannot fail, and recorded at once in the
+   outcome. Every end after this point reports it.
+9. *Seal.* Levels 5–7: write the engine's registers and read all of them back. Levels 1–3: the MIC on
+   the AES block, then one read that shows the engine off. Unsecured: only that read.
+10. *Hand over the buffer.* Write TXDMA, clear the MAC's latches that the sample holds in
+    EVENT_STATUS, and fence. The two timer overflows and the software flags (wake, soft-due) are not
+    cleared here.
+11. *Check and notify.* One read of the clock's raw ticks, less the date that the sample carries,
+    gives the age of the END ("The age of the END" below), which is at most `B` for an ACK on time.
+    Then the generation-done write.
+
+The step then wipes the AES key registers if it has loaded them, on every path: after the notify, or
+right after the decision to withhold (AES `Timeout`, engine not off, late, a failed clock read). Only
+then does the rest of the service run: `settle` copies the frame, publishes it, arms TIMER1 and queues
+its actions as before, with the step's outcome in place of the build. `.install_own_ack_dma`, `.fence`
+and `.notify_enhanced_ack` do not come from the batch in these images.
+
+**Who clears the sampled latches.** Each latch of a sample is cleared once.
+
+| The step | It clears | The settlement's `.clear` |
+| --- | --- | --- |
+| ran step 10: `notified`, or `withheld` by the check or its clock read | the sampled MAC latches | the sampled timer overflows and software flags only |
+| ended earlier: `none`, `unanswered`, any other `withheld` | nothing | every sampled bit, as in the base |
+
+The outcome says which of the two holds. A second clear of the same mask would erase what the MAC has
+latched since the first: the abort (reason 18 or 19) that ends the ACK, when the sample held an
+RX_RESTART, or a successor's SFD or END. The ACK would then end at the watchdog as a
+`radio_timeout`, or table 3's successor rule for A would miss its evidence. The timer overflows stay
+with the settlement because it alone decides whether TIMER0's is left for a caller that keeps the
+continuation (a park, a stop).
+
+**The age of the END.** The MAC does not capture the END, so the check takes an upper bound of its
+age:
+
+- *First sample of a masked service:* `(now − sample) + E`. The END may have been latched before the
+  service, and `E` bounds how long. The check is `now − sample ≤ B − E`, 64 µs.
+- *Any later sample of the same service:* `(now − previous sample) + L`. The previous sample's latches
+  were cleared or it did not hold this END, so the END was latched after that sample's read of
+  EVENT_STATUS. The previous sample's time is taken a few register reads after that one, and `L`, the
+  sample allowance of table 5, covers them. `E` is not in this bound: it says nothing about work that
+  the driver itself does under the mask. The check is `now − previous sample ≤ B − L`, 120 µs.
+
+A service begins where the driver takes the mask: at interrupt entry, and at each foreground entry. It
+does not begin again at a new dispatch, a loop turn or a handoff under the same mask, nor after a
+service whose last look found an END ("The last look" below). Every sample that
+reads the latches counts as a previous one, whatever its kind; the startup snapshot reads none and
+does not count.
+
+**The date is fixed at the sample.** The executor keeps the raw ticks of the last sample or recorded
+poll, and the state of the service: *first*, *later* or *carried* ("The last look" below). `read` turns
+them into a date and puts it into the evidence: `sample − E` in *first*, `previous sample − L` in the
+others, in raw ticks. Only then does it store its own ticks as the last sample and enter *later*. The END is never older
+than this date. The check compares `now − date` with `B`. It cannot use the executor's two fields,
+because by then they describe the sample that found the END.
+
+**A loop that polls.** `wait_park_progress` reads EVENT_STATUS again and again under the mask, for up to
+1 ms, between two turns of a park. It records the raw ticks of its last poll without RX_DONE as the
+last sample. It takes them just before each poll, so `L` covers them too. A poll that shows RX_DONE
+records nothing. If the first poll shows it, the sample before the wait stays the previous one. An
+older time only makes the age longer, never shorter, so a loop or a single read that records nothing
+is safe. The others record nothing:
+
+| Read of EVENT_STATUS in `portable_mac.zig` | Why it needs no record |
+| --- | --- |
+| `wait_ack` | it runs in A, where no arm waits for an END. It ends in a sample, which is the previous one for whatever follows |
+| the quiet guard in `park_rx_stop` | a single read. If it refuses, the park's wait follows |
+| the injected delay in `park_rx_stop`, `inspect_compare` | only in images of the base benches, which are built without the opt-in. With it, the first would withhold ACKs. The second must not be used with it: it holds the mask for up to 2.5 ms with a receiver armed, which `E` does not cover |
+| `inspect_assessment`, `launch_waits.hold` | no receiver is armed |
+| `bracket_sfd`, `bracket_sfd_ticks` | benches, under a mask of their own without a sample: the next sample opens a new service |
+| the last look before the unmask | it sets a flag and no time ("The last look" below) |
+
+`wait_stop` polls TXRX_STATUS, and the waits for the clock or an engine do not read EVENT_STATUS.
+
+A later sample decides the ACK on these paths:
+
+- the guard before a STOP: a due backoff slot, an expired response window, a settings renewal, an
+  exhausted backoff, the end of a receive window, a successor window on another channel, the arm of an
+  overdue `receive_at`, the far stage of a queued TX (where the launch rule already refuses);
+- a foreground call, which samples once for the service and once for its decision, and its guard:
+  Sleep, Disable, Deinit, `receive` on another channel, a TX, scan or CCA admission, the entropy arm,
+  a setter; and the sample after a `poll` that has rearmed RX;
+- each turn of a park's loop after the first, and its guard. A turn that waited is dated from the
+  wait's last poll without RX_DONE, so an END late in the wait is still answered.
+
+The cost: a frame whose END falls between two samples of one service loses its ACK when the driver's
+work between them, or since the last recorded poll, and the ACK step together exceed 120 µs, and the
+sender repeats it. The close of a window still fits at every level: with the margin, 63.4 µs (C6) and
+59.1 µs (H2) from the interrupt's entry to the guard, plus level 3's 49.4 and 53.9 µs (table 5), are
+112.8 and 113.0 µs. A longer stretch withholds levels 1–3 first; levels 5–7 need at least 7 µs less. The
+stretches of the other paths
+are not known until GAP-enhack reads them (`ack_places`).
+
+An END in an open tail can lose its ACK the same way. The last look finds it but does not date it, so its
+age counts from the section's last sample, wherever in the tail it came. The tail that matters most is that
+of a `poll` with nothing to deliver, since a client that waits for frames spends its time there. Its dispatch
+skips what an empty `poll` cannot need: the actions that nobody queued and the guard's comparison. That tail
+and the way to the next service's first sample then take at most 59.3 µs (C6) and 56.4 µs (H2) with the
+margin. Both are estimates from an instruction-timing emulation of the driver, not readings of a board. They
+are within the 66 µs that the slowest ACK step leaves ("What it costs" below), so every level is answered.
+The host test `an END in the tail of an empty poll is answered at every level` holds the driver's cost to
+that. In a longer tail, of a `poll` that delivers a frame or of a call that changes something, the ACK can be
+withheld, levels 1–3 first. It is never late, and the sender repeats the frame. An END that the look does not
+find is dated by the next service's first sample and gets its ACK. Rejected: a sample of its own at the end of
+each open tail, which costs every section a clock read under the mask.
+
+**What `E` rests on.** For a first sample the driver assumes that an END waits at most `E` for its
+service. Two kinds of masked section can make it wait:
+
+- *Other code's.* No such section may mask the driver's interrupt for longer than
+  `bench_sfd_service_latency` qualifies: 32 µs, with competing interrupts on top. Nothing enforces it
+  at run time. An application that masks for longer can put an ACK on air late without any report,
+  since no capture of the END exists to find it by. `hal.rng.random_u32` is not such a section: its
+  masked sections are in flash, and with a cold cache one can take more than 32 µs. Beside a live receiver an
+  application takes its random words from `entropy_fill`, which draws them while no frame can arrive.
+- *The driver's own.* An END that is latched after a service's last sample waits for the unmask and the
+  next entry. The way there, the *tail*, holds a settlement, a flush or a copy, and is longer than
+  32 µs. `E` does not cover it. The last look does.
+
+**Which tails matter.** A tail can hold the END of a wanted frame only if the receiver that was live at
+the last sample is still live at the unmask:
+
+| Tail of a service that | Earliest END after its last sample | `E` needs the look |
+| --- | --- | --- |
+| left the arm as it found it, in R, Rw or B | at once | yes: an *open* tail |
+| is in A, whether it notified an ACK, found a legacy frame or found nothing | none before the ACK's terminal and another RX_START | no. "The STOP after an ACK" below limits it |
+| delivered or rejected a frame and armed RX again | the shortest frame that wants an ACK after RX_START: SHR, PHR and seven octets (FCF, sequence number, short destination and FCS), 416 µs | no |
+| ended in another phase | none that is wanted (table 3) | no |
+
+**No flash under the mask.** With the opt-in, whatever the driver runs or reads under its mask while a
+receiver may be live or an ACK of ours is owed is in RAM. A flash cache miss reads a 32-byte line. By
+calculation, not by a measurement, that is 152 flash clocks in dual I/O: 3.8 µs with a flash clock of 40 MHz
+(C6) and 4.75 µs with one of 32 MHz (H2). One line for each eight to sixteen instructions is several times
+what the instructions take, so a call that is not in the cache would exceed `E`, the tail in A and the whole
+section alike. Which lines are in the cache depends on what ran before, so no reading of a warm call bounds
+it. The rules:
+
+- A call enters its masked section by a call into RAM. What it needs from the caller's memory it has
+  copied before, since a request can be a constant in flash.
+- Work that does not depend on what the interrupt changes stays outside the mask. `set_mac_keys`,
+  `set_csl` and `set_ack_probing` prepare what they change in a copy and publish it by words in a short
+  section. The task that owns the radio is the only one that calls them. A frame counter that the
+  interrupt took meanwhile is kept.
+- A call that only reads, such as `now_us` or `channel`, answers under the mask without a sample. It
+  does not run the reducer.
+- The CSMA/CA backoffs come from a generator whose seed is drawn when the radio is enabled. A backoff
+  needs spread, not secrecy, and the RNG's spacing wait has no place under the mask.
+- The client's notify callback runs under the mask, so it is in RAM as well, with everything that it calls
+  and reads. `set_notify` panics for a callback in the flash window, since the address comes at run time and
+  no check of the image can see it. The clients of this tree, the OpenThread adapter and the Zigbee owner,
+  only set a flag. They place their callback in RAM if the image has the opt-in, at the cost of its few
+  instructions.
+
+Exempt are the start of RF and its stop once the MAC is off, since no receiver is live there. The placement
+check makes every function of the driver that can mask interrupts a root, and `notify` of a struct
+`WakeCallback`, as this tree's clients declare their callback. It fails for one in flash, and for an image in
+which it finds no such function or no such callback
+([esp-ram-placement.md](esp-ram-placement.md), `--esp154`). It does not read coexistence images: there the
+pauses, the parks and the partner's callbacks mask interrupts from flash. Those images have no limit from this
+proposal until they are qualified, and a self-test prints their readings without a verdict. The rule for the
+client's callback holds there too.
+
+The cost is RAM. In Debug an image with the opt-in fits the C6 only without unwind tables and without the
+first-fault record. It does not fit the H2.
+
+Rejected: a larger `E` and `T` for a cold cache. `T` can grow by 16 µs at most, and `E` takes its time
+from the ACK step. Also rejected: a run of each call ahead of its use to fill the cache, since any other
+code can evict the lines.
+
+So the ACK step, the copy of the frame and the verification of a new RX arm lie in tails that need no
+bound for `E`. The look runs after them too, since its condition is only a live receiver in R, Rw or B: a
+second condition would save one register read and could be wrong.
+
+**The last look.** The driver reads EVENT_STATUS once more as its last act before it gives the mask up,
+if this section has taken a sample and a receiver is live in R, Rw or B. Otherwise it reads nothing: with
+no live receiver the MAC's clock can be off.
+
+- *RX_DONE is latched.* The END came after the last sample, which would have cleared it. The service is
+  *carried*: the next sample, whoever takes it, is a later sample of it and is dated
+  `previous sample − L`. The date is sound for any length of the mask and of the wait after it,
+  because it rests on what the previous sample saw and not on `E`.
+- *RX_DONE is not latched.* An END that comes now waits only for the rest of the way out, and the pending
+  interrupt runs at the unmask. The next service is a first one. The driver's part of the way out is at most
+  4 µs. After an interrupt, the vector table's exit goes on with the mask. That is other code, and with the
+  driver's part ahead of it, it has to stay within the 32 µs of a qualified section.
+
+The look changes nothing else. It clears no latch, takes no time, writes no hardware and starts no
+work under the mask. The interrupt that the END has raised is pending, so the carried service begins
+right after the unmask.
+
+The state behind the date:
+
+| State | Entered by | Left by |
+| --- | --- | --- |
+| *first*: the next sample is dated `sample − E` | `init`; the start of a service, unless it is carried | a sample or a recorded poll: *later* |
+| *later*: the next sample is dated `previous − L` | a sample or a recorded poll | the start of a service: *first*; a look that shows RX_DONE: *carried* |
+| *carried*: as *later*, and the start of a service does not end it | a look that shows RX_DONE | the next sample or recorded poll: *later* |
+
+Only a sample ends *carried*. A masked section that takes none, such as a refused call, can run between
+the look and the interrupt: it starts a service, and the state stays. A look in *first* does not
+happen, since its section has taken no sample.
+
+*Each entry.* The interrupt, `poll` and every other call end their section with the look; the code map
+lists them. A section that samples and does not look is an error, since its tail is then neither short
+nor carried. A section that takes no sample does not look, and has to stay within the 32 µs of other
+code's sections as a whole. That limit protects a live receiver and an ACK of ours, so a section that
+begins with neither, such as Enable, or Deinit after Disable, is exempt. A caller that holds a mask of
+its own around a driver call extends the way out. Its section is other code's from the end of the
+driver's own, whether that ended with a look or in A.
+
+*The client's notify callback* runs under the mask, inside `complete_dispatch`, at the end of a park or
+in a pause's turn, and always before the look. It has to be in RAM ("No flash under the mask" above). Its
+length counts in every limit of a masked section, it is the client's to keep short, and the driver does not
+bound it. The estimates of table 5 contain one that sets a flag.
+
+*No loop, no livelock.* A section has one look and no turn that depends on it, so the look makes no
+mask longer than one register read. A carried service is an ordinary interrupt service. Another one can
+only follow it when another END has come, at least 416 µs later (the shortest frame in the table above).
+The foreground runs between the two.
+
+*What it costs.* An END in an open tail is answered if the tail, the entry, `L` and the ACK step fit in `B`.
+The slowest step takes 53.9 µs with the margin (table 5), which leaves 66 µs for the tail and the entry
+together, from the section's last sample to the first one of the next service. In a longer one the check
+withholds the ACK, the frame is delivered and the sender repeats it. The length of an open tail decides how
+many ACKs are lost, never whether one is late.
+
+*What else a tail can hold.* An SFD: its END comes later and is judged by its own wait. A terminal of an
+operation of ours: the ordinary entry allowance of its row, and "The STOP after an ACK" below for A. An
+RX_ABORT without RX_DONE ends the frame without an ACK. A look that finds RX_DONE and RX_ABORT carries
+the service, and the next sample decides as ever.
+
+**Less work under the mask.** Two changes shorten what is left:
+
+1. *The FCS after the unmask.* `poll` computes the FCS of a delivered frame, over up to 125 octets, and
+   of the ACK in a TX result. The octets lie in a queue slot that the caller borrows until its next
+   `poll`, and until then no service, DMA or teardown writes that slot. So `portable.zig:poll` computes
+   it after it has given the mask up, for both kinds of event. This is the only production path that
+   returns an event. It shortens the open tail of `poll`.
+2. *The copy of a received frame goes by words* (`words.copy`), from the RX DMA buffer to its queue slot.
+   A library copy can be an octet loop. It lies between an ACK's notify and the next sample or the
+   unmask, so it counts in the limits of the next paragraph.
+
+**The STOP after an ACK.** The base driver makes its STOP effective less than 192 µs after the terminal
+of our ACK. Its check is that STOP comes less than 128 µs after the sample that shows the terminal. The
+other 64 µs stand for the terminal's age at that sample (esp-ieee802154.md table 5). In these images the
+ACK step and the settlement of its frame lie between two samples, so that age needs limits of its own.
+One rule gives them, for every section that is in A:
+
+> Count from the *mark*: the latest sample, or the clock read of the ACK step's check, `c`, if that is
+> later. The next sample under the same mask reads EVENT_STATUS at most 64 µs after the mark, the *sample
+> limit*. The unmask comes at most `T` = 96 µs after it.
+
+The limit ends at the read, since that is where a sample finds the terminal. The base check runs from the
+clock read that follows, at most `L` later, and gives STOP 128 µs from there. The next entry reads its
+clock at most 64 µs after the unmask. So STOP comes before the mark + 192 µs + `L` if the same section finds
+the terminal, and before the mark + `T` + 192 µs if the next one does. How old the terminal can be at the
+mark depends on when it was latched:
+
+- *After the mark's sample:* at most `L`, the time between that sample's read of EVENT_STATUS and its
+  clock read. The sample limit counts from the first of the two.
+- *During the ACK step*, between the sample that found the END and `c`: at most 64 µs + `L`, since the
+  step takes at most 64 µs. Step 10 leaves such an abort, since that sample did not hold it. ACK_TX_DONE
+  cannot be so early: it comes 544 µs after the END or later, after the turnaround (192 µs), SHR and PHR
+  (192 µs) and the five octets of the shortest ACK.
+
+| The ACK's terminal | STOP, at the latest | First SFD of a station that hears this exchange |
+| --- | --- | --- |
+| ACK_TX_DONE | terminal + `T` + 192 + `L` = 296 µs | terminal + 352 µs from the frame's sender: an interframe space of 192 µs, then the SHR. Terminal + 312 µs from a station that senses the channel after the ACK |
+| an abort, with the ACK on air | abort + 296 µs. Latched during the step of a legacy frame too late for its pending bit: abort + 360 µs | abort + 312 µs if its CCA begins after the break. END + 312 µs if its CCA fell between the frame and the ACK |
+| an abort of an ACK that did not start, whenever it is latched | abort + 296 µs. Latched during the ACK step: abort + 360 µs | END + 312 µs, since no ACK holds the channel |
+
+The 312 µs are the CCA (128.5), the way to the transmitter (20.5) and the SHR (162.5) of an nRF52840, as
+measured ([ieee802154-enhanced.md](ieee802154-enhanced.md), "Timing budget"). A CSMA station can be that
+fast. The standard's turnaround of 192 µs is a maximum for it, so a station can also be faster, down
+to 288 µs with no turnaround at all. For the frame's sender after our ACK the 192 µs are a minimum, the
+interframe space, and another station's SFD falls within the ACK or follows a CCA after it. So STOP comes
+before every SFD of the first row, unless a station turns around in less than 8 µs. In the other two rows
+it can come after one.
+
+The two limits are budgets. They bound how long the receiver stays unserviced after an exchange has ended,
+and with it the window in which a frame can meet the STOP. They do not prove that none does.
+
+- *Sample limit, 64 µs.* The base check counts on a terminal no older than that. With it, STOP comes less
+  than 192 µs + 2 × `L` = 208 µs after any terminal that a sample of the same section finds, or less than
+  272 µs after an abort latched during the ACK step. Both are within the 296 and 360 µs of the table, where
+  the next section finds the terminal.
+- *`T`, 96 µs.* It keeps out a station whose CCA begins after the terminal: 312 − 192 − `L` = 112 µs is the
+  most that does, and 96 leaves 16 µs of room. It holds for the interrupt, a `poll` and every call alike. An
+  abort latched during the ACK step is the exception.
+
+Neither depends on `B`. Sleep, Disable, Deinit and a park wait for the terminal under the mask
+(`wait_ack`), so they have no tail in A; the first poll of the wait keeps the sample limit. In a
+coexistence image a reason 7 break ends one `wait_ack`, but not A: its settlement clears that latch alone,
+and the wait resumes with the same deadline or park cutoff. The resumed wait's first poll keeps the sample
+limit too, counted from the sample that showed the break.
+
+**A frame that meets the STOP.** An SFD of another frame that a sample in A or STOP's final snapshot
+shows faults with `radio_timeout`. One case of it is accepted, in every image:
+
+- *Which breaks.* Our ACK is lost, broken or refused: RX_ABORT 16, 19 for an ACK that the engine sealed,
+  or 18 in a coexistence image, a grant lost at the ACK's launch included. Reason 7 does not end A, so no
+  STOP follows it, whether an interrupt or a wait under the mask finds it. The STOP follows the ACK's own
+  terminal.
+- *Which stations.* One whose CCA begins at or after the END with no ACK on air. One whose CCA fell between
+  the frame and the ACK: it sends into the ACK, and a break before its SFD lets the receiver hear it. One
+  that we hear and the frame's sender does not reach: nothing told it to wait.
+- *The window.* From the break to STOP, so at most 296 µs, or 360 µs for a break during the ACK step. The
+  first two kinds can meet it only from about END + 312 µs on. If the ACK was on air, a station whose CCA
+  begins after the break can meet only about the last 48 µs of the 360. The third kind can meet all of
+  it, also the 296 µs after ACK_TX_DONE, and any sample in A before that.
+- *What happens.* The frame that we received is delivered, with `ack_sent` false if an abort ended its ACK.
+  The other station's frame is lost. The driver resets the MAC and is disabled: a TX in backoff or in Q
+  ends `failed`, and the receive requests and both windows end. The client sees the fault
+  `radio_timeout`.
+- *Recovery.* The driver receives again when the client has called `enable` and repeated its requests.
+  Frames that arrive before that are lost. The OpenThread adapter does it in its next `process`
+  ([openthread.md](openthread.md), "Recover"); another client has to do it itself.
+- *Why it is accepted.* No limit removes it: the first two kinds can meet the base check's own 192 µs, with
+  no tail at all, and the third has no first time. The rule that any evidence of a successor faults
+  stays, because the driver cannot tell which of two frames the latches and the DMA buffer belong to, and a
+  wrong frame or a false `ack_sent` is worse than a reset. The case takes a broken ACK and such a
+  station in the same window.
+
+A STOP that cuts the preamble before the SFD costs only that frame, without a report, as any quiet STOP of
+the driver can.
+
+*Room in the limits.* The slowest tail is that of a call whose `.decision` sample finds the END: no sample
+follows the check, so the tail holds the settlement of the frame, its copy included, and then the call's
+own work. By the estimates of table 5, which contain the margin, that is at most 81.2 µs for the resend of
+a secured frame as a timed TX, 78.9 µs for a setter, 74.1 µs for `receive_at` and 54.0 µs for the
+interrupt. `T` is the same for every call, and no call needs a longer one. A guard that finds the END
+refuses the call, or waits for the ACK. After a `.decision` sample in A no ACK work is left. If
+qualification fails, the capability is cleared ("Implementation steps", step 2).
+
+Four rules keep the calls within `T`:
+
+- No line of the section comes from flash ("No flash under the mask"). The estimates contain no miss.
+- A setter copies its settings generation by words, as the driver copies the frame.
+- `transmit` checks the frame and hashes the header of a resend before it takes the mask. The hash goes
+  with the identity of its key, and the driver hashes again under the mask if the slot holds another one by
+  then. Only the caller installs keys, so that does not happen in practice.
+- A timed `transmit` in A reads no clock. It uses the time of its own `.decision` sample.
+
+**The radio deadline in A.** The window boundaries and the far stage of a queued TX take a clock read, the
+window records and a comparator arm, for which neither limit has room. Table 3 lets the ACK finish before
+any of them takes effect, so A leaves them to the service that finds the ACK's terminal:
+
+| Service | What it does with a window boundary, the far stage and the comparator |
+| --- | --- |
+| The one that enters A | nothing. A level that is due stays latched, and its interrupt follows the unmask. A service whose guard finds the frame while it closes an ended window has cleared that window's level before the guard |
+| A later one in A | it clears a level that is due, once, since the level would otherwise repeat the interrupt until the ACK ends. It marks a queued TX whose far stage is due as late. Both compare with the time of its sample, without another clock read. No window opens, closes or hands over |
+| The one that finds the terminal | it reads the clock, ends and starts the windows by it, ends a TX that is late as `missed`, and arms the comparator for the earliest deadline that is left |
+
+- *The next service.* A ends only with ACK_TX_DONE, with an abort or with TIMER1's deadline for the ACK, and
+  each of them raises the interrupt. So the third service always comes, whether a level was latched or not.
+  A clock fault or a park that ends A does its work instead: a fault ends Q and both windows, and a park
+  arms the comparator again when it restores.
+- *A window that has to open or close.* It would have waited for the ACK in any case, since no RX_START and
+  no STOP can come before the terminal. A window that ends during A is dropped there, and a successor that
+  became due opens for what remains.
+- *A queued TX.* A far stage that falls due in A makes the TX late, as a terminal after the launch tick minus
+  the stage lead does. An enhanced ACK that could cause it is not built (step 5), so it takes a legacy ACK or
+  a TX that was queued during A.
+- *Calls in A.* `receive_at` and a timed `transmit` record their request and leave the comparator to the
+  terminal. A Sleep, a Disable and a Deinit wait for the terminal under the mask and then treat Q and the
+  windows as in any other phase (table 4).
+
+The driver's run-time check stays as it is and does not use `c`: see "Rejected" below. `withheld` and
+`unanswered` are exempt from it, as before: they stop at once, under the same mask. A section that ends
+without a receiver and without an ACK of ours, such as Enable, Deinit or the end of a Sleep, has no
+terminal in its tail and no limit from this rule. Nothing enforces the two limits at run time;
+GAP-enhack reads them.
+
+**The time under the mask.** What the driver's interrupt does not see, every other interrupt of the image
+does: its latency grows by the whole masked section, not by the tail. The sections of a `poll` and of a
+call, from the first sample to the unmask, have a limit of 448 µs in two parts:
+
+- 252 µs for the call's own work, the shorter of the two timed launch sections, which GAP-launch qualifies
+  beside an active partner;
+- 196 µs for work that falls due in the section. The most is a window that ends while the next one, on
+  another channel, is due: the section retires one more receiver and arms another. Taking a frame that asks
+  for no ACK is shorter.
+
+The mask itself starts up to 10 µs before the first sample, so another interrupt can wait that much longer
+than each limit says. Neither change above makes a section longer by more than the look's one read.
+
+*Any section that launches an untimed TX* is exempt. That is a `transmit` that finds the radio free to start,
+and any interrupt, `poll` or other call whose sample finds a backoff slot due, or the end of an exchange whose
+retry goes out without CSMA/CA. Such a section holds a service, the end of the receiver, the launch steps and
+the seal of the frame, up to the command, and has a limit of its own, 672 µs, or 746 µs for a CSL frame, which
+can wait for its command and need a second pass (table 5). The limit includes the work that falls due, as
+above, and the receiver of a window that has just opened ends in the same section. A `transmit` that arms its
+backoff instead does all of that but the launch, and the same limit covers it. The limit protects only the
+latency of other interrupts. No ACK, END or STOP rule rests on it: no receiver is armed from the retirement to
+the command, and A admits no untimed launch. A timed `transmit` within the stage lead launches in its own
+call. That takes at most 592 µs: the call up to its launch stage, at most 312 µs with that same work, then the
+252 µs of the timed launch section and the 28 µs after a command. Sleep, Disable and a park also wait in A
+under the mask, for as long as the ACK takes; that is the base driver's, and the ACK step does not change it.
+
+**Admission.** All of these hold; otherwise the outcome is `none`. They are the conditions under which
+the settlement of the same sample would find nothing but an ACK to send, so the order changes when an
+ACK is decided, not whether one is owed.
+
+| Condition | Why |
+| --- | --- |
+| The sample belongs to the live arm, in R (Rw included) or B, with a reserved slot | elsewhere RX_DONE is stale (table 3) |
+| RX_DONE with its DMA finished, and a good CRC | nothing else owns a frame |
+| The snapshot is a service, a guard or a drain, not one taken after STOP | the MAC no longer waits for the notify |
+| No RX_ABORT, except RX_RESTART with the base proof that this END is the frame's | every other reason rejects the frame, ends the ACK or faults; 7 and 18 are coexistence breaks, 19 the engine's refusal |
+| For a version-2 frame, no ACK_TX_DONE | an ACK that nobody sent. It faults with `ack_stop_unlaunched`, live or after STOP, unless reason 16, 18 or 19 reports the ACK as lost |
+| For a version-0 or version-1 frame, no ACK_TX_DONE | the MAC's own ACK is over, so the pending bit comes too late. The frame ends with that ACK, as in the base |
+| In coexistence images, no TX_ABORT 7 or 18 | a wrong source: it faults |
+| Not a new SFD together with this END when an SFD was already recorded | the DMA can hold parts of two frames (base ambiguity rule) |
+| No clock fault, no failure in the sample, no startup fault | C3: nothing starts |
+| For a version-2 frame, the ACK DMA buffer is not live | a busy one faults with `enhanced_ack_dma_busy`. A legacy ACK does not use it, and its pending bit is written |
+| The filter is not promiscuous | promiscuous RX sends no ACK |
+
+**Outcome.** `settle` takes it as an input beside the evidence. It exists for one sample only. Besides
+its name it carries the parse, the pending decision, the counter and key index if one was taken, the
+seal (none, CPU or engine), and whether step 10 has cleared the MAC's latches.
+
+| Outcome | Meaning | What `finish_data` does with an ACK-wanting version-2 frame |
+| --- | --- | --- |
+| `none` | the step was not admitted | the base cell for the evidence that refused it: stale, reject, fault, or the final snapshot's delivery with both flags clear. Where that evidence allows none of these, the frame is delivered as after `unanswered` |
+| `unanswered` | admitted, but no counter was taken: launch rule, level 4, key or counter | publish with `ack_sent` false; retire the MAC's wait with STOP under the ordinary STOP budget |
+| `withheld` | a counter may have been taken, and no notify was written: late, AES `Timeout`, engine read-back mismatch, engine not off, or a clock read that failed | as `unanswered`, with the counter in `ack_security`; the engine is switched off with read-back first. A failed clock read is a clock fault: C3 and C4 end the frame |
+| `notified` | the notify was written | enter A, arm TIMER1 for the ACK, publish at the ACK's terminal |
+
+**Who writes what.** The step writes hardware, the ACK buffer and the key slot; the settlement writes
+everything else that belongs to the reducer.
+
+| State | Written by |
+| --- | --- |
+| ACK DMA buffer, TXDMA, engine registers, AES block | the step |
+| The key slot's next counter | the step (8) |
+| The executor's `enhanced_ack` flag | the step, just before the notify, as RX_START clears it. Without it the ACK's terminal would take the pending flag from the legacy register |
+| The MAC's pending bit | the step (4), for a legacy ACK only |
+| `own_ack_dma_live` | the settlement, as its first act on `notified`, before anything in it can fault. Its rule that a quiescent sample ends the DMA's life does not apply to this mark: the sample is older than the notify. The mark ends at the ACK's verified retirement, as in the base |
+| `data.engine_ack` | the settlement, from the outcome's seal, before the ACK can end. `finish_own_ack` needs it to read reason 19 as an ACK that was not sent and not as a `producer_revocation` |
+| `data.pending` | the settlement, from the outcome |
+| `ack_security` of the saved frame | the settlement, from the outcome, when it saves the frame. It is set for `notified` and `withheld` if a counter was taken, so never for an unsecured ACK |
+| Phase A, the TIMER1 role of our ACK | the settlement, on `notified` |
+| `retiring` and `ack_never_launched` | the settlement, on `unanswered` and `withheld`, through `finish_unlaunched_ack`. Both outcomes always retire by STOP, as an unnotified ACK does in the base: the MAC still waits for the notify. `ack_never_launched` exempts that STOP from the post-ACK bound, which has no terminal to count from |
+| Engine off with read-back, foreground wake | the settlement, on `withheld`, before `finish_unlaunched_ack` |
+| `security_results.ack_withheld` | nobody: the outcome replaces it, and the flush has no branch for it |
+| Bench delay and trace of the pending write and the notify | the step, around its own writes |
+
+With `none` nobody writes the pending bit, and `data.pending` is false. Most conditions that refuse a
+legacy frame leave no ACK that the bit could still change: there is no live frame, the ACK is over or
+lost, or the MAC is stopped. Where a fault ends the arm, or the DMA can hold parts of two frames, the
+MAC may still send its ACK. It then goes out with pending 0, and the driver reports no other value.
+
+For any other frame the outcome carries only the parse and the pending decision, and
+the settlement is as before. A sample on which the step did not run, such as the one after STOP, is
+parsed by `finish_data`, once.
+
+`notified` is only accepted in R, Rw and B, where it leads to A. In every other phase it is a
+programming error that an assertion in the host build catches. The reducer never writes a notify by
+itself, and a frame whose outcome is not `notified` never enters A with an enhanced ACK owed.
+
+**What else the sample can hold.**
+
+- *A duplicate* is ACKed as any other frame. The driver has no replay check; the sender repeats
+  because it has lost the first ACK. Each ACK takes its own counter.
+- *A full queue* cannot meet the step. An arm exists only with a reserved slot, and the terminal of a
+  TX has its own reservation.
+- *An abort or a break in the same sample* refuses the step (admission). One that arrives after
+  step 10 has its own latch. Neither the step nor the settlement clears it, and it is served in A, or
+  in the retirement of a withheld ACK, by the next sample.
+- *A fault.* One that is latched before the step refuses it. One that `settle` raises after a notify,
+  such as a failed clock read at the TIMER1 arm, ends the frame through `record_fault`: delivered with
+  `ack_sent` false, since no terminal was seen, and its counter reported as spent. The teardown then
+  stops the MAC, which may already be sending.
+- *Sleep, Disable, Deinit, a new operation.* Each takes a guard snapshot before its STOP. If that one
+  holds the frame's END, the step runs in it, under the caller's mask and with the age bound of a
+  later sample, and the call then waits for the ACK in A as before. An END that is first seen after
+  STOP is delivered with both flags clear.
+- *A park or a pause* takes the same guard and drain, so the step runs there too. The park's cutoff
+  bounds the wait in A, not the step. A park that has to wait for a frame's END dates it from the
+  wait's last poll without RX_DONE. Under a pause that has already gone quiet there is no arm.
+- *An expired TIMER0 or TIMER1 in the same sample* is judged by `settle` from the sample, after the
+  step. A complete frame comes before the deadline of its reception, as before.
+- *An open receive window and a listening backoff* are R and B arms like any other. An ACK that has been
+  notified runs past the end of either. The service that finds the ACK's terminal serves the window's end
+  ("The radio deadline in A"); `settle` serves the backoff's slot after the notify.
+- *A queued timed TX.* The launch rule of step 5 is the only one. The far stage never finds an ACK that
+  cannot end in time, and the skew check of a launch is never delayed by a step, since the step does
+  not run in the launch stage.
+
+**Setters.** Key, CSL, probing, sample-time and source-match setters run under the mask, so none falls
+between two steps of one ACK. The step reads the key slot, the CSL state and the probing table as they
+are at that moment; the filter and the source match come from the generation that the arm pinned.
+
+**What makes the build short.** Table 5 gives the time of each stage. It rests on these choices:
+
+- the ACK's DMA buffer is word aligned and the PHR stands in its second octet. The two octets before
+  the header are the length that CCM\* puts in front of the authenticated data, whose low octet
+  becomes the PHR once the MIC is written. The MIC then reads the frame word by word, in place;
+- nothing is staged and copied, so nothing is compared. The staged image and its second parse guard a
+  copy that no longer exists;
+- the address words of the source-match and probing entries and of the CSL peer are prepared when they
+  are set, and the source-match words are published with their generation. A match compares two words,
+  not eight octets, and then the entry's valid bit: an empty entry has none, so an all-zero address
+  matches nothing. The words of the probing and CSL peers live in the ESP reducer's enhanced state.
+  The ESP setters rebuild them from the shared state of `keys.zig` in the masked section that
+  changed it, and Deinit wipes them with it. The shared file does not hold them;
+- the 64-bit clock of the sample is the one that `read` has already made. The check uses raw ticks and
+  does not extend the public clock;
+- no library copy, fill or compare runs before the notify, and the step is one function in RAM.
+
+Whether the MAC reads a frame from an odd TXDMA address is open. ESP-IDF hands it an octet array
+without any declared alignment (`esp_ieee802154_dev.c`, `s_enh_ack_frame`), which allows an odd address
+but does not show that one occurs, and no manual documents the register. GAP-enhack checks it before
+anything else (`ack_dma_odd`). If it fails, the PHR stands at the buffer's word-aligned start. The
+unsecured ACK and levels 5–7 are then built there directly. Levels 1–3 are built and sealed in a
+private buffer with the layout above and moved to the DMA buffer in shifted words, at most fourteen of
+them. That copy comes on top of the seal in table 5, where the H2 has about 4 µs left at level 3; it
+is read with the stages, and the relief named there is taken if the margin needs it.
+
+**The deadline of the wait.** The base rule arms TIMER1 before the command. For this ACK the arm comes
+after the notify, in the same masked service. Its compare is counted from the sample that held the
+END, so it is the same instant. No interrupt can be served between the two, every path of `settle` after `notified`
+arms it or faults, and the wait it bounds is thousands of microseconds long. Until then TIMER1 keeps
+the role of the reception, if it had one.
+
+**First-fault record.** `read` saves the raw sample, before the step. The settlement context is copied
+after the notify, with the phase that the sample found, as today. The step adds no site: its refusals
+are no faults, and the faults it can lead to are raised by `settle` at the sites they have. The copy
+of the raw sample is the only cost of the record that falls inside the budget; the check covers it on
+each frame.
+
+**Images without the opt-in** are byte-identical. The step, the outcome, the in-place buffer, the
+prepared words, the date in the evidence and the fields and the recorded poll that it comes from, the
+last look, the FCS after the unmask and the copy by words exist only with `ieee802154_enhanced`;
+`finish_data` keeps its minimal ACK build and its batch for the others. The post-ACK STOP check of the
+base driver stays as it is in every image, on every sample.
+
+**Model and matrix.** The reference model gets one rule for the admission and one for the outcome, each
+written from the tables above and not from the reducer's code. Its trace of an ACK is TXDMA, clear,
+fence, notify, then the watchdog, and the publication after the ACK's terminal. The matrix gives the
+executor each cause of `unanswered` and `withheld`, on service, guard, drain and park snapshots, as the
+first and as a later sample of its service, in R, Rw, B and with Q. For each it compares the frame's
+flags, the counter, the seal, the engine's state, the AES key registers, the latches left in
+EVENT_STATUS, the STOP and the armed timers.
+
+Host tests:
+
+- `nothing precedes the notify of an enhanced ACK`: over the matrix, with an executor that records
+  every call. It fails if a timer write, a wake or any action of the batch comes before the notify, or
+  before the decision to withhold it. At that call it also compares the result slots, the event queue
+  and the batch, octet for octet, with their state before the step, since a plain copy in the reducer
+  calls nothing that an executor could record.
+- `an abort latched after the ACK step survives the settlement`: reasons 18 and 19, a successor's SFD
+  and its END, each raised between step 10 and the settlement's clear, with a sample that held the same
+  bit and one that did not, for `notified` and for `withheld`. Reason 18, and reason 19 after an engine
+  seal, end A with `ack_sent` false and without a fault.
+- `every ACK that loaded the AES key wipes it`: over each end of levels 1–3, a withheld one included.
+- `every enhanced ACK fits its budget`: `portable_ack_costs.zig`, in the manner of
+  `portable_launch_costs.zig`. It holds the cost of each stage, for each chip and level, and an
+  executor whose clock advances by them. At each of the sixteen clock phases the longest ACK is
+  notified; with a stall that takes the check one tick past the limit it is withheld, with the counter
+  reported. It does the same for a later sample against `B − L`, with an END latched just after the
+  previous sample's read, and with two dispatches under one mask. The margin rule is a test of its own
+  over the sums.
+- `an END late in a park's wait is answered on time`: the END comes after most of the wait, and the ACK
+  is notified. With the same END and a stall between the last poll without RX_DONE and the check that
+  takes the age one tick past `B`, the ACK is withheld. An END that the wait's first poll shows is
+  dated from the sample before the wait, and one that a later poll shows from the last poll without
+  RX_DONE, whatever else either poll holds. A poll that shows only ACK_TX_DONE or RX_ABORT is
+  recorded like any other without RX_DONE, and dates the END that follows it. For a legacy frame the
+  pending bit is written, or left out, at the same limits.
+- `the date of an END is the one its sample took`: for a first and for a later sample, the date in the
+  evidence does not change when `read` stores its own ticks or when another sample follows.
+- `a service starts once per mask`: over every entry that the code map lists, with the pause worker's
+  Sleep and resume under one mask. Only the first sample is dated with `E`.
+- `an END in the driver's tail is dated from the last sample`: the END is latched at each step between
+  the last sample and the unmask, for the interrupt, `poll` with and without a new RX arm, and a call.
+  Before the look, the next sample is dated `previous − L`; after it, `sample − E`. The ACK is notified
+  at the last tick of `B` and withheld one tick later, and the pending bit of a legacy frame is written
+  or left out at the same limits. A fixture without the look puts the late ACK on air.
+- `a carried service waits for its sample`: a refused call, a call that observes and a second start of
+  a service between the look and the interrupt leave it carried. The sample ends it, and the service
+  after that is a first one. So does a park's recorded poll.
+- `the last look reads nothing without a receiver`: phases D, I, A, C, T, W, M and K, a park, a pause
+  and a stopped clock, with an executor that fails on the read.
+- `every section that samples ends with one look`: over every entry that the code map lists, with a
+  ledger of the mask, the samples and the looks. A section that is left by an error counts too.
+- `a poll computes the FCS after the unmask`: for a frame of each length and for the ACK of a TX, the
+  value equals `wire.fcs`, and the ledger shows no access to the octets by it under the mask. A service
+  that delivers into every free slot between the unmask and the FCS does not change it.
+- `the STOP after an ACK keeps its limit`: from the constants, the sample limit equals the entry allowance,
+  `T` + 192 + `L` is less than 312 µs, and ACK_TX_DONE of the shortest ACK lies beyond the sample limit.
+  Then on the costed executor, for each row of the table of terminals: reasons 16 and 18 latched at each
+  tick from the END on, 19 from the notify on for an ACK that the engine sealed, and ACK_TX_DONE at its
+  time, found by the `.decision` sample, by the first poll of `wait_ack` and by the next interrupt after a
+  tail of exactly `T`, with the END found by the `.service` and by the `.decision` sample. STOP comes
+  before the time in that row, and `ack_sent` is false after an abort. Without an SFD there is no fault.
+  The same, without reason 19, for a legacy frame, whose settlement enters A without a notify, with its bit
+  on time and late, and for a `poll` and a call that find nothing in A. Reason 19 for an ACK with a CPU
+  seal or without security, or for a legacy frame, faults with `producer_revocation`. Reason 7 in a
+  coexistence image does not end A and issues no STOP. When it ends a `wait_ack` of Sleep, Disable, Deinit
+  or a park, once or repeatedly, the wait goes on to the ACK's terminal, and the STOP after it keeps the
+  time in its row. If no terminal comes, the fault comes at the deadline or cutoff that held before the
+  break. A stall that takes the STOP to 128 µs after its sample still faults.
+- `a frame that meets the STOP resets the radio once`: an SFD at each tick from the terminal to STOP, and
+  at the first times of the table of terminals. If a sample in A or the final snapshot shows it, there is
+  one `radio_timeout`, the received frame is delivered once, with `ack_sent` false after an abort, a TX in
+  backoff or in Q ends `failed`, and after `enable` and a new receive request the next frame is received and
+  ACKed. If STOP comes first, there is no fault. After ACK_TX_DONE the SFDs at 312 and 352 µs come after
+  STOP.
+- `every tail in A fits its limit`: over the costs of `portable_ack_costs.zig`, each entry of the code map,
+  each call of table 4 in A, with the margin. A tail that counts from the check and one that counts from a
+  later sample are judged apart, each against `T`. Each runs with no window and no queued TX, with a pending
+  and with an open window, with a queued timed TX, and with a deadline that falls due in the section, and
+  the reducer reads the clock no more often than the row allows.
+- `every later sample in A keeps the sample limit`: the same states, up to the next sample and up to the
+  first poll of `wait_ack`. The reducer reads no clock before either.
+- `our ACK leaves the windows to its terminal`: a window's start and its end, each due in the section that
+  enters A, in a later one, or not before the terminal. Nothing is armed and no window changes before the
+  terminal, a level that is due is cleared once, and the terminal's service leaves the windows and the
+  comparator as table 3 says.
+- `what a call records during our ACK gets its deadline from the terminal`: `receive_at` and a timed
+  `transmit` in A. If the TX's far stage passes before the terminal, the TX ends `missed`.
+- `a section that launches an untimed TX fits its limit`: for a `transmit`, a slot that is due, and a retry
+  after the watchdog's end of the ACK wait and after the MAC's own, with the work that falls due, the costs of
+  the parts and of the whole section, with the margin, against the row of table 5. `a section that launches no
+  TX fits its limit`: the same for the two parts of that row.
+- `an ended window owes nothing once its last frame is answered`: a guard finds the frame while the service
+  closes its window. No comparator is written between the check and the next sample.
+- `an ACK without a counter spends none`, `the one parse accepts what wire.parse accepts` (every
+  header form and every truncation of it), `an ACK built in place equals the shared builder's`, for
+  every address form, level and IE.
+
+The order test does not depend on costs, so a later change that puts work back before the notify fails
+in the host tests of any machine.
+
+Rejected:
+
+- *A larger limit*, or notifying without the check: see above.
+- *`E` for every sample.* A guard's sample can follow the service's by most of `E`, on top of the
+  latency that `E` stands for, so an ACK would pass the check and leave late.
+- *Withholding every ACK of a later sample.* Simple, but it drops ACKs that are provably on time.
+- *The same date for the post-ACK STOP*, or `c` in its check. An abort that ends our ACK right after the
+  notify is found by a later sample, so the settlement between the two would count towards the STOP's
+  limit at run time. An ACK that was only lost would then end in `stop_unverified` and a radio reset. Without
+  that, it resets the radio only if a frame meets the STOP (above).
+- *A larger sample limit*, or none because the ACK is still on air: the ACK can be broken before its first
+  octet, and the base check would then count on a terminal younger than it is.
+- *One limit from `c` for the whole section.* A `poll` and a call take their second sample late in it, and
+  an abort can be latched right after that one, so a time from `c` says nothing about its STOP.
+- *The first SFD or preamble of any station as the limit of a tail.* There is no such time for a station
+  that the frame did not hold off, and after a break the base check alone can last past the others.
+- *A longer tail for one call*, such as 112 µs for `receive_at`. Its STOP after a broken ACK would come at
+  the abort + 312 µs, just when a station whose CCA begins after the break has its SFD. Without the
+  comparator arm the call fits in `T`.
+- *Leaving the radio deadline out of the section that enters A only.* A level that is due then runs the same
+  work in a later section of A, and a timed `transmit` or `receive_at` there arms the comparator in a tail
+  that has no room for it.
+- *Other code's 32 µs for a tail in A.* The tail holds a settlement and a flush, for a legacy frame as for
+  an enhanced one, and does not fit.
+- *A look in A, for the terminal of our ACK.* If it finds one, it needs one more service under the same
+  mask, and a terminal right after the look still waits for the rest of the section.
+- *One more turn of the service when the look finds an END.* It answers no sooner than the interrupt
+  that is already pending, makes the mask longer, and needs a bound of its own.
+- *A look with a clock read, to date the next sample from it.* A read costs 3.0 to 3.4 µs in every
+  section. When the look shows RX_DONE its time is no bound, and when it does not, `E` is one.
+- *A look between the stages of a tail.* It gives a later previous sample, so fewer ACKs are withheld,
+  but every one needs a clock read. Shorter tails do the same for less.
+- *An `E` that contains the longest tail.* `B` would leave nothing for the ACK step.
+- *The CPU's cycle counter for the check.* It costs less than a SYSTIMER read, but the application may
+  use or stop it, and a stopped counter reads as on time.
+- *Preparing at RX_SFD.* It would move the key and the peer lookup out of the budget, but the SFD and
+  the END of a short frame can be served together, and a mask can cover both for a longer one. The
+  budget would have to hold without it, and it does.
+- *Keeping the AES key loaded from the SFD on.* The foreground uses the same block.
+- *Notify first, MIC after*, as the nRF driver does with its START. There the CPU knows how far the
+  DMA has read; here it does not, and a failed MIC could no longer be withheld.
+- *AES-DMA* for a few blocks: its descriptors and their setup cost more than the blocks.
+- *TIMER1 before the notify.* A clock read, two fences and a read-back inside the budget, for a
+  deadline that cannot be served before the notify in either order.
+- *Notify in the batch, but first.* The batch exists to be complete before it runs. The parse, the copy
+  and the publication would still precede it.
+
 ## Code map
 
 Planned changes; files marked new do not exist yet.
 
 - `drivers/src/ieee802154/keys.zig` (new): key slots, counters and the return rule, seal history,
-  probing table (moved from nRF).
+  probing table (moved from nRF). `TxPlan.hash_header` hashes a resend's header before the mask, and
+  `admit_hashed` takes the hash if the key is still the same (proposal 17, "Room in the limits").
 - `drivers/src/base/IEEE802154_Radio.zig`: the `tx_at_lateness_us` slot, implemented by both
   drivers and required by the OpenThread adapter (ieee802154-enhanced.md decision 6 and its
   consumer table).
@@ -1235,6 +1963,62 @@ Planned changes; files marked new do not exist yet.
   application at the terminals, the pending-ACK test and the stale-arm test (proposal 15); the scan
   limit at admission (proposal 16), and the end time, highest level and restart of a scan in pieces.
   `reference_model.zig` and `portable_matrix.zig`: the same rules in the oracle.
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_first.zig` (new): the ACK step of
+  proposal 17: admission, the offsets parse, the source match over words, the build in place.
+  `portable_enhanced.zig` keeps the TX side and loses `prepare_ack`; its `stage_and_verify` stays for
+  TX. `portable_core.zig`: `settle` calls the step and passes its outcome to `finish_data`; the clear
+  mask that the outcome leaves to the settlement; the ACK DMA buffer's layout; the prepared words and
+  valid bits of the source-match generations and, in the enhanced state, of the CSL and probing peers.
+  `portable_mac.zig`: the register writes of the step, the clear of the sampled MAC latches, the raw
+  ticks of the previous sample, the service's state, the date that `read` puts into the evidence,
+  the recorded poll of `wait_park_progress`, the age check and the AES wipe. `portable_calls.zig`: the
+  setters of the keys, CSL and probing prepare outside the mask, the peers' words included, and publish
+  under it. `portable_core.zig:masked_text` is the section of every function that the driver runs under
+  its mask only from a task; `masked_call` keeps its body out of the caller.
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_bench.zig` (new): the holds and the readings
+  of GAP-enhack and GAP-mask. Only an enhanced image whose root sets both
+  `esp_ieee802154_launch_bench` and `esp_ieee802154_ack_bench` contains them.
+- *Where a service starts*, with the opt-in. Each of these starts it once, after it has taken the mask
+  and after any wait in which it gives the mask up (`wait_for_cleanup_locked`, the pause worker's
+  wait):
+  - `portable.zig`: `irq_entry`, before `dispatch_interrupt`; `init`, `deinit` and
+    `PairRelease.close`; `enable_pair_checked`, `disable_pair_masked`; `park_for_peer`,
+    `PeerPark.finish_with`; `dispatch_section`, `dispatch_pause`; `poll_section`, `rssi_masked`,
+    `arm_status_masked`; `dispatch_echo_section`, the dispatch of `submit_tx` with an echo offer.
+    `observe_masked` and `check_tx_section` take no sample and start none;
+  - `portable_lifecycle.zig`: the two masked sections of `enable_checked`, `enable_running`, which
+    answers an Enable outside D, and `disable_masked`, for the images without a pair. `enable_pair_startup` needs no start: its Enable runs in phase D, which samples
+    nothing;
+  - `ieee802154_pause.zig`: `Worker.next_locked`, after its wait loop and before `service_locked`. One
+    turn can call `pause_sleep_locked` and `pause_resume_locked` under the same mask.
+
+  Nothing below them starts one: not `dispatch_interrupt`, which `pause_resume_locked` and
+  `bench_wait_owed_ack` also call under a mask already held, nor `State.dispatch`, `State.park`,
+  `dispatch_locked` or `settle_locked`. The benches `bench_coex_break` and `bench_receive_pti` hold the
+  mask around an ordinary entry. That entry starts the service, since nothing was sampled before it,
+  and the second dispatch of `bench_coex_break` continues it. A start that is missing makes a bound too
+  long; one too many makes it too short, which is the unsafe side.
+- *Where a section ends with the last look*, with the opt-in: in the same section as each of these
+  starts, on every way out, errors included, as the last act before the mask is given up. `rssi`,
+  `arm_status`, `submit_tx`, the lifecycle calls, the park's and the pause's entries are among them, not
+  only the interrupt, `poll` and `dispatch`. `Worker.next_locked` looks before it returns.
+  `portable_mac.zig:end_service` is the look. The bench takes its reading just before it, so a reading of a
+  tail lacks the look and the way out, which have a row of their own in table 5. `portable_ack_first.zig`
+  keeps the state beside the time of the previous sample. A section that samples and does not look dates
+  the next END too late, which is unsafe. The last act means after a client's callback too:
+  `PeerPark.finish_with` and `park_for_peer` defer `end_peer_park`, which calls it, before they start the
+  service. Their look is deferred ahead of `end_peer_park`, so that it runs after it, and only the
+  release of the mask follows.
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig:call_inner` returns the event of a
+  `poll` without its FCS in these images, and `portable.zig:poll` fills it in after the unmask.
+  `finish_data` copies with `words.zig:copy` (proposal 17, "Less work under the mask").
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_costs.zig` (new): the cost of each stage
+  of the step for each chip and level, of the tails and gaps in A and of a section that launches an
+  untimed TX, and the tests over them (proposal 17).
+- `reference_model.zig`, `portable_matrix.zig`, `portable_fixture.zig`: the admission and the outcome
+  as rules, the new trace order, and a ledger of every executor call.
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_witness.zig` (new): the comparison of the
+  reducer and the batch, before the ACK step and at each of its calls, for the host executors.
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_timing.zig`: `rounded_symbols_us` takes a
   `u32`, for the end time of a scan (proposal 16), and the length of a piece.
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_assessment.zig` (new): the ED_SCAN_CFG write
@@ -1276,9 +2060,24 @@ ESP forms:
 
 - **No plaintext on air.** A secured frame's command is issued only after the engine registers read
   back as written and the staged header re-parses as the frame requires (levels 5–7), or after the
-  CPU MIC is in the buffer (levels 1–3).
-- **ACK on time.** A secured ACK is notified only if `(now − service sample) + E ≤ B`
-  (table 5); otherwise it is withheld. Its counter is reported either way.
+  CPU MIC is in the buffer (levels 1–3). An ACK is built in its DMA buffer with no staged image, so
+  its notify needs the engine's read-back, or the MIC and a read that shows the engine off, and no
+  second parse (proposal 17).
+- **ACK first.** With the enhanced opt-in, nothing but the clear of the sampled MAC latches happens
+  between the sample of a frame that wants an enhanced ACK and that ACK's notify, or the
+  decision to withhold it: no publication, no copy of the frame, no timer, no wake and no action from
+  the batch (proposal 17).
+- **Cleared once.** Each latch of a sample is cleared once, by the ACK step or by the settlement. A
+  latch that is set after the step's clear is still there for the next sample (proposal 17).
+- **ACK on time.** An enhanced ACK is notified only if the age of its END is at most `B` (table 5):
+  `(now − sample) + E` for the first sample of a masked service, `(now − previous sample or recorded
+  poll) + L` for a later one. The date is fixed when the END is sampled. Otherwise the ACK is
+  withheld. Its counter is reported either way.
+- **No END waits unseen in the driver's own tail.** Every masked section that has sampled ends with one
+  look at EVENT_STATUS while a receiver is live in R, Rw or B. An END that it finds is dated from the last
+  sample, whatever masks lie between (proposal 17, "The last look").
+- **No key left in the AES block.** Resolve wipes the AES key registers in the masked section that
+  loaded them, whether the frame was sent, withheld or failed.
 - **Order on air.** Counters are taken in Resolve at the launch command, in command order.
 - **No reused nonce.** A counter returns to its slot only with the same key identity and an
   untouched next counter (proposal 3). A timed launch's counter returns only on a refusal before
@@ -1339,9 +2138,9 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 
 | Phase | Hardware doing | Entered by | Left by | Owner of the transition |
 | --- | --- | --- | --- | --- |
-| Q, timed TX queued (logical flag) | I, R, Rw or A as before; radio deadline armed | `transmit` with `tx_at_us` beyond the stage lead | Launch stage: go to C or T, or end `missed`; both resume an idle RX policy that Sleep suspended. Sleep, Disable, Deinit: end `aborted`. Fault: end `failed` with no retry, as esp-ieee802154.md C3 and `record_fault` end an admitted TX; Q holds no counter yet, so none is returned. A shared-reset park keeps Q (proposal 12) | Resolve; FG for explicit stops |
+| Q, timed TX queued (logical flag) | I, R, Rw or A as before; radio deadline armed, in A by the ACK's terminal | `transmit` with `tx_at_us` beyond the stage lead | Launch stage: go to C or T, or end `missed`; both resume an idle RX policy that Sleep suspended. Sleep, Disable, Deinit: end `aborted`. Fault: end `failed` with no retry, as esp-ieee802154.md C3 and `record_fault` end an admitted TX; Q holds no counter yet, so none is returned. A shared-reset park keeps Q (proposal 12) | Resolve; FG for explicit stops |
 | Rw, R with an open window | RX on the window channel | The continuation, where it would otherwise choose I: the radio deadline at window start, the end of the operations a due window yielded to, or the rearm after a window frame, its ACK or an entropy arm. While Q is set, only the window that was open when Q was queued (proposal 7) | Window end (an SFD before it owns the frame to END and its ACK); the launch stage of Q; or any operation the window yields to (TX, scan, CCA, the entropy arm, a live receive request, idle RX, the post-poll response window), after which the window stays due and resumes for what remains | Resolve |
-| A, enhanced | Resolve builds the ACK, seals or configures the engine, signals done; MAC sends | Eligible version-2 RX_DONE | ACK done, withheld, engine refusal (reason 19), or the base ACK failures | Resolve |
+| A, enhanced | MAC times and sends the ACK whose notify was written before the phase began | The outcome `notified` of the ACK step on an eligible version-2 RX_DONE (proposal 17). `unanswered` and `withheld` never enter A: they retire the MAC's wait by STOP | ACK done, engine refusal (reason 19), or the base ACK failures | Resolve |
 | C, T, timed | TIMER0 overflow starts CCA→TX or TX through the MAC route | Launch stage of Q | As untimed; busy CCA is `channel_access_failure`. An end before TX SFD evidence stops TIMER0 and disables the route before any other retirement, and every end after the TIMER0 start write except a busy CCA spends the counter (proposal 6, "Ending a timed launch"). The continuation after the terminal starts idle RX under a true policy that is not suspended, else opens a still-due window | Resolve |
 | M, entropy arm | ED on the current channel, result discarded; the foreground reads the RNG during it, and a word counts only if its per-read check passes (proposal 10) | `entropy_fill` where table 4 admits it (from D with the RF lease taken for it) | ED_DONE, ED_ABORT, ED_COEX_REJECT, driver STOP, or fault. Keep checked words and use proposal 10's outcome table. After a fault reapply the D cell | FG admits, reads and checks; Resolve services the terminal |
 | W, version 2 | As base | As base | As base; match against the version-2 rules | Resolve |
@@ -1355,8 +2154,15 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | MAC state at successful Deinit | Resolve wipes key material and clears counters, seal history, CSL and probing after producer retirement and confirmed isolation, including zero write and read-back of all four MAC key registers. When that read-back or the `tx_security_en` clear fails, Deinit still writes the zeros and wipes the RAM keys, then faults with `producer_revocation` and returns HardwareFault | next Init | mask |
 | Probing table | `set_ack_probing` | Resolve at ACK build, using the received frame's calibrated RSSI and the chip's advertised sensitivity | mask |
 | TX seal history, sent header | Resolve at the launch command | `transmit` admission, `poll` | mask; SHA-256 digest computed in FG before the mask |
-| MAC security engine registers | Resolve only | MAC on air | mask; read back before the command; every `tx_security_en` clear read back, a failed clear faults |
-| AES block | `hal.aes` (FG: OpenThread, BLE SMP); Resolve (levels 1–3 ACK and TX) | same | mask per block; each masked section loads its own key and clears it, in RAM code |
+| MAC security engine registers | Resolve only | MAC on air | mask; read back before the command; every `tx_security_en` clear read back, a failed clear faults. A TX clears the engine before it seals. The ACK step never clears it: it reads back the whole set at levels 5–7 and reads the engine off otherwise; the settlement clears it for a withheld ACK |
+| Outgoing ACK DMA buffer | the ACK step, in place, while the buffer is not live (proposal 17) | MAC, from the notify to the ACK's verified retirement | mask; fence before the notify; `own_ack_dma_live`, which the settlement sets first on `notified` |
+| Sampled MAC latches in EVENT_STATUS | cleared by the ACK step if it reached step 10, otherwise by the settlement (proposal 17) | every sample | mask; the outcome names who cleared |
+| Raw ticks of the previous sample, service state (*first*, *later*, *carried*) | the executor at each latch sample, and `wait_park_progress` at each poll without RX_DONE; *first* is set where a service starts, unless it is carried (code map); *carried* is set by the last look and ended by the next sample or recorded poll | the next `read`, which turns them into the date in its evidence before it stores its own ticks | mask; the state outlives the section only as *carried* or for the next start to replace |
+| Octets of a polled frame, for their FCS | the settlement, before the event is queued | `poll`, after the unmask | the borrow: the slot is the caller's until its next `poll` |
+| Date of the sample's END, raw ticks | `read`, in the evidence | the age check of the ACK step | the evidence of one sample |
+| Outcome of the ACK step | the ACK step | `settle` of the same sample | a value on the stack; it does not outlive the settlement |
+| Prepared address words and valid bits: source match, probing and CSL peers | their setters; the source-match words with their settings generation, the peers' words in the ESP reducer after the shared state has changed; Deinit wipes the peers' words | the ACK step | mask; the pinned generation |
+| AES block | `hal.aes` (FG: OpenThread, BLE SMP); Resolve (levels 1–3 ACK and TX) | same | mask per block; each masked section loads its own key and clears it, in RAM code. Resolve does so on every path that loaded its key; the ACK step does it after the notify or the decision to withhold |
 | SHA block | `hal.sha` (FG only) | FG | mask per block, in RAM code; state lives in the caller's context |
 | ECC block | `hal.ecc` (FG only) | FG | owner flag; a second caller gets `Busy` and the software path; interrupts stay enabled while it computes |
 | TIMER0 | Resolve: backoff, response cutoff, or timed launch | Resolve | one role at a time; table 7 |
@@ -1376,17 +2182,19 @@ unchanged.
 
 | Event | D | I | R | Rw | Q | B | A | C | T | W | M | K |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Radio deadline, far stage | stale: teardown disarmed it; clear the latch | impossible without Q | impossible without Q | impossible without Q | launch stage (proposal 6): retire the I, R or Rw owner (quiet RX: STOP; owned frame: a complete one is delivered unACKed, an incomplete one is `rx_error.aborted`; an open window stays due and, unless the policy calls for idle RX, resumes for what remains after the TX); resume a suspended idle RX policy; then the timed-launch call: armed (C or T); refused in steps 1–2, `missed` and return; or stopped by the skew check, `missed` with the counter spent, unless it settles as a busy CCA (proposal 6) | impossible: `transmit` is Busy in B and untimed `transmit` is Busy in Q | with Q: finish the ACK first; if its terminal comes after the launch tick minus the stage lead, `missed` and nothing taken, and a suspended idle RX policy resumes | impossible (as B) | impossible (as B) | impossible (as B) | `energy_scan` and `cca` are Busy in Q, and a scan leaves no gap for a launch between its pieces; an entropy arm admitted in Q (table 4) ends first, and if its terminal comes after the launch tick minus the stage lead, as A | impossible: K follows a C/T break, never coexists with Q |
-| Radio deadline, window start | stale: Disable cancels windows; clear the latch | open RX on the window channel: Rw | record as due; R keeps its channel and intent (idle RX, explicit request, response window or owned frame win); the continuation opens the window when R's intent ends, if it is still due | successor's start, less the open lead: the successor takes over (proposal 7, "Handover"); on the same channel the arm is kept, otherwise retune: the retune retires the quiet arm first, so a successor on another channel opens up to about 80 µs (the owner retirement of table 5's stage work) later than it would without an owner; a window frame that owns the radio finishes to END and ACK first | record as due: with no open Rw it becomes the current window but stays closed until the timed TX ends; a successor of an open Rw stays recorded as the next while the open Rw keeps its own end, and becomes current, still closed, at that end | record as due; the continuation after the operation opens it if still due | record as due, as B | record as due, as B | record as due, as B | record as due, as B | record as due, as B | record as due; the continuation after K opens it if still due |
-| Radio deadline, window end | stale; clear | drop the record | drop the record (the window yielded throughout) | close unless an SFD latched by the close's guard sample owns the frame (then END and ACK first, or its rejection), even one after the window end (proposal 7); the continuation then serves the next due window or I | as the underlying I, R or Rw; a due successor stays closed while Q is set | drop the record | drop the record; an owned window frame's ACK finishes under the base A rules | drop the record | drop the record | drop the record | drop the record | drop the record |
-| RX_DONE, version 2, ACK wanted | base (stale) | base (stale) | build, seal, check `E` against the budget, notify or withhold | as R | as R if the longest ACK ends before the launch tick minus the stage lead; else deliver unACKed. A legacy ACK, which the hardware sends with no build, is never cut: it still goes through A, and the far-stage A cell applies | as R | base (fault on the retiring arm) | base (stale) | base (stale) | match as enhanced ACK | base (stale) | base K rule |
+| Radio deadline, far stage | stale: teardown disarmed it; clear the latch | impossible without Q | impossible without Q | impossible without Q | launch stage (proposal 6): retire the I, R or Rw owner (quiet RX: STOP; owned frame: a complete one is delivered unACKed, an incomplete one is `rx_error.aborted`; an open window stays due and, unless the policy calls for idle RX, resumes for what remains after the TX); resume a suspended idle RX policy; then the timed-launch call: armed (C or T); refused in steps 1–2, `missed` and return; or stopped by the skew check, `missed` with the counter spent, unless it settles as a busy CCA (proposal 6) | impossible: `transmit` is Busy in B and untimed `transmit` is Busy in Q | with Q: finish the ACK first; a later service clears the level, once, and marks the TX late. The ACK's terminal decides: after the launch tick minus the stage lead, `missed` and nothing taken, and a suspended idle RX policy resumes (proposal 17, "The radio deadline in A") | impossible (as B) | impossible (as B) | impossible (as B) | `energy_scan` and `cca` are Busy in Q, and a scan leaves no gap for a launch between its pieces; an entropy arm admitted in Q (table 4) ends first, and if its terminal comes after the launch tick minus the stage lead, as A | impossible: K follows a C/T break, never coexists with Q |
+| Radio deadline, window start | stale: Disable cancels windows; clear the latch | open RX on the window channel: Rw | record as due; R keeps its channel and intent (idle RX, explicit request, response window or owned frame win); the continuation opens the window when R's intent ends, if it is still due | successor's start, less the open lead: the successor takes over (proposal 7, "Handover"); on the same channel the arm is kept, otherwise retune: the retune retires the quiet arm first, so a successor on another channel opens up to about 80 µs (the owner retirement of table 5's stage work) later than it would without an owner; a window frame that owns the radio finishes to END and ACK first | record as due: with no open Rw it becomes the current window but stays closed until the timed TX ends; a successor of an open Rw stays recorded as the next while the open Rw keeps its own end, and becomes current, still closed, at that end | record as due; the continuation after the operation opens it if still due | a later service clears the level, once; the ACK's terminal records the window as due and opens it as B | record as due, as B | record as due, as B | record as due, as B | record as due, as B | record as due; the continuation after K opens it if still due |
+| Radio deadline, window end | stale; clear | drop the record | drop the record (the window yielded throughout) | close unless an SFD latched by the close's guard sample owns the frame (then END and ACK first, or its rejection), even one after the window end (proposal 7); the continuation then serves the next due window or I | as the underlying I, R or Rw; a due successor stays closed while Q is set | drop the record | an owned window frame's ACK finishes under the base A rules; a later service clears the level, once, and the ACK's terminal drops the record | drop the record | drop the record | drop the record | drop the record | drop the record |
+| RX_DONE, version 2, ACK wanted | base (stale) | base (stale) | the ACK step first: build, seal, check the END's age against the budget, notify or withhold; then settle with its outcome (proposal 17). In a snapshot after STOP: no step, delivered unACKed | as R | as R if the longest ACK ends before the launch tick minus the stage lead; else deliver unACKed. A legacy ACK, which the hardware sends with no build, is never cut: it still goes through A, and the far-stage A cell applies | as R | base (fault on the retiring arm) | base (stale) | base (stale) | match as enhanced ACK | base (stale) | base K rule |
+| RX_DONE in the driver's own tail, after a service's last sample | stale; no look, the MAC's clock can be off | stale; no look | the last look carries the service; the next sample is dated from the last one and decides as the row above | as R | the underlying phase's cell | as R | impossible: no receiver is live before the ACK's terminal | stale; no look | stale; no look | no look; the base watchdog bounds the wait, and no ACK of ours depends on it | stale; no look | stale; no look |
+| ACK terminal in the driver's own tail | impossible | impossible | impossible | impossible | as the underlying phase | impossible | no look; the next entry serves it. The tail is at most 96 µs from the last sample or the ACK step's check (proposal 17, "The STOP after an ACK"). An SFD latched before STOP faults with `radio_timeout` ("A frame that meets the STOP" there) | impossible | impossible | impossible | impossible | impossible |
 | TIMER0 overflow | base | base | base (response cutoff role) | base R cell | base cell of the underlying phase; the launch role is not armed before the launch stage | base (backoff role) | base | timed: MAC has started CCA→TX; await SFD as untimed (a skew-stopped launch's overflow was acknowledged by the timed-launch call and never reaches this row). Untimed: base | timed: MAC has started TX; await SFD as untimed (as C for a skew-stopped launch). Untimed: base | base | base | base K rule |
 | Busy CCA | base (stale) | base (stale) | base (stale) | base R cell | impossible (no CCA before launch) | base | base | timed: return, `channel_access_failure`, no backoff. Untimed: return, then base | impossible | base | base | base K rule |
 | TX terminal with `receive_after` (proposal 15) | impossible: a fault clears the flag before D | impossible without Q | impossible without Q | impossible without Q | `missed`: apply; keep a quiet ordinary arm on the TX channel, retire any other quiet arm and start idle RX, after the RX break hold if one runs or is owed; an owned frame and its ACK finish first. `failed` before the launch command: the owner is already retired; apply. `aborted`: no | `channel_access_failure` on an exhausted backoff: a frame that owns the arm and its ACK finish first; then apply. If a live reason 7 break ends that frame, apply, then the RX break hold, then idle RX. `aborted`: no | with Q: the ACK finishes; the late TX ends `missed`; apply, then idle RX. With an exhausted backoff: `channel_access_failure` after the ACK; apply, then idle RX. A reason 7 break in A starts no hold. `aborted`: no | busy CCA with no budget left, `failed`, or `missed` (skew stop, or a park without evidence): apply; idle RX after the producer is quiet. `aborted`: no | `sent`, `failed`, or `missed` as in C: apply; idle RX after the producer is quiet. `aborted`: no | `acked`: apply; no response window opens. `no_ack` after the last retry, or because a Close ended the wait: apply if the flag is still set. `aborted`, a Close or park while a settled no-ACK waits to retry: no | with Q: the entropy arm ends first; the late TX ends `missed`; apply. `aborted`: no | impossible: the break's terminal was published, and the flag applied, when K began; idle RX starts when K ends |
 | TX_ABORT 19, `TX_SECURITY_ERROR` | stale | stale | stale | stale | stale | stale | stale | `failed`, no retry; counter spent and reported, never returned; reason kept | as C | fault: the engine has no work after TX_DONE | stale | fault: base K rule for a foreign reason |
-| RX_ABORT 19, `ENHACK_SECURITY_ERROR` | stale | stale | co-latched with a completed ACK-eligible v2 RX_DONE: as A; otherwise fault | as R | as the underlying phase | as R | ACK not sent: deliver with `ack_sent` false, any counter already taken reported spent; engine off after retirement; no fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | fault |
-| Engine or DMA read-back mismatch | impossible (engine programmed only at a launch command or ACK build) | impossible | impossible | impossible | launch stage: `failed` before any command; return | impossible | withhold the ACK; deliver with `ack_sent` false; counter reported | untimed launch command: `failed`; return | as C | impossible | impossible | impossible |
-| AES block `Timeout` in Resolve's levels 1–3 seal (`ack_aes.zig`) | impossible (Resolve seals only at an ACK build or launch command) | impossible | impossible | impossible | launch stage: `failed` before any command; return | impossible | withhold the ACK; deliver with `ack_sent` false; counter reported | untimed launch command: `failed` before any command; return | as C | impossible | impossible | impossible |
+| RX_ABORT 19, `ENHACK_SECURITY_ERROR` | stale | stale | co-latched with a completed ACK-eligible v2 RX_DONE: as A; otherwise fault | as R | as the underlying phase | as R | an ACK that the engine sealed is not sent: deliver with `ack_sent` false, the counter it took reported spent; engine off after retirement; no fault. Any other ACK: fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | fault |
+| Engine read-back mismatch at an ACK or a launch command; DMA read-back mismatch at a launch command | impossible (engine programmed only at a launch command or ACK build) | impossible | in the ACK step: `withheld`; deliver with `ack_sent` false; counter reported | as R | launch stage: `failed` before any command; return. In the ACK step: as R | as R | impossible: the notify is already written | untimed launch command: `failed`; return | as C | impossible | impossible | impossible |
+| AES block `Timeout` in Resolve's levels 1–3 seal (`ack_aes.zig`) | impossible (Resolve seals only at an ACK build or launch command) | impossible | in the ACK step: `withheld`, key wiped; deliver with `ack_sent` false; counter reported | as R | launch stage: `failed` before any command; return. In the ACK step: as R | as R | impossible: the MIC precedes the notify | untimed launch command: `failed` before any command; return | as C | impossible | impossible | impossible |
 | ED_DONE, or RX_ABORT (reason ED_ABORT or ED_COEX_REJECT), of the entropy arm | impossible (the arm runs in M) | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | keep the checked words and use proposal 10's outcome table. Driver STOP ends the arm without charge. A fault re-applies the D cell | impossible (K follows a TX break, never an ED; an ED refusal ends M as Aborted) |
 | TX_ABORT 18, coex break (C6) | coex | coex | coex | coex R cell | coex cell of the underlying phase | coex | coex | timed or untimed: coex Break TX and K; a timed one is never `missed` (proposal 12), its counter spent and reported | as C | coex | coex | coex |
 | Fault at any site (C1 on `now1` or `now2` included) | base (Disable has already cancelled windows) | base; cancels both windows | base; cancels both windows | base R cell; cancels both windows | ends the queued TX `failed`, no counter taken; then the underlying phase's cell in this row | base; cancels both windows | base; cancels both windows | timed, C1 on `now1` inside the timed-launch call: the call disables the route and refuses; `failed`, counter returned (a refusal before the command, C3). Timed, after the TIMER0 start write and before TX SFD evidence: `record_fault` queues the TIMER0 stop and the route disable before its isolate, with no overflow latch read; `failed`, no retry, counter spent (C3). Untimed: base. Either way cancels both windows | as C | base; cancels both windows | base; cancels both windows | base K rule; cancels both windows |
@@ -1403,9 +2211,9 @@ unchanged.
 | `enable` | base | base | base | base R cell | base cell of the underlying phase | base | base | base | base | base | base | base |
 | `sleep`; clears `receive_after` first, unless it is the association pause's (proposal 15) | base | base; a window whose start has not been reached is kept, one already recorded as due included | base; kept | base R cell: ends a window whose start is reached, a next one that Q held closed included, and keeps every other; the continuation opens a kept one that is already due again | ends the queued TX `aborted`, then the underlying phase's cell in this row | base; kept | base; kept | base; kept; a timed C before TX SFD evidence: TIMER0 stopped and the route disabled before the base STOP; `aborted`, counter spent | as C | base; kept | base; kept | base; kept |
 | `receive` | base | base | base | base R cell: the live request takes precedence, so a quiet window arm retunes to the request's channel (R) and a window frame that owns the radio finishes first; the window stays due and resumes for what remains after the request ends | Busy | base | base | base | base | base | base | base |
-| `receive_at` | InvalidState | record | record | record the successor | record; the window stays closed until the timed TX ends | record | record | record | record | record | record | run after masked recovery |
+| `receive_at` | InvalidState | record | record | record the successor | record; the window stays closed until the timed TX ends | record | record; the ACK's terminal arms the radio deadline | record | record | record | record | run after masked recovery |
 | `transmit`, untimed, with or without `receive_after` | base | base | base | base R cell; the window yields and stays due. With the idle RX policy true, which `receive_after` makes it, the TX ends in idle RX; else the window resumes for what remains | Busy | base | base | base | base | base | base | base |
-| `transmit`, timed, with or without `receive_after` | InvalidState | Q, or the launch stage if within the stage lead; a suspended idle RX policy stays suspended in Q | Q; keeps receiving | Q; the open window keeps listening until the launch stage or its own end. After the TX as untimed | Busy | Busy | Q; the ACK finishes first | Busy | Busy | Busy | Busy | run after masked recovery |
+| `transmit`, timed, with or without `receive_after` | InvalidState | Q, or the launch stage if within the stage lead; a suspended idle RX policy stays suspended in Q | Q; keeps receiving | Q; the open window keeps listening until the launch stage or its own end. After the TX as untimed | Busy | Busy | Q; the ACK finishes first, and its terminal arms the radio deadline | Busy | Busy | Busy | Busy | run after masked recovery |
 | `energy_scan` (up to 65,535,000 µs, proposal 16), `cca` | base | base | base | base R cell; the window yields and resumes for what remains after the measurement | Busy | base | base | base | base | base | base | base |
 | `rssi` | base | base | base | base R cell | base cell of the underlying phase | base | base | base | base | base | base | base |
 | `entropy_fill` (port; the `.entropy` hook) | SAR read if `Node.init` has switched the source on; else with RF not held and the SAR ADC free, SAR on for this draw; else take the RF lease as Enable does, run the arm, release as Disable does | run the arm, then I | quiet: run the arm, then R resumes; owned frame: wait | as R: quiet: run the arm, then the window resumes for what remains; a window frame that owns the radio: wait | the underlying phase's cell, the arm admitted only if its terminal comes before the launch tick minus the stage lead; else wait for the launch to finish | wait | wait | wait | wait | wait | wait | wait for K to retire |
@@ -1413,7 +2221,7 @@ unchanged.
 | settings setters except `set_rx_on_when_idle(false)`, of which `set_rx_on_when_idle(true)` clears `receive_after` first, so that idle RX after the TX is on the persistent RX channel; `set_accept_unaddressed` as `set_pan_coordinator` | base | base | base | base R cell; `set_rx_on_when_idle(true)` makes idle RX win, so a quiet window arm retunes to the idle channel (R), and the window resumes for what remains if idle RX is later turned off; while a window frame owns the radio it applies after that frame | the underlying phase's cell in this row, so idle RX also wins over the window that Q keeps open | base | base; an ACK sent from a window arm is not idle RX, so `set_rx_on_when_idle(true)` still applies after it | base | base | base | base | base |
 | `set_rx_on_when_idle(false)`; clears `receive_after` first, also with the policy already false | base | base | base | the window stays open to its end | closes idle RX, keeps the queued TX | base | base | base | base | base | base | base |
 | source-match calls | base | base | base | base R cell | base cell of the underlying phase | base | base | base | base | base | base | base |
-| key, CSL and probing setters, `clock_accuracy`, `tx_at_lateness_us` | run | run | run | run | run; the launch stage uses the slot as it is then | run | run; the ACK in progress keeps its key | run; the attempt in progress keeps its key | as C | as C | run | run after masked recovery |
+| key, CSL and probing setters, `clock_accuracy`, `tx_at_lateness_us` | run | run | run | run | run; the launch stage uses the slot as it is then | run | run; the ACK in progress keeps its key, its counter and its CSL phase | run; the attempt in progress keeps its key | as C | as C | run | run after masked recovery |
 | `set_alternate_short_address`, `set_deliver_bad_fcs` (null) | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
 | blocking wrappers | base | base | base | run; the wrapped call's Rw cell applies | run; the wrapped call's Q cell applies, Busy retried to the deadline | base | base | base | base | base | base | base |
 
@@ -1422,6 +2230,11 @@ GAP-launch has passed in such images and 160 MHz from then on (proposal 6), `rec
 `set_csl_sample_time`, `tx_at_lateness_us` and a timed `transmit` are `Unsupported` in every phase, and
 phases Q and Rw do not exist. `Radio.init` in D reads the clock that decides it. Before `init` the
 handle reports no timed operation and refuses them the same way.
+
+With the opt-in, every call of this table that samples ends its masked section with the last look, in
+each phase with a receiver live in R, Rw or B (proposal 17); in the others it reads nothing. `poll`
+computes the FCS of its event after that, unmasked, in every phase. A call that only observes, or is
+refused before its first sample, does not look and leaves a carried service as it is.
 
 In the `entropy_fill` row, "wait" means the foreground polls, sleeping a scheduler tick between polls
 (proposal 10; with no running scheduler the poll repeats at once, and in an interrupt the draw gives
@@ -1464,11 +2277,17 @@ cost table that `portable_launch_costs.zig` keeps for each chip.
 | --- | --- | --- | --- |
 | Turnaround | 192 µs | IEEE 802.15.4-2015 aTurnaroundTime | ACK budget, ACK CSL reference |
 | SHR, PHR | 160 µs, 32 µs | IEEE 802.15.4-2015 O-QPSK PHY | ACK SFD estimate |
-| END to service sample, `E` | 64 µs design allowance, the post-ACK ISR entry allowance (`ack_stop_irq_entry_budget_us`) applied to RX_DONE | esp-ieee802154.md table 5; `bench_sfd_service_latency` qualifies it for masks up to its tested length | ACK budget check |
-| ACK budget `B` | `192 µs − setup lead − guard`; provisional setup lead 48 µs and guard 16 µs on both chips, giving `B = 128 µs` | esp-ieee802154.md table 5, "Immediate ACK and Pending"; GAP-enhack qualifies the lead and guard. `E` already includes RX_DONE lag | notify only if `(now − service sample) + E ≤ B` |
-| Enhanced ACK build, seal setup, notify | GAP-enhack | measured | must fit `B` |
-| MIC-only ACK, AES blocks | GAP-enhack | measured; C6 TRM v1.2 §19.4 | the same budget; over it, levels 1–3 are withheld |
-| Foreground masked sections this design adds: `hal.aes.crypt` per OpenThread block (clock, reset, key load, one block), `hal.sha` per block, an entropy read on either path (check, one word, check) | GAP-mask | measured | each must stay within the mask length `bench_sfd_service_latency` qualifies, or that bench is extended to it before `E` is relied on |
+| END to service sample, `E` | 64 µs design allowance, the post-ACK ISR entry allowance (`ack_stop_irq_entry_budget_us`) applied to RX_DONE | esp-ieee802154.md table 5; `bench_sfd_service_latency` qualifies it for masks of other code up to 32 µs with competing interrupts. Nothing enforces that limit at run time (proposal 17, "What `E` rests on") | ACK budget check, for the first sample of a masked service only |
+| Sample allowance `L` | 8 µs: from a sample's read of EVENT_STATUS to the time it carries | margin rule on two status reads and one clock read, of which the clock read takes 3.0 µs (C6) or 3.4 µs (H2). The status reads are an estimate until GAP-enhack reads the whole | ACK budget check, for every later sample of the service, from the previous sample or recorded poll |
+| ACK budget `B` | `192 µs − setup lead − guard`; provisional setup lead 48 µs and guard 16 µs on both chips, giving `B = 128 µs` | esp-ieee802154.md table 5, "Immediate ACK and Pending"; GAP-enhack qualifies the lead and guard. `E` already includes RX_DONE lag | notify only if the END's age is at most `B`, compared in raw ticks: at most 64 µs from the first sample of a service to the check, or at most `B − L` = 120 µs from the previous sample or recorded poll |
+| Enhanced ACK: service sample to notify | at most 58.1 µs as read on the board, 64 µs with the margin | GAP-enhack `ack_time_l<n>`: the slowest is level 3, 44.9 µs (C6) and 49.0 µs (H2), with the margin 49.4 and 53.9 µs; levels 5–7 take at most 38.4 and 39.7 µs. The stages in the table "The ACK step" below are estimates from an instruction-timing emulation of the driver | the check above; `portable_ack_costs.zig` |
+| Sample limit in A: from the ACK step's check, or from a sample, to the next sample's read of EVENT_STATUS | 64 µs, a budget | proposal 17, "The STOP after an ACK": the age of a terminal that the base STOP check counts on (`ack_stop_irq_entry_budget_us`). The clock read of that sample comes at most `L` later and is not in the limit. GAP-enhack `stop_sample_gaps` reads it. Estimates from an instruction-timing emulation of the driver, scaled to the board, for the longest frame, with the margin: to the next sample at most 54.7 µs (C6) and 51.3 µs (H2), also from a guard that finds the END while its service closes an ended window; to the first poll of `wait_ack` in a Sleep or a Disable 57.8 and 53.6 µs. Another recorded or open window and a queued timed TX do not lengthen either | the STOP after an ACK that a break or the engine ends, when a sample of the same section finds it. A longer reading shortens the settlement; the limit does not move |
+| Tail in A, `T`: the last sample, or the ACK step's check if later, to the unmask | 96 µs, a budget; at most 312 − 192 − `L` = 112 µs | proposal 17, "The STOP after an ACK": STOP comes before the SFD of a station whose CCA begins after the terminal, 312 µs as measured on an nRF52840 (ieee802154-enhanced.md table 5). It does not keep out every SFD. GAP-enhack `stop_sample_gaps` reads it for each way a section ends in A. Estimates as in the row above, with the margin. From the check, when the `.decision` sample of a call finds the END: at most 81.2 µs (C6) and 73.0 µs (H2), for the resend of a secured frame as a timed TX; `receive_at` 74.1 and 69.3 µs. From a sample: at most 67.9 and 60.8 µs. An interrupt: 54.0 and 50.0 µs from the check | the STOP after an ACK whose terminal comes after the section's last sample |
+| Last look to the unmask, the driver's part | 4 µs | the look, the state's write and the mask's restore; an estimate until GAP-mask reads it. An END in it is served at the unmask, so it does not add to a section of other code. After an interrupt the vector table's exit follows it under the mask: both together stay within 32 µs, as a section of other code | `E` |
+| Open tail and entry | 66 µs = `B` − `L` − 53.9 for a `poll` with nothing to deliver, which every ACK then follows in time; no limit for any other, whose ACK is withheld if it comes later | the ACK step of level 3 with the margin, above. The empty `poll`, by the emulation and with the margin: at most 59.3 µs (C6) and 56.4 µs (H2), with a window recorded | how many ACKs the driver withholds, not whether one is late. GAP-mask reads the tail |
+| Masked section of an interrupt, a `poll` or a call that launches no TX, first sample to unmask | 448 µs: 252 for its own work and 196 for what falls due in it | the first part is the timed launch section below, which GAP-launch qualifies beside an active partner. By the emulation, with the margin, the slowest is a change of the source match, 240.7 µs (C6) and 236.7 µs (H2) with no window recorded. The second part is a window that ends while the next one, on another channel, is due: at most 187.3 and 195.7 µs more. The whole is then 428.0 and 432.4 µs. The mask starts up to 10 µs before the first sample. Sums of the slowest separate readings, `.service` to `.decision` and last sample to unmask: `poll` 192.3 µs (H2) and 207.0 µs (C6) with the FCS under the mask, a call 179.9 and 208.9 µs, with the margin at most 229.8 µs. The two parts need not come from one section, so each sum is an upper bound of what was read, and the second sample of a `poll` that arms RX is not in it | the latency of every other interrupt of the image |
+| Any masked section that launches an untimed TX, first sample to unmask: a `transmit`, or an interrupt, a `poll` or another call that finds a backoff slot or a retry without CSMA/CA due. Also a `transmit` that arms its backoff | 672 µs: 432 to the clock sample that arms the watchdog, 148 for the steps after it, 64 for the preparation lead and 28 from the command to the unmask. A CSL frame: 746 µs, with the two passes of 64 + 5 µs of the untimed command delay | margin rule on the first and the last part of a `transmit` in whose section an open window ends and the next one, on another channel, is due: 358.9 µs (C6) and 359.4 µs (H2), with the margin 394.8 and 395.4 µs; 22.1 and 21.8 µs, with it 24.3 and 24.0 µs. The other two are the rows below. A slot or a retry does some of the first part after the command; its two parts come to at most 254.6 and 280.2 µs together, within the 460 µs of the two. All of it is an estimate from the emulation, which GAP-mask settles. For a frame of full length at security level 3, sealed by the CPU, with a CSL IE, the whole section with the wait for its command comes to at most 549.1 µs (C6, one pass) and 653.1 µs (H2, two passes) with the margin when `transmit` launches at once, to 385.3 and 520.9 µs at a slot, and to 369.3 and 476.2 µs for a retry. A `transmit` that arms its backoff takes at most 468.2 and 474.1 µs | the latency of every other interrupt of the image, and nothing else (proposal 17, "The time under the mask") |
+| Foreground masked sections this design adds: `hal.aes.crypt` per OpenThread block (clock, reset, key load, one block), `hal.sha` per block, an entropy read on either path (check, one word, check). With them the driver's sections that take no sample, except those that begin with neither a live receiver nor an ACK of ours (Enable, Deinit after Disable) | 32 µs each | the mask length that `bench_sfd_service_latency` qualifies; GAP-mask reads them, the HAL's two from inside the mask. The driver's own, by the emulation and with the margin, take at most 14.0 µs (C6) and 8.9 µs (H2) | `E` and the post-ACK entry allowance. A section that is longer needs that bench extended to it before `E` is relied on. The driver's tails need no such bound: the last look covers an open one, the row above on `T` limits one in A, and the rest hold neither an END nor a terminal of ours (proposal 17, "Which tails matter") |
 | Launch-command work in Resolve: counter, CSL IE, engine setup and read-back, DMA copy and read-back; levels 1–3 CPU MIC over the frame; for a CSL launch, the masked wait for `T` | untimed: the untimed command delay below, up to 286 µs with a second pass. Timed: the stage lead without its service latency, up to 252 µs | the rows below; GAP-launch, GAP-mic | the length of the mask. No receiver is armed from the retirement to the command, so no received frame waits for service and `E` does not depend on this section. `bench_sfd_service_latency` need not cover it. The section delays every other interrupt of the image: a pair image's run shows whether the partner bears it (GAP-launch). `transmit_security` is cleared if a budget is exceeded, after step 3 for GAP-launch and after step 4 for GAP-mic |
 | Preparation lead | 64 µs for every frame | margin rule on the longest frame with a CSL IE at every security level. The CPU seal of levels 1–3 is slowest: 44.2 µs (C6 at 80 MHz) and 52.9 µs (H2), with the margin 58.2 µs. The MAC engine's levels take at most 22.4 µs. The rule alone would allow 60 µs; the 4 µs above it cost only that much masked wait or listening time for each launch | proposal 5; stage lead; untimed command delay |
 | Untimed command delay | 286 µs from the clock sample that arms the watchdog to the command: 148 for the steps before the first pass's sample, and two passes of 64 + 5 µs, the preparation lead and the command tolerance | margin rule on the steps, 129 µs at most, on the H2, a reading that also has the end of the retirement in it, so an upper bound. They are the event flush, the timer and the MAC configuration, all from RAM and after a retirement (proposal 5, "Watchdog"), so neither a pair image's cache misses nor its break recovery count here | the launch reserve of table 7; the backoff (proposal 5) |
@@ -1497,6 +2316,50 @@ cost table that `portable_launch_costs.zig` keeps for each chip.
 
 `hal.ecc` computes with interrupts enabled (`hal/ecc.zig`), so it adds no masked section.
 
+**The ACK step** (proposal 17). Each cell is the time in µs, C6 at 80 MHz / H2 at 96 MHz, for the most
+expensive case that a stack can set up: a security-protected MAC command that finds its sender in the
+last entry of full source-match and probing tables, an ACK with the extended address, its PAN, a CSL
+IE, a probing IE with all its metrics and Header Termination 2.
+
+| Stage | Unsecured | Level 1 | Level 2 | Level 3 | Level 5 | Level 6 | Level 7 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| From the clock sample: the rest of `read`, admission | 7.4 / 7.4 | 7.4 / 7.4 | 7.4 / 7.4 | 7.4 / 7.4 | 7.4 / 7.4 | 7.4 / 7.4 | 7.4 / 7.4 |
+| Parse | 1.9 / 1.6 | 2.4 / 2.0 | 2.4 / 2.0 | 2.4 / 2.0 | 2.4 / 2.0 | 2.4 / 2.0 | 2.4 / 2.0 |
+| Filter, source match, key, build with IEs | 7.9 / 6.7 | 8.8 / 7.4 | 8.8 / 7.4 | 8.8 / 7.4 | 9.1 / 7.7 | 9.1 / 7.7 | 9.1 / 7.7 |
+| Seal, buffer address, clear, fence | 1.3 / 1.5 | 19.3 / 23.6 | 19.4 / 23.7 | 19.6 / 23.9 | 7.4 / 8.5 | 7.4 / 8.5 | 7.4 / 8.5 |
+| Clock read, check, notify | 5.0 / 6.2 | 5.0 / 6.2 | 5.0 / 6.2 | 5.0 / 6.2 | 5.0 / 6.2 | 5.0 / 6.2 | 5.0 / 6.2 |
+| Sum | 23.4 / 23.4 | 42.9 / 46.7 | 43.0 / 46.8 | 43.2 / 46.9 | 31.2 / 31.8 | 31.2 / 31.8 | 31.2 / 31.8 |
+| Expected on the board: sum × 1.15 | 27.0 / 26.9 | 49.3 / 53.7 | 49.4 / 53.8 | 49.7 / 54.0 | 35.9 / 36.5 | 35.9 / 36.6 | 35.9 / 36.5 |
+| With the margin: × 1.1, against 64 | 29.6 / 29.6 | 54.2 / 59.1 | 54.4 / 59.2 | 54.6 / 59.4 | 39.5 / 40.2 | 39.5 / 40.2 | 39.5 / 40.2 |
+| Largest factor in place of 1.15 that keeps the margin | 2.48 / 2.48 | 1.35 / 1.24 | 1.35 / 1.24 | 1.34 / 1.23 | 1.86 / 1.83 | 1.86 / 1.82 | 1.86 / 1.83 |
+
+Every number is an estimate. The emulation counts instructions, register accesses and their waits. It
+leaves out bus contention and the run time of the AES block, which the factor of 1.15 stands for. It
+runs the driver's own service of an image without pair support, from the clock sample to the notify.
+The coordinator and `accept_unaddressed` rules cost the step nothing, since the settlement applies
+them. The first-fault record and the coexistence conditions of the admission are not in the numbers.
+`portable_ack_costs.zig` holds the cycles of each stage. The readings that decide the numbers, all of
+GAP-enhack:
+
+| Estimate | Decided by |
+| --- | --- |
+| each stage | the cycle marks of the step's stages, per level |
+| the sum, and the factor | `ack_time_l<n>`: the slowest sample-to-notify time of a level, times 1.1, at most 64 µs |
+| the AES block's run time | the seal mark of levels 1–3 less that of the unsecured ACK |
+| the clear, the buffer address and the engine-off read | the mark between the seal and the check |
+| `L` | the marks around the latch reads and the clock read of a sample, times 1.1, at most 8 µs |
+| the added cost in pair images and with the first-fault record | the same items in those images, at their slowest clock. The check covers each frame there meanwhile |
+
+Levels 1–3 on the H2 have the least room. If their reading breaks the margin rule, the step first
+moves the reads of `read` that no ACK needs (the energy-detection result and the RSSI sample) behind
+the notify, for a sample with RX_DONE, and is read again. A level that still fails is not a wrong ACK:
+its slowest frames are withheld by the check, and `enhanced_ack` is cleared on that chip as for any
+failed qualification. Thread's MAC frames use level 5.
+
+One request can cost more than the table: the parse walks every header IE, about 0.2 µs each, so a
+frame filled with empty IEs passes the margin at levels 1–3, and on a slower board the limit. No
+stack sends one. The check withholds that ACK like any late one.
+
 ### 6. Spec rules
 
 The shared code and host tests apply the rules of ieee802154-enhanced.md table 6. For ACK
@@ -1508,6 +2371,9 @@ request that has a source address is always sent to that address, as OpenThread'
 | --- | --- | --- |
 | IEEE 802.15.4-2020 §§7.5.6.4, 7.2.1.1.4 | ESP ACKs an eligible v2 request with a sequence number or a source address | `ESP enhanced ACK correlates by sequence or source address with and without security` |
 | OpenThread `mac_frame.cpp`, `TxFrame::GenerateEnhAck` | the ACK's destination is the request's source address, its PAN the request's source PAN or else its destination PAN | `ESP enhanced ACK is addressed to the source of a request with a sequence number` |
+| IEEE 802.15.4-2015 aTurnaroundTime | an ACK starts one turnaround after the frame's end, or not at all | `nothing precedes the notify of an enhanced ACK`, `every enhanced ACK fits its budget`, for the first and for a later sample of a service; `an END late in a park's wait is answered on time` (proposal 17) |
+| IEEE 802.15.4-2015 aTurnaroundTime | the same, for an END that comes after a service's last sample | `an END in the driver's tail is dated from the last sample`, `a carried service waits for its sample`, `every section that samples ends with one look` (proposal 17) |
+| IEEE 802.15.4-2020 §§7.4.1, 7.4.2, 7.5.1.4 | after a complete ACK the receiver is stopped before the sender's next SFD, which follows at least one interframe space and the SHR. For another station the turnaround after its CCA is a maximum, so after a broken ACK its SFD can meet the STOP: accepted (proposal 17, "A frame that meets the STOP") | `the STOP after an ACK keeps its limit`, `a frame that meets the STOP resets the radio once`, `every tail in A fits its limit` (proposal 17) |
 | IEEE 802.15.4-2015 §9.3 | The engine (levels 5–7) and the CPU seal (levels 1–3) produce the Annex C vectors | known-answer tests on both paths; GAP-mic on air for every level |
 | OpenThread `radio.h`, `mTxDelay`; Thread 1.4 §3.2.6.3.4 (quoted in `csl_tx_scheduler.cpp`) | `tx_at_us` is the end of the SFD; the launch is never early and late by at most `S` + 1 µs, which `tx_at_lateness_us` returns as `timed_launch_skew_us + 1`, a departure from the Thread SHALL that the CSL transmitter start the preamble at T_pa, accepted and covered in the reported CSL uncertainty as a conservative choice ([ieee802154-enhanced.md](ieee802154-enhanced.md) decision 6); the launch offset's error and the RX latch delay in it are reported in `uncertainty_10us`; a launch the skew check finds later than `S` is stopped and ends `missed`, `failed` if its STOP came after the SFD, or `channel_access_failure` on a busy CCA, never `sent` or `acked`; `missed` only when nothing went on air (GAP-rampstop) | launch in the past, less than `M` ahead, on the wrap, just inside the stage lead, and a skew-check failure with the TIMER0 latch clear and set, the latter with and without SFD evidence after the STOP; `tx_at_lateness_us` equal to `timed_launch_skew_us + 1` with the enhanced option and null without it; both timing capabilities false, the four slots null and `tx_at_us` `Unsupported` below the qualified CPU clock, with an unreadable clock source, in another build mode, in an image with the first-fault record, and in a coexistence image, at every clock until GAP-launch has passed there and below 160 MHz after that, and the OpenThread adapter's `init` refusing that radio; the costed executor of the test plan: an undisturbed launch at every sub-microsecond phase is armed on both chips, one just past `S` is stopped, and every armed one is within the declared bound |
 | OpenThread `radio.h`, `otPlatRadioReceiveAt` | a frame whose SFD ends before the window ends is received in full, and one shortly after it may be (proposal 7); a successor on another channel can end the open window up to the open lead before its own start, within the 500 µs that `receive_at` allows; a window never delays, refuses or retunes another operation; it yields to TX, scan, CCA, the entropy arm, a live receive request, idle RX and the post-poll response window, and resumes for what remains after them; a window that would open while a timed TX is queued stays closed until that TX ends, and an open one listens until the launch stage | windows against every phase in the reference model, including a window that falls due under each operation it yields to, and a successor falling due while Q is set; a successor on another channel whose start is less, and more, than the open lead after the open window's end |
@@ -1526,6 +2392,7 @@ request that has a source address is always sent to that address, as OpenThread'
 | TIMER0 | response-window cutoff | R after a Pending ACK | base; dropped at a timed launch stage |
 | TIMER0 | timed launch, route to TX_START or ED_TRIG_TX | C, T after Q | stopped and cleared, route enabled with the overflow event enabled in EVENT_EN, then started by the timed-launch call; the route is disabled at SFD evidence, and on every other end TIMER0 is stopped and the route disabled before any other retirement (proposal 6) |
 | TIMER1 | terminal watchdog, STOP | every live terminal wait; off in I and quiet R | base "Terminal deadline arming" |
+| TIMER1 | terminal watchdog of an enhanced ACK | A, from the settlement that follows the notify | the base deadline, counted from the sample that held the END. Armed after the notify, in the same masked service (proposal 17). A `withheld` or `unanswered` ACK arms the STOP role instead |
 | TIMER1 | terminal watchdog for a timed C or T | from the launch stage | armed by the timed-launch call before TIMER0 starts, from the same clock read and never through `arm_timer` or the `.timer_arm` action, which read the clock again (proposal 6): `(tick − now1)` + the base CCA→TX or direct-TX budget (esp-ieee802154.md, "Terminal deadline arming"). That budget keeps the vendor leads of 98 and 256 µs, which are neither constant of table 5: it counts to the start of the PPDU, not to the end of the SFD |
 | TIMER1 | terminal watchdog for an untimed C or T, with the enhanced option | from a clock sample taken directly before the launch, after the previous owner's retirement if there was one, and before configuration, preparation and the wait for `T` (proposal 5, "Watchdog") | base budget plus a *launch reserve* of 286 µs, the untimed command delay of table 5: 5118 µs for CCA→TX, and 98 µs + airtime + `G` + 286 µs for direct TX. The remaining deadline that the TX SFD arms counts from the same sample and contains the reserve too. One value serves both chips, every security level and pair images, since a longer watchdog delays no frame. From the command on, CCA→TX has its whole 4832 µs, as a timed launch has. It uses at most 485 to the SFD at the RX latch and 4096 for the longest frame after it, so about 250 µs are left. A first preparation that runs into a stall of up to that length, and so takes its second pass late, still completes. Direct TX has over 300 µs left. TX_DONE is latched before the expiry, and a service that finds both looks at the terminal evidence first, so its own latency needs no room. The cost: a MAC that never ends its TX is found up to 286 µs later |
 | Radio deadline | far stage, window boundaries | Q, windows | earliest live deadline; compared after arming; slot 29 |
@@ -1552,6 +2419,8 @@ rule counts for it on the steps before the first sample, which that run prints a
 | --- | --- | --- |
 | Host unit | the reference model and matrix extended with Q, Rw, enhanced A and timed C/T: every cell of tables 3, 4 and 7, K in the coexistence matrix, proposal 12's parks-and-pause cells, a frame that owns a window's arm at the window's end with every way that frame can end, with and without a successor, and every end of a timed launch in proposal 6's table, also after a Sleep with the idle RX policy true and false, with a check that the counter is spent on every end after the TIMER0 start write except a busy CCA; the skew check with the overflow latch clear and set; a clock fault on `now1` and on `now2`; `ActionBatch.next` passing the route disable and the comparator's interrupt clear and disarm after a clock fault and dropping the comparator arm; the entropy read check with a word read before the RX ramp, after each latched terminal, after a preemption past the arm, and with the SAR source switched off or RF held between the checks | the tables |
 | Host unit | the timed launch on an executor whose time advances. Each step of the call costs its measured cycles in full at the chip's qualified clock: the route, both clock reads and each timer arm, whose fences and read-backs take far longer than their register writes (on the H2, 102 cycles for TIMER1, 121 for TIMER0 and 372 for the `now2` read). A clock read returns the time of its last latch, and the far-stage steps cost table 5's stage work. No step is free and no test sets the span directly. Per chip: an undisturbed call at each of the sixteen clock phases is armed; a stall before the start write, and one after it, is stopped once it passes `S`; a far stage served after the whole latency allowance still finds the tick at least `M` ahead. A second table checks the constants themselves by table 5's margin rule: the summed costs against `S`, `M`, the stage work, the preparation lead against the cost of each seal, the stage lead, the window service guard, the close latency, the open lead against `receive_at_handover_us`, and the watchdog's launch reserve | that the budgets hold for the code's own cost. Free clock reads hid a check that no real launch could pass |
+| Host unit | the ACK step (proposal 17): the order test over the matrix; each admission condition false on its own; each cause of `unanswered` and `withheld`, on service, guard, drain and park snapshots, in R, Rw, B and with Q; a fault, a break and a Sleep in the sample and one service after it; an abort and a successor latched between the step and the settlement; reason 19 after an ACK that the engine sealed and after one that it did not; the AES key wiped on every end; an all-zero source address against empty tables; the one parse against `wire.parse`; the build in place against the shared builder; the dates of proposal 17: an END late in a park's wait, on both sides of the limit, the date fixed at the sample, and one service per mask; the last look, on every entry, with an END on either side of it; the FCS after the unmask; the STOP after an ACK, enhanced or legacy, that ends at any time from its frame's END, for each way a section can end in A, and with another station's SFD before its STOP | the ACK comes first, and no frame is lost, ACKed twice or left with an unreported counter |
+| Host unit | `portable_ack_costs.zig`: the stages at their cost for each chip and level, at each clock phase, notified in time, and withheld one tick past the limit, against `B − E` for a first sample and `B − L` for a later one; the margin rule over the sums, over `L` and over the window's close followed by the step. It takes the readings of GAP-enhack; until they exist it holds table 5's estimates and says so, and it then proves the arithmetic, not the board | that the budget holds for the code's own cost |
 | Host unit | the launch tick and `tx_csl_reference` from their separate constants, for each chip and mode; an untimed CSL command whose clock poll takes one read's time, at each phase, issued on the first pass, for every security level at the shortest and the longest frame; one issued on the second pass with the longest frame, whose TX_DONE comes before the watchdog | the two references stay apart; the watchdog outlasts the wait |
 | Host unit | the capabilities and the vtable at each CPU clock the HAL accepts, with a source that cannot be read, in another build mode, in an image with the first-fault record, and in a coexistence image, the last two with and without `esp_ieee802154_launch_bench`, below 160 MHz too; the C6 read-back at 80, 120 and 160 MHz; a timed `transmit` and `receive_at` there; the OpenThread adapter's `init` against that vtable | no timed operation outside the qualified clock and build, or in an image whose budgets are not shown to hold |
 | Host unit | proposal 15's rules in the reference model, compared with the reducer over the matrix of table 6's `receive_after` row, on both chips and with K. The model keeps the flag with the TX and has one rule for its application, one for its loss and one for the choice of RX after it. It checks the armed channel and intent after every settlement, not only at `poll`. The model has no RX break hold, so the hold cases of that row are reducer tests, `coex/rx_break_hold_receive_after` | the flag's whole life, and no deaf gap |
@@ -1608,12 +2477,15 @@ Each is one PR, after this design's review.
    ieee802154-enhanced.md's consumer table lists; it changes the nRF52840 images built with
    `ieee802154_enhanced`, whose host tests and hardware runs are repeated. Gate: `image_compare.sh`
    unchanged for every image without an 802.15.4 driver.
-4. **RX after a transmission, the adapter's requirements, examples and hardware run**: proposals 15
-   and 16 come first, since `Node.init` refuses the radio without them; then the examples and the
-   hardware run, GAP-rng and GAP-rxafter among them, and the flash threshold option if David accepts
-   it. Gate for proposals 15 and 16: `image_compare.sh` unchanged for every image without the
-   opt-in, the one that links the moved call table included. The clock read-site table of
-   esp-ieee802154.md is updated to the lines that move.
+4. **RX after a transmission, the adapter's requirements, the ACK first, examples and hardware run**:
+   proposals 15 and 16 come first, since `Node.init` refuses the radio without them, then proposal 17,
+   without which no enhanced ACK leaves in time; then the examples and the hardware run, GAP-rng and
+   GAP-rxafter among them, and the flash threshold option if David accepts it. Gate for proposals 15
+   to 17: `image_compare.sh` unchanged for every image without the opt-in, the one that links the
+   moved call table included. Proposal 17 changes no file that the nRF driver shares, so the nRF52840
+   images stay unchanged by it too. The clock read-site table of esp-ieee802154.md is updated to the
+   lines that move. Proposal 17 starts with GAP-enhack's `ack_dma_odd`, which decides the ACK buffer's
+   layout.
 5. **Retire the legacy secured-ACK path**, after step 4 has shown secured enhanced ACKs from the
    portable driver on air (GAP-mic): `arm_enhanced_ack` and the `enhanced_ack` branch of the
    legacy event service, its option, and the secured-ACK cases of `selftest_ieee802154_sec`. The
@@ -1634,6 +2506,17 @@ Versions read: ESP-IDF v6.1.1, OpenThread v2026.12.0, Mbed TLS 3.6.8, ESPHome 20
   timer. Differs: one counter for all keys (our decision 2 rejects it), counter set at submission,
   CSL IE rewritten at the SFD interrupt, TIMER1 for receive windows, a passed launch time sent late,
   the engine used for every level.
+- **ESP-IDF `esp_ieee802154_dev.c:isr_handle_rx_done`**, the order of an enhanced ACK. The interrupt
+  clears its events first, then decides the pending bit, calls the generator (build, counter, engine
+  key), writes the TX address, updates the engine and signals generation done. The frame reaches the
+  application only at ACK_TX_DONE. Reused in proposal 17: the clear before the work, and nothing but
+  the ACK before the notify. Differs: ESP-IDF has no lateness check, so a late ACK goes to the MAC as
+  it is, and it seals every level in the engine.
+- **`port/nordic/nrf5x/src/hal/radio/ieee802154.zig`**, the ACK path: one parse serves filter, pending
+  decision and build, the counter is spent only after the build, and the frame is copied and published
+  after nothing on air depends on the CPU. Reused. Differs: the nRF arms the launch in hardware and
+  computes the MIC while the header is on air (ieee802154-enhanced.md, "ACK before crypto"); the ESP
+  MAC reads the buffer at a time it does not tell, so everything is in it before the notify.
 - **ESP-IDF `components/ieee802154/driver/esp_ieee802154_dev.c`, `esp_ieee802154_timer.c`,
   `esp_ieee802154_util.c`, `esp_ieee802154_sec.c`**: the launch and window routes, the ramp leads
   (cited as provisional in esp-ieee802154.md), the engine programming order and the security abort.
@@ -1684,7 +2567,106 @@ Capability qualification, and GAP-rng before the example ships. Each GAP is a ha
 Step 3 runs GAP-launch, GAP-rampstop and GAP-ramp, and the timestamp part of GAP-csl; step 4 runs the
 others:
 
-- GAP-enhack: build, seal and notify time against `B`; the MAC's behavior on a late notify.
+- GAP-enhack: the ACK step against `B`, and the MAC's behavior on a late notify, between the ESP and an
+  nRF52840 peer that captures SFDs in hardware and verifies each ACK, on the C6 at 80 MHz and the H2 at
+  96 MHz. The build is the driver's own: no item forces an ACK out that the check would withhold,
+  apart from the one that asks what the MAC does with it. The items:
+  - `ack_dma_odd`, which runs first: an unsecured ACK, one of level 5 and one of level 3, each sent
+    from an odd and from a word-aligned TXDMA address. The peer returns every octet, and the image compares
+    them with the ACK that the software codec and cipher build for the same request and counter, MIC
+    included. If an odd address fails in any of them, the build takes proposal 17's fallback layout before
+    anything else is read;
+  - `ack_time_l<n>`, for the unsecured ACK and levels 1–3 and 5–7: the time from the service sample to
+    the notify, for the shortest request and for table 5's most expensive one, with its full tables,
+    the match last. The slowest reading times 1.1 must be at most 64 µs, with every ACK sent and none
+    withheld. It prints each stage's slowest time;
+  - `ack_frame_l<n>`: the peer verifies every ACK: address, pending bit, IEs, counter, MIC;
+  - `ack_turnaround`: from the end of the request to the ACK's SFD at the peer, one turnaround and the
+    SHR, with no ACK outside the band of the MAC's own legacy ACKs. This qualifies the setup lead and
+    the guard in `B`;
+  - `ack_pending`: legacy and enhanced requests from a matched and an unmatched peer, by short and by
+    extended address;
+  - `ack_places`: the same exchange in idle RX, in an open window, in a listening backoff, and in front
+    of a queued timed TX just inside and just outside the launch rule. The launch rule counts from the END, so
+    the peer's request is timed to it. Then with the END placed between
+    two samples of one service, by a hold ahead of the later sample: in the guard of a due backoff
+    slot, of an expired response window, of a settings renewal, of an exhausted backoff, of a window's
+    close, of a successor window on another channel, of an overdue `receive_at`, and of a Sleep, a
+    Disable, a channel change and a TX admission; in the decision sample of a foreground call; after a
+    `poll` that rearms RX; and, in the pair images, in a park's later turn, in its guard and late in
+    its wait, where the ACK must be sent. Each ACK is either on time at the peer or withheld, with the
+    frame delivered. The item prints, for each place, the slowest time between the two samples and how
+    many ACKs were withheld;
+  - `stop_sample_gaps`, for the base driver's post-ACK STOP. With the longest request at level 3 and with
+    the longest legacy request, it reads two things, each against its limit in proposal 17, "The STOP
+    after an ACK", with the margin:
+    - *sample limit*, 64 µs: in a `poll` and a call whose `.service` sample found the END, the time from
+      the ACK step's check to the read of the `.decision` sample; in a Sleep and a Disable, the time from
+      the later of that check and the `.decision` sample to the read of the first poll of `wait_ack`. A time
+      from a sample is read with `L` on top;
+    - *tail in A*, 96 µs: the time from the last sample, or from the check if that is later, to the
+      unmask. Apart for the interrupt, a `poll` and a call; for a section that notified, one that found a
+      legacy frame and one that found nothing; and with no sample after the check and with one after it.
+      The calls include a source-match and a filter setter, which copy the settings, `receive_at` and a
+      timed `transmit`. With no sample after
+      the check, the `.decision` sample of the `poll` or the call finds the END, so the settlement of the
+      frame and the call both follow the check. That is the slowest tail. The hold of `ack_places` ahead of
+      the decision sample of a foreground call reaches it.
+
+    Both are read with nothing recorded, with a pending and with an open window, with a window boundary that
+    falls due in the section, and with a queued timed TX. The two kinds of tail, from the check and from a
+    sample, are judged apart. A reading of a tail ends at the unmask.
+
+    The item reads only images with the opt-in: base images have the same check, and it does not read
+    them;
+  - `ack_back_to_back`: requests that follow each ACK as soon as the standard allows, a repeated one
+    among them. Each is delivered once for each time it was sent, with a new counter for each ACK;
+  - `late_ack_withheld`: a hold in the check itself, which then judges the reading that ends the hold.
+    It lasts until the END is 4 µs younger than `B`, which leaves room for one clock read, or 1 µs older.
+    Just inside the limit the ACK is sent and on time. Just past it nothing is on air, the frame is delivered with `ack_sent` false and its
+    counter, the engine is off and the next request is ACKed;
+  - `csl_ack_phase`: the CSL phase in the ACK against the peer's own capture;
+  - the pair images and the first-fault record: `ack_time_l<n>` again, with the partner active.
+
+  `selftest_ieee802154_timed_ack` runs `ack_dma_odd`, `ack_places`, `late_ack_withheld`,
+  `stop_sample_gaps`, `ack_time_l<n>` and the driver's tails of GAP-mask, in this order, with the
+  harness and the peer of GAP-launch's self-test. A failure of an odd address ends the run.
+  Any other case that ends with an error prints its own line and the run goes on: the holds are cleared and the
+  radio is disabled, enabled and set to listen again. Only a peer that is lost in several cases in a row ends
+  the run.
+  `selftest_ieee802154_timed_ack_ble` and `selftest_ieee802154_timed_ack_wifi` are the pair images, with
+  the first-fault record: they add the park's places and `ack_time_l<n>` with the partner active, and
+  leave out `stop_sample_gaps`. Their partner needs no peer of its own. The root of these images
+  declares `esp_ieee802154_ack_bench` (`portable_ack_bench.zig`).
+
+  A hold keeps the driver's own masked section ahead of the sample that the item names until EVENT_STATUS
+  shows the END. It can first hold the sample before that one until a time that the item sets, so the age of
+  that sample at the END does not depend on how long the call takes to reach it. The call itself starts
+  early enough for its work ahead of the mask. The item never masks interrupts around a call, since a mask of
+  other code is outside `E`.
+  A guard that asks for a quiet receiver does not run while a frame is received, so for a due slot, an
+  expired response window, a settings renewal and a window's close the hold spans
+  the whole frame. The sample before it is then older than `B`, and the ACK has to be withheld with the
+  frame delivered. In a Sleep, a Disable, a channel change, the decision sample and a park's later turn
+  the hold can start late in the frame, and an ACK there may be on time.
+  A backoff that is exhausted by a frame reaches its guard only when that frame gives the receiver back
+  without an END. It takes a TX that may back off once more, since the MAC assesses the channel of one
+  without a backoff, and the driver then has no slot. So the peer sends a frame to another station, which the
+  filter rejects, for each of the two slots, and the request follows the second. The service of the second
+  reject is held until that frame is over. The guard could otherwise find a further abort of the frame
+  together with the request's END, and the driver delivers nothing from such a sample (esp-ieee802154.md,
+  "Other reject + RX_END"). A place prints how many requests ended in it without a frame.
+
+  The exit from an interrupt is read by the main program, from where the driver gives the mask up. A
+  second interrupt that is pending there runs first, and the reading would hold all of it. So the driver's
+  bench counts its sections. A reading is left out when the count rose by more than one, or when the CPU
+  last took another interrupt than the radio's. The item prints how many were left out.
+
+  Every reading leaves out the time that the bench itself takes in the section.
+
+  A new setup lead or guard from `ack_turnaround` changes `B`, and with it the limits
+  of an open tail and of the hold in `late_ack_withheld`. So does a change of the ACK buffer's
+  layout, through the time of the ACK step.
 - GAP-launch: the launch offset and the command-to-SFD time, the start skew `S`, the launch margin
   `M` and the terms of the stage lead have measured values at the qualified clocks (table 5), and so
   have the preparation at every security level that the driver sends (level 4, encryption without
@@ -1908,7 +2890,33 @@ others:
   the run.
 - GAP-mic: CPU MIC time for levels 1–3 at the launch command, and every security level on air
   against a peer that verifies it.
-- GAP-mask: the foreground masked sections this design adds, against the qualified mask length.
+- GAP-mask: the masked sections of table 5, each against its own limit. The bench keeps apart:
+  - *open tails*, from a service's last sample to its unmask when the same arm was live in R, Rw or B at both,
+    for the interrupt, a `poll` that delivers the longest frame, and a call. They have no limit. The item
+    prints the slowest, how many looks found an END, and how many of those ACKs were withheld;
+  - the driver's part of the way from the last look to the unmask, apart for a call, a `poll` and the
+    interrupt, against 4 µs. The time that an interrupt then spends in the vector table's exit is read on its
+    own, and the slowest of it, added to the driver's part, is held to the 32 µs of other code;
+  - sections that take no sample while a receiver is live or an ACK of ours is owed, against 32 µs. The line
+    gives the address of the slowest;
+  - whole sections, from the first sample to the unmask, against 448 µs, with windows recorded, due and
+    changed and with a queued timed TX;
+  - sections that launch an untimed TX, against 672 µs: `transmit` without CSMA and with it, and the interrupt
+    of the backoff slot that launches, each with a frame of full length at level 3, which the CPU seals. Each
+    runs from idle RX, and with an open window that has ended while the next one, on another channel, is due;
+  - the foreground sections that this design adds, against 32 µs. The times of `hal.aes` and `hal.sha` come from
+    inside their critical sections, by the HAL's timing hook, since a call also has work outside the mask.
+
+  The pair images have none of these limits ("No flash under the mask"). There the item prints the same
+  readings without a verdict.
+
+  A tail with a new arm, or one in A, is not an open one. The first has no limit but the whole section's.
+  `stop_sample_gaps` reads the second, whatever its service found. A hold ahead of the unmask then
+  places an END in an open tail, before and after the look, on both sides of the limit of the check: the
+  peer must hear each ACK on time or not at all. Behind a sample older than the limit the ACK must be withheld
+  if the look found the END, and sent if the END came after the look. Behind a younger sample, an END that the
+  look found has to be answered if the next service's first sample comes within 66 µs of that sample, and may
+  go either way if it comes later. The two are rows of their own.
 - GAP-csl: the driver's SFD timestamp less the latch bracket of the same SFD, for RX and TX, logged
   for every anchor and launch while the application polls the driver. The largest value is `s` in
   table 5's uncertainty rule. It holds for the masks of that run only, so it can show that the 64 µs

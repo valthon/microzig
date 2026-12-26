@@ -8,6 +8,7 @@ const FaultKinds = @import("radio.zig").FaultKinds;
 const Alarms = @import("alarm.zig").Alarms;
 const Heap = @import("heap.zig").Heap;
 const crypto = @import("crypto.zig");
+const root = @import("root");
 
 pub const Dataset = struct {
     ptr: *anyopaque,
@@ -41,7 +42,19 @@ pub const Owner = struct {
         (self.crypto_test_fatal orelse self.radio.fatal)(reason, faults);
     }
 
-    pub fn notify(context: ?*anyopaque) void {
+    /// The ESP driver with the opt-in calls it under its mask and takes only
+    /// one in RAM.
+    pub const WakeCallback = if (@hasDecl(root, "ieee802154_enhanced") and root.ieee802154_enhanced) struct {
+        pub fn notify(context: ?*anyopaque) linksection(".ram_text") void {
+            signal(context);
+        }
+    } else struct {
+        pub fn notify(context: ?*anyopaque) void {
+            signal(context);
+        }
+    };
+
+    inline fn signal(context: ?*anyopaque) void {
         const self: *Owner = @ptrCast(@alignCast(context.?));
         self.wake.store(true, .release);
     }

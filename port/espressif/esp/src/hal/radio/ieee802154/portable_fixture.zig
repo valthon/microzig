@@ -4,7 +4,10 @@ const Radio = @import("drivers").base.IEEE802154_Radio;
 const core = @import("portable_core.zig");
 const ref = @import("reference_model.zig");
 const header = @import("header.zig");
+const hw_events = @import("portable_events.zig");
 const enhanced_mac = @import("portable_enhanced.zig");
+const ack_first = @import("portable_ack_first.zig");
+const Witness = @import("portable_ack_witness.zig").Witness;
 
 pub const Ack = struct {
     arm: u32,
@@ -40,6 +43,7 @@ pub const Mac = struct {
     retired: [16]core.ProducerLatches = undefined,
     retired_len: usize = 0,
     sampled_retired: [16]core.ProducerLatches = undefined,
+    sampled_retired_len: usize = 0,
     rx_reason: u8 = 0,
     tx_reason: u8 = 0,
     rx_active: bool = false,
@@ -96,8 +100,27 @@ pub const Mac = struct {
     clock_ticks: u4 = 0,
     launch_latch: bool = false,
     launch_routed: bool = false,
+    samples: ack_first.Samples = .{},
+    witness: if (core.enhanced) Witness else void = if (core.enhanced) .{} else {},
 
-    pub fn clock(self: *const Mac) u64 {
+    pub fn begin_service(self: *Mac) void {
+        self.samples.begin_service();
+    }
+
+    pub fn end_service(self: *Mac, state: *const core.State, comptime _: anytype) void {
+        self.samples.look(self, state);
+    }
+
+    pub fn poll_latches(self: *const Mac) hw_events.Events {
+        return .encode(self.latched);
+    }
+
+    pub fn raw_ticks(self: *const Mac) ack_first.Ticks {
+        return @truncate(self.now *% ack_first.ticks_per_us +% self.clock_ticks);
+    }
+
+    pub fn clock(self: *Mac) u64 {
+        if (core.enhanced) self.witness.disturb();
         return self.now;
     }
 
@@ -135,6 +158,7 @@ pub const Mac = struct {
         self.cursor = 0;
         self.script = script;
         self.reach(.mask);
+        self.begin_service();
         var event: ?Radio.Event = null;
         // portable.zig:submit_tx refuses a TX in its first masked section,
         // before staging or dispatch, when the radio is disabled or the
@@ -160,7 +184,10 @@ pub const Mac = struct {
             if (comptime core.enhanced) self.state.extension().timed.offered = true;
         }
         self.reach(.commit);
+        self.end_service(&self.state, .call);
         self.reach(.unmask);
+        // As `Radio.poll`.
+        if (comptime core.enhanced) core.State.fill_fcs(&event);
         try std.testing.expectEqual(self.script.len, self.cursor);
         if (self.wrong_checkpoint or self.checkpoint_cursor != self.checkpoints.len)
             return error.BoundaryPrefix;
@@ -178,7 +205,11 @@ pub const Mac = struct {
         };
     }
 
-    pub fn validate_registers(self: *const Mac) error{ PrematureReuse, UnboundedProducer, ReadDuringStop, MissingEventRoute, ModemDmaDenied }!void {
+    pub fn validate_registers(self: *const Mac) error{ PrematureReuse, UnboundedProducer, ReadDuringStop, MissingEventRoute, ModemDmaDenied, WorkBeforeAck }!void {
+        if (core.enhanced and self.witness.failure != null) {
+            std.debug.print("before the ACK: {t}\n", .{self.witness.failure.?});
+            return error.WorkBeforeAck;
+        }
         if (self.modem_dma_denied) return error.ModemDmaDenied;
         if (self.read_while_stopping) return error.ReadDuringStop;
         if (self.reused_early) return error.PrematureReuse;
@@ -281,12 +312,14 @@ pub const Mac = struct {
         if (kind == .final) self.record(.snapshot);
         const retired = self.sampled_retired[0..self.retired_len];
         @memcpy(retired, self.retired[0..self.retired_len]);
+        self.sampled_retired_len = retired.len;
         const bits: core.Bits = if (kind == .startup) .{} else self.latched;
         const failure = self.failure;
         if (kind != .guard or failure != null) self.failure = null;
         const snapshot: core.Evidence = .{
             .now = self.now,
             .arm = self.arm,
+            .extended = if (core.enhanced and kind != .startup) .{ .date = self.samples.take(self.raw_ticks()) } else .{},
             .retired = if (kind == .startup) &.{} else retired,
             .bits = bits,
             .rx_reason = self.rx_reason,
@@ -311,6 +344,7 @@ pub const Mac = struct {
         };
         if (kind == .service) self.reach(.after_read);
         if (kind == .final) self.reach(.after_snapshot);
+        if (core.enhanced) self.witness.sample(state);
         return snapshot;
     }
 
@@ -351,6 +385,107 @@ pub const Mac = struct {
 
     pub fn frame_readback_fence(_: *Mac, _: []u8) void {}
 
+    pub fn write_ack_pending(self: *Mac, pending: bool, _: u32) void {
+        self.witness.check();
+        self.record(.{ .pending = pending });
+        self.set_pending(pending);
+    }
+
+    pub fn program_security(_: *Mac, _: *const [16]u8, _: [8]u8, _: u7) bool {
+        return true;
+    }
+
+    pub fn load_ack_cipher(_: *Mac, _: *const [16]u8) NullCipher {
+        return .{};
+    }
+
+    /// The ledger compares header octets, so the cipher seals nothing.
+    const NullCipher = struct {
+        pub fn encrypt(_: NullCipher, _: *[4]u32) error{}!void {}
+
+        pub fn deinit_resident(_: NullCipher) void {}
+    };
+
+    pub fn hand_over_ack(self: *Mac, dma: *const u8, sampled: core.Bits) void {
+        std.debug.assert(dma == &self.state.outgoing_ack[ack_first.phr_at]);
+        self.witness.check();
+        self.check_modem_dma();
+        self.record(.dma_own_ack);
+        self.own_ack_installed();
+        var bits: core.Bits = sampled;
+        for (self.sampled_retired[0..self.sampled_retired_len]) |retired|
+            bits = @bitCast(@as(u16, @bitCast(bits)) | @as(u16, @bitCast(retired.bits)));
+        bits.deadline = false;
+        bits.watchdog = false;
+        bits.wake = false;
+        self.record(.{ .clear = trace_bits(bits) });
+        self.clear_latches(bits);
+        self.record(.fence);
+        self.dma_fenced = true;
+    }
+
+    pub fn ack_clock(self: *Mac) ?ack_first.Ticks {
+        self.witness.check();
+        return self.raw_ticks();
+    }
+
+    pub fn notify_ack(self: *Mac, _: u32) void {
+        self.witness.check();
+        self.record(enhanced_ack(self.state.own_ack_octets()));
+        self.start_enhanced_ack();
+    }
+
+    fn check_modem_dma(self: *Mac) void {
+        // ESP-IDF tee_reg.h M4_MODE is in the low two bits.
+        if (self.modem_dma_mode) |mode| self.modem_dma_denied = self.modem_dma_denied or @as(u2, @truncate(mode.*)) != 0;
+    }
+
+    fn own_ack_installed(self: *Mac) void {
+        self.enhanced_dma = true;
+        self.bindings.own_ack = true;
+        self.dma_fenced = false;
+        self.reach(.ack_dma);
+    }
+
+    fn set_pending(self: *Mac, value: bool) void {
+        if (self.ack_index) |i| {
+            const bits = &self.acks[i].bytes[0];
+            bits.* = (bits.* & 0xef) | (if (value) @as(u8, 0x10) else 0);
+        }
+        self.pending_bit = value;
+    }
+
+    fn enhanced_ack(wire: []const u8) ref.Obligation {
+        var ack: @FieldType(ref.Obligation, "enhanced_ack") = .{
+            .len = @intCast(wire.len),
+            .autonomous = false,
+            .pending = wire[0] & 0x10 != 0,
+        };
+        @memcpy(ack.bytes[0..wire.len], wire);
+        return .{ .enhanced_ack = ack };
+    }
+
+    fn start_enhanced_ack(self: *Mac) void {
+        if (!self.enhanced_dma or !self.dma_fenced) self.launch_before_deadline = true;
+        self.launch_ack(self.state.own_ack_octets(), false);
+    }
+
+    /// Write one to clear, for the arm's own latches and those of earlier arms.
+    fn clear_latches(self: *Mac, bits: core.Bits) void {
+        const mask = ~@as(u16, @bitCast(bits));
+        self.latched = @bitCast(@as(u16, @bitCast(self.latched)) & mask);
+        if (bits.rx_end) self.rx_finished = false;
+        var kept: usize = 0;
+        for (self.retired[0..self.retired_len]) |retired| {
+            const pending = @as(u16, @bitCast(retired.bits)) & mask;
+            if (pending == 0) continue;
+            self.retired[kept] = retired;
+            self.retired[kept].bits = @bitCast(pending);
+            kept += 1;
+        }
+        self.retired_len = kept;
+    }
+
     pub fn launch_tx_command(self: *Mac, _: bool, target: ?u64) enhanced_mac.TxCommand {
         if (target) |command_us| {
             if (enhanced_mac.command_late(self.now, command_us)) return .late;
@@ -365,15 +500,10 @@ pub const Mac = struct {
     }
 
     pub fn apply(self: *Mac, state: *core.State, actions: []const core.Action) void {
+        if (core.enhanced) self.witness.disturb();
         for (actions) |original| {
             const action = if (self.launch_mutation) |mutation| mutate_launch(original, mutation) orelse continue else original;
             if (comptime core.enhanced) switch (action) {
-                .notify_enhanced_ack => if (!state.prepare_ack(self) or
-                    !enhanced_mac.ack_on_time(@import("portable-host-options").is_h2, state.now, self.now))
-                {
-                    state.extension().security_results.ack_withheld = true;
-                    continue;
-                },
                 .tx_start => if (!state.launch_prepared_tx(self)) {
                     state.extension().security_results.tx_refused = true;
                     continue;
@@ -382,10 +512,7 @@ pub const Mac = struct {
             };
             if (action != .clear and action != .clear_stale) self.record_action(state, action);
             switch (action) {
-                .install_rx_dma, .install_tx_dma, .install_peer_dma, .install_own_ack_dma => if (self.modem_dma_mode) |mode| {
-                    // ESP-IDF tee_reg.h M4_MODE is in the low two bits.
-                    self.modem_dma_denied = self.modem_dma_denied or @as(u2, @truncate(mode.*)) != 0;
-                },
+                .install_rx_dma, .install_tx_dma, .install_peer_dma, .install_own_ack_dma => self.check_modem_dma(),
                 else => {},
             }
             switch (action) {
@@ -411,18 +538,7 @@ pub const Mac = struct {
                 .clear => |bits| {
                     self.reach(.clear);
                     self.record_action(state, action);
-                    const mask = ~@as(u16, @bitCast(bits));
-                    self.latched = @bitCast(@as(u16, @bitCast(self.latched)) & mask);
-                    if (bits.rx_end) self.rx_finished = false;
-                    var kept: usize = 0;
-                    for (self.retired[0..self.retired_len]) |retired| {
-                        const pending = @as(u16, @bitCast(retired.bits)) & mask;
-                        if (pending == 0) continue;
-                        self.retired[kept] = retired;
-                        self.retired[kept].bits = @bitCast(pending);
-                        kept += 1;
-                    }
-                    self.retired_len = kept;
+                    self.clear_latches(bits);
                     self.reach(.after_clear);
                 },
                 .clear_stale => {
@@ -476,12 +592,7 @@ pub const Mac = struct {
                     self.dma_fenced = false;
                     self.reach(.dma);
                 },
-                .install_own_ack_dma => {
-                    self.enhanced_dma = true;
-                    self.bindings.own_ack = true;
-                    self.dma_fenced = false;
-                    self.reach(.ack_dma);
-                },
+                .install_own_ack_dma => self.own_ack_installed(),
                 .fence => self.dma_fenced = true,
                 .configure_rx => |rx| {
                     self.filter = rx.filter;
@@ -518,18 +629,11 @@ pub const Mac = struct {
                     self.reach(.arm);
                 },
                 .notify_enhanced_ack => {
-                    if (!self.timer1_armed or !self.enhanced_dma or !self.dma_fenced) self.launch_before_deadline = true;
+                    if (!self.timer1_armed) self.launch_before_deadline = true;
                     if (state.data == null or state.data.?.saved == null) self.reused_early = true;
-                    const wire = state.outgoing_ack[1..][0 .. state.outgoing_ack[0] - 2];
-                    self.launch_ack(wire, false);
+                    self.start_enhanced_ack();
                 },
-                .pending_bit => |value| {
-                    if (self.ack_index) |i| {
-                        const bits = &self.acks[i].bytes[0];
-                        bits.* = (bits.* & 0xef) | (if (value) @as(u8, 0x10) else 0);
-                    }
-                    self.pending_bit = value;
-                },
+                .pending_bit => |value| self.set_pending(value),
                 .timer_arm => |timer| {
                     self.timer_generation[@backingInt(timer.timer)] = timer.generation;
                     if (timer.timer == .terminal) self.timer1_armed = true;
@@ -615,16 +719,7 @@ pub const Mac = struct {
             else
                 .{ .slot = state.now +% timer.delay },
             .pending_bit => |pending| .{ .pending = pending },
-            .notify_enhanced_ack => blk: {
-                const wire = state.outgoing_ack[1..][0 .. state.outgoing_ack[0] - 2];
-                var ack: @FieldType(ref.Obligation, "enhanced_ack") = .{
-                    .len = @intCast(wire.len),
-                    .autonomous = false,
-                    .pending = wire[0] & 0x10 != 0,
-                };
-                @memcpy(ack.bytes[0..wire.len], wire);
-                break :blk .{ .enhanced_ack = ack };
-            },
+            .notify_enhanced_ack => enhanced_ack(self.state.own_ack_octets()),
             .publish_settings => .publish_settings,
             .pend_wake => .pend_wake,
             .deliver_wake => .{ .wake = self.hook_id.? },
