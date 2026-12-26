@@ -244,7 +244,7 @@ If recovery left the controller disabled, wait for an idle bus and reapply the
 original configuration and pin remap with `i2c.Setup.apply` before retrying.
 
 STM32 I²C v2 clears BERR during controller transfers on the parts covered by ES0246 §2.5.7,
-ES0204 §2.5.7, ES0261 §2.6.6, and ES0250 §2.20.4, then continues polling for progress or a
+ES0204 §2.5.7, ES0261 §2.6.6, ES0250 §2.20.4 and ES0506 §2.7.2, then continues polling for progress or a
 terminal flag.
 
 After an RP2xxx error with a transaction still open, the controller issues an

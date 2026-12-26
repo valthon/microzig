@@ -284,12 +284,14 @@ const Phase = enum { rx, last_rx, tx, restart, stop };
 fn spurious_controller_berr(comptime chip_name: []const u8) bool {
     // STM32F303: ES0246 §2.5.7 (x6/x8), ES0204 §2.5.7 (xB/xC),
     // and ES0261 §2.6.6 (xD/xE). STM32L471/475/476/486: ES0250 §2.20.4.
+    // STM32WLE4/WLE5: ES0506 §2.7.2.
     // BERR can assert spuriously and does not stop a controller transfer.
     return std.mem.startsWith(u8, chip_name, "STM32F303") or
         std.mem.startsWith(u8, chip_name, "STM32L471") or
         std.mem.startsWith(u8, chip_name, "STM32L475") or
         std.mem.startsWith(u8, chip_name, "STM32L476") or
-        std.mem.startsWith(u8, chip_name, "STM32L486");
+        std.mem.startsWith(u8, chip_name, "STM32L486") or
+        std.mem.startsWith(u8, chip_name, "STM32WLE");
 }
 
 // RM0316 §28.4.9 and RM0351 §39.4.9, I2C master mode. NACK can suppress
@@ -506,7 +508,7 @@ test "I2C v2 waits past BERR and still handles terminal flags on affected parts"
         }
     };
 
-    inline for (.{ "STM32F303VC", "STM32L476VG" }) |chip_name| {
+    inline for (.{ "STM32F303VC", "STM32L476VG", "STM32WLE5JC" }) |chip_name| {
         const cases = [_]struct { Phase, Status }{
             .{ .rx, std.mem.zeroInit(Status, .{ .RXNE = 1 }) },
             .{ .last_rx, std.mem.zeroInit(Status, .{ .RXNE = 1, .STOPF = 1 }) },

@@ -122,6 +122,7 @@ pub fn build(b: *std.Build) !void {
 
     inline for (.{
         .{ "STM32F303VC", .{ "STM32F103/drivers.zig", "common/i2c_v2.zig", "common/pins_v2.zig", "common/spi_v2.zig", "common/systick.zig" } },
+        .{ "STM32WLE5JC", .{ "STM32WLE/watchdog.zig", "common/uart_v4.zig" } },
     }) |entry| {
         const device, const files = entry;
         add_hal_tests(b, test_step, core, drivers, test_chip_module(b, regz, data, device), device, &files);
