@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
 
     const chip = mb.ports.samd21.chips.atsamd21g18;
     const board = mb.ports.samd21.boards.adafruit.circuit_playground_express;
-    const self_test_clock = b.option(ClockSource, "self-test-clock", "clock for startup_self_test (default: the target's own)");
+    const self_test_clock = b.option(ClockSource, "self-test-clock", "clock for the self-tests (default: the target's own)");
     const self_test_options = b.addOptions();
     self_test_options.addOption(?[]const u8, "clock", if (self_test_clock) |source| @tagName(source) else null);
     self_test_options.addOption(usize, "result_row", result_row);
@@ -29,10 +29,17 @@ pub fn build(b: *std.Build) void {
     const available_examples = [_]Example{
         .{ .target = chip, .name = "atsamd21g18-blinky", .file = "src/blinky.zig" },
         .{ .target = chip, .name = "atsamd21g18-startup_self_test", .file = "src/startup_self_test.zig", .self_test = true },
+        .{ .target = chip, .name = "atsamd21g18-dma_self_test", .file = "src/dma_self_test.zig", .self_test = true },
 
         .{ .target = board, .name = "circuit_playground_express-blinky", .file = "src/blinky.zig" },
         .{ .target = board, .name = "circuit_playground_express-buttons", .file = "src/buttons.zig" },
         .{ .target = board, .name = "circuit_playground_express-startup_self_test", .file = "src/startup_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-dma_self_test", .file = "src/dma_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-spi_self_test", .file = "src/spi_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-i2c_self_test", .file = "src/i2c_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-uart_self_test", .file = "src/uart_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-neopixels", .file = "src/neopixels.zig" },
+        .{ .target = board, .name = "circuit_playground_express-neopixel_self_test", .file = "src/neopixel_self_test.zig", .self_test = true, .needs_48_mhz = true },
     };
 
     for (available_examples) |example| {
@@ -40,6 +47,7 @@ pub fn build(b: *std.Build) void {
         if (maybe_example) |selected_example|
             if (!std.mem.containsAtLeast(u8, example.name, 1, selected_example))
                 continue;
+        if (example.needs_48_mhz and self_test_clock == .osc8m) continue;
 
         // `add_firmware` basically works like addExecutable, but takes a
         // `microzig.Target` for target instead of a `std.zig.CrossTarget`.
@@ -86,4 +94,5 @@ const Example = struct {
     name: []const u8,
     file: []const u8,
     self_test: bool = false,
+    needs_48_mhz: bool = false,
 };

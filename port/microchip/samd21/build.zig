@@ -67,6 +67,12 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run platform agnostic unit tests");
+    const test_microzig = b.createModule(.{
+        .root_source_file = b.path("src/hal/test_microzig.zig"),
+        .imports = &.{.{ .name = "drivers", .module = b.createModule(.{
+            .root_source_file = b.path("../../../drivers/src/root.zig"),
+        }) }},
+    });
     for ([_][]const u8{
         "src/hal/tests.zig",
         "../../../examples/microchip/samd21/src/dfll_check.zig",
@@ -75,6 +81,7 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path(root),
                 .target = b.graph.host,
+                .imports = &.{.{ .name = "microzig", .module = test_microzig }},
             }),
         });
         test_step.dependOn(&b.addRunArtifact(unit_tests).step);
