@@ -62,6 +62,12 @@ pub fn main() !void {
                 pins.LD5,
             };
             break :res .{ pins, all_leds };
+        } else if (comptime microzig.config.board_name != null and std.mem.eql(u8, microzig.config.board_name.?, "WIO_E5_DEV")) {
+            const pins = board.init();
+            const all_leds = .{
+                pins.led,
+            };
+            break :res .{ pins, all_leds };
         } else {
             @compileError("blinky is not (yet?) implemented for this target");
         }

@@ -1,0 +1,66 @@
+//! Seeed Studio Wio-E5 Development Kit: a Wio-E5-HF module (STM32WLE5JC) on a carrier board.
+//! Pins follow Seeed's schematic "LoRa-E5 Dev Board v1.0".
+
+const microzig = @import("microzig");
+const hal = microzig.hal;
+
+/// The module has a 32.768 kHz crystal.
+pub const clocks: hal.rcc.Config = .{ .lse = .MediumLow };
+
+const input: hal.pins.Mode = .{ .input = .{ .resistor = .PullUp } };
+const output: hal.pins.Mode = .{ .output = .{ .resistor = .Floating, .o_type = .PushPull } };
+
+pub const pins_config: hal.pins.GlobalConfiguration = .{
+    .GPIOA = .{
+        // Button K1, low when pressed. Through jumper J14.
+        .PIN0 = .{ .name = "user_button", .mode = input },
+        // High turns on the 3V3 rail: sensor, I2C pull-ups, RS-485 and the Grove ports. J15.
+        .PIN9 = .{ .name = "enable_3v3", .mode = output },
+    },
+    .GPIOB = .{
+        // Lit when low. J16.
+        .PIN5 = .{ .name = "led", .mode = output },
+        // High turns on the 5V rail on the headers. J6.
+        .PIN10 = .{ .name = "enable_5v", .mode = output },
+        // Button K3, low when pressed. Also SPI2_SCK.
+        .PIN13 = .{ .name = "boot_button", .mode = input },
+    },
+};
+
+/// Sets up the pins, with the LED off, the 3V3 rail on and the 5V rail off.
+pub fn init() hal.pins.Pins(pins_config) {
+    const pins = pins_config.apply();
+    pins.led.high();
+    pins.enable_3v3.high();
+    pins.enable_5v.low();
+    return pins;
+}
+
+/// The USB serial port, and the Grove UART. Far from room temperature the CPU clock can be too
+/// inexact for a UART until `hal.rcc.lock_msi_to_lse`.
+pub const Console = hal.uart.Uart(.USART1);
+pub const console_logger = hal.uart.Logger(.USART1);
+
+pub fn init_console(config: hal.uart.Config) hal.uart.ConfigError!Console {
+    _ = (hal.pins.GlobalConfiguration{
+        .GPIOB = .{
+            .PIN6 = .{ .mode = .{ .alternate_function = .{ .afr = .AF7 } } },
+            .PIN7 = .{ .mode = .{ .alternate_function = .{ .afr = .AF7, .resistor = .PullUp } } },
+        },
+    }).apply();
+    return .init(config);
+}
+
+/// The Grove I2C ports and the LM75A temperature sensor at 0x48. Needs the 3V3 rail.
+pub fn init_i2c() hal.i2c.ConfigError!hal.i2c.I2C_Device {
+    const pin: hal.pins.Pin.Configuration = .{
+        .mode = .{ .alternate_function = .{ .afr = .AF4, .o_type = .OpenDrain } },
+    };
+    _ = (hal.pins.GlobalConfiguration{
+        .GPIOA = .{ .PIN15 = pin },
+        .GPIOB = .{ .PIN15 = pin },
+    }).apply();
+    const device = try hal.i2c.I2C_Device.init(.I2C2);
+    device.apply();
+    return device;
+}

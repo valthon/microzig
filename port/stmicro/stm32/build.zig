@@ -12,6 +12,7 @@ boards: struct {
     stm3240geval: *const microzig.Target,
     stm32f429idiscovery: *const microzig.Target,
     stm32f303nucleo: *const microzig.Target,
+    wio_e5_dev: *const microzig.Target,
 },
 
 pub fn init(dep: *std.Build.Dependency) ?Self {
@@ -78,6 +79,12 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 .hal = microzig.HardwareAbstractionLayer{
                     .root_source_file = b.path("src/hals/STM32F429.zig"),
                     .imports = hal_imports,
+                },
+            }),
+            .wio_e5_dev = chips.STM32WLE5JC.derive(.{
+                .board = .{
+                    .name = "WIO_E5_DEV",
+                    .root_source_file = b.path("src/boards/WIO_E5_DEV.zig"),
                 },
             }),
         },
