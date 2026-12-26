@@ -66,6 +66,7 @@ pub const led = struct {
 pub const sensor = struct {
     pub const BetaThermistor = @import("sensor/BetaThermistor.zig").BetaThermistor;
     pub const AS5600 = @import("sensor/AS5600.zig").AS5600;
+    pub const LM75A = @import("sensor/LM75A.zig").LM75A;
     pub const HTS221 = @import("sensor/HTS221.zig").HTS221;
     pub const DS18B20 = @import("sensor/DS18B20.zig").DS18B20;
     pub const ICM_20948 = @import("sensor/ICM_20948.zig").ICM_20948;
@@ -289,6 +290,7 @@ test {
 
     _ = sensor.ICM_20948;
     _ = sensor.LIS3DH;
+    _ = sensor.LM75A;
     _ = sensor.LSM6DS3TR_C;
     _ = sensor.MLX90640;
     _ = sensor.MPU_6050;

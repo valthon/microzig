@@ -274,7 +274,7 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 | Digital_IO | DS18B20, A4988, DRV8825, ULN2003, nRF24L01 and CYW43_Bus | DS18B20 switches its wire between input and output, and the others drive step, CE or power pins. |
 | Digital_IO | `port/stmicro/stm32/src/hals/common/spi_v2.zig:SPI` | Software NSS borrows a pin handle, configures it as an output with null bias, and drives it low during transfer and high on return. |
 | I2C_Device | AHT30, PCF8574, AS5600 and TMP117 | They use separate writes and reads. |
-| I2C_Device | HTS221, ICM_20948, LSM6DS3TR_C and MLX90640 | They require the combined slot for register reads and also use standalone writes. |
+| I2C_Device | HTS221, ICM_20948, LM75A, LSM6DS3TR_C and MLX90640 | They require the combined slot for register reads and also use standalone writes. |
 | I2C_Device | TLV493D | It uses vectored I/O and writes a general call when reset is enabled. |
 | I2C_Device | `examples/nxp/mcx/src/lp_i2c.zig:main` | It calls standalone write, read and combined transfer. |
 | DateTime | `examples/raspberrypi/rp2xxx/src/rp2350_only/always_on_timer.zig:main` | It converts epoch milliseconds and formats them with `to_rfc_7231`. |
