@@ -119,11 +119,12 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [RP2xxx sleep, dormant and POWMAN low power](rp2xxx-low-power.md) | RP2040/RP2350 sleep and dormant entry, clock restore, wake sources, POWMAN P1 restart and wake reason |
 | [WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN](ch32v-peripherals.md) | CH32V20x/V30x HAL drivers, family differences, USBD and CAN sharing |
 | [SAMD21 startup, clocks and time base](samd21.md) | SAMD21 chip definition, startup order, clock choices, SysTick time base, UF2 memory layout, Circuit Playground Express board |
-| [SAMD21 DMA controller](samd21-dmac.md) | channel claims, one-block transfers, results, stopping a transfer, priorities |
+| [SAMD21 DMA controller](samd21-dmac.md) | channel claims, one-block transfers, results, stopping a transfer, priorities, rings for audio |
 | [SAMD21 SERCOM drivers](samd21-sercom.md) | interrupt-driven I2C with bus recovery, SPI, UART, NeoPixels through SPI, time sharing of SERCOM5 |
 | [SAMD21 ADC](samd21-adc.md) | averaged single readings against the supply, saturation, sharing with touch and audio |
 | [SAMD21 external interrupts](samd21-eic.md) | interrupt lines, pins that share a line, edges and levels, lines as events |
 | [SAMD21 infrared](samd21-infrared.md) | carrier and envelope by timers and DMA, capture of received marks, NEC protocol, timer ownership of the port |
+| [SAMD21 audio](samd21-audio.md) | PDM microphone over a DMA ring, decimation |
 | [SAMD21 capacitive touch](samd21-touch.md) | PTC measurements, which register facts rest on FreeTouch and how they are tested |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
 | [EFR32MG24 port and the XIAO MG24](efr32mg24.md) | chip and board, bus security, startup, clocks, time base, flashing and recovery, phases of the port (design) |

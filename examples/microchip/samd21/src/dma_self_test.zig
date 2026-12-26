@@ -3,6 +3,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const self_test = @import("self_test.zig");
+const ring_checks = @import("dma_ring_checks.zig");
 const hal = microzig.hal;
 const dmac = hal.dmac;
 const spi = &microzig.chip.peripherals.SERCOM3.SPIM;
@@ -26,6 +27,12 @@ const Check = enum(u4) {
     bus_error,
     active_trigger,
     beat_cost,
+    ring_from_memory,
+    ring_beats,
+    ring_restart,
+    ring_late,
+    ring_order,
+    ring_bus_error,
 };
 
 /// Where the test is, for the record of a hang.
@@ -39,7 +46,13 @@ const Step = enum(u32) {
     active_trigger,
     stop_in_block,
     level_trigger,
+    ring_from_memory,
+    ring_beats,
+    ring_restart,
+    ring_late,
+    ring_order,
     bus_error,
+    ring_bus_error,
     record,
     blink,
 };
@@ -48,12 +61,13 @@ fn enter(step: Step) void {
     self_test.enter(step);
 }
 
-const channel_count = 12;
+/// The other four of the DMAC's channels are for the two rings.
+const channel_count = 8;
 const magic = 0x31324d44; // "DM21"
 
 const Record = extern struct {
     magic: u32 = magic,
-    version: u32 = 1,
+    version: u32 = 3,
     pass: u32 = 0,
     fail: u32 = 0,
     nominal_hz: u32 = hal.clocks.main_hz,
@@ -78,7 +92,8 @@ const Record = extern struct {
     /// `Outcome` of a bus error with a transfer after it on another channel, with one that another
     /// channel had begun before, and with one that ran before anybody handled the error.
     other_outcomes: [3]u32 = @splat(@backingInt(Outcome.not_run)),
-    reserved: [25]u32 = @splat(0),
+    rings: ring_checks.Results = .{},
+    reserved: [3]u32 = @splat(0),
     checksum: u32 = 0,
 
     comptime {
@@ -119,11 +134,11 @@ fn run(record: *Record) void {
     for (&channels) |*channel| {
         channel.* = dmac.claim() catch return record.mark(.claims, false);
     }
-    if (dmac.claim()) |_| {
-        return record.mark(.claims, false);
-    } else |err| {
-        record.mark(.claims, err == error.NoChannel);
+    var rings: [2]dmac.Ring = undefined;
+    for (&rings) |*ring| {
+        ring.* = dmac.claim_ring() catch return record.mark(.claims, false);
     }
+    record.mark(.claims, is_no_channel(dmac.claim()) and is_no_channel(dmac.claim_ring()));
 
     for (channels) |channel| {
         // For each channel, since a copy that fails takes long.
@@ -160,6 +175,10 @@ fn run(record: *Record) void {
         record.mark(.stop_in_block, false);
     }
 
+    // The rings use one of its registers. Without it their first check fails.
+    stop_spi() catch {};
+    run_rings(record, rings, &channels);
+
     // Last, since a bus error changes the state of the whole controller.
     enter(.bus_error);
     record.outcomes[3] = @backingInt(outcome: {
@@ -168,11 +187,51 @@ fn run(record: *Record) void {
     });
     record.other_outcomes[0] = @backingInt(outcome: {
         const refused = refused_access(record, channel, .interrupt);
-        break :outcome if (refused == .ok) after_stop(channels[9], &.{}) else refused;
+        break :outcome if (refused == .ok) after_stop(channels[7], &.{}) else refused;
     });
-    record.other_outcomes[1] = @backingInt(bus_error_during_transfer(record, channel, channels[9]));
-    record.other_outcomes[2] = @backingInt(transfer_before_recovery(channel, channels[9]));
+    record.other_outcomes[1] = @backingInt(bus_error_during_transfer(record, channel, channels[7]));
+    record.other_outcomes[2] = @backingInt(transfer_before_recovery(channel, channels[7]));
     record.mark(.bus_error, record.outcomes[3] == 0 and std.mem.allEqual(u32, &record.other_outcomes, 0));
+    enter(.ring_bus_error);
+    failing_access = .{ .record = record, .channel = channel };
+    record.mark(.ring_bus_error, ring_checks.run(&record.rings, 5, check_ring_bus_errors));
+}
+
+const FailingAccess = struct {
+    record: *Record,
+    channel: dmac.Channel,
+
+    pub fn run(access: FailingAccess) bool {
+        return refused_access(access.record, access.channel, .poll) == .ok;
+    }
+};
+var failing_access: FailingAccess = undefined;
+
+fn check_ring_bus_errors(results: *ring_checks.Results) void {
+    ring_checks.check_bus_errors(results, reserved_address, failing_access);
+}
+
+fn run_rings(record: *Record, rings: [2]dmac.Ring, channels: []const dmac.Channel) void {
+    ring_checks.prepare(rings, channels, clear_watchdog);
+    const results = &record.rings;
+    inline for (.{ .ring_from_memory, .ring_beats, .ring_restart, .ring_late, .ring_order }, .{
+        ring_checks.check_from_memory,
+        ring_checks.check_beats,
+        ring_checks.check_restarts,
+        ring_checks.check_late,
+        ring_checks.check_order,
+    }, 0..) |name, check, index| {
+        enter(name);
+        record.mark(name, ring_checks.run(results, index, check));
+    }
+}
+
+fn clear_watchdog() void {
+    enter(.ring_late);
+}
+
+fn is_no_channel(claimed: anytype) bool {
+    return if (claimed) |_| false else |err| err == error.NoChannel;
 }
 
 /// More than any of the waited-for events takes, at one read of memory for each turn.
@@ -404,6 +463,12 @@ fn start_spi() error{ Timeout, ChannelInUse, ChannelLocked }!void {
     spi.CTRLB.write_raw(1 << 17); // RXEN
     try spi_sync();
     spi.CTRLA.write(spi_control(1));
+    try spi_sync();
+}
+
+/// Its registers stay readable and writable.
+fn stop_spi() !void {
+    spi.CTRLA.write(spi_control(0));
     try spi_sync();
 }
 

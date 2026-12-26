@@ -4,6 +4,7 @@ const microzig = @import("microzig");
 const clocks = @import("clocks.zig");
 const dmac = @import("dmac.zig");
 const eic = @import("eic.zig");
+const events = @import("events.zig");
 const time = @import("time.zig");
 const Pin = @import("gpio.zig").Pin;
 const nec = microzig.drivers.ir.nec;
@@ -328,7 +329,7 @@ const unit_clocks = clocks.main_hz / 1_000_000 * nec.unit_ns / 1_000;
 /// The DMA trigger of an overflow of TCC1, DS 20.8.19.
 const unit_overflow: dmac.Trigger = @fromBackingInt(0x12);
 
-const event_channel = 0;
+const event_channel = events.infrared;
 /// Of `EXTINT0`, DS Table 24-3. The lines follow it.
 const first_line_event = 0x0c;
 const capture_prescaler = 16;
