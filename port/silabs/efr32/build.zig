@@ -93,6 +93,8 @@ pub fn build(b: *std.Build) void {
         "src/hal/flash_sequence.zig",
         "src/hal/watchdog_sequence.zig",
         "src/hal/time_arithmetic.zig",
+        "src/hal/power_rules.zig",
+        "src/hal/power_sequence.zig",
         "src/hal/uart_receive.zig",
         "src/hal/clocks/uart_baud.zig",
         "src/hal/uart_buffered_state.zig",
@@ -141,8 +143,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_crypto_tests.step);
 
     add_spi_trace_tests(b, test_step);
+    add_power_register_tests(b, test_step);
     add_clock_rejection_tests(b, test_step);
     add_ownership_rejection_tests(b, test_step);
+    add_power_rejection_tests(b, test_step);
     add_crypto_rejection_tests(b, test_step);
     add_uart_pin_rejection_tests(b, test_step);
     add_i2c_route_rejection_tests(b, test_step);
@@ -165,17 +169,50 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn add_spi_trace_tests(b: *std.Build, test_step: *std.Build.Step) void {
-    // The model maps the MCU SRAM range and observes reset in a child process.
-    if (b.graph.host.result.os.tag != .linux) return;
-    const regz = b.lazyDependency("regz", .{ .optimize = .safe }) orelse return;
+fn generate_test_chip(b: *std.Build) ?std.Build.LazyPath {
+    const regz = b.lazyDependency("regz", .{ .optimize = .safe }) orelse return null;
     const generate = b.addRunArtifact(regz.artifact("regz"));
     generate.addArgs(&.{ "--format", "svd", "--output_path" });
     const chips = generate.addOutputDirectoryArg2("chips", .{});
     generate.addFileArg(b.path("src/chips/EFR32MG24B220F1536IM48.svd"));
+    return chips.path(b, "EFR32MG24B220F1536IM48.zig");
+}
+
+fn add_power_register_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    const source = generate_test_chip(b) orelse return;
+    const step = b.step("test-power", "Run the low-power register model");
+    test_step.dependOn(step);
+    for ([_]enum { full, even, normal, services }{ .full, .even, .normal, .services }) |profile| {
+        const tests = b.createModule(.{
+            .root_source_file = b.path("src/power_register_tests.zig"),
+            .target = b.graph.host,
+        });
+        const chip = b.createModule(.{ .root_source_file = source });
+        const cpu = b.createModule(.{ .root_source_file = b.path("../../../core/src/cpus/cortex_m.zig") });
+        const model = b.createModule(.{ .root_source_file = b.path("tools/power_test_microzig.zig") });
+        const mmio = b.createModule(.{ .root_source_file = b.path("../../../core/src/mmio.zig") });
+        const config = b.addOptions();
+        config.addOption([]const u8, "profile", @tagName(profile));
+        model.addOptions("test_config", config);
+        model.addImport("chip", chip);
+        model.addImport("cpu", cpu);
+        model.addImport("mmio", mmio);
+        model.addImport("power_register_tests", tests);
+        chip.addImport("microzig", model);
+        cpu.addImport("microzig", model);
+        tests.addImport("microzig", model);
+        const run = b.addRunArtifact(b.addTest(.{ .root_module = tests }));
+        step.dependOn(&run.step);
+    }
+}
+
+fn add_spi_trace_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    // The model maps the MCU SRAM range and observes reset in a child process.
+    if (b.graph.host.result.os.tag != .linux) return;
+    const source = generate_test_chip(b) orelse return;
 
     const trace = b.createModule(.{ .root_source_file = b.path("src/spi_register_tests.zig"), .target = b.graph.host });
-    const chip = b.createModule(.{ .root_source_file = chips.path(b, "EFR32MG24B220F1536IM48.zig") });
+    const chip = b.createModule(.{ .root_source_file = source });
     const model = b.createModule(.{ .root_source_file = b.path("tools/spi_test_microzig.zig") });
     const drivers = b.createModule(.{ .root_source_file = b.path("../../../drivers/src/root.zig") });
     const config = b.addOptions();
@@ -350,6 +387,101 @@ fn add_ownership_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void
             .root_module = b.createModule(.{ .root_source_file = source, .target = b.graph.host }),
         });
         object.root_module.addImport("hal", hal);
+        object.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&object.step);
+    }
+}
+
+fn add_power_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void {
+    const sources = b.addWriteFiles();
+    const cases = [_]struct {
+        name: []const u8,
+        options: []const u8,
+        source: []const u8,
+        diagnostic: []const u8,
+    }{
+        .{
+            .name = "em2-without-low-power",
+            .options = ".{}",
+            .source =
+            \\const Guard = struct { pub fn ready(_: @This()) bool { return false; } };
+            \\export fn reject() void { _ = hal.power.sleep(.em2, null, Guard{}) catch unreachable; }
+            ,
+            .diagnostic = "EM2 requires low_power",
+        },
+        .{
+            .name = "em4-without-low-power",
+            .options = ".{}",
+            .source =
+            \\export fn reject() void { hal.power.enter_em4(.{}) catch return; }
+            ,
+            .diagnostic = "enter_em4 requires low_power",
+        },
+        .{
+            .name = "low-power-without-lfxo",
+            .options = ".{ .low_power = .{} }",
+            .source = "comptime { _ = hal.power.claim(); }",
+            .diagnostic = "low_power requires low_frequency = .lfxo",
+        },
+        .{
+            .name = "invalid-power-wake-pin",
+            .options = ".{ .low_frequency = .lfxo, .low_power = .{ .wake_pins = &.{.{ .pin = .{ .port = .c, .index = 1 }, .level = .low }} } }",
+            .source = "comptime { _ = hal.power.claim(); }",
+            .diagnostic = "Cannot assign a low_power wake pin: NoWakeRoute",
+        },
+        .{
+            .name = "claimed-power-wake-pin",
+            .options =
+            \\.{ .low_frequency = .lfxo,
+            \\   .claims = &.{.{ .owner = "application", .resources = &.{.{ .pin = .{ .port = .c, .index = 0 } }} }},
+            \\   .low_power = .{ .wake_pins = &.{.{ .pin = .{ .port = .c, .index = 0 }, .level = .low }} } }
+            ,
+            .source = "comptime { hal.ownership.validate(.timer1, null, null, hal.claims); }",
+            .diagnostic = "PC0 claimed by application and low_power",
+        },
+        .{
+            .name = "power-vector-sysrtc-app",
+            .options = ".{}",
+            .source = "comptime { hal.power.validate_interrupts(.{ .SYSRTC_APP = @as(?u8, 1), .LFXO = @as(?u8, null), .TIMER1 = @as(?u8, null) }); }",
+            .diagnostic = "Interrupt SYSRTC_APP belongs to low_power",
+        },
+        .{
+            .name = "power-vector-lfxo",
+            .options = ".{}",
+            .source = "comptime { hal.power.validate_interrupts(.{ .SYSRTC_APP = @as(?u8, null), .LFXO = @as(?u8, 1), .TIMER1 = @as(?u8, null) }); }",
+            .diagnostic = "Interrupt LFXO belongs to low_power",
+        },
+        .{
+            .name = "power-vector-timer1",
+            .options = ".{}",
+            .source = "comptime { hal.power.validate_interrupts(.{ .SYSRTC_APP = @as(?u8, null), .LFXO = @as(?u8, null), .TIMER1 = @as(?u8, 1) }); }",
+            .diagnostic = "Interrupt TIMER1 belongs to low_power",
+        },
+        .{
+            .name = "short-debug-window",
+            .options = ".{ .low_frequency = .lfxo, .low_power = .{ .debug_window_ms = 99 } }",
+            .source = "comptime { _ = hal.power.claim(); }",
+            .diagnostic = "low_power debug_window_ms must be at least 100 without allow_unreachable",
+        },
+    };
+    for (cases) |case| {
+        const hal = b.createModule(.{ .root_source_file = b.path("src/hal.zig") });
+        const stub = b.createModule(.{ .root_source_file = sources.add(b.fmt("{s}-microzig.zig", .{case.name}), b.fmt(
+            \\const hal = @import("hal");
+            \\pub const config = .{{ .has_board = false }};
+            \\pub const cpu = struct {{ pub const interrupt = struct {{ pub const Priority = enum(u4) {{ _ }}; }}; }};
+            \\pub const options = .{{ .hal = @as(hal.HAL_Options, {s}) }};
+        , .{case.options})) });
+        hal.addImport("microzig", stub);
+        stub.addImport("hal", hal);
+        const object = b.addObject(.{
+            .name = case.name,
+            .root_module = b.createModule(.{
+                .root_source_file = sources.add(b.fmt("{s}.zig", .{case.name}), b.fmt("const hal = @import(\"hal\");\n{s}", .{case.source})),
+                .target = b.graph.host,
+                .imports = &.{.{ .name = "hal", .module = hal }},
+            }),
+        });
         object.expect_errors = .{ .contains = case.diagnostic };
         test_step.dependOn(&object.step);
     }

@@ -1,8 +1,8 @@
+const Bus = @import("power_bus.zig").Bus;
 const mz = @import("microzig");
 const hal = @import("../hal.zig");
 const arithmetic = @import("time_arithmetic.zig");
 const timer = mz.chip.peripherals.TIMER1;
-const irq = mz.cpu.interrupt;
 const event_fields = &.{ "CC0", "OF" };
 const events = hal.field_mask(&timer.IF, event_fields);
 
@@ -11,29 +11,30 @@ var running: bool = false;
 var boundary_events: u32 = 0;
 
 pub fn init() void {
-    timer.CFG.write(hal.register_value(&timer.CFG, .{ .PRESC = hal.clocks.selected.timer_prescale.? }));
+    Bus.write(&timer.CFG, hal.register_value(&timer.CFG, .{ .PRESC = hal.clocks.selected.timer_prescale.? }));
     const compare = &timer.CC[0];
-    compare.CFG.write(hal.register_value(&compare.CFG, .{ .MODE = .OUTPUTCOMPARE }));
-    timer.EN.write(hal.register_value(&timer.EN, .{ .EN = 1 }));
-    timer.TOP.write(.{ .TOP = @fromBackingInt(0xffff_ffff) });
-    compare.OC.write(.{ .OC = @fromBackingInt(arithmetic.half_period) });
-    timer.CNT.write(.{ .CNT = .DEFAULT });
-    hal.write_alias(&timer.IF, .clear, events);
-    timer.IEN.write(hal.register_value(&timer.IEN, .{ .CC0 = 1, .OF = 1 }));
-    irq.clear_pending(.TIMER1);
+    Bus.write(&compare.CFG, hal.register_value(&compare.CFG, .{ .MODE = .OUTPUTCOMPARE }));
+    if (hal.options.low_power != null) configure_alarm();
+    Bus.write(&timer.EN, hal.register_value(&timer.EN, .{ .EN = 1 }));
+    Bus.write(&timer.TOP, .{ .TOP = @fromBackingInt(0xffff_ffff) });
+    Bus.write(&compare.OC, .{ .OC = @fromBackingInt(arithmetic.half_period) });
+    Bus.write(&timer.CNT, .{ .CNT = .DEFAULT });
+    Bus.alias(&timer.IF, .clear, events);
+    Bus.write(&timer.IEN, hal.register_value(&timer.IEN, .{ .CC0 = 1, .OF = 1 }));
+    Bus.clear_pending(.TIMER1);
     // Below the radio library, above the UARTs.
-    irq.set_priority(.TIMER1, @fromBackingInt(7));
-    irq.enable(.TIMER1);
-    timer.CMD.write(hal.register_value(&timer.CMD, .{ .START = 1 }));
+    Bus.write(&mz.cpu.peripherals.nvic.IPR[@backingInt(mz.cpu.Interrupt.TIMER1)], @as(u8, 7) << (8 - mz.chip.properties.interrupt_priority_bits.?));
+    Bus.enable(.TIMER1);
+    Bus.write(&timer.CMD, hal.register_value(&timer.CMD, .{ .START = 1 }));
     @atomicStore(bool, &running, true, .release);
 }
 
 pub fn interrupt() callconv(.c) void {
-    const pending = timer.IF.raw & events;
+    const pending = Bus.read_raw(&timer.IF) & events;
     _ = @atomicRmw(u32, &half_periods, .Add, @popCount(pending), .monotonic);
     _ = @atomicRmw(u32, &boundary_events, .Or, pending, .monotonic);
-    hal.write_alias(&timer.IF, .clear, pending);
-    asm volatile ("dsb" ::: .{ .memory = true });
+    Bus.alias(&timer.IF, .clear, pending);
+    Bus.dsb();
 }
 
 /// Nominal microseconds. With untrimmed FSRCO, each reported microsecond
@@ -41,7 +42,7 @@ pub fn interrupt() callconv(.c) void {
 pub fn get_time_since_boot() u64 {
     if (!@atomicLoad(bool, &running, .acquire)) return 0;
     const epoch = @atomicLoad(u32, &half_periods, .acquire);
-    return arithmetic.ticks(epoch, @backingInt(timer.CNT.read().CNT));
+    return arithmetic.ticks(epoch, @backingInt(Bus.read(&timer.CNT).CNT));
 }
 
 pub fn sleep_us(us: u32) void {
@@ -85,11 +86,11 @@ pub const Boundary = enum {
 pub const BoundarySample = struct { epoch: u32, counter: u32, interrupts: u32 };
 
 pub fn boundary_sample_for_selftest() BoundarySample {
-    const cs = mz.interrupt.enter_critical_section();
+    const cs = Bus.mask();
     defer cs.leave();
     return .{
         .epoch = @atomicLoad(u32, &half_periods, .monotonic),
-        .counter = @backingInt(timer.CNT.read().CNT),
+        .counter = @backingInt(Bus.read(&timer.CNT).CNT),
         .interrupts = @atomicLoad(u32, &boundary_events, .monotonic),
     };
 }
@@ -97,7 +98,7 @@ pub fn boundary_sample_for_selftest() BoundarySample {
 /// Preset both halves of the time state under the same interrupt mask. The
 /// selected trial is independent of the previous trial's ISR outcome.
 pub fn preset_boundary_for_selftest(boundary: Boundary) BoundarySample {
-    const cs = mz.interrupt.enter_critical_section();
+    const cs = Bus.mask();
     defer cs.leave();
     const epoch: u32 = switch (boundary) {
         .half_period => 0,
@@ -109,8 +110,122 @@ pub fn preset_boundary_for_selftest(boundary: Boundary) BoundarySample {
     };
     @atomicStore(u32, &half_periods, epoch, .monotonic);
     @atomicStore(u32, &boundary_events, 0, .monotonic);
-    hal.write_alias(&timer.IF, .clear, events);
-    irq.clear_pending(.TIMER1);
-    timer.CNT.write(.{ .CNT = @fromBackingInt(counter) });
+    Bus.alias(&timer.IF, .clear, events);
+    Bus.clear_pending(.TIMER1);
+    Bus.write(&timer.CNT, .{ .CNT = @fromBackingInt(counter) });
     return .{ .epoch = epoch, .counter = counter, .interrupts = 0 };
+}
+
+const alarm_flag = hal.field_mask(&timer.IF, &.{"CC1"});
+
+fn configure_alarm() void {
+    const alarm = &timer.CC[1];
+    Bus.write(&alarm.CFG, hal.register_value(&alarm.CFG, .{ .MODE = .OUTPUTCOMPARE }));
+}
+
+var alarm_configured = false;
+
+/// EM1-only images initialize channel 1 on demand. RM §19.3.1 requires
+/// TIMER1 disabled when changing CFG. Account for the short pause in CPU
+/// cycles while the selected clocks remain unchanged.
+pub fn ensure_alarm() void {
+    if (hal.options.low_power != null or alarm_configured or Bus.read_raw(&timer.IEN) & alarm_flag != 0) return;
+    const cs = Bus.mask();
+    defer cs.leave();
+    const before = hal.clocks.cycles();
+    const stamp = stop();
+    Bus.write_raw(&timer.EN, 0);
+    const limit = hal.clocks.cpu_deadline(1000);
+    if (!hal.clocks.wait_bits(&timer.EN, &.{"DISABLING"}, false, limit))
+        @panic("TIMER1 alarm setup timed out");
+    configure_alarm();
+    Bus.write(&timer.EN, hal.register_value(&timer.EN, .{ .EN = 1 }));
+    Bus.write(&timer.TOP, .{ .TOP = @fromBackingInt(0xffff_ffff) });
+    Bus.write(&timer.CC[0].OC, .{ .OC = @fromBackingInt(arithmetic.half_period) });
+    const elapsed_cycles = hal.clocks.cycles() -% before;
+    const elapsed_us = @as(u64, elapsed_cycles) * 1_000_000 / hal.clocks.rates.cpu;
+    prepare_restore(stamp + elapsed_us);
+    restore();
+    alarm_configured = true;
+}
+
+/// TIMER1 stays enabled while the power driver borrows channel 1.
+const AlarmRegisters = struct {
+    pub fn set_compare(_: AlarmRegisters, value: u32) void {
+        Bus.write(&timer.CC[1].OC, .{ .OC = @fromBackingInt(value) });
+    }
+
+    pub fn clear_alarm(_: AlarmRegisters) void {
+        Bus.alias(&timer.IF, .clear, alarm_flag);
+    }
+
+    pub fn enable_alarm(_: AlarmRegisters) void {
+        Bus.alias_bits(&timer.IEN, .set, &.{"CC1"});
+    }
+
+    pub fn disable_alarm(_: AlarmRegisters) void {
+        Bus.alias_bits(&timer.IEN, .clear, &.{"CC1"});
+    }
+
+    pub fn dsb(_: AlarmRegisters) void {
+        Bus.dsb();
+    }
+
+    pub fn other_pending(_: AlarmRegisters) bool {
+        return application_interrupt_pending();
+    }
+
+    pub fn clear_pending(_: AlarmRegisters) void {
+        Bus.clear_pending(.TIMER1);
+    }
+};
+
+const power_sequence = @import("power_sequence.zig");
+
+pub fn arm_alarm(until: u64) bool {
+    if (hal.options.low_power == null and Bus.read_raw(&timer.IEN) & alarm_flag != 0) return false;
+    power_sequence.arm_timer_alarm(AlarmRegisters{}, @truncate(until));
+    return true;
+}
+
+pub fn disarm_alarm() void {
+    power_sequence.disarm_timer_alarm(AlarmRegisters{});
+}
+
+/// Channel 0 and overflow share the same NVIC line as channel 1.
+pub fn application_interrupt_pending() bool {
+    return Bus.read_raw(&timer.IF) & Bus.read_raw(&timer.IEN) & (if (hal.options.low_power != null) events else events | alarm_flag) != 0;
+}
+
+pub fn alarm_pending() bool {
+    return Bus.read_raw(&timer.IF) & alarm_flag != 0;
+}
+
+/// Called masked, immediately after the slow clock has advanced.
+pub fn stop() u64 {
+    Bus.write(&timer.CMD, hal.register_value(&timer.CMD, .{ .STOP = 1 }));
+    const stamp = get_time_since_boot();
+    @atomicStore(bool, &running, false, .release);
+    return stamp;
+}
+
+/// Program the stopped counter before the slow-clock edge that starts it.
+pub fn prepare_restore(stamp: u64) void {
+    const state = arithmetic.split_restart(stamp);
+    Bus.write(&timer.CNT, .{ .CNT = @fromBackingInt(state.counter) });
+    @atomicStore(u32, &half_periods, state.half_periods, .monotonic);
+    Bus.alias(&timer.IF, .clear, events);
+}
+
+pub fn restore() void {
+    Bus.write(&timer.CMD, hal.register_value(&timer.CMD, .{ .START = 1 }));
+    @atomicStore(bool, &running, true, .release);
+}
+
+pub fn reset_model_state() void {
+    comptime @import("std").debug.assert(@hasDecl(mz, "power_bus"));
+    half_periods = 0;
+    running = false;
+    boundary_events = 0;
+    alarm_configured = false;
 }
