@@ -223,10 +223,13 @@ fn run_case_body(name: []const u8, body: *const fn () anyerror!void) !void {
     try body();
 }
 
+/// The suite takes USB down and up on purpose, and the host counts its results across those
+/// enumerations, so each line goes whole to the terminal current when it starts, or not at all.
 pub fn log(comptime fmt: []const u8, args: anytype) void {
     if (!usb_live) return;
+    const owner = cdc_write.identity(&controller) orelse return;
     const tx = std.mem.print(&line_buf, fmt ++ "\r\n", args) catch return;
-    cdc_write.write(&device, &controller, tx, now_us, now_us() + 500_000);
+    _ = cdc_write.write(&device, &controller, owner, tx, now_us, now_us() + 500_000);
 }
 pub fn result(name: []const u8, case_result: anyerror!void) void {
     if (case_result) {
@@ -1026,19 +1029,27 @@ pub fn main() !void {
         finish();
     }
     var parser: protocol.CommandParser = .{};
+    var input_owner: ?cdc_write.Identity = null;
     while (true) {
         device.poll(&controller);
-        if (controller.drivers()) |drivers| {
-            var commands: [16]u8 = undefined;
-            const count = drivers.serial.read(&commands);
-            for (commands[0..count]) |byte| {
-                if (parser.push(byte)) |command| {
-                    if (command.len == 1) {
-                        handle_command(command[0]);
-                    } else if (has_xosc_companion and suite_complete) {
-                        companion.command(command);
-                    }
+        const current = cdc_write.identity(&controller);
+        if (!cdc_write.Identity.eql(input_owner, current)) {
+            input_owner = current;
+            parser = .{};
+        }
+        const owner = current orelse continue;
+        var commands: [16]u8 = undefined;
+        const count = controller.drivers().?.serial.read(&commands);
+        for (commands[0..count]) |byte| {
+            if (parser.push(byte)) |command| {
+                if (command.len == 1) {
+                    handle_command(command[0]);
+                } else if (has_xosc_companion and suite_complete) {
+                    companion.command(command);
                 }
+                // A command that polled across a reopen ends the batch: the rest was typed
+                // into the old terminal.
+                if (!cdc_write.Identity.eql(cdc_write.identity(&controller), owner)) break;
             }
         }
     }

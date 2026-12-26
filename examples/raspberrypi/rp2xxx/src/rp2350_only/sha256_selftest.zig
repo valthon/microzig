@@ -80,10 +80,14 @@ fn now() u64 {
     return timer.read();
 }
 
+/// The terminal of the command being handled. Every line of its output goes there or nowhere.
+var emit_owner: ?cdc_write.Identity = null;
+
 fn emit(comptime pattern: []const u8, args: anytype) void {
     var buffer: [256]u8 = undefined;
     const line = std.mem.print(&buffer, pattern ++ "\r\n", args) catch @panic("SHA256 self-test line too long");
-    cdc_write.write(&device, &controller, line, now, now() + 500_000);
+    const owner = emit_owner orelse cdc_write.identity(&controller) orelse return;
+    _ = cdc_write.write(&device, &controller, owner, line, now, now() + 500_000);
 }
 
 fn check(ok: bool) error{Mismatch}!void {
@@ -683,21 +687,28 @@ pub fn main() void {
     while (true) {
         hal.watchdog.update(null);
         device.poll(&controller);
-        if (controller.drivers()) |drivers| {
+        if (cdc_write.identity(&controller)) |owner| {
             usb_ready = true;
             var buf: [64]u8 = undefined;
-            const len = drivers.serial.read(&buf);
-            for (buf[0..len]) |command| switch (command) {
-                'i' => emit("BOARD {s} chip=RP2350 package=RP2350A arch={s} suite=sha256 sys_hz={}", .{ board, @tagName(arch), sys_hz }),
-                'r' => run_all(),
-                'b' => boot_select(),
-                'q' => {
-                    chip.WATCHDOG.SCRATCH4.raw = 0;
-                    hal.watchdog.force();
-                    while (true) {}
-                },
-                else => {},
-            };
+            const len = controller.drivers().?.serial.read(&buf);
+            emit_owner = owner;
+            defer emit_owner = null;
+            for (buf[0..len]) |command| {
+                switch (command) {
+                    'i' => emit("BOARD {s} chip=RP2350 package=RP2350A arch={s} suite=sha256 sys_hz={}", .{ board, @tagName(arch), sys_hz }),
+                    'r' => run_all(),
+                    'b' => boot_select(),
+                    'q' => {
+                        chip.WATCHDOG.SCRATCH4.raw = 0;
+                        hal.watchdog.force();
+                        while (true) {}
+                    },
+                    else => {},
+                }
+                // A command that polled across a reopen ends the batch: the rest was typed
+                // into the old terminal.
+                if (!cdc_write.Identity.eql(cdc_write.identity(&controller), owner)) break;
+            }
         } else if (!usb_ready and now() - boot > 10_000_000) {
             boot_select();
         }

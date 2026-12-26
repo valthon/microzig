@@ -4,7 +4,10 @@
 const std = @import("std");
 const usb = @import("../../usb.zig");
 const assert = std.debug.assert;
-const log = std.log.scoped(.usb_echo);
+/// The scope this driver logs in and the least verbose level it logs at on the normal
+/// path, for a port's log-level rule (`DeviceController.log_paths`).
+const driver_log_path: std.log.ScopeLevel = .{ .scope = .usb_echo, .level = .info };
+const log = std.log.scoped(driver_log_path.scope);
 
 const Driver = @This();
 
@@ -32,6 +35,8 @@ pub const Descriptor = extern struct {
 /// Avoid using global variables here, so that multiple driver instances
 /// can be used at the same time.
 pub const Runtime = struct {
+    pub const log_path = driver_log_path;
+
     /// This is a mapping from endpoint descriptor field names to handler function names.
     /// 'in' and 'out' are from the perspective of the host.
     /// USB devices send data on 'in' endpoints and receive on 'out' endpoints.

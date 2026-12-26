@@ -60,10 +60,11 @@ var controller: usb.DeviceController(.{
 
 /// USB CDC, as the shared command line uses it.
 const Board = struct {
-    pub fn connection() ?u32 {
+    /// The configuration and the CDC terminal session in it, so that a partial command never
+    /// crosses into another terminal.
+    pub fn connection() ?u64 {
         console.poll(&device, &controller);
-        if (console.serial(&device, &controller) == null) return null;
-        return device.get_configuration_generation();
+        return console.Identity.key(console.identity(&device, &controller));
     }
 
     pub fn read(buffer: []u8) usize {
@@ -112,7 +113,7 @@ pub fn main() !void {
         .aes = encrypt_block,
         .fatal = fatal,
     });
-    openthread.cli.init(node.instance, cli.out.write);
+    openthread.cli.init(node.instance, cli.out.reply);
 
     while (true) {
         board.feed_bootloader_fallback();
@@ -189,7 +190,9 @@ fn on_panic(message: []const u8, return_address: ?usize) noreturn {
     var count: usize = 0;
     while (true) : (count += 1) {
         if (count % 1_000_000 == 0) cli.out.print("\r\npanic: {s} at 0x{x}\r\n", .{ message, address });
-        if (Board.connection() != null) cli.out.send();
+        const connection = Board.connection();
+        cli.out.sync(connection);
+        if (connection != null) cli.out.send();
     }
 }
 

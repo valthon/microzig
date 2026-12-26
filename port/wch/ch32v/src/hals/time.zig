@@ -170,8 +170,14 @@ fn ticks_for_us(us: u64) ?u64 {
     const numerator = if (comptime uses_tim2()) tick_numerator else us_per_second;
     const hz = if (comptime uses_tim2()) timer_hz else tick_hz();
     if (numerator == 0 or hz == 0) @panic("CH32V time is unavailable");
-    const ticks = (@as(u128, us) * hz + numerator - 1) / numerator;
-    return if (ticks <= @import("std").math.maxInt(u64)) @intCast(ticks) else null;
+    // ceil(us * hz / numerator), split as ticks_to_us splits it so no 128-bit divide reaches
+    // the image: (q * numerator + r) * hz / numerator = q * hz + r * hz / numerator, and
+    // r * hz < 2^64 because both are below 2^32.
+    const whole = @mulWithOverflow(us / numerator, @as(u64, hz));
+    if (whole[1] != 0) return null;
+    const part = ((us % numerator) * hz + numerator - 1) / numerator;
+    const ticks = @addWithOverflow(whole[0], part);
+    return if (ticks[1] == 0) ticks[0] else null;
 }
 
 pub fn get_ticks() u64 {
@@ -438,4 +444,57 @@ test "TIM2 release rejects a sample advanced during scaled timestamp conversion"
     try release.check();
     TIM2.CNT.write_raw(1024);
     try testing.expectError(error.Timeout, release.check());
+}
+
+test "ticks_for_us rounds up and overflows exactly as the 128-bit quotient" {
+    const std = @import("std");
+    const max = std.math.maxInt(u64);
+    const Reference = struct {
+        fn ticks(us: u64, numerator: u32, hz: u32) ?u64 {
+            const exact = (@as(u128, us) * hz + numerator - 1) / numerator;
+            return if (exact <= max) @intCast(exact) else null;
+        }
+
+        fn check(us: u64, numerator: u32, hz: u32) !void {
+            const expected = ticks(us, numerator, hz);
+            const actual = ticks_for_us(us);
+            if (!std.meta.eql(expected, actual)) {
+                std.debug.print("us={d} numerator={d} hz={d}: expected {?d}, got {?d}\n", .{ us, numerator, hz, expected, actual });
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+    try std.testing.expect(comptime uses_tim2());
+    const old = .{ timer_hz, tick_numerator };
+    defer {
+        timer_hz = old[0];
+        tick_numerator = old[1];
+    }
+
+    const values = [_]u32{ 1, 7, 1_000_000, 6_000_000, 12_000_000, 12_288_000, 144_000_000, std.math.maxInt(u32) };
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    for (values) |numerator| for (values) |hz| {
+        tick_numerator = numerator;
+        timer_hz = hz;
+        for ([_]u64{ 0, 1, 2, numerator - 1, numerator, @as(u64, numerator) + 1, std.math.maxInt(u32), max - 1, max }) |us|
+            try Reference.check(us, numerator, hz);
+        // The last `us` whose rounded-up quotient fits, and the first whose whole part
+        // `us / numerator * hz` overflows.
+        const fits: u64 = @intCast(@min(max, @as(u128, max) * numerator / hz));
+        const whole_overflows: u64 = @intCast(@min(max, (@as(u128, @as(u64, max) / hz) + 1) * numerator));
+        for ([_]u64{ fits, whole_overflows }) |boundary| {
+            var offset: u64 = 0;
+            while (offset <= 64) : (offset += 1) {
+                try Reference.check(boundary -| offset, numerator, hz);
+                try Reference.check(boundary +| offset, numerator, hz);
+            }
+        }
+        var sample: usize = 0;
+        while (sample < 2_000) : (sample += 1) {
+            try Reference.check(random.int(u64), numerator, hz);
+            try Reference.check(random.int(u32), numerator, hz);
+            try Reference.check(random.int(u64) >> random.int(u6), numerator, hz);
+        }
+    };
 }

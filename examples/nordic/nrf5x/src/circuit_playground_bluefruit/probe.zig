@@ -13,9 +13,9 @@ var log: Log(64 * 1024) = .{};
 
 pub const Probe = struct {
     console: Console,
-    /// The USB configuration that a step with a person began in. It ends when that
-    /// connection does.
-    attended: ?u32 = null,
+    /// The configuration and terminal session that a step with a person began in. It
+    /// ends when that session does.
+    attended: ?Console.Identity = null,
     /// How often a host has configured the device since the start. A reset of the
     /// bus adds one.
     configurations: u32 = 0,
@@ -60,9 +60,8 @@ pub const Probe = struct {
     /// connection.
     pub fn print(self: *Probe, comptime fmt: []const u8, args: anytype) error{Disconnected}!void {
         self.record(fmt, args);
-        const generation = self.attended orelse return;
-        if (self.console.serial() == null or self.console.device.get_configuration_generation() != generation)
-            return error.Disconnected;
+        const owner = self.attended orelse return;
+        if (self.console.serial_for(owner) == null) return error.Disconnected;
     }
 
     /// Keep one line in the log and send it if there is a connection.
@@ -93,11 +92,10 @@ pub const Probe = struct {
 
     /// Give up after 100 ms in which the host takes nothing.
     fn write(self: *Probe, bytes: []const u8) enum { taken, cut, disconnected } {
-        const generation = self.console.device.get_configuration_generation();
+        const owner = self.console.identity() orelse return .disconnected;
         var rest = bytes;
         var expires = common.deadline(100_000);
-        while (self.console.device.get_configuration_generation() == generation) {
-            const serial = self.console.serial() orelse return .disconnected;
+        while (self.console.serial_for(owner)) |serial| {
             const accepted = serial.write(rest);
             rest = rest[accepted..];
             if (rest.len == 0 and serial.flush()) return .taken;
@@ -115,9 +113,10 @@ pub const Probe = struct {
     /// What the connection has been through, to tell a reset of the bus from a host
     /// that did not read.
     pub fn show_link(self: *Probe) void {
-        const drops = if (self.console.serial()) |serial| serial.dtr_drops() else 0;
-        self.show("usb configured={d} times since the start, port closed={d}, lines cut={d}, lines without a connection={d}", .{
-            self.configurations, drops, self.cut_lines, self.unsent_lines,
+        // The session generation changes at every DTR edge, and starts again with each configuration.
+        const edges = if (self.console.serial()) |serial| serial.session().generation else 0;
+        self.show("usb configured={d} times since the start, port opened or closed={d} times in this configuration, lines cut={d}, lines without a connection={d}", .{
+            self.configurations, edges, self.cut_lines, self.unsent_lines,
         });
         self.show("log bytes={d} overwritten_lines={d}", .{ log.len, log.overwritten });
     }

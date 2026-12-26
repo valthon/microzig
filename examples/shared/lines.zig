@@ -6,7 +6,8 @@ pub const Lines = struct {
     buffer: [capacity]u8 = undefined,
     len: usize = 0,
     overflow: bool = false,
-    configuration_generation: u32 = 0,
+    /// The connection the partial line was typed in, as `sync` last saw it.
+    connection: ?u64 = null,
 
     /// Accept CR, LF or CRLF. Ignore empty lines and drop oversized lines in full.
     /// The returned line is borrowed until the next byte is pushed.
@@ -28,10 +29,14 @@ pub const Lines = struct {
         }
     }
 
-    pub fn sync_configuration(self: *Lines, generation: u32) void {
-        if (self.configuration_generation != generation) {
+    /// Drop a partial line typed in another connection. `current` is a number that changes
+    /// whenever the host's terminal does (a new configuration, or a CDC terminal session within
+    /// one), or null without a connection.
+    pub fn sync(self: *Lines, current: ?u64) void {
+        const same = if (self.connection) |seen| (if (current) |now| seen == now else false) else current == null;
+        if (!same) {
             self.clear();
-            self.configuration_generation = generation;
+            self.connection = current;
         }
     }
 
@@ -66,11 +71,21 @@ test "drop an oversized line and clear partial input at disconnect" {
     try std.testing.expectEqualStrings("uf2", lines.push('\n').?);
 }
 
-test "command fragments cannot cross a configuration change" {
+test "command fragments cannot cross a change of connection" {
     var lines: Lines = .{};
-    lines.sync_configuration(1);
+    lines.sync(1);
     try std.testing.expect(lines.push('u') == null);
-    lines.sync_configuration(2);
+    lines.sync(2);
     for ("f2") |byte| try std.testing.expect(lines.push(byte) == null);
     try std.testing.expectEqualStrings("f2", lines.push('\n').?);
+    try std.testing.expect(lines.push('u') == null);
+    lines.sync(null);
+    lines.sync(2);
+    for ("f2") |byte| try std.testing.expect(lines.push(byte) == null);
+    try std.testing.expectEqualStrings("f2", lines.push('\n').?);
+    try std.testing.expect(lines.push('u') == null);
+    // The same connection keeps it.
+    lines.sync(2);
+    for ("f2") |byte| try std.testing.expect(lines.push(byte) == null);
+    try std.testing.expectEqualStrings("uf2", lines.push('\n').?);
 }

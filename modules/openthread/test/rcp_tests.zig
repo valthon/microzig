@@ -18,13 +18,14 @@ const Script = struct {
     len: usize = 0,
     complete: bool = true,
     level: bool = false,
-    drops: u32 = 0,
+    /// The terminal session's identity: it changes at every DTR edge, as CDC's does.
+    session_id: u32 = 0,
     generation: u32 = 0,
     aborts: usize = 0,
     bootloader: ?*const fn () void = null,
 
     fn drive(self: *Script, level: bool) void {
-        if (self.level and !level) self.drops +%= 1;
+        if (self.level != level) self.session_id +%= 1;
         self.level = level;
     }
 
@@ -78,8 +79,8 @@ const Script = struct {
         return cast(ptr).level;
     }
 
-    fn dtr_drops(ptr: *anyopaque) u32 {
-        return cast(ptr).drops;
+    fn terminal(ptr: *anyopaque) u32 {
+        return cast(ptr).session_id;
     }
 
     fn session(ptr: *anyopaque) u32 {
@@ -96,7 +97,7 @@ const Script = struct {
                 .abort = abort,
                 .receive = receive,
                 .dtr = dtr,
-                .dtr_drops = dtr_drops,
+                .terminal = terminal,
                 .session = session,
             },
             .always_open = always_open,
@@ -236,6 +237,41 @@ test "drop and rise before process reset once, with reset notification on reopen
     rcp.process();
     try equal(.open, rcp.phase);
     try expect(contains_frame(script.output[0..script.len], &.{ 0x80, 6, 0, 114 }));
+}
+
+test "a terminal session that ends unseen while closed needs no second reset" {
+    var medium = sim.Medium.init(std.testing.allocator, 2);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, false);
+    defer rcp.deinit();
+    // A host opens and closes before the first pass, and the next host opens.
+    script.drive(true);
+    script.drive(false);
+    script.drive(true);
+    rcp.process();
+    try equal(0, script.aborts);
+    try equal(.settling, rcp.phase);
+    medium.advance(10_000);
+    rcp.process();
+    rcp.process();
+    try equal(.open, rcp.phase);
+    var reader: WireReader = .{ .wire = script.output[0..script.len] };
+    try std.testing.expectEqualSlices(u8, &reset_power_on, (try reader.next()).?);
+    try equal(null, try reader.next());
+
+    // After a seen drop, an unseen open and close followed by a reopen resets only once.
+    script.drive(false);
+    rcp.process();
+    try equal(1, script.aborts);
+    try equal(.closed, rcp.phase);
+    script.drive(true);
+    script.drive(false);
+    script.drive(true);
+    rcp.process();
+    try equal(1, script.aborts);
+    try equal(.settling, rcp.phase);
 }
 
 // Spinel command, property and status values from src/lib/spinel/spinel.h.

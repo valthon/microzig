@@ -65,7 +65,7 @@ pub const Link = struct {
             .abort = abort,
             .receive = receive,
             .dtr = dtr,
-            .dtr_drops = zero,
+            .terminal = zero,
             .session = zero,
         } };
     }

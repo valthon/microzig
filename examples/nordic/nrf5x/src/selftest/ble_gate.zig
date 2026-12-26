@@ -127,7 +127,8 @@ pub fn main() void {
     while (true) {
         radio.service();
         pump_console();
-        const cdc = console.serial(&usb_device, &usb_controller) orelse continue;
+        const owner = console.Identity.from_key(lines.connection) orelse continue;
+        const cdc = console.serial_for(&usb_device, &usb_controller, owner) orelse continue;
         // Publish the boot line before accepting the first run command.
         if (report_offset < report_len) continue;
         var rx: [64]u8 = undefined;
@@ -138,6 +139,8 @@ pub fn main() void {
             if (ran.contains(role)) continue;
             ran.insert(role);
             run(role);
+            // A run polls: the rest of this input belongs to its terminal only.
+            if (!console.Identity.eql(console.Identity.from_key(lines.connection), owner)) break;
         }
     }
 }
@@ -164,9 +167,9 @@ fn usb_failure(stage: []const u8, err: anyerror) noreturn {
 
 fn pump_console() void {
     console.poll(&usb_device, &usb_controller);
-    const generation = usb_device.get_configuration_generation();
-    if (generation != lines.configuration_generation) {
-        lines.sync_configuration(generation);
+    const current = console.identity(&usb_device, &usb_controller);
+    if (!console.Identity.eql(console.Identity.from_key(lines.connection), current)) {
+        lines.sync(console.Identity.key(current));
         report_offset = 0;
         replay_at = 0;
     }
@@ -183,7 +186,9 @@ fn pump_console() void {
         replay_at = 0;
         report_offset += cdc.write(report[report_offset..report_len]);
     }
-    if (report_offset == report_len and replay_at == 0 and cdc.flush()) replay_at = now + 2_000_000;
+    // A closed terminal takes and drops the report, which does not complete it.
+    if (report_offset == report_len and replay_at == 0 and cdc.flush() and cdc.session().eligible())
+        replay_at = now + 2_000_000;
 }
 
 fn clock_us() u64 {

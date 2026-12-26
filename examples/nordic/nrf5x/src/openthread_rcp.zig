@@ -91,7 +91,7 @@ const USB_Link = struct {
             .abort = abort,
             .receive = receive,
             .dtr = dtr,
-            .dtr_drops = dtr_drops,
+            .terminal = terminal,
             .session = session,
         } };
     }
@@ -116,7 +116,10 @@ const USB_Link = struct {
     fn sent(ptr: *anyopaque) bool {
         const self = cast(ptr);
         const cdc = self.serial() orelse return false;
-        if (!cdc.tx_idle()) return false;
+        // Bytes a closed session dropped were not sent. The RCP sees the new identity at
+        // its next poll and resets.
+        const now = cdc.session();
+        if (!now.eligible() or !now.tx_idle) return false;
         if (self.remaining.len == 0) return true;
         // There is no unsent copy in CDC when abort runs. Each write starts
         // from an idle IN endpoint and hands it at most one packet.
@@ -125,6 +128,8 @@ const USB_Link = struct {
         return false;
     }
 
+    /// A session boundary already retired CDC's data. A reset without one, such as the
+    /// host's Spinel RESET, also drops input that arrived before it.
     fn abort(ptr: *anyopaque) void {
         const self = cast(ptr);
         self.remaining = &.{};
@@ -147,16 +152,16 @@ const USB_Link = struct {
 
     fn dtr(ptr: *anyopaque) bool {
         const cdc = cast(ptr).serial() orelse return false;
-        return cdc.dtr;
+        return cdc.session().dtr;
     }
 
-    fn dtr_drops(ptr: *anyopaque) u32 {
+    fn terminal(ptr: *anyopaque) u32 {
         const cdc = cast(ptr).serial() orelse return 0;
-        return cdc.dtr_drops();
+        return cdc.session().generation;
     }
 
     fn session(ptr: *anyopaque) u32 {
-        return cast(ptr).device.get_configuration_generation();
+        return cast(ptr).controller.get_configuration_generation();
     }
 
     fn usb_serial() usb.descriptor.String {

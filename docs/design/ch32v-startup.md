@@ -50,6 +50,7 @@ HAL and board paths are relative to `port/wch/ch32v/src/`, and example paths to
 | nanoCH32V305, CH32Vx03C-R0-1v0 (file not exported by `build.zig`) | HSI PLL, 48 MHz | |
 | CH32V307V-R1-1v0 | 8 MHz crystal, 48 MHz | enables the USBHS clock with its PHY reference |
 | YD-CH32V307VCT6 | 8 MHz crystal, 96 MHz | sets up the LEDs and returns a `PolledClock` |
+| YD-CH32V307VCT6 on USBFS (`yd_ch32v307vct6_usbfs`) | 8 MHz crystal, 96 MHz | sets up the LEDs and enables the USBFS clock |
 
 Examples that depart from these defaults:
 

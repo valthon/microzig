@@ -405,6 +405,25 @@ pub fn build(b: *std.Build) !void {
                 }),
             });
             test_step.dependOn(&b.addRunArtifact(write_test).step);
+
+            // A CDC session boundary whose fence fails, at the OUT and at the IN step.
+            for ([_]bool{ false, true }) |fail_in| {
+                const fault_options = b.addOptions();
+                fault_options.addOption(bool, "fail_in", fail_in);
+                const fault_test = b.addExecutable(.{
+                    .name = b.fmt("rp2xxx-usb-retire-fault-{s}-{t}", .{ if (fail_in) "in" else "out", write_optimize }),
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path("src/hal/test_usb_retire_fault.zig"),
+                        .target = target,
+                        .optimize = write_optimize,
+                        .imports = &.{
+                            .{ .name = "microzig", .module = usb_test_microzig },
+                            .{ .name = "usb-retire-fault-options", .module = fault_options.createModule() },
+                        },
+                    }),
+                });
+                test_step.dependOn(&b.addRunArtifact(fault_test).step);
+            }
         }
     }
     unit_tests.root_module.addIncludePath(b.path("src/hal/pio/assembler"));

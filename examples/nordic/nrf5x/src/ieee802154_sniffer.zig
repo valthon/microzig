@@ -47,17 +47,16 @@ pub fn main() !void {
 
     while (true) {
         console.poll(&device, &controller);
-        const generation = device.get_configuration_generation();
-        if (lines.configuration_generation != generation) held_line_len = 0;
-        lines.sync_configuration(generation);
-
         const now = nrf.time.get_time_since_boot().to_us();
-        sniffer.step(now);
-        const serial = console.serial(&device, &controller) orelse {
-            lines.clear();
+        const current = console.identity(&device, &controller);
+        if (!console.Identity.eql(console.Identity.from_key(lines.connection), current)) {
+            lines.sync(console.Identity.key(current));
             held_line_len = 0;
-            continue;
-        };
+            end_capture(&sniffer, now);
+        }
+
+        sniffer.step(now);
+        const serial = console.serial(&device, &controller) orelse continue;
         board.feed_bootloader_fallback();
 
         // Limit input work to one USB packet per pass. The host waits for each reply.
@@ -83,4 +82,18 @@ pub fn main() !void {
         sniffer.consume(serial.write(sniffer.output()));
         _ = serial.flush();
     }
+}
+
+/// A new configuration or terminal gets no part of the old stream or its replies: it sends a
+/// fresh `start`, which opens its stream with new pcapng section and interface blocks.
+fn end_capture(sniffer: *Sniffer, now: u64) void {
+    discard_output(sniffer);
+    _ = sniffer.command("stop", now);
+    discard_output(sniffer);
+    // The ring was empty for the stop's reply unless frames it drained filled it.
+    sniffer.pending_reply = null;
+}
+
+fn discard_output(sniffer: *Sniffer) void {
+    while (sniffer.output().len != 0) sniffer.consume(sniffer.output().len);
 }

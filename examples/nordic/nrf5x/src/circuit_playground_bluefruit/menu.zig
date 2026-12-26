@@ -1,4 +1,4 @@
-//! What a key means in the menu of the hardware probe.
+//! What a key means in the menu of the hardware probe, and how one is read.
 const std = @import("std");
 
 pub const Choice = union(enum) {
@@ -30,6 +30,19 @@ pub fn last_key(input: []const u8) ?u8 {
     return if (keys.len == 0) input[input.len - 1] else keys[keys.len - 1];
 }
 
+/// The last key that has arrived in the terminal session that was current when the call
+/// began, if any. `probe` has `poll()` and a `console` with `identity()` and `serial_for()`.
+/// It serves USB on every path: a loop that calls only this, without a host, must still let
+/// one enumerate the board.
+pub fn read_key(probe: anytype) error{Disconnected}!?u8 {
+    const before = probe.console.identity();
+    probe.poll();
+    const owner = before orelse return error.Disconnected;
+    const serial = probe.console.serial_for(owner) orelse return error.Disconnected;
+    var input: [16]u8 = undefined;
+    return last_key(input[0..serial.read(&input)]);
+}
+
 const testing = std.testing;
 
 test "Enter and space show the menu again" {
@@ -49,4 +62,58 @@ test "a line ending does not hide the key before it" {
     try testing.expectEqual('2', last_key("12").?);
     try testing.expectEqual('1', last_key("1\r\n").?);
     try testing.expectEqual('\n', last_key("\r\n").?);
+}
+
+const FakeProbe = struct {
+    const Serial = struct {
+        input: []const u8 = "",
+
+        fn read(self: *Serial, buffer: []u8) usize {
+            const n = @min(buffer.len, self.input.len);
+            @memcpy(buffer[0..n], self.input[0..n]);
+            self.input = self.input[n..];
+            return n;
+        }
+    };
+    const Console = struct {
+        current: ?u32 = null,
+        /// The identity that the next poll makes current.
+        after_poll: ?u32 = null,
+        serial: Serial = .{},
+
+        fn identity(self: *Console) ?u32 {
+            return self.current;
+        }
+
+        fn serial_for(self: *Console, owner: u32) ?*Serial {
+            return if (self.current == owner) &self.serial else null;
+        }
+    };
+
+    console: Console = .{},
+    polls: u32 = 0,
+
+    fn poll(self: *FakeProbe) void {
+        self.polls += 1;
+        self.console.current = self.console.after_poll;
+    }
+};
+
+test "a key prompt without a host still serves USB, so that the board can enumerate" {
+    var probe: FakeProbe = .{};
+    try testing.expectError(error.Disconnected, read_key(&probe));
+    try testing.expectEqual(1, probe.polls);
+    // The poll configured the device: the next call reads its keys.
+    probe.console.after_poll = 3;
+    probe.console.serial.input = "7";
+    try testing.expectError(error.Disconnected, read_key(&probe));
+    try testing.expectEqual('7', (try read_key(&probe)).?);
+    try testing.expectEqual(3, probe.polls);
+}
+
+test "a key read across a change of terminal session is stale" {
+    var probe: FakeProbe = .{ .console = .{ .current = 1, .after_poll = 2, .serial = .{ .input = "1" } } };
+    try testing.expectError(error.Disconnected, read_key(&probe));
+    try testing.expectEqual('1', (try read_key(&probe)).?);
+    try testing.expectEqual(null, try read_key(&probe));
 }

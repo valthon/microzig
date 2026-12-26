@@ -99,11 +99,25 @@ const BaseChip = struct {
                 .root_source_file = self.hal_file,
                 .imports = hal_imports,
             },
+            .patch_elf = if (variant == .legacy) null else check_usbd_placement,
         };
 
         return ret;
     }
 };
+
+/// The USBD placement check ("Merged-stage code placement" in docs/design/usb-device.md),
+/// installed so that a firmware fixture can run it on an ELF.
+const usbd_placement_check_name = "ch32v-usbd-placement-check";
+
+/// `patch_elf` of the V20x and V30x targets: runs the USBD placement check on the linked ELF
+/// and returns the copy it writes only when the check passes, so that everything MicroZig
+/// builds from the ELF depends on the check. An image without USBD is copied unchecked.
+fn check_usbd_placement(dep: *std.Build.Dependency, elf: std.Build.LazyPath) std.Build.LazyPath {
+    const run = dep.builder.addRunArtifact(dep.artifact(usbd_placement_check_name));
+    run.addFileArg(elf);
+    return run.addOutputFileArg("checked.elf");
+}
 
 // Generated with:
 // curl 'https://www.wch-ic.com/api/product_tables/47?page=1&limit=100' |
@@ -143,6 +157,8 @@ boards: struct {
     ch32v307: struct {
         ch32v307v_r1_1v0: *const microzig.Target,
         yd_ch32v307vct6: *const microzig.Target,
+        /// The YD-CH32V307VCT6 with `hal.usb` on USBFS instead of USBHS.
+        yd_ch32v307vct6_usbfs: *const microzig.Target,
     },
 },
 
@@ -245,6 +261,14 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     });
 
+    const board_yd_ch32v307vct6_usbfs = chip_ch32v307xc.derive(.{
+        .board = .{
+            .name = "YD-CH32V307VCT6 (USBFS)",
+            .url = "https://riscv.org/blog/yd-ch32v307vct6-risc-v-mcu-board-comes-with-ethernet-and-plenty-of-i-os-jean-luc-aufranc-cnx-software/",
+            .root_source_file = b.path("src/boards/YD_CH32V307VCT6_USBFS.zig"),
+        },
+    });
+
     const board_lana_tny = chip_ch32v203x6.derive(.{
         .board = .{
             .name = "LANA TNY",
@@ -303,6 +327,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .ch32v307 = .{
                 .ch32v307v_r1_1v0 = board_ch32v307v_r1_1v0,
                 .yd_ch32v307vct6 = board_yd_ch32v307vct6,
+                .yd_ch32v307vct6_usbfs = board_yd_ch32v307vct6_usbfs,
             },
         },
     };
@@ -317,6 +342,24 @@ fn variant_module(b: *std.Build, variant: Variant, flash_size: u64) *std.Build.M
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run platform agnostic unit tests");
+
+    const placement_source = b.path("tools/check_usbd_placement.zig");
+    const placement_check = b.addExecutable(.{
+        .name = usbd_placement_check_name,
+        .root_module = b.createModule(.{
+            .root_source_file = placement_source,
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    b.installArtifact(placement_check);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "usbd-placement-check",
+        .root_module = b.createModule(.{
+            .root_source_file = placement_source,
+            .target = b.graph.host,
+        }),
+    })).step);
 
     for ([_][]const u8{
         "../../../examples/wch/ch32v/src/selftest_wdg_report.zig",
@@ -394,12 +437,15 @@ pub fn build(b: *std.Build) void {
         root: bool = false,
         no_time: bool = false,
         chip: Variant = .v203_d6,
+        can1: bool = false,
     }{
         .{ .filter = "standard direct startup" },
         .{ .filter = "TIM2 RTC startup", .preset = .hsi },
         .{ .filter = "TIM2 admitted recovery" },
         .{ .filter = "TIM2 CAN mode deadline" },
         .{ .filter = "CAN admission reports" },
+        // V30x: CAN1 alone, and no undocumented filter-memory probe on the host.
+        .{ .filter = "CAN1 masking through can.zig", .chip = .v30x, .can1 = true },
         .{ .filter = "TIM2 IWDG startup", .preset = .hsi },
         .{ .filter = "TIM2 flash operation deadlines", .preset = .hsi },
         .{ .filter = "overridden SysTick", .preset = .hsi, .use_tim2_timebase = false },
@@ -425,6 +471,7 @@ pub fn build(b: *std.Build) void {
         options.addOption(bool, "yd_board", fixture.yd_board);
         options.addOption(bool, "root", fixture.root);
         options.addOption(bool, "no_time", fixture.no_time);
+        options.addOption(bool, "can1", fixture.can1);
         options.addOption(TestPreset, "preset", fixture.preset);
         const handoff_microzig = b.createModule(.{
             .root_source_file = b.path("src/hals/clock_handoff_microzig.zig"),

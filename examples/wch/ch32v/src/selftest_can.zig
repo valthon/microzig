@@ -10,6 +10,9 @@ const clock = hal.time;
 const can_regs = microzig.chip.peripherals.CAN1;
 
 pub const ch32v_can: can.Use = .can1;
+/// The image runs USBD, and with it the EP0 gate service on vector 36 ("WCH PMA SETUP slot
+/// against a merged data stage" in docs/design/usb-device.md).
+pub const ch32v_usbd = true;
 pub const std_options = microzig.std_options(.{});
 
 pub const microzig_options: microzig.Options = .{ .hal = .{ .timebase = .systick } };
@@ -51,45 +54,48 @@ pub fn main() void {
 
     while (true) {
         pump_usb();
-        if (controller.drivers()) |drivers| {
+        if (identity()) |current| {
             var trigger: [16]u8 = undefined;
-            if (drivers.serial.read(&trigger) != 0) {
-                report("USB CDC received start byte", true);
-                run(1_000_000, "1 Mbit/s");
-                run(125_000, "125 kbit/s");
+            if (controller.drivers().?.serial.read(&trigger) != 0) {
+                owner = current;
+                report("USB CDC received start byte", "", true);
+                // clocks.zig uses PPRE1=/2 for the board's 48 MHz HSI PLL setup.
+                run(comptime .init(24_000_000, 1_000_000, 875), "1 Mbit/s", true);
+                run(comptime .init(24_000_000, 125_000, 875), "125 kbit/s", false);
             }
         }
     }
 }
 
-fn run(comptime bitrate: u32, comptime label: []const u8) void {
+/// One pass at one bit rate. `label` and the check name are written as separate pieces of
+/// the same line, so the two passes share one copy of the code and of each name.
+noinline fn run(timing: can.Timing, label: []const u8, faulted_teardown_last: bool) void {
     // A failed earlier run may still own the controller.
     bus.deinit(deadline()) catch {
-        report(label ++ " pending deinit", false);
+        report(label, " pending deinit", false);
         return;
     };
-    // clocks.zig uses PPRE1=/2 for the board's 48 MHz HSI PLL setup.
-    bus.init(.{ .timing = .init(24_000_000, bitrate, 875), .mode = .silent_loopback }, &filters, &ring) catch {
-        report(label ++ " init", false);
+    bus.init(.{ .timing = timing, .mode = .silent_loopback }, &filters, &ring) catch {
+        report(label, " init", false);
         return;
     };
-    report(label ++ " init", true);
-    report(label ++ " standard DLC 0-8", frames(standard, false));
-    report(label ++ " extended DLC 0-8", frames(extended, false));
-    report(label ++ " standard remote DLC 0-8", frames(standard, true));
-    report(label ++ " extended remote DLC 0-8", frames(extended, true));
-    report(label ++ " filters route FIFO0/FIFO1 and reject unmatched IDs", filter_routes());
-    report(label ++ " FIFO overrun reported before retained frames", overflow());
-    report(label ++ " sleep rejects TX and wake resumes loopback", sleep_wake());
-    if (bitrate == 1_000_000) {
-        report(label ++ " faulted teardown resets CAN", faulted_teardown());
+    report(label, " init", true);
+    report(label, " standard DLC 0-8", frames(standard, false));
+    report(label, " extended DLC 0-8", frames(extended, false));
+    report(label, " standard remote DLC 0-8", frames(standard, true));
+    report(label, " extended remote DLC 0-8", frames(extended, true));
+    report(label, " filters route FIFO0/FIFO1 and reject unmatched IDs", filter_routes());
+    report(label, " FIFO overrun reported before retained frames", overflow());
+    report(label, " sleep rejects TX and wake resumes loopback", sleep_wake());
+    if (faulted_teardown_last) {
+        report(label, " faulted teardown resets CAN", faulted_teardown());
         return;
     }
     bus.deinit(deadline()) catch {
-        report(label ++ " deinit", false);
+        report(label, " deinit", false);
         return;
     };
-    report(label ++ " deinit", true);
+    report(label, " deinit", true);
 }
 
 fn frames(id: can.Identifier, remote: bool) bool {
@@ -219,14 +225,39 @@ fn pump_usb() void {
     device.poll(false, &controller);
 }
 
-fn report(comptime name: []const u8, ok: bool) void {
-    var pending: []const u8 = if (ok) "PASS " ++ name ++ "\r\n" else "FAIL " ++ name ++ "\r\n";
+/// A terminal session: the core configuration generation and the CDC session generation.
+const Identity = struct { configuration: u32, session: u32 };
+
+/// The session whose start byte began the run. Its result lines go only there.
+var owner: ?Identity = null;
+
+fn identity() ?Identity {
+    const drivers = controller.drivers() orelse return null;
+    return .{
+        .configuration = controller.get_configuration_generation(),
+        .session = drivers.serial.session().generation,
+    };
+}
+
+/// Writes the line "PASS <label><name>\r\n" or "FAIL <label><name>\r\n", piece by piece.
+noinline fn report(label: []const u8, name: []const u8, ok: bool) void {
+    const pieces = [_][]const u8{ if (ok) "PASS " else "FAIL ", label, name, "\r\n" };
+    var piece: usize = 0;
+    var pending: []const u8 = pieces[0];
     const limit = deadline();
     while (!limit.is_reached_by(clock.get_time_since_boot())) {
         pump_usb();
         if (limit.is_reached_by(clock.get_time_since_boot())) return;
-        const drivers = controller.drivers() orelse return;
-        pending = pending[drivers.serial.write(pending)..];
-        if (drivers.serial.flush() and pending.len == 0) return;
+        // A session that ended takes the rest of the line with it.
+        const current = identity() orelse return;
+        if (!std.meta.eql(current, owner orelse return)) return;
+        const serial = &controller.drivers().?.serial;
+        while (true) {
+            pending = pending[serial.write(pending)..];
+            if (pending.len != 0 or piece + 1 == pieces.len) break;
+            piece += 1;
+            pending = pieces[piece];
+        }
+        if (serial.flush() and pending.len == 0 and piece + 1 == pieces.len) return;
     }
 }

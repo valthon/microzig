@@ -19,6 +19,7 @@ const counter_before_reset = 0x0123_0000;
 const fast_prescaler = 4_874;
 const warm_window_ms = 4_000;
 
+pub const ch32v_usbd = console.ch32v_usbd;
 pub const std_options = microzig.std_options(.{});
 
 pub const microzig_options: microzig.Options = .{ .hal = .{ .timebase = .systick } };

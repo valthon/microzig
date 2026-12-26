@@ -27,7 +27,17 @@ test "USB-only firmware keeps application ownership of shared CAN vectors" {
 }
 pub const Controller = enum { can1, can2 };
 
-pub const use: Use = if (@hasDecl(root, "ch32v_can")) root.ch32v_can else .none;
+/// A test build has the test runner as its root, so its `microzig` module declares it instead.
+pub const use: Use = if (@hasDecl(root, "ch32v_can"))
+    root.ch32v_can
+else if (@import("builtin").is_test and @hasDecl(microzig, "test_ch32v_can"))
+    microzig.test_ch32v_can
+else
+    .none;
+
+/// The image runs USBD: its root declares `pub const ch32v_usbd = true` ("Merged-stage gate
+/// installation" in docs/design/usb-device.md).
+pub const usbd: bool = if (@hasDecl(root, "ch32v_usbd")) root.ch32v_usbd else false;
 
 pub fn pma_limit() u16 {
     return switch (use) {

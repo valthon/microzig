@@ -29,6 +29,18 @@ comptime {
 pub var host: hal.sdio.Host = undefined;
 pub var card: Card = .{ .host = &host };
 var usb_logs: Queue = .{};
+var usb_logs_owner: if (usb_console != void) usb_console.QueueOwner else struct {} = .{};
+const Identity = if (usb_console != void) usb_console.Identity else void;
+/// The session that lines logged now belong to.
+const LogOwner = union(enum) {
+    /// The session open when each line is logged; with none open, the first one it reaches.
+    current,
+    /// Work started with no session open: the first session its output reaches.
+    pending,
+    /// Work started for this session: its lines are dropped once the session ends.
+    pinned: Identity,
+};
+var log_owner: LogOwner = .current;
 var uart_ready = false;
 var clock_ready = false;
 var servicing_usb = false;
@@ -88,8 +100,12 @@ pub fn main() void {
     }
 
     var summary: Summary = .{};
+    // The workload's diagnostics and its summary are one copy for one session.
+    if (usb_console != void)
+        log_owner = if (usb_console.is_open()) .{ .pinned = usb_console.identity().? } else .pending;
     tests.run_tests(&summary);
     summary.print();
+    log_owner = .current;
     if (usb_console != void) {
         var next_report = host.clock.now_ms() + 5000;
         while (true) {
@@ -97,7 +113,12 @@ pub fn main() void {
             const now = host.clock.now_ms();
             if (now >= next_report) {
                 next_report = now + 5000;
-                if (usb_console.is_open()) summary.print();
+                if (usb_console.is_open()) {
+                    // Each periodic summary is a whole new copy for the session open now.
+                    log_owner = .{ .pinned = usb_console.identity().? };
+                    summary.print();
+                    log_owner = .current;
+                }
             }
         }
     }
@@ -108,7 +129,30 @@ fn service_usb(_: *anyopaque) void {
     servicing_usb = true;
     defer servicing_usb = false;
     usb_console.poll(host.clock.now_ms());
-    usb_logs.drain(usb_console.Port{});
+    usb_logs_owner.drain(&usb_logs);
+    // Work started with no session open belongs to the first session that takes its output.
+    if (log_owner == .pending) if (usb_logs_owner.owner) |owner| {
+        log_owner = .{ .pinned = owner };
+    };
+}
+
+/// The session a line logged now belongs to, or null for one that waits for the first
+/// open session.
+fn line_owner() ?Identity {
+    switch (log_owner) {
+        .pinned => |owner| return owner,
+        .current, .pending => {
+            if (!usb_console.is_open()) return null;
+            const owner = usb_console.identity().?;
+            if (log_owner == .pending) log_owner = .{ .pinned = owner };
+            return owner;
+        },
+    }
+}
+
+/// Whether the session `owner` names has ended.
+fn ended(owner: ?Identity) bool {
+    return owner != null and !Identity.eql(owner, usb_console.identity());
 }
 
 /// Stamps lines with the polled clock: TIM2 is not running.
@@ -128,9 +172,17 @@ fn console_log(
     if (usb_console != void) {
         // A failure report and the summary arrive with no poll between
         // them. Send queued bytes to a host that has the port open rather than drop lines.
+        // A line for a session that ends meanwhile is dropped.
+        const owner = line_owner();
         const deadline = host.clock.now_ms() + 100;
         while (line.len > usb_logs.bytes.len - usb_logs.len and !servicing_usb and
-            usb_console.is_open() and host.clock.now_ms() < deadline) service_usb(&host);
+            usb_console.is_open() and host.clock.now_ms() < deadline)
+        {
+            service_usb(&host);
+            if (ended(owner)) return;
+        }
+        if (ended(owner)) return;
+        if (owner) |session| usb_logs_owner.bind(&usb_logs, session) else usb_logs_owner.sync(&usb_logs);
         usb_logs.enqueue(line);
     } else _ = board.uart_setup.instance.write_blocking(line, .no_deadline) catch {};
 }
