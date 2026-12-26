@@ -6,6 +6,10 @@ const hal = microzig.hal;
 var clock_hz: u32 = 0;
 var wraps: u32 = 0;
 
+/// The HAL's `default_interrupts` list the handler. The vector table then has it, or a handler
+/// of the application's, which has to call `SysTick_handler`.
+const installed_by_hal = @hasDecl(hal, "default_interrupts") and hal.default_interrupts.SysTick != null;
+
 const SystickError = error{
     ClkOverflow,
     ClkUnderflow,
@@ -15,12 +19,15 @@ const SystickError = error{
 // We will choose from the fastest clock source.
 // See: https://developer.arm.com/documentation/dui0497/a/cortex-m0-peripherals/optional-system-timer--systick/systick-control-and-status-register
 pub fn init() SystickError!void {
-    if (microzig.cpu.using_ram_vector_table) {
-        microzig.cpu.ram_vector_table.SysTick = .{ .c = SysTick_handler };
-    } else {
-        const vector_table: *microzig.cpu.VectorTable = @ptrFromInt(0x0);
-        // SysTick_Handler need to be setup in the interrupt table
-        std.debug.assert(vector_table.SysTick.* == @intFromPtr(&SysTick_handler));
+    if (!installed_by_hal) {
+        if (microzig.cpu.using_ram_vector_table) {
+            microzig.cpu.ram_vector_table.SysTick = .{ .c = SysTick_handler };
+        } else {
+            // The table is at address zero, an alias of the flash, until something moves it.
+            const vector_table: *allowzero const microzig.chip.VectorTable = @ptrFromInt(microzig.cpu.peripherals.scb.VTOR);
+            // SysTick_Handler need to be setup in the interrupt table
+            std.debug.assert(vector_table.SysTick.c == &SysTick_handler);
+        }
     }
 
     const use_processor_clk = if (hal.get_sys_clk() > hal.get_systick_clk()) false else true;
