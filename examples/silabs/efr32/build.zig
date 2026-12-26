@@ -77,6 +77,16 @@ pub fn build(b: *std.Build) void {
         },
     }) });
     test_step.dependOn(&b.addRunArtifact(kv_trace).step);
+    const driver_config = b.addOptions();
+    driver_config.addOption(bool, "asserts", true);
+    const drivers = b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/root.zig"), .target = b.graph.host });
+    drivers.addOptions("config", driver_config);
+    const link_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/ieee802154_link_tests.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "drivers", .module = drivers }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(link_tests).step);
     const ram_image = mb.add_firmware(.{
         .name = "ram_image",
         .target = mb.ports.efr32.boards.seeed_xiao_mg24.derive(.{ .ram_image = true }),
@@ -97,9 +107,9 @@ pub fn build(b: *std.Build) void {
 
     add_radio_rejection_tests(b, mb, test_step);
 
-    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest" }) |name| {
+    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link" }) |name| {
         if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
-        const radio = std.mem.startsWith(u8, name, "rail_");
+        const radio = std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
             if (selected != null)
