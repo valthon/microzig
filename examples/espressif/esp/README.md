@@ -14,6 +14,44 @@ Most examples build for both the esp32c3 and the esp32c6; the `chips` field of e
 pick the pads of your own board. On a Seeed XIAO ESP32C6 the user led sits on GPIO15 and the usb
 serial/jtag port is the USB-C connector itself.
 
+- [OpenThread command line](src/openthread_cli.zig): a [Thread node](#thread-node) on the esp32c6,
+  the XIAO ESP32C6 and the esp32h2.
+
+## Thread node
+
+`openthread_cli_ftd` can lead or route a network; `openthread_cli_mtd` is an end device that can
+sleep. Both are always built as ReleaseSmall, the only mode in which the radio driver offers the
+timed operations that Thread 1.4 needs:
+
+```sh
+zig build -Dexample=openthread_cli
+```
+
+The settings are in a data partition named `openthread`, with subtype `0x40`, no flags and at least
+20 KiB. The build writes a partition table with it, and leaves the bootloader to you:
+
+```sh
+esptool --chip esp32h2 write-flash 0x0 bootloader.bin \
+        0x8000 zig-out/firmware/openthread_cli_partitions.bin \
+        0x10000 zig-out/firmware/esp32_h2_openthread_cli_ftd.bin
+```
+
+Erase that partition before the first start, because the node refuses one that holds other data:
+
+```sh
+esptool --chip esp32h2 erase-region 0x110000 0x5000
+```
+
+Open the USB Serial/JTAG port in a terminal and type `help`. To form a network, enter
+`dataset init new`, `dataset commit active`, `ifconfig up` and `thread start`; `dataset active -x`
+prints the dataset that another node joins with. `stats` prints the radio's faults and the longest
+passes of the main loop, and `memory` the unused stack and heap. On the XIAO ESP32C6,
+`-Dantenna=external` selects the U.FL connector.
+
+The node has the radio to itself: the images contain neither Wi-Fi nor Bluetooth, so `scan` and
+`scan energy` measure for the whole time they are given. In an application that also connects to
+Wi-Fi, an energy scan's level can miss what was sent during Wi-Fi's share of the time.
+
 ## Verify standalone 802.15.4 image identity
 
 From this directory, check that a committed change leaves the standalone 802.15.4

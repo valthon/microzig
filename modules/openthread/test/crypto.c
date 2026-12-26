@@ -7,6 +7,7 @@
 #include <string.h>
 
 extern size_t microzig_test_ecc_calls(void);
+extern size_t microzig_test_ecc_unit_calls(void);
 extern void microzig_test_ecc_failure(unsigned which);
 extern int mbedtls_pk_ecc_set_pubkey_from_prv(mbedtls_pk_context *,
                                              const unsigned char *, size_t,
@@ -14,6 +15,10 @@ extern int mbedtls_pk_ecc_set_pubkey_from_prv(mbedtls_pk_context *,
 extern int mbedtls_ecp_mul_restartable_sw(mbedtls_ecp_group *, mbedtls_ecp_point *,
                                           const mbedtls_mpi *, const mbedtls_ecp_point *,
                                           mbedtls_f_rng_t *, void *, mbedtls_ecp_restart_ctx *);
+extern int mbedtls_ecp_muladd_restartable_sw(mbedtls_ecp_group *, mbedtls_ecp_point *,
+                                             const mbedtls_mpi *, const mbedtls_ecp_point *,
+                                             const mbedtls_mpi *, const mbedtls_ecp_point *,
+                                             mbedtls_ecp_restart_ctx *);
 
 static int rng(void *state, unsigned char *out, size_t len)
 {
@@ -84,6 +89,7 @@ int microzig_test_ecp_routes(void)
                                         &server_length, rng, &seed), 1);
     CHECK(client_length == sizeof(client_secret) && client_length == server_length);
     CHECK(memcmp(client_secret, server_secret, client_length) == 0);
+    CHECK(microzig_test_ecc_unit_calls() == 0);
 
 cleanup:
     mbedtls_ecjpake_free(&client);
@@ -92,6 +98,102 @@ cleanup:
     mbedtls_ecp_keypair_free(&key);
     mbedtls_mpi_free(&r);
     mbedtls_mpi_free(&s);
+    return ret;
+}
+
+int microzig_test_ecp_combinations(void)
+{
+    static const int scalars[] = { 0, 1, -1, 2, 0x12345678 };
+    static const size_t count = sizeof(scalars) / sizeof(scalars[0]);
+    uint32_t seed = 1;
+    mbedtls_ecp_group grp;
+    mbedtls_ecp_point other, expected, result;
+    mbedtls_mpi m, n;
+    int ret = 0;
+    mbedtls_ecp_group_init(&grp);
+    mbedtls_ecp_point_init(&other);
+    mbedtls_ecp_point_init(&expected);
+    mbedtls_ecp_point_init(&result);
+    mbedtls_mpi_init(&m);
+    mbedtls_mpi_init(&n);
+    CHECK(mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0);
+    CHECK(mbedtls_mpi_lset(&m, 7) == 0);
+    CHECK(mbedtls_ecp_mul_restartable_sw(&grp, &other, &m, &grp.G, rng, &seed, NULL) == 0);
+    const size_t unit_calls = microzig_test_ecc_unit_calls();
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t j = 0; j < count; ++j) {
+            CHECK(mbedtls_mpi_lset(&m, scalars[i]) == 0);
+            CHECK(mbedtls_mpi_lset(&n, scalars[j]) == 0);
+            const int status = mbedtls_ecp_muladd_restartable_sw(&grp, &expected, &m, &grp.G, &n, &other, NULL);
+            const size_t before = microzig_test_ecc_calls();
+            CHECK(mbedtls_ecp_muladd(&grp, &result, &m, &grp.G, &n, &other) == status);
+            CHECK(microzig_test_ecc_calls() - before == (size_t)((scalars[i] > 1) + (scalars[j] > 1)));
+            if (status == 0) CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+        }
+    }
+    // The result may take the place of an operand.
+    CHECK(mbedtls_mpi_lset(&m, 1) == 0);
+    CHECK(mbedtls_mpi_lset(&n, 2) == 0);
+    CHECK(mbedtls_ecp_muladd_restartable_sw(&grp, &expected, &m, &grp.G, &n, &other, NULL) == 0);
+    CHECK(mbedtls_ecp_muladd(&grp, &other, &m, &grp.G, &n, &other) == 0);
+    CHECK(mbedtls_ecp_point_cmp(&other, &expected) == 0);
+    CHECK(microzig_test_ecc_unit_calls() == unit_calls);
+
+cleanup:
+    mbedtls_ecp_group_free(&grp);
+    mbedtls_ecp_point_free(&other);
+    mbedtls_ecp_point_free(&expected);
+    mbedtls_ecp_point_free(&result);
+    mbedtls_mpi_free(&m);
+    mbedtls_mpi_free(&n);
+    return ret;
+}
+
+int microzig_test_ecp_scalar_range(void)
+{
+    static const int from_order[] = { -1, 0, 1 };
+    uint32_t seed = 1;
+    mbedtls_ecp_group grp;
+    mbedtls_ecp_point expected, result;
+    mbedtls_mpi scalar, two;
+    int ret = 0;
+    mbedtls_ecp_group_init(&grp);
+    mbedtls_ecp_point_init(&expected);
+    mbedtls_ecp_point_init(&result);
+    mbedtls_mpi_init(&scalar);
+    mbedtls_mpi_init(&two);
+    CHECK(mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0);
+    CHECK(mbedtls_mpi_lset(&two, 2) == 0);
+    for (size_t i = 0; i <= sizeof(from_order) / sizeof(from_order[0]); ++i) {
+        if (i < sizeof(from_order) / sizeof(from_order[0])) {
+            CHECK(mbedtls_mpi_add_int(&scalar, &grp.N, from_order[i]) == 0);
+        } else {
+            CHECK(mbedtls_mpi_lset(&scalar, 1) == 0);
+            CHECK(mbedtls_mpi_shift_l(&scalar, 256) == 0);
+            CHECK(mbedtls_mpi_sub_int(&scalar, &scalar, 1) == 0);
+        }
+        // Software refuses a scalar past the order, so its status shows that it had the last word.
+        const int in_range = mbedtls_mpi_cmp_mpi(&scalar, &grp.N) < 0;
+        const int status = in_range ? 0 : MBEDTLS_ERR_ECP_INVALID_KEY;
+        CHECK(mbedtls_ecp_mul_restartable_sw(&grp, &expected, &scalar, &grp.G, rng, &seed, NULL) == status);
+        size_t calls = microzig_test_ecc_calls();
+        CHECK(mbedtls_ecp_mul(&grp, &result, &scalar, &grp.G, rng, &seed) == status);
+        CHECK(microzig_test_ecc_calls() == calls + 1);
+        if (in_range) CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+
+        CHECK(mbedtls_ecp_muladd_restartable_sw(&grp, &expected, &two, &grp.G, &scalar, &grp.G, NULL) == status);
+        calls = microzig_test_ecc_calls();
+        CHECK(mbedtls_ecp_muladd(&grp, &result, &two, &grp.G, &scalar, &grp.G) == status);
+        CHECK(microzig_test_ecc_calls() == calls + 2);
+        if (in_range) CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+    }
+
+cleanup:
+    mbedtls_ecp_group_free(&grp);
+    mbedtls_ecp_point_free(&expected);
+    mbedtls_ecp_point_free(&result);
+    mbedtls_mpi_free(&scalar);
+    mbedtls_mpi_free(&two);
     return ret;
 }
 

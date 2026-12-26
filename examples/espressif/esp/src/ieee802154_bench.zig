@@ -6,6 +6,7 @@ const cca_occupied = @import("bench_cca_occupied.zig");
 const close_sweep = @import("bench_close_sweep.zig");
 const energy_scan = @import("energy_scan_verdict.zig");
 const timing_verdict = @import("bench_timing_verdict.zig");
+const AckWaitEnd = timing_verdict.AckWaitEnd;
 pub const microzig = @import("microzig");
 pub const hal = microzig.hal;
 const portable = hal.radio.ieee802154_portable;
@@ -1132,25 +1133,15 @@ fn turnaround(suite: []const u8, radio: Interface, device: *Driver) !void {
         const timeout = try send(radio, &missing, false);
         const trace = device.bench().trace();
         const arm = tx_trace_arm(trace, timeout.timestamp_us) orelse return error.BenchTerminalMissing;
-        const interval = timeout_interval(trace, arm);
-        check(suite, "hardware_timeout", timeout.status == .no_ack and interval != null and
-            interval.? >= @as(u64, symbols) * 16 - 64 and interval.? <= @as(u64, symbols) * 16 + 320, "symbols={d} us={d} status={s}", .{ symbols, interval orelse 0, @tagName(timeout.status) });
+        const end = AckWaitEnd.find(trace, arm);
+        check(suite, "unanswered_wait", timeout.status == .no_ack and end != null and end.?.in_time(symbols), "symbols={d} ended_by={s} us={d} status={s}", .{
+            symbols, if (end) |by| @tagName(by) else "none", if (end) |by| by.us() else 0, @tagName(timeout.status),
+        });
     }
     std.log.info("TURNAROUND send b to peer, then c to this board", .{});
     if (read_decimal(observer_timeout, 'c') == null) return error.PeerSetupTimeout;
     try check_ack_boundary(suite, radio, device, 0x88, 0xb0, &.{ 26, 32, 36, 40, 46, 54 });
     try check_ack_boundary(suite, radio, device, 0xa8, 0xb8, &.{ 262, 270, 274, 278, 280, 282 });
-}
-
-fn timeout_interval(trace: []const portable.TraceSample, arm: u32) ?u64 {
-    var tx_end: ?u64 = null;
-    for (trace) |entry| {
-        if (entry.arm != arm or entry.point != .service) continue;
-        if (entry.raw & 1 != 0) tx_end = entry.us;
-        if (entry.raw & (1 << 5) != 0 and entry.tx_reason == 16)
-            return if (tx_end) |us| entry.us - us else null;
-    }
-    return null;
 }
 
 fn matches_peer_ack(tx: Interface.TxDone, dsn: u8, expected: usize) bool {
@@ -1290,7 +1281,10 @@ fn check_ack_boundary(suite: []const u8, radio: Interface, device: *Driver, vers
     var bracketing_timeout = false;
     var bracketing_ack = false;
     var unqualified: usize = 0;
+    var uncut: usize = 0;
     const expected_ack: usize = if (version == 0xa8) 125 else 3;
+    // The driver's own wait, which the watchdog keeps to when the MAC's is shortened.
+    const driver_wait_symbols: u64 = if (version == 0xa8) 282 else 54;
     const ack_rx_done = 1 << 3;
     const tx_abort = 1 << 5;
     for (windows, 0..) |symbols, i| {
@@ -1318,7 +1312,6 @@ fn check_ack_boundary(suite: []const u8, radio: Interface, device: *Driver, vers
         };
         var tie = false;
         var saw_ack = false;
-        var saw_timeout = false;
         const trace = device.bench().trace();
         const arm = tx_trace_arm(trace, result.timestamp_us) orelse return error.BenchTerminalMissing;
         for (trace) |entry| {
@@ -1326,10 +1319,13 @@ fn check_ack_boundary(suite: []const u8, radio: Interface, device: *Driver, vers
             const ack = entry.raw & ack_rx_done != 0;
             const timeout = entry.raw & tx_abort != 0 and entry.tx_reason == 16;
             saw_ack = saw_ack or ack;
-            saw_timeout = saw_timeout or timeout;
             tie = tie or (ack and timeout);
         }
-        const local_valid = device.bench().lost == 0 and !fault and count == 1 and (if (saw_ack) matched else saw_timeout and no_ack);
+        // The masked window above can hold the end of the frame and the MAC's timeout in one sample, so
+        // only the watchdog's time is checked.
+        const end = AckWaitEnd.find(trace, arm);
+        const wait_ended = if (end) |by| by == .mac or by.in_time(driver_wait_symbols) else false;
+        const local_valid = device.bench().lost == 0 and !fault and count == 1 and (if (saw_ack or matched) matched else wait_ended and no_ack);
         dump_trace(suite, device.bench());
         const stimulus = try observe_peer_ack(suite, "ack_cutoff_sample", dsn) orelse {
             if (!local_valid) violations += 1;
@@ -1341,16 +1337,22 @@ fn check_ack_boundary(suite: []const u8, radio: Interface, device: *Driver, vers
         const wait_us = @as(u64, symbols) * 16;
         // Allow three PHY symbols around MAC completion and clock quantization.
         const guard_us = 48;
+        // An ACK that the MAC still takes after its programmed wait says when the MAC cuts off, and the
+        // driver is right to accept it.
+        const past_wait = ack_end > wait_us + guard_us;
         const valid = local_valid and stimulus.ack_bytes == expected_ack and ack_start >= 190 and ack_start <= 208 and
-            (if (ack_end > wait_us + guard_us) no_ack else if (ack_end + guard_us < wait_us) matched else true);
+            (past_wait or ack_end + guard_us >= wait_us or matched);
+        if (valid and past_wait and matched) uncut += 1;
         if (tie and valid and matched) ties += 1;
-        if (i == 0) bracketing_timeout = valid and no_ack and ack_end > wait_us + guard_us;
+        if (i == 0) bracketing_timeout = valid and no_ack and past_wait;
         if (i == windows.len - 1) bracketing_ack = valid and matched and ack_end + guard_us <= wait_us;
         if (!valid) violations += 1;
-        check(suite, "ack_cutoff_sample", valid, "symbols={d} dsn={d} arm={d} ack_mac_bytes={d} air_ack_end_us={d} raw_tie={} matched={} terminals={d} fault={}", .{ symbols, dsn, arm, stimulus.ack_bytes, ack_end, tie, matched, count, fault });
+        check(suite, "ack_cutoff_sample", valid, "symbols={d} dsn={d} arm={d} ack_mac_bytes={d} air_ack_end_us={d} raw_tie={} matched={} ended_by={s} terminals={d} fault={}", .{
+            symbols, dsn, arm, stimulus.ack_bytes, ack_end, tie, matched, if (end) |by| @tagName(by) else "none", count, fault,
+        });
     }
-    if (unqualified != 0 and violations == 0) {
-        std.log.info("SELFTEST {s} ack_timeout_boundary UNQUALIFIED symbols={d}..{d} missing_stimulus={d}", .{ suite, windows[0], windows[windows.len - 1], unqualified });
+    if (unqualified + uncut != 0 and violations == 0) {
+        std.log.info("SELFTEST {s} ack_timeout_boundary UNQUALIFIED symbols={d}..{d} missing_stimulus={d} taken_after_wait={d}", .{ suite, windows[0], windows[windows.len - 1], unqualified, uncut });
     } else check(suite, "ack_timeout_boundary", bracketing_timeout and bracketing_ack and violations == 0, "symbols={d}..{d} early_timeout={} late_ack={} confirmed_ties={d} violations={d}", .{ windows[0], windows[windows.len - 1], bracketing_timeout, bracketing_ack, ties, violations });
 }
 

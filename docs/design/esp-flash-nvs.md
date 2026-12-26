@@ -32,10 +32,7 @@ All paths are in `port/espressif/esp/src/hal/`.
 | ESP-IDF NVS | `nvs_flash.zig:open`, `nvs_flash.zig:Store` | binds `nvs.zig:Storage` to a named NVS partition |
 | NVS store | `nvs.zig:Storage`, `nvs.zig:Storage.Handle` | namespaces, typed values, recovery, reclaim |
 | NVS encoding | `nvs_format.zig`: `Item`, `Header`, `Iterator`, `PageIndex` | page and entry layout, CRC, walks; no flash access |
-| Portable store backend | `flash_store.zig:Adapter`, exported as `hal.drivers.Flash` on the C3 and C6 | the flash contract of `kv_store` over a `DataRegion` |
-
-The H2 has no `hal.drivers`; `examples/espressif/esp/src/zigbee_node_example.zig` shows an adapter
-over a `DataRegion`.
+| Portable store backend | `flash_store.zig:Adapter`, exported as `hal.drivers.Flash` on the C3, C6 and H2 | the flash contract of `kv_store` over a `DataRegion` |
 
 `nvs.zig` and `nvs_format.zig` import nothing from the target, so the host tests run the shipped
 code over a simulated flash.

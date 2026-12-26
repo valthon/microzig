@@ -726,10 +726,10 @@ test "late process and an in-flight radio fault leave a working link" {
     while (leader.radio.on_air == null and network.medium.now_us < deadline)
         try network.step(deadline);
     try std.testing.expect(leader.radio.on_air != null);
-    const faults = leader.node.adapter.faults;
+    const faults = leader.node.adapter.fault_total();
     leader.radio.inject_fault(.radio_reset);
     try network.run(second);
-    try std.testing.expectEqual(faults + 1, leader.node.adapter.faults);
+    try std.testing.expectEqual(faults + 1, leader.node.adapter.fault_total());
     try std.testing.expect(leader.radio.enabled);
     try network.ping(leader, child, 512);
     try network.ping(child, leader, 16);

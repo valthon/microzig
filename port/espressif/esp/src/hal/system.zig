@@ -1,3 +1,4 @@
+const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
 
 /// Peripheral mask for this specific chip. The set of fields varies from chip to chip, the names
@@ -35,15 +36,23 @@ pub const peripheral_reset_clear = chip_specific.peripheral_reset_clear;
 /// Enable clocks and release peripherals from reset.
 pub const enable_clocks_and_release_reset = chip_specific.enable_clocks_and_release_reset;
 
-/// Restarts an ESP32-C6 through ROM, as ESP-IDF's esp_restart_noos() does.
-/// The RTC watchdog backstop is its flash-boot protection (TRM v1.2 §15.2.2.4),
-/// so it covers SPI flash boot; a boot from ROM download mode has none.
+/// Restarts an ESP32-C6 or ESP32-H2 through ROM.
+///
+/// The C6 follows ESP-IDF's esp_restart_noos(). Its RTC watchdog backstop is
+/// the flash-boot protection (TRM v1.2 §15.2.2.4), so it covers SPI flash
+/// boot; a boot from ROM download mode has none. The H2 uses the ROM system
+/// reset, as ESP-IDF's bootloader_reset() does, and has no backstop.
 pub fn restart() noreturn {
-    if (compatibility.chip != .esp32_c6)
-        @compileError("hal.system.restart is supported only on ESP32-C6");
     if (comptime @import("lp_companion_config.zig").hp_bench)
         @compileError("companion bench must use reset_companion_bench");
-    @import("system/restart_c6.zig").restart();
+    switch (compatibility.chip) {
+        .esp32_c6 => @import("system/restart_c6.zig").restart(),
+        .esp32_h2 => {
+            microzig.interrupt.disable_interrupts();
+            @import("rom.zig").functions.esp_rom_software_reset_system();
+        },
+        else => @compileError("hal.system.restart is supported only on ESP32-C6 and ESP32-H2"),
+    }
 }
 
 pub const reset_companion_bench = if (@import("lp_companion_config.zig").hp_bench)

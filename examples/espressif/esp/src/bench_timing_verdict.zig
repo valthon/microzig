@@ -990,6 +990,86 @@ pub const RearmPair = struct {
     }
 };
 
+/// What ended a sender's wait for an ACK that did not come, in microseconds from the service that saw
+/// the end of the frame. The MAC can report its timeout later than the programmed time, and then the
+/// driver's watchdog ends the wait.
+pub const AckWaitEnd = union(enum) {
+    mac: u64,
+    watchdog: u64,
+
+    const service_guard_us = 320;
+    const early_us = 64;
+
+    /// `trace` holds the driver's trace samples.
+    pub fn find(trace: anytype, arm: u32) ?AckWaitEnd {
+        const tx_end = 1 << 0;
+        const tx_abort = 1 << 5;
+        const ack_timeout = 16; // ESP-IDF ieee802154_common_ll.h, RX_ACK_TIMEOUT.
+        var sent: ?u64 = null;
+        for (trace) |entry| {
+            if (entry.arm != arm) continue;
+            switch (entry.point) {
+                .service => {
+                    if (entry.raw & tx_end != 0) sent = entry.us;
+                    const start = sent orelse continue;
+                    if (entry.raw & tx_abort != 0 and entry.tx_reason == ack_timeout) return .{ .mac = entry.us - start };
+                },
+                .raw_watchdog, .elapsed_watchdog => if (sent) |start| return .{ .watchdog = entry.us - start },
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    pub fn us(self: AckWaitEnd) u64 {
+        return switch (self) {
+            inline else => |value| value,
+        };
+    }
+
+    /// The watchdog counts from the driver's own wait, `wait_symbols`, and bounds the MAC's report too.
+    pub fn in_time(self: AckWaitEnd, wait_symbols: u64) bool {
+        const wait_us = wait_symbols * 16;
+        const earliest = switch (self) {
+            .mac => wait_us - early_us,
+            .watchdog => wait_us + service_guard_us - early_us,
+        };
+        return self.us() >= earliest and self.us() <= wait_us + 2 * service_guard_us;
+    }
+};
+
+const AckWaitSample = struct { arm: u32 = 7, us: u64, point: enum { service, raw_watchdog, elapsed_watchdog, retired }, raw: u13 = 0, tx_reason: u5 = 0 };
+
+test "the MAC's report or the watchdog ends an unanswered ACK wait" {
+    const expect = std.testing.expect;
+    const sent: AckWaitSample = .{ .us = 1_000, .point = .service, .raw = 1 };
+    // The MAC reports in time, before the watchdog.
+    const mac = AckWaitEnd.find(&[_]AckWaitSample{ sent, .{ .us = 1_880, .point = .service, .raw = 1 << 5, .tx_reason = 16 } }, 7).?;
+    try expect(mac == .mac and mac.us() == 880 and mac.in_time(54));
+    // The MAC has reported nothing when the watchdog is due.
+    const watchdog = AckWaitEnd.find(&[_]AckWaitSample{ sent, .{ .us = 2_190, .point = .raw_watchdog }, .{ .us = 2_200, .point = .retired } }, 7).?;
+    try expect(watchdog == .watchdog and watchdog.us() == 1_190 and watchdog.in_time(54));
+    // Both in one sample: the MAC ended the wait itself.
+    try expect(AckWaitEnd.find(&[_]AckWaitSample{ sent, .{ .us = 2_190, .point = .service, .raw = 1 << 5, .tx_reason = 16 }, .{ .us = 2_190, .point = .raw_watchdog } }, 7).? == .mac);
+    // Another reason, another arm or a watchdog before the end of the frame ends no wait.
+    try expect(AckWaitEnd.find(&[_]AckWaitSample{
+        .{ .us = 900, .point = .elapsed_watchdog },
+        sent,
+        .{ .us = 1_880, .point = .service, .raw = 1 << 5, .tx_reason = 3 },
+        .{ .us = 2_190, .point = .raw_watchdog, .arm = 8 },
+    }, 7) == null);
+}
+
+test "an ACK wait that ends early or after the watchdog's bound fails" {
+    const expect = std.testing.expect;
+    try expect(!(AckWaitEnd{ .mac = 799 }).in_time(54));
+    try expect(!(AckWaitEnd{ .watchdog = 1_119 }).in_time(54));
+    try expect((AckWaitEnd{ .watchdog = 1_504 }).in_time(54));
+    try expect(!(AckWaitEnd{ .watchdog = 1_505 }).in_time(54));
+    try expect(!(AckWaitEnd{ .mac = 1_505 }).in_time(54));
+    try expect((AckWaitEnd{ .watchdog = 4_832 }).in_time(282));
+}
+
 test "req-022 fixture intervals distinguish stress from unresolved timing" {
     const expect = std.testing.expectEqual;
     // Unloaded RX and TX, both with a 32 us hold.

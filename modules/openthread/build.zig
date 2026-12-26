@@ -10,9 +10,13 @@ const Features = struct {
     commissioner: bool = false,
     cli: bool = false,
     max_children: u16 = 10,
+    platform_printf: bool = false,
 };
 
 pub fn build(b: *std.Build) void {
+    // The module imports the microzig of its image, so images with otherwise equal options need
+    // separate instances of this package.
+    _ = b.option([]const u8, "image", "Name of the image, to give it its own module");
     const fixture_profile = b.option(u8, "test_profile", "Isolate the modules of each port's host fixture") orelse 0;
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -24,6 +28,7 @@ pub fn build(b: *std.Build) void {
         .commissioner = b.option(bool, "commissioner", "Let the device admit joiners") orelse false,
         .cli = b.option(bool, "cli", "Include OpenThread's command line") orelse false,
         .max_children = b.option(u16, "max_children", "Children a router can hold (default: 10)") orelse 10,
+        .platform_printf = b.option(bool, "platform_printf", "Use the image's snprintf and vsnprintf") orelse false,
     };
 
     const upstream = b.dependencyLazy("openthread", .{}) catch return;
@@ -46,6 +51,7 @@ pub fn build(b: *std.Build) void {
     if (features.role == .rcp) {
         if (features.multiple or features.cli or features.commissioner)
             @panic("RCP supports one instance and has no CLI or commissioner");
+        if (features.platform_printf) @panic("the RCP uses its own formatter");
         configure_rcp(b, module, upstream, target, optimize);
         if (fixture_profile != 0) module.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", "1");
         return;
@@ -294,7 +300,14 @@ fn configure_platform(
     module.link_libc = !freestanding;
     module.link_libcpp = false;
     if (freestanding) {
-        const foundation = b.dependency("foundationlibc", .{ .target = target, .optimize = optimize, .single_threaded = true });
+        // Nothing unwinds the firmware, and a linker script can place the tables in RAM.
+        module.unwind_tables = .none;
+        const foundation = b.dependency("foundationlibc", .{
+            .target = target,
+            .optimize = optimize,
+            .single_threaded = true,
+            .printf = !features.platform_printf,
+        });
         translate.addIncludePath(foundation.path("include"));
         module.linkLibrary(foundation.artifact("foundation"));
     }

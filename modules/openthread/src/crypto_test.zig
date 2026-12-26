@@ -8,6 +8,7 @@ pub const hooks: Crypto = .{ .sha256_block = sha256_block, .p256_multiply = p256
 var sha_calls: usize = 0;
 var sha_fail = false;
 var ecc_calls: usize = 0;
+var ecc_unit_calls: usize = 0;
 var ecc_fail: ?Crypto.MultiplyError = null;
 
 fn sha256_block(state: *[8]u32, block: *const [64]u8) error{Timeout}!void {
@@ -24,7 +25,10 @@ fn sha256_block(state: *[8]u32, block: *const [64]u8) error{Timeout}!void {
 
 fn p256_multiply(k: [32]u8, point: Crypto.Point) Crypto.MultiplyError!Crypto.Point {
     ecc_calls += 1;
+    if (std.mem.readInt(u256, &k, .big) == 1) ecc_unit_calls += 1;
     if (ecc_fail) |err| return err;
+    // `P256.mul` takes a scalar at or above the group order, which `hal.ecc` refuses.
+    P256.scalar.rejectNonCanonical(k, .big) catch return error.InvalidScalar;
     const input = P256.fromSerializedAffineCoordinates(point.x, point.y, .big) catch return error.InvalidPoint;
     const output = (input.mul(k, .big) catch return error.InvalidScalar).toUncompressedSec1();
     return .{ .x = output[1..33].*, .y = output[33..65].* };
@@ -54,6 +58,11 @@ export fn microzig_test_ecc_calls() usize {
     return ecc_calls;
 }
 
+/// Multiplications by one, which a linear combination in `ecp.c` never makes.
+export fn microzig_test_ecc_unit_calls() usize {
+    return ecc_unit_calls;
+}
+
 export fn microzig_test_ecc_failure(which: c_uint) void {
     ecc_fail = switch (which) {
         0 => null,
@@ -69,10 +78,22 @@ export fn microzig_test_ecc_failure(which: c_uint) void {
 extern fn microzig_test_ecp_allocator() c_int;
 extern fn microzig_test_ecp_routes() c_int;
 extern fn microzig_test_ecp_fallbacks() c_int;
+extern fn microzig_test_ecp_combinations() c_int;
+extern fn microzig_test_ecp_scalar_range() c_int;
 
 test "Mbed TLS routes EC-JPAKE, ECDSA, PK and ECP calls to the image hook" {
     try std.testing.expectEqual(0, microzig_test_ecp_allocator());
     try std.testing.expectEqual(0, microzig_test_ecp_routes());
+}
+
+test "Mbed TLS linear combinations leave the scalars it needs no multiplication for to software" {
+    try std.testing.expectEqual(0, microzig_test_ecp_allocator());
+    try std.testing.expectEqual(0, microzig_test_ecp_combinations());
+}
+
+test "Mbed TLS ECP falls back for a scalar at or above the group order" {
+    try std.testing.expectEqual(0, microzig_test_ecp_allocator());
+    try std.testing.expectEqual(0, microzig_test_ecp_scalar_range());
 }
 
 test "Mbed TLS ECP falls back for every hardware error and other curves" {

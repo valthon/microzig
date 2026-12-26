@@ -2,7 +2,8 @@
 //!
 //! To form a network: `dataset init new`, `dataset commit active`, `ifconfig up`, `thread start`.
 //! `dataset active -x` prints the dataset another node joins with. `help` lists the commands.
-//! Besides OpenThread's own, `uf2` enters the bootloader and `stats` reports on this port.
+//! Besides OpenThread's own, `uf2` enters the bootloader, and `stats` prints the radio's faults and
+//! the main loop's longest passes.
 //!
 //! The settings are in the last 64 KiB of the QSPI flash. If another application has data there, the
 //! node starts only after the command `erase`.
@@ -11,6 +12,7 @@ const microzig = @import("microzig");
 const openthread = @import("openthread");
 const console = @import("cdc_console");
 const flash_claim = @import("flash_claim.zig");
+const cli = @import("openthread_console").CommandLine(openthread, Board);
 const nrf = microzig.hal;
 const board = microzig.board;
 const usb = microzig.core.usb;
@@ -41,12 +43,9 @@ var radio: nrf.ieee802154.Radio = undefined;
 var node: openthread.Node(.{ .Settings = Store }) = undefined;
 var clock: nrf.drivers.ClockDevice = .{};
 var qspi: nrf.qspi.QSPI = .{};
-var longest_process_us: u64 = 0;
-var longest_command_us: u64 = 0;
 
 var device: USBD = undefined;
 var device_started = false;
-var lines: console.Lines = .{};
 var controller: usb.DeviceController(.{
     .device_triple = .unspecified,
     .vendor = .{ .id = 0x1209, .str = "MicroZig" },
@@ -59,30 +58,36 @@ var controller: usb.DeviceController(.{
     .{ .serial = usb.drivers.CDC{ .itf_notifi_str = "Thread CDC", .itf_data_str = "Thread CDC Data" } },
 )}) = .init;
 
-/// Text waiting for USB, so that a host that does not read never holds up the radio. Text that
-/// does not fit is dropped.
-const out = struct {
-    var buffer: [16 * 1024]u8 = undefined;
-    var head: usize = 0;
-    var len: usize = 0;
-
-    fn write(text: []const u8) void {
-        for (text[0..@min(text.len, buffer.len - len)]) |byte| {
-            buffer[(head + len) % buffer.len] = byte;
-            len += 1;
-        }
+/// USB CDC, as the shared command line uses it.
+const Board = struct {
+    pub fn connection() ?u32 {
+        console.poll(&device, &controller);
+        if (console.serial(&device, &controller) == null) return null;
+        return device.get_configuration_generation();
     }
 
-    fn print(comptime format: []const u8, args: anytype) void {
-        var line: [256]u8 = undefined;
-        write(std.fmt.bufPrint(&line, format, args) catch "(line too long)\r\n");
+    pub fn read(buffer: []u8) usize {
+        const serial = console.serial(&device, &controller) orelse return 0;
+        return serial.read(buffer);
     }
 
-    fn send(serial: anytype) void {
-        const n = serial.write(buffer[head..@min(head + len, buffer.len)]);
-        head = (head + n) % buffer.len;
-        len -= n;
+    pub fn write(bytes: []const u8) usize {
+        const serial = console.serial(&device, &controller) orelse return 0;
+        return serial.write(bytes);
+    }
+
+    pub fn flush() void {
+        const serial = console.serial(&device, &controller) orelse return;
         _ = serial.flush();
+    }
+
+    pub fn run_command(command: []const u8) bool {
+        if (!std.mem.eql(u8, command, "uf2")) return false;
+        board.reboot_to_bootloader();
+    }
+
+    pub fn now_us() u64 {
+        return nrf.time.get_time_since_boot().to_us();
     }
 };
 
@@ -107,66 +112,12 @@ pub fn main() !void {
         .aes = encrypt_block,
         .fatal = fatal,
     });
-    openthread.cli.init(node.instance, out.write);
+    openthread.cli.init(node.instance, cli.out.write);
 
-    var line: [openthread.cli.max_line_len + 1]u8 = undefined;
     while (true) {
-        const start = nrf.time.get_time_since_boot().to_us();
         board.feed_bootloader_fallback();
-        node.process();
-        const processed = nrf.time.get_time_since_boot().to_us();
-        if (read_command()) |command| run_command(command, &line);
-        longest_process_us = @max(longest_process_us, processed - start);
-        longest_command_us = @max(longest_command_us, nrf.time.get_time_since_boot().to_us() - processed);
+        cli.step(&node);
     }
-}
-
-/// The command is borrowed until the next call.
-fn read_command() ?[]const u8 {
-    console.poll(&device, &controller);
-    lines.sync_configuration(device.get_configuration_generation());
-    const serial = console.serial(&device, &controller) orelse {
-        lines.clear();
-        return null;
-    };
-    defer out.send(serial);
-
-    for (0..64) |_| {
-        var byte: [1]u8 = undefined;
-        if (serial.read(&byte) == 0) break;
-        switch (byte[0]) {
-            0x08, 0x7f => {
-                if (lines.len != 0) {
-                    lines.len -= 1;
-                    out.write("\x08 \x08");
-                }
-                continue;
-            },
-            '\r' => out.write("\r\n"),
-            '\n' => if (lines.len != 0) out.write("\r\n"),
-            else => out.write(&byte),
-        }
-        const command = std.mem.trim(u8, lines.push(byte[0]) orelse continue, " \t");
-        if (std.mem.eql(u8, command, "uf2")) board.reboot_to_bootloader();
-        return command;
-    }
-    return null;
-}
-
-fn run_command(command: []const u8, line: *[openthread.cli.max_line_len + 1]u8) void {
-    if (command.len >= line.len) return out.write("Error: the line is too long\r\n> ");
-    if (std.mem.eql(u8, command, "stats")) return print_stats();
-    @memcpy(line[0..command.len], command);
-    line[command.len] = 0;
-    openthread.cli.input_line(line[0..command.len :0]);
-}
-
-fn print_stats() void {
-    out.print("radio faults: {d}\r\nlongest process: {d} us\r\nlongest command: {d} us\r\nDone\r\n> ", .{
-        node.adapter.faults, longest_process_us, longest_command_us,
-    });
-    longest_process_us = 0;
-    longest_command_us = 0;
 }
 
 /// The node's settings are in the board's QSPI flash: erasing the chip's own flash stops the CPU, for
@@ -183,17 +134,17 @@ fn init_flash() !QspiFlash {
         wait_for_erase();
         try flash_claim.erase(region, flash_size);
         if (!try flash_claim.claim(region, flash_size)) return error.FlashNotErased;
-        out.write("Done\r\n> ");
+        cli.out.write("Done\r\n> ");
     }
     return QspiFlash.init(&qspi, flash_base + QspiFlash.erase_size, sector_count * QspiFlash.erase_size);
 }
 
 fn wait_for_erase() void {
     while (true) {
-        out.print("The QSPI flash has other data at 0x{x}. `erase` erases {d} KiB there for the settings.\r\n> ", .{ flash_base, flash_size / 1024 });
+        cli.out.print("The QSPI flash has other data at 0x{x}. `erase` erases {d} KiB there for the settings.\r\n> ", .{ flash_base, flash_size / 1024 });
         const command = while (true) {
             board.feed_bootloader_fallback();
-            if (read_command()) |command| break command;
+            if (cli.read_command()) |command| break command;
         };
         if (std.mem.eql(u8, command, "erase")) return;
     }
@@ -223,6 +174,7 @@ fn encrypt_block(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) !voi
 
 fn fatal(cause: openthread.FatalCause) noreturn {
     if (cause == .reset_request) board.reset(); // `reset` and `factoryreset`
+    if (cause == .radio) cli.log_faults(&node.adapter);
     std.debug.panic("Thread node stopped: {t}", .{cause});
 }
 
@@ -236,12 +188,11 @@ fn on_panic(message: []const u8, return_address: ?usize) noreturn {
     }
     var count: usize = 0;
     while (true) : (count += 1) {
-        if (count % 1_000_000 == 0) out.print("\r\npanic: {s} at 0x{x}\r\n", .{ message, address });
-        console.poll(&device, &controller);
-        if (console.serial(&device, &controller)) |serial| out.send(serial);
+        if (count % 1_000_000 == 0) cli.out.print("\r\npanic: {s} at 0x{x}\r\n", .{ message, address });
+        if (Board.connection() != null) cli.out.send();
     }
 }
 
 fn log(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
-    out.print("[" ++ @tagName(scope) ++ "] " ++ comptime level.asText() ++ ": " ++ format ++ "\r\n", args);
+    cli.out.print("[" ++ @tagName(scope) ++ "] " ++ comptime level.asText() ++ ": " ++ format ++ "\r\n", args);
 }

@@ -41,8 +41,14 @@ try node.init(.{
 The fatal callback takes an `openthread.FatalCause` and does not return. The
 node disables the radio before reporting a radio, store, exhausted-counter, entropy, assertion,
 or reset-request failure. Adding a setting to a full store returns
-`OT_ERROR_NO_BUFS`. You can supply an AES-128 block function through the
-optional `aes` field. Mbed TLS provides AES in software by default.
+`OT_ERROR_NO_BUFS`.
+
+Mbed TLS does the cryptography in software. The optional `aes` field of `Node.init` takes an AES-128
+block function. The build options `sha256_block` and `p256_multiply` route SHA-256 blocks and P-256
+multiplications to the functions that the image's root declares as
+`pub const openthread_crypto: openthread.Crypto`. Where a function returns an error, software does
+that operation. If the chip draws its first random numbers from a source that must be switched on,
+pass the switch as `sar_entropy`.
 
 Keep the node and flash backend at stable addresses. Run the OpenThread APIs
 and `node.process()` in one foreground context. Set the active dataset and enable
@@ -63,8 +69,14 @@ Both erase the stored datasets. `otJoinerStart` also needs IPv6 enabled and Thre
 
 `cli = true` adds OpenThread's command line. Call `openthread.cli.init(node.instance, write)` after
 `node.init`, and pass each line to `openthread.cli.input_line`. It also compiles in OpenThread's log,
-which the `log level` command controls, and the MAC filter. For a complete node, see
-`examples/nordic/nrf5x/src/openthread_cli.zig`.
+which the `log level` command controls, and the MAC filter. For complete nodes, see
+`examples/nordic/nrf5x/src/openthread_cli.zig` and `examples/espressif/esp/src/openthread_cli.zig`.
+
+The module imports the microzig of its image. A build that makes several images with the same
+options passes a different `image` name for each, so that each gets a module of its own.
+
+An image that already links `snprintf` and `vsnprintf`, as a vendor's radio library can, passes
+`platform_printf = true`.
 
 Host builds can set `multiple_instances = true` to run up to three instances
 in the same foreground context. Before calling the C API directly, enter the

@@ -35,7 +35,8 @@ pub const Adapter = struct {
     unavailable: bool = false,
     quarantine_reported: bool = false,
     filter_configured: bool = false,
-    faults: u32 = 0,
+    /// Faults by the reason the radio reported, saturating.
+    faults: std.EnumArray(Radio.FaultReason, u32) = .initFill(0),
     shadow: Shadow = .{},
     first_counter: u32 = 0,
     /// Set by the owner after initialization and counter reservation.
@@ -325,6 +326,17 @@ pub const Adapter = struct {
         }
     }
 
+    /// Faults of every reason since `init`.
+    pub fn fault_total(self: *const Adapter) u32 {
+        var total: u32 = 0;
+        for (self.faults.values) |count| total +|= count;
+        return total;
+    }
+
+    fn count_fault(self: *Adapter, fault: Radio.Fault) void {
+        self.faults.getPtr(fault.reason).* +|= fault.count;
+    }
+
     fn discard(self: *Adapter) void {
         const refused = switch (self.phase) {
             .tx_staged, .scan_staged => self.staged.refused,
@@ -336,7 +348,7 @@ pub const Adapter = struct {
         while (self.radio.poll()) |event| {
             if (owner.is_rcp) self.record_counters(event);
             if (event == .fault) {
-                self.faults +|= event.fault.count;
+                self.count_fault(event.fault);
                 self.filter_configured = false;
             }
         }
@@ -451,7 +463,7 @@ pub const Adapter = struct {
         if (owner.is_rcp) self.record_counters(event);
         if (event == .fault) {
             self.filter_configured = false;
-            self.faults +|= event.fault.count;
+            self.count_fault(event.fault);
             self.recovering = self.phase != .disabled;
             return;
         }

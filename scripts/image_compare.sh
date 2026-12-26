@@ -26,6 +26,7 @@ objcopy=$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}") || fail "llvm-objcopy not 
 declare -Ar excluded=(
     ["^xiao_nrf52840_sense_openthread_cli$"]='enhanced MAC uses shared key slots, seal history and probing'
     ["^esp32_c6_(bench_coex_(register_ownership|shared_reset|startup_admission)|selftest_coex_(ble|wifi|wifi_ble)_ieee802154)$"]='uses the shared portable 802.15.4 core'
+    ["(^|_)openthread_cli_(ftd|mtd|partitions)$"]='OpenThread command-line example'
     ["(^|_)selftest_sha$"]='streaming SHA-256 accelerator self-test'
     ["(^|_)selftest_ecc$"]='P-256 security mode self-test'
     ["(^|_)selftest_rng$"]='SAR entropy source self-test'

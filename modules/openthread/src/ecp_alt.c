@@ -35,6 +35,19 @@ static int multiply(mbedtls_ecp_point *result, const mbedtls_mpi *scalar,
     return mbedtls_mpi_lset(&result->MBEDTLS_PRIVATE(Z), 1);
 }
 
+// Replaces a term of a linear combination with its product times one. ecp.c copies or negates a
+// point it is to multiply by 0, 1 or -1, so such a term stays as it is and needs no multiplication.
+static int multiply_term(mbedtls_ecp_point *product, const mbedtls_mpi *one,
+                         const mbedtls_mpi **scalar, const mbedtls_ecp_point **point)
+{
+    if (mbedtls_mpi_cmp_int(*scalar, -1) >= 0 && mbedtls_mpi_cmp_int(*scalar, 1) <= 0) return 0;
+    const int ret = multiply(product, *scalar, *point);
+    if (ret != 0) return ret;
+    *scalar = one;
+    *point = product;
+    return 0;
+}
+
 int mbedtls_ecp_mul_restartable(mbedtls_ecp_group *grp, mbedtls_ecp_point *r,
                                const mbedtls_mpi *m, const mbedtls_ecp_point *p,
                                mbedtls_f_rng_t *rng, void *rng_ctx, mbedtls_ecp_restart_ctx *rs)
@@ -66,11 +79,13 @@ int mbedtls_ecp_muladd_restartable(mbedtls_ecp_group *grp, mbedtls_ecp_point *r,
         mbedtls_ecp_point_init(&nq);
         mbedtls_ecp_point_init(&sum);
         mbedtls_mpi_init(&one);
-        int ret = multiply(&mp, m, p);
-        if (ret == 0) ret = multiply(&nq, n, q);
-        if (ret == 0) ret = mbedtls_mpi_lset(&one, 1);
+        const mbedtls_mpi *mk = m, *nk = n;
+        const mbedtls_ecp_point *mpoint = p, *npoint = q;
+        int ret = mbedtls_mpi_lset(&one, 1);
+        if (ret == 0) ret = multiply_term(&mp, &one, &mk, &mpoint);
+        if (ret == 0) ret = multiply_term(&nq, &one, &nk, &npoint);
         if (ret == 0)
-            ret = mbedtls_ecp_muladd_restartable_sw(grp, &sum, &one, &mp, &one, &nq, NULL);
+            ret = mbedtls_ecp_muladd_restartable_sw(grp, &sum, mk, mpoint, nk, npoint, NULL);
         if (ret == 0) {
             mbedtls_ecp_point old = *r;
             *r = sum;

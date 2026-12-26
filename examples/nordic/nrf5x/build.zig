@@ -261,6 +261,9 @@ pub fn build(b: *std.Build) void {
             fusion_module.addImport("drivers", fw.core_mod.import_table.get("drivers").?);
             fw.exe.root_module.addImport("fusion", fusion_module);
         }
+        const lines = b.createModule(.{
+            .root_source_file = b.dependency("example_support", .{}).path("lines.zig"),
+        });
         if (example.thread) {
             const openthread = b.dependencyLazy("openthread", .{
                 .target = fw.exe.root_module.resolved_target.?,
@@ -270,6 +273,10 @@ pub fn build(b: *std.Build) void {
                 .cli = true,
             }) catch return;
             fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
+            fw.add_app_import("openthread_console", b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("openthread_console.zig"),
+                .imports = &.{.{ .name = "lines", .module = lines }},
+            }), .{});
         }
         if (is_rcp) {
             const openthread = b.dependencyLazy("openthread", .{
@@ -306,7 +313,10 @@ pub fn build(b: *std.Build) void {
 
         const cdc_console = b.createModule(.{
             .root_source_file = b.path("src/cdc_console.zig"),
-            .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+            .imports = &.{
+                .{ .name = "microzig", .module = fw.core_mod },
+                .{ .name = "lines", .module = lines },
+            },
         });
         fw.exe.root_module.addImport("cdc_console", cdc_console);
         if (example.target == circuit_playground_bluefruit) {
