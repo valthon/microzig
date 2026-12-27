@@ -82,6 +82,9 @@ pub fn multiply_constant_latency(comptime curve: Curve, scalar: [curve.byte_leng
     return multiply_mode(curve, scalar, point, chip == .esp32_h2);
 }
 
+/// The constant-time core `multiply_blinded` runs, so that the KAT image's on-chip gates count
+/// and time the very copy this driver links.
+pub const blinding_core = p256_ct;
 pub const BlindedError = p256_ct.Error;
 /// The blinding draw's source. `fill` writes the whole buffer or fails; a failure fails the
 /// request.

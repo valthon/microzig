@@ -38,7 +38,7 @@ const qualification_rounds = 16;
 const slowdown_samples = 8;
 
 /// The handshake's own DRBG, as every OpenThread consumer draws.
-fn stack_rng(_: ?*anyopaque, buffer: [*c]u8, len: usize) callconv(.c) c_int {
+pub fn stack_rng(_: ?*anyopaque, buffer: [*c]u8, len: usize) callconv(.c) c_int {
     return otPlatCryptoRandomGet(buffer, @intCast(len));
 }
 
@@ -243,8 +243,8 @@ fn Report(comptime print: anytype) type {
 }
 
 const cdh_secret = hex("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534");
-const cdh_qx = hex("700c48f77f56584c5cc632ca65640db91b6bacce3a4df6b42ce7cc838833d287");
-const cdh_qy = hex("db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac");
+pub const cdh_qx = hex("700c48f77f56584c5cc632ca65640db91b6bacce3a4df6b42ce7cc838833d287");
+pub const cdh_qy = hex("db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac");
 const cdh_shared = hex("46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b");
 const cdh_px = hex("ead218590119e8876b29146ff89ca61770c4edbbf97d38ce385ed281d8a6b230");
 const cdh_py = hex("28af61281fd35e2fa7002523acc85a429cb06ee6648325389f59edfce1405141");
@@ -453,7 +453,7 @@ fn verify_on(comptime route: rules.Route, groups: Groups, sig: *const Signature)
     };
 }
 
-const Groups = struct { hardware: *c.mbedtls_ecp_group, reference: *c.mbedtls_ecp_group };
+pub const Groups = struct { hardware: *c.mbedtls_ecp_group, reference: *c.mbedtls_ecp_group };
 
 /// A new key d·G and deterministic signature of a random digest, on the software reference.
 fn draw_signature(groups: Groups, random: std.Random, sig: *Signature) bool {
@@ -587,25 +587,25 @@ fn qualification(comptime print: anytype, groups: Groups) bool {
 
 const Operation = rules.Operation;
 
-const Inputs = struct {
+pub const Inputs = struct {
     d: c.mbedtls_mpi,
     m: c.mbedtls_mpi,
     peer: c.mbedtls_ecp_point,
     digest: [32]u8,
 
-    fn init(self: *Inputs) void {
+    pub fn init(self: *Inputs) void {
         c.mbedtls_mpi_init(&self.d);
         c.mbedtls_mpi_init(&self.m);
         c.mbedtls_ecp_point_init(&self.peer);
     }
 
-    fn free(self: *Inputs) void {
+    pub fn free(self: *Inputs) void {
         c.mbedtls_mpi_free(&self.d);
         c.mbedtls_mpi_free(&self.m);
         c.mbedtls_ecp_point_free(&self.peer);
     }
 
-    fn draw(self: *Inputs, groups: Groups, random: std.Random) bool {
+    pub fn draw(self: *Inputs, groups: Groups, random: std.Random) bool {
         var k: c.mbedtls_mpi = undefined;
         c.mbedtls_mpi_init(&k);
         defer c.mbedtls_mpi_free(&k);
@@ -622,20 +622,20 @@ const Inputs = struct {
     }
 };
 
-const Output = struct {
+pub const Output = struct {
     point: c.mbedtls_ecp_point,
     d: c.mbedtls_mpi,
     r: c.mbedtls_mpi,
     s: c.mbedtls_mpi,
 
-    fn init(self: *Output) void {
+    pub fn init(self: *Output) void {
         c.mbedtls_ecp_point_init(&self.point);
         c.mbedtls_mpi_init(&self.d);
         c.mbedtls_mpi_init(&self.r);
         c.mbedtls_mpi_init(&self.s);
     }
 
-    fn free(self: *Output) void {
+    pub fn free(self: *Output) void {
         c.mbedtls_ecp_point_free(&self.point);
         c.mbedtls_mpi_free(&self.d);
         c.mbedtls_mpi_free(&self.r);
@@ -643,7 +643,7 @@ const Output = struct {
     }
 
     /// The bytes two ways must agree on; a key pair's are random, so only its validity counts.
-    fn encode(self: *const Output, comptime operation: Operation, group: *const c.mbedtls_ecp_group, bytes: *[65]u8) bool {
+    pub fn encode(self: *const Output, comptime operation: Operation, group: *const c.mbedtls_ecp_group, bytes: *[65]u8) bool {
         var len: usize = 0;
         return switch (operation) {
             .keygen => c.mbedtls_ecp_check_privkey(group, &self.d) == 0 and c.mbedtls_ecp_check_pubkey(group, &self.point) == 0,
@@ -657,7 +657,7 @@ const Output = struct {
 /// query binds nothing, exactly as in an image with an empty binding. Main's way runs at the
 /// whole setting with every multiplication on the accelerator, and, for the two calls main's
 /// `ecp_alt.c` routed itself, through the replica above.
-fn entry(comptime operation: Operation, comptime main: bool, group: *c.mbedtls_ecp_group, in: *const Inputs, out: *Output) c_int {
+pub fn entry(comptime operation: Operation, comptime main: bool, group: *c.mbedtls_ecp_group, in: *const Inputs, out: *Output) c_int {
     return switch (operation) {
         .keygen => c.mbedtls_ecp_gen_keypair(group, &out.d, &out.point, stack_rng, null),
         .peer_mul => c.mbedtls_ecp_mul(group, &out.point, &in.d, &in.peer, stack_rng, null),

@@ -211,6 +211,7 @@ pub fn build(b: *std.Build) void {
         "src/ecc_multiply.zig",
         "src/ecc_binding.zig",
         "src/ecc_kat_rules.zig",
+        "src/ecc_feasibility_rules.zig",
         "src/sha_kat_rules.zig",
     }) |path| {
         const oracle_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -2499,6 +2500,10 @@ fn add_openthread_examples(
         // The ECC qualification and known answers of docs/design/esp-openthread.md §9, on the
         // boards the bench runs it on.
         .{ .name = "openthread_ecc_kat", .role = .ftd, .crypto = .{ .kat = true }, .targets = &.{ .esp32_h2, .xiao_esp32_c6 } },
+        // The KAT image's feasibility modes for blinded P-256 (docs/design/esp-ecc-blinding.md,
+        // Evidence, F), which the design runs on the ESP32-C6 only: F2 has its own image.
+        .{ .name = "openthread_ecc_feasibility", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true }, .targets = &.{.xiao_esp32_c6} },
+        .{ .name = "openthread_ecc_feasibility_f2", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true, .feasibility_f2 = true }, .targets = &.{.xiao_esp32_c6} },
     }) |example| {
         const name = example.name;
         const role = example.role;
@@ -2525,7 +2530,8 @@ fn add_openthread_examples(
                 .crypto_reference = example.crypto.kat,
                 // The radio archives bring their own.
                 .platform_printf = true,
-                .image = desc.prefix,
+                // One module per image: the KAT and its feasibility modes have equal options.
+                .image = b.fmt("{s}_{s}", .{ desc.prefix, name }),
             }) catch return;
             fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
             fw.add_app_import("openthread_console", openthread_console(b), .{});
@@ -2549,6 +2555,11 @@ fn add_openthread_examples(
 const ThreadCrypto = struct {
     /// The ECC known answers of `ecc_kat.zig`, which the image runs once after `init`.
     kat: bool = false,
+    /// A feasibility mode of `ecc_feasibility.zig` in place of the known answers: the main one
+    /// unless another is set.
+    feasibility: bool = false,
+    /// The feasibility mode F2.
+    feasibility_f2: bool = false,
 };
 
 /// Binds an OpenThread image's ECC whole multiplication from the record
@@ -2571,6 +2582,8 @@ fn add_thread_crypto_options(
     });
     const options = b.addOptions();
     options.addOption(bool, "kat", crypto.kat);
+    options.addOption(bool, "feasibility", crypto.feasibility);
+    options.addOption(bool, "feasibility_f2", crypto.feasibility_f2);
     options.addOption(?u32, "secret_max_us", binding.secret_max_us);
     options.addOption(?u32, "public_max_us", binding.public_max_us);
     options.addOption(?u16, "revision", binding.revision);

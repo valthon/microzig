@@ -10,7 +10,9 @@
 //! The settings are in the data partition `openthread`, which the README describes.
 //!
 //! Built as `openthread_ecc_kat`, the image runs the ECC known answers, qualification and
-//! slowdown measurement of `ecc_kat.zig` once after `init`, then repeats the report.
+//! slowdown measurement of `ecc_kat.zig` once after `init`, then repeats the report. Built as
+//! `openthread_ecc_feasibility` or `openthread_ecc_feasibility_f2`, it runs one of the blinded
+//! P-256 feasibility modes of `ecc_feasibility.zig` instead, the same way.
 const std = @import("std");
 const microzig = @import("microzig");
 const openthread = @import("openthread");
@@ -21,6 +23,8 @@ const MainStack = @import("stack_usage.zig").Main;
 const crypto_options = @import("thread_crypto_options");
 const ecc_provider = @import("ecc_provider.zig");
 const ecc_kat = @import("ecc_kat.zig");
+const ecc_feasibility = @import("ecc_feasibility.zig");
+const ecc_feasibility_rules = @import("ecc_feasibility_rules.zig");
 
 const hal = microzig.hal;
 const portable = hal.radio.ieee802154_portable;
@@ -166,7 +170,11 @@ pub fn main() !void {
 /// the command line's buffer whole.
 var kat_report: [if (crypto_options.kat) cli.out.capacity - kat_header_max else 0]u8 = undefined;
 var kat_len: usize = 0;
-const kat_suite = "ecc_kat";
+const feasibility_mode: ecc_feasibility_rules.Mode = if (crypto_options.feasibility_f2) .f2 else .main;
+const kat_suite = if (!crypto_options.feasibility) "ecc_kat" else switch (feasibility_mode) {
+    .main => "ecc_feasibility",
+    .f2 => "ecc_feasibility_f2",
+};
 const kat_header_max = console.report_header_max + kat_suite.len;
 
 /// A live line goes out whole or not at all; the repeats carry the whole report.
@@ -185,25 +193,43 @@ fn send_for(limit_us: u64) void {
 }
 
 /// Runs the KAT once, then repeats its report every few seconds for a host that opens the port
-/// at any time; the image takes no input. Each repeat is its header line, which gives the
-/// report's length and CRC-32, then the whole report, written in one piece once what the buffer
-/// held before has gone out, so that a host can tell a whole copy from one it joined part way.
+/// at any time. The KAT takes no input; the feasibility modes take an abort line and after each
+/// repeat print a ready line.
 fn run_kat() noreturn {
     {
         const scope = node.enter();
         defer scope.leave();
-        ecc_kat.run(capture_kat);
+        if (comptime crypto_options.feasibility) ecc_feasibility.run(feasibility_mode, capture_kat, cli.read_command) else ecc_kat.run(capture_kat);
     }
+    while (true) {
+        write_report();
+        if (comptime crypto_options.feasibility) feasibility_ready();
+        send_for(5_000_000);
+        const start = Board.now_us();
+        while (Board.now_us() - start < 5_000_000) {
+            // The feasibility image rests here, however its run ended; an abort line gets the
+            // ready line at once.
+            if (comptime crypto_options.feasibility) {
+                const line = cli.read_command() orelse continue;
+                if (std.mem.eql(u8, line, ecc_feasibility_rules.abort_command)) feasibility_ready();
+            }
+        }
+    }
+}
+
+/// One copy of the report so far: its header line, which gives the report's length and CRC-32,
+/// then the whole report, written in one piece once what the buffer held before has gone out, so
+/// that a host can tell a whole copy from one it joined part way.
+fn write_report() void {
     const report = kat_report[0..kat_len];
     var header_buffer: [kat_header_max]u8 = undefined;
     const header = console.report_header(&header_buffer, kat_suite, report);
-    while (true) {
-        while (cli.out.pending() != 0) cli.out.send();
-        if (!cli.out.write_whole(header) or !cli.out.write_whole(report)) @panic("ECC KAT repeat does not fit");
-        send_for(5_000_000);
-        const start = Board.now_us();
-        while (Board.now_us() - start < 5_000_000) {}
-    }
+    while (cli.out.pending() != 0) cli.out.send();
+    if (!cli.out.write_whole(header) or !cli.out.write_whole(report)) @panic("ECC KAT repeat does not fit");
+}
+
+fn feasibility_ready() void {
+    cli.out.print("SELFTEST ecc_feasibility READY suite={s} stopped={s}\r\n", .{ kat_suite, ecc_feasibility.stop_name() });
 }
 
 fn init_flash() !Flash {

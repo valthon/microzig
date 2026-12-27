@@ -1,6 +1,6 @@
 # ESP32-C6/H2 ECC: blinded secret scalar multiplication (design)
 
-Covers: modules/p256-ct/, modules/openthread/src/ecp_bridge.zig, modules/openthread/src/ecp_checks.zig, modules/openthread/test/g1_bridge.zig, modules/openthread/src/ecp_provider.c, port/espressif/esp/src/hal/ecc.zig, port/espressif/esp/patches/esp32_h2.zon, port/espressif/esp/patches/esp32_c6.zon, port/espressif/esp/src/hal/radio/ble/smp_hardware.zig, examples/espressif/esp/src/ecc_multiply.zig, examples/espressif/esp/src/ecc_provider.zig, examples/espressif/esp/src/ecc_binding.zig, examples/espressif/esp/src/ecc_kat.zig, examples/espressif/esp/src/ecc_kat_rules.zig
+Covers: modules/p256-ct/, modules/openthread/src/ecp_bridge.zig, modules/openthread/src/ecp_checks.zig, modules/openthread/test/g1_bridge.zig, modules/openthread/src/ecp_provider.c, port/espressif/esp/src/hal/ecc.zig, port/espressif/esp/patches/esp32_h2.zon, port/espressif/esp/patches/esp32_c6.zon, port/espressif/esp/src/hal/radio/ble/smp_hardware.zig, examples/espressif/esp/src/ecc_multiply.zig, examples/espressif/esp/src/ecc_provider.zig, examples/espressif/esp/src/ecc_binding.zig, examples/espressif/esp/src/ecc_kat.zig, examples/espressif/esp/src/ecc_kat_rules.zig, examples/espressif/esp/src/ecc_feasibility.zig, examples/espressif/esp/src/ecc_feasibility_rules.zig, examples/espressif/esp/scripts/ecc_feasibility_power.py
 
 ## Purpose
 
@@ -504,7 +504,7 @@ bridge's rows are done, the others planned:
 | `ecc_provider.zig` `run`, `deployed_run`, `kat_run`, `blinded_run` | `Rng` discarded; secret declined | `Rng` passed to `kat_run`; `blinded_run` serves a secret request on the blinded path with the request's `Rng`, wrapped with its status, done; `deployed_run` still declines secret requests until a key qualifies | `rng_failed(status)` |
 | `ecc_multiply.zig` `Whole.run`, `outcome_of` | `!public` → `unavailable` | `Whole.run_blinded` beside `run`: the bound revision checked before any draw, then the engine's blinded call; `BlindedOutcome.rng_failed` carries the status; both switches exhaustive; `run`'s `Outcome`, which the tally counts, unchanged, done | `Busy` only before acceptance |
 | `ecc_binding.zig` `Entry`, `bind`, `record_error` | `{ chip, optimize, revision, public_max_us }`, one entry per key | adds `secret_max_us`; `record_error` refuses a zero secret cost and a secret cost under `.Debug` | one entry per key, one revision per entry, as today |
-| `ecc_kat.zig` | `adapter_secret_declined`; `secret qualifies=false reason=no_blinding` | becomes `adapter_secret_served` on a bound revision and `adapter_secret_declined_other_revision` otherwise; gates, feasibility mode, secret qualification | Evidence |
+| `ecc_kat.zig` | `adapter_secret_declined`; `secret qualifies=false reason=no_blinding` | becomes `adapter_secret_served` on a bound revision and `adapter_secret_declined_other_revision` otherwise; gates and feasibility mode in `ecc_feasibility.zig`, done for the C6; secret qualification | Evidence |
 | `selftest_ecc.zig` | known answers through `multiply` | adds `multiply_blinded` with a fixed test RNG and a failing RNG | — |
 | BLE SMP `smp_hardware.zig` | `ecc.multiply`, unblinded, `std.mem.eql` | `multiply_blinded` with `random`; constant-time debug-key test | all errors `CryptoFailed` |
 | H2 clocks | panics on change while owned | unchanged rule | — |
@@ -548,9 +548,15 @@ bridge's rows are done, the others planned:
 
 ## Evidence
 
-Gate G1 and the host tests of `p256-ct` and of the bridge's checks exist; the on-chip gates, the
-feasibility image, the qualifications and the other host tests below are the plan the rest of the
-implementation's evidence follows.
+Gate G1 and the host tests of `p256-ct` and of the bridge's checks exist. The on-chip gates and the
+feasibility image exist as the KAT image's two feasibility modes (`ecc_feasibility.zig`, with its
+board-free rules in `ecc_feasibility_rules.zig`, built as `openthread_ecc_feasibility` and
+`openthread_ecc_feasibility_f2` for the XIAO ESP32-C6). Their first run on a board, with 256 pairs
+everywhere and F2 in the one image, is bench #17 (XIAO ESP32-C6): its noise sets the pair counts
+below, and its Q-window probe found the C6 residue that release now zeroes. Bench #18 ran F2 at
+those counts and bench #19 the `main` mode under G3's A/A rules, both on XIAO ESP32-C6. The
+qualifications and the other host tests below are the plan the rest of the implementation's
+evidence follows.
 
 - **Gate G1, disassembly (host, per commit).** Build an object with `-ffunction-sections` (each
   function in its own section, so every call is a relocation) from a root module at the image's
@@ -757,29 +763,265 @@ implementation's evidence follows.
   then `INST`, then `LOAD`, then `STORE` (`mpcer`, C6/H2 TRM v1.2 Register 1.22; one counter,
   Register 1.24). Fixed `k` against random `k`, and fixed against random `r`, 256 interleaved pairs
   each: every count must be identical across all samples (the interval is noise-free), in each
-  optimize mode the record would bind. Positive control: a test build with one branch on a bit of
-  `k` added to Prepare must fail.
+  optimize mode the record would bind. Around the curve check the series is a fixed point against
+  random points. Positive control: one branch on a bit of `k` inside the counted interval, right
+  after Prepare, must fail. This replaces the first design's control, a test build with the branch
+  added to Prepare itself: Prepare is in `p256-ct`, whose one copy in the image is the code G1
+  gates and G2 counts, so a branch added there would need a second image or a second copy of the
+  core, neither of which is the code measured. The counter counts every event between the two
+  reads of `mpccr`, so a branch right after Prepare inside the interval changes the counts as one
+  inside Prepare would: the control still shows that one secret-dependent branch in the interval
+  fails the gate.
 - **Gate G3, low-noise Prepare timing.** The same interval timed in `CYCLE` events with interrupts
-  masked, fixed against random `k`, Welch's t (first and second order). Positive control: a build
-  with a `k`-dependent delay of a few cycles must reach |t| ≥ 4.5; the run prints the smallest
-  delay detected.
-- **F, C6 feasibility image, first.** A mode of the ESP ECC KAT image for the ESP32-C6, before any
-  binding work, in ReleaseSmall:
+  masked, fixed against random `k`, Welch's t (first and second order), over `g3_pairs` interleaved
+  pairs, each side's order drawn at random per pair and each pair after one untimed warm-up pass
+  of Prepare on fresh inputs, so that neither side pays for fetching the core again after the
+  console's read between pairs. The moments stream (Pébay's one-pass update of the central moments
+  up to the fourth), so the second order needs no stored samples. Positive control: a
+  `k`-dependent delay of a few cycles after Prepare must reach |t| ≥ 4.5; the run sweeps the delay,
+  doubling it, and prints the smallest delay detected and the cycles it added; it passes when that
+  delay added 16 cycles or fewer. Two changes from the first design, which asked for a build with
+  a delay of a few cycles and printed the smallest delay detected without a bound. The delay is
+  added after Prepare in the same image, for the reason G2's control gives. And "a few cycles"
+  becomes a bound the control is judged by: without one, a control detected only at a large delay
+  would still pass, while G3 then cannot see a difference of a few cycles, which is what it is for.
+  16 cycles is this design's reading of "a few"; the bound applies to the cycles the step added as
+  measured on the chip, since the delay's own call and loop add cycles beyond the requested
+  count (bench #17 measured 4, 9, 9, 13, 21, 37 and 69 cycles for requests of 1 to 64, 3 to 7
+  over each request; that the call and the loop's counter reads make that excess is a reading of
+  those figures, not measured apart).
+
+  Pair count. Bench #17 ran 256 pairs and detected only at 69 cycles, so the bound failed while
+  G3 itself passed. A control adds `δ` when bit 0 of `k` is set: always on the fixed side (`k` has
+  bit 0 set), on about half of the random side, so the means differ by `δ/2`. The first design
+  chose the pair count from a fit that took each control step's t to vary by 1 about its
+  expectation. G3's noise does not behave that way. Bench #17's base was flat, by inference: the
+  fixed side's 256 samples all 667,458 cycles, and the random side's too but one at 668,582. The
+  run printed no count or spread for the base, only `t1=-1.00 t2=-1.00 fixed_max_cycles=667458
+  random_max_cycles=668582` and, over the same 512 samples, `cost prepare n=512
+  mean_cycles=667460`. Against a flat side, `j` long samples of 1,124 cycles among 256 give
+  |t1| = `sqrt(j·255/(256 − j))`: exactly 1 for `j = 1`, 1.417 for `j = 2`. One long sample in
+  512 gives a mean of 667,458 + 1,124/512 ≈ 667,460.2, which the image's integer mean floors to
+  667,460; two would give 667,462. So the base's spread came, as far as its figures show, from
+  rare long samples, and a t over such samples varies by far more than 1.
+  `scripts/ecc_feasibility_power.py` simulates that model, flat samples plus 1,124 cycles with
+  probability `q` per sample, and prints three findings.
+  - At bench #17's inferred rate (`q` = 1/512) and 256 pairs, each step's raw t1 has a simulated
+    standard deviation of 4.9 to 7.6, so the unit-variance fit does not hold.
+  - The outlier rates under which bench #17's runs are likely span `q` = 1/108 to 1/512. The fit
+    joins the seven control steps (only 69 cycles detected) and the base series' count as
+    inferred above, one long sample in 512, as a binomial term.
+  - Over that span, at 16,640 pairs, the raw t detects 9 cycles with probability 0.24 to 1.000.
+
+  The script also prints that the cropped t detects 4 cycles and more in every simulated series.
+  That follows from the model's construction, not from bench #17: the model's crop drops exactly
+  its long samples, so its cropped sides are flat but for the delay's coin.
+
+  So bench #17 supports no power figure for the raw statistic at 9 cycles, and the design claims
+  none. `g3_pairs` stays at 16,640, the count the first fit gave. Bench #18 run A detected its
+  first step (4 cycles) in both statistics at that count. The target (16 cycles) and the threshold
+  (4.5) are unchanged.
+
+  Cropped statistic (dudect: Reparaz, Balasch and Verbauwhede, "Dude, is my code constant time?",
+  DATE 2017: the post-processing step, cropping at a percentile). Beside the raw t, the image
+  computes the same t over only the samples at or below the 90th percentile of the series' first 256
+  pairs, both sides pooled. A sample equal to the threshold is kept, so a side whose samples are all
+  equal keeps them all. The crop drops the rare long samples that an event outside Prepare adds,
+  such as bench #17's one outlier (inferred, Pair count), which set most of its noise. There is one
+  percentile, set before the run. The base line prints each side's kept count (`cropped_fixed_n`,
+  `cropped_random_n`, each out of `g3_pairs`) and the threshold (`crop_cycles`).
+
+  Degenerate orders. When both sides of an order have no spread, Welch's t is 0/0. The rules then
+  compare the means exactly: equal means pass and unequal means detect. The line prints
+  `<name>_degenerate=true <name>_means_equal=<bool>` in place of a t. The second order (the
+  centred squares) is handled the same way. A side without spread against a side with spread is
+  not degenerate: its t is finite, and large when the means differ.
+
+  A/A steps. A control step adds its delay when bit 0 of the pass's `k` is set: on every fixed
+  pass, and on about half of the random ones. A control step that detects in a statistic for the
+  first time, within the bound, is followed by an A/A step at the same delay over `g3_pairs`
+  pairs. The A/A step runs the control's whole path: Prepare on the side's own `k`, then the same
+  delay function, which loads its key, branches on bit 0 and spins `delay` cycles when the bit is
+  set. Only the key differs. It is a copy of `k` whose bit 0 is a coin drawn for each pass, built
+  before the timed interval, as the control step's copy of `k` is. Both sides then spin on about
+  half their passes. So the A/A step's sides differ in `k`, as a control step's do, but not in how
+  often they spin. Each A/A step prints its own line (`ESPECC g3_aa`), and the sweep's summary line
+  prints how many ran (`aa_steps`), the delay of one that detected (`aa_failed_delay_cycles`) and
+  the verdict (`aa_passes`).
+
+  Why a coin, and not two sides of one class. With both sides drawn from one class, the sides
+  differ only in their label. Every cost of the control path, `k`-dependent or not, then falls on
+  both sides alike, and the step passes whether or not the path costs one class more than the
+  other. Keyed to a coin, the sides keep the control's classes (the fixed `k` against random ones)
+  and every instruction of the control's interval, the spin included. They lose only the delay's
+  dependence on the class. A detection then means that the control path costs a class something
+  besides the delay it was asked to add, which is hypothesis 2 below. A pass means that the control
+  step's difference comes from the class-keyed delay.
+
+  What no A/A step sees. The delay's branch is part of what the control injects. On the fixed side
+  it always goes one way, on the random side either way, so the pattern of its directions differs
+  between the sides only in a control step. An A/A step that kept the branch keyed to the class
+  would no longer be a null. `injected_cycles` does not cover that pattern either. Outside the
+  series it counts eight passes of Prepare and the delay on `gate_k` with bit 0 set, alternating
+  with eight with it cleared, and keeps the least difference (Rules below): the cost of a pass that
+  takes the branch and spins against one that does not, under a strict alternation. It does not
+  measure what the branch costs when one side always takes it and the other takes it at random.
+  The C6 TRM v1.2 §1.2 (Features) lists a "Branch target buffer (BTB) with static branch
+  prediction" in the HP CPU and gives no cycle cost for a taken, not-taken or mispredicted branch
+  or a BTB miss, so whether that cost depends on the pattern is not documented. That residual is
+  not measured.
+
+  Stats lines. The image prints an `ESPECC g3_stats` line for the base series, each control step
+  and each A/A step, raw and cropped. Each line gives each side's count, minimum, maximum, mean
+  and variance, so that a t can be read against the spread that made it.
+
+  Rules, set before bench #19:
+  - The base series passes only when the raw and the cropped t are under 4.5 in both orders. A
+    degenerate order passes only when its means are equal.
+  - A control step that detects in a statistic for the first time, having added at most 16 cycles,
+    is followed by an A/A step at its delay. The A/A step passes on the base's terms, raw and
+    cropped. The detection counts only when it passed.
+  - An A/A step that detects voids the sweep: the sweep ends and neither statistic passes. The A/A
+    verdict needs at least one A/A step, and none that detected.
+  - What a step added (`injected_cycles`) is the least `with − without` over eight tries, leaving
+    out tries that measured less with the delay than without. When every try did, the line prints
+    0 with `injected_saturated=true`, and the step's detection is not kept.
+  - The control passes for a statistic when it first detects at a step that added at most 16
+    cycles, and that step's A/A step passed.
+  - The sweep doubles the delay from 1. It ends once both statistics have detected, or after the
+    first step that added more than 16 cycles (no later detection could pass), or at 64.
+
+  Bench #18 run A. The first control step (4 cycles injected, 16,640 pairs) gave t1 = 112.34,
+  cropped t1 = 129.84 and cropped t2 = −9,844.91. The first fit expected t ≈ 2.7 to 3.6. Two
+  hypotheses could explain the gap, and the run's own figures bear on each differently.
+
+  Hypothesis 1: the noise collapsed after the warm-up pass. The control step had no long samples,
+  and the cropped series had a flat base.
+  - Measured: the t values above. In the base series, the cropped t1 and t2 both printed 0.00, which
+    is what the image's 0/0 guard printed when both sides were flat. The base kept
+    `cropped_n=16357/16368` (fixed/random) of 16,640 samples a side at or below the crop threshold
+    of 667,028 cycles, so 283 fixed and 272 random samples lay above it, about 1.7% of the base's
+    samples, with a maximum of 668,385 on both sides. The base's mean was 667,039 cycles (F3's
+    Prepare figure, which takes the base series' samples), 11 above the threshold.
+  - Inferred: run A printed no variances, so the following rests on the t values alone.
+    - With means differing by `δ/2`, the two sides' variances sum to `n·(δ/2)²/t²`. That is 5.27
+      cycles² raw and 3.95 cropped, where the delay's own coin accounts for 4 (`δ²/4` on the
+      random side). So the cropped series had no base spread beyond the delay.
+    - The raw series had 1.27 cycles² beyond the delay. One long sample of bench #17's size would
+      add about 1,124²/16,640 ≈ 76, so the step had none.
+    - A flat base whose random side is delayed on a share `p` gives cropped t1 =
+      `sqrt(n(1−p)/p)` and t2 = `−sqrt(n·p(1−p))/|1−2p|`, neither of which depends on `δ`.
+      Cropped t1 gives p = 0.4967, and cropped t2 gives 0.4967 or 0.5033. One p fits both
+      figures, as a flat base predicts.
+  - Derived, by arithmetic on the printed figures above: the base's bulk sat at the crop threshold.
+    The kept samples are at most 667,028 cycles and those above it at most 668,385, so a mean of
+    667,039 puts the kept samples' mean between 667,016 and 667,028, and the excursions' mean at
+    least about 660 cycles above the threshold. Run A printed no minimum.
+
+  Hypothesis 1 explains the size of t without any difference between the control and the base.
+
+  Hypothesis 2: the control differs from the measured interval by more than the injected delay.
+  Run A cannot settle this, because it had no A/A step. Bench #19's A/A steps test it: an A/A step
+  that detects at a detecting step's delay means that the control path costs a class more than
+  the delay, and the sweep's verdict is void. One that passes leaves the delay's own branch under
+  the control step's patterns, which is not measured (What no A/A step sees, above).
+
+  Why cropped t2 is −9,844.91. Under a flat base, the random side's samples take two values, base
+  and base + `δ`. Their centred squares are `((1−p)δ)²` and `(pδ)²`, which are nearly equal when p
+  is near 1/2, so the random side's second-order variance almost vanishes and t2 grows as
+  `1/|1−2p|`. The fixed side is flat, so its centred squares are all 0. The figure measures how
+  close p came to 1/2, not the size of a leak. Its sign says that the random side's mean square is
+  the larger. This reading is inferred, from the formula and the p that cropped t1 gives.
+
+  G3, measured on XIAO ESP32-C6, bench #19: passed, under the rules above, in one complete run of
+  the `main` mode with every part passing.
+  - Base series, 16,640 pairs: t1 = −0.01 and t2 = −0.02 raw. The cropped series was degenerate
+    with equal means, so it passed as the rules allow.
+  - Delay 1 (4 cycles injected): raw t1 = 3.62, t2 = 1.11, so raw did not detect; cropped t1 =
+    128.69 detected. Its A/A step did not detect, raw or cropped: t1 = −0.04, t2 = −0.02, cropped
+    0.01 and −0.01.
+  - Delay 2 (9 cycles injected): raw t1 = 5.16 detected, and cropped (127.23) detected too. Its
+    A/A step did not detect, raw or cropped: t1 = 1.43, t2 = 1.31, cropped 1.72 and 0.01.
+  - The control therefore detected 9 cycles raw and 4 cropped ("9 raw, 4 cropped"), both within
+    the 16-cycle bound, and both A/A steps passed. At those delays the A/A steps saw no cost on the
+    control path beyond the injected delay, so Hypothesis 2 does not hold there. The delay's own
+    branch under the control step's patterns stays unmeasured (What no A/A step sees, above).
+- **F, C6 feasibility image, first.** Modes of the ESP ECC KAT image for the ESP32-C6, before any
+  binding work, in ReleaseSmall. Two images, because F2 at the pair count below takes longer than
+  everything else together: `openthread_ecc_feasibility` (mode `main`: G2, G3, F1, F3 and the
+  Q-window wipe check) and `openthread_ecc_feasibility_f2` (mode `f2`: F2 and its control). Both
+  run on one board; feasibility needs both to pass.
   - F0: G1, G2 and G3 pass, with their positive controls failing as they must.
   - F1, the unblinded engine: `hal.ecc.multiply` timed in cycles, the CC310 classes against random
-    scalars on one point (scalar 2 in place of scalar 1), and the point class. Expected to fail; if
-    every class passes, the harness cannot see a known variable latency and F2 proves nothing.
+    scalars on one point (scalar 2 in place of scalar 1), and the point class, 256 pairs each.
+    Expected to fail; if every class passes, the harness cannot see a known variable latency and
+    F2 proves nothing.
   - F2, the blinded prototype through the whole `mbedtls_ecp_mul` call with the image's deployed
-    RNG: the five classes, first-order and second-order (dudect's centred squares) provider t,
-    counted and timed passes, every result compared with software; inner t of the HAL call beside it.
-  - F2 positive control: the same run with a known `k`-dependent delay injected after the calls;
-    the run prints the smallest injected delay its whole-call test detects, which bounds what F2's
-    passes mean.
+    RNG: the five classes, `f2_pairs` interleaved pairs each, first-order and second-order
+    (dudect's centred squares) provider t, inner t of the HAL call beside it. Each sample has a
+    counted pass (the wrapper counts the requests and times the inner call) and a timed pass, and
+    their products must be equal; both products of one pair in `f2_software_every` (16) are also
+    compared with Mbed TLS software, which takes several times as long as both passes, so the timed
+    pass's correctness is checked on every sample and against software on a sixteenth of them.
+    The moments stream, as G3's.
+  - F2 positive control: on the `scalar_one` class, whose fixed side always has the delay's bit
+    set, a known `k`-dependent delay after the blinded call in the timed pass, swept by doubling,
+    `f2_pairs` pairs per step. It runs on one class because the delay is keyed on bit 0 of `k`: on
+    `scalar_one` the fixed side (`k = 1`) always takes it and the random side about half the time,
+    the same known difference at every step, while the fixed side of `scalar_n_minus_one` and
+    `low_weight` never takes it. Target, set before bench #18 from bench #17's noise and the run
+    time, not from F1's leaks: the control passes when its smallest detected delay is at most
+    `f2_control_target_cycles = 4,096` cycles. Derivation: with `V` the sum of the two sides'
+    base variances, the first-order t after `n` pairs is expected at
+    `E[t] = (δ/2) / sqrt((V + δ²/4) / n)`. The derivation assumes each step's t varies by 1 about
+    `E[t]`; bench #17 did not test that assumption for F2. G3's flat base with rare long samples
+    breaks it, while F2's samples spread over the whole series. Bench #17's nine control steps
+    (64 to 16,384 cycles, 256 pairs) then fit `V ≈ 2.94·10⁸` cycles², with a 95% interval of
+    1.76·10⁸ to 5.4·10⁸. At the upper end and `δ = 4,096`,
+    `n = (4.5 + 1.645)² · (5.4·10⁸ + 4.19·10⁶) / 4.19·10⁶ ≈ 4,899`, which rounds up to a multiple
+    of 256 as `f2_pairs = 5,120`. At that count the control is
+    expected at t ≈ 6.3 for 4,096 cycles and 3.2 to 4.3 for 2,048. The target is where 95% power
+    fits the time a bench sitting allows for F2's own image: halving it would need four times the
+    pairs. The sweep runs 2,048 (the largest step with less than even chances at the design
+    noise), 4,096 and 8,192 cycles, ending at the first that detects; 8,192 shows a late detection
+    and fails the target.
+  - F2, measured on XIAO ESP32-C6, bench #18: passed. Every class passed at 5,120 pairs: the largest
+    |t1| was 1.38 (`scalar_one`), the largest |t2| 1.23 (`point`) and the largest inner |t| 1.15
+    (`high_weight`). The control did not detect 2,048 cycles (t1 = 1.69) and detected 4,096 (t1 =
+    6.46), so it met the target at the target itself. The whole-call test therefore does not rule
+    out a leak below about 4,096 cycles, about 0.2% of a call: the run printed no mean, and each
+    class's largest sample on either side was 2.12 to 2.13 million cycles. Below that, the guarantee
+    rests on G2's exact counts, on G3 and on the blinding argument, not on F2.
+  - Samples: a counted or timed pass counts only when its one secret request finished on the
+    blinded path; a request the provider declined or failed runs in Mbed TLS software and fails
+    the sample.
   - F3, cost: mean and maximum of blinded key generation, peer multiplication and signing against
-    software, and Prepare alone.
-  - Pass: F0, every F2 class under 4.5 in both orders in one complete run, every result matches, F1
-    shows at least one class at or over 4.5, F2's control is detected, F3's blinded means are below
-    software's. Otherwise the work stops and goes to David with the t values and costs.
+    software, and Prepare alone (G3's base samples).
+  - Q-window wipe (C6). The C6 TRM lists no Q windows, but bench #17's probe, measured on XIAO
+    ESP32-C6, found the H2's 24 Q words at the same offsets: they hold memory, mode 3 writes them
+    (all 24 nonzero, not the product), and neither the engine's reset nor its memory power-down
+    clears them, so a request's release left words derived from `r` and `s` there for the next owner
+    (inferred: the probe multiplied by 2, not by a request's `r` or `s`). Release now zeroes them on
+    the C6 as on the H2. The check counts the nonzero Q words the driver's own power-up finds
+    (`hal.ecc.q_residue_words`, reset pulse included, the words never leaving the driver): after the
+    run's earlier parts; after its control, one mode-3 multiplication of G by 2 released as the
+    driver released it before the fix (`K`, `PX`, `PY` zeroed, Q left); and after one `multiply` and
+    one `multiply_blinded` of G by 2. Pass: the control computes 2G and leaves words the count sees,
+    and every count after a driver release is zero.
+  - Stop: an `abort` line on the console, or the mode's wall-clock limit (well above its expected
+    run, which the bench request states), ends the run where it is, counted as a failure, and the
+    image rests as after a complete run: it repeats the report and a ready line. The console is
+    read only between pairs and samples, never inside a timed or counted call; the run prints the
+    longest time between two such reads and the parts it began and ended in.
+  - End: the mode's verdict line, or in its place a `STOPPED` line if the run stopped (the parts
+    before the stop keep their lines), then the `abort_poll` line, then the `DONE` line; the
+    repeats carry the whole report.
+  - Pass: in `main`, F0, F1 showing at least one class at or over 4.5, F3's blinded means below
+    software's, the Q-window wipe, every compared result matching and no provider fault or retry;
+    in `f2`, every F2 class under 4.5 in both orders, its control within the target, every
+    compared product matching and no provider fault or retry; each in one complete run of its
+    image. A part that ended early, by a failed call or a stop, passes nothing, whatever it had
+    set. Otherwise the work stops and goes to David with the t values and costs.
 - **Qualification, per key.** F0 and F2 with its control on each chip, revision and optimize mode
   to bind. On the H2 at revision 1.2 or later both configurations, blinding with the security mode
   and blinding alone, interleaved in one sitting with the same classes (decision 2). A t at or over
@@ -815,14 +1057,21 @@ implementation's evidence follows.
   `z = 0` and a coordinate at `p`. `ecc.zig` on a register model of each chip
   (`src/hal/test_ecc_fake.zig`, with `test_ecc_h2_microzig.zig` and `test_ecc_c6_microzig.zig`):
   `multiply_blinded` returns `k·P` from two calls, neither given `k`, call B writing no point and
-  one power-up per request; release zeroes every window the chip has (`K`, `PX`, `PY`, and on the
-  H2 `QX`–`QZ`) before reset and power-down, on the blinded and the public paths; after a `Timeout`
-  in either call reset is pulsed first and no operand is written while the engine runs; an RNG
-  failure and `Busy` write no register; the engine scrub runs once on every return, after the
-  release.
+  one power-up per request; release zeroes every window (`K`, `PX`, `PY`, `QX`–`QZ`, on both
+  chips) before reset and power-down, on the blinded and the public paths, and `q_residue_words`
+  counts the Q words left at power-on and none after a release; after a `Timeout` in either call
+  reset is pulsed first and no operand is written while the engine runs; an RNG failure and
+  `Busy` write no register; the engine scrub runs once on every return, after the release.
   `ecc_multiply.zig`: the blinded product, `rng_failed` with the RNG's status, rejected draws as
   `MBEDTLS_ERR_ECP_RANDOM_FAILED`, every engine error's answer with the output untouched, and a
-  revision other than the bound one never drawing.
+  revision other than the bound one never drawing. `ecc_feasibility_rules.zig`: the classes' fixed
+  scalars, Welch's t of both orders and its degenerate case (sides without spread compared exactly,
+  and printed so), streamed moments against the two-pass ones, the crop, the G2 verdict, G3's A/A
+  rules, the A/A step's delay path against a control step's (a counting clock counts branches, taken
+  branches and clock reads: one branch per pass and the same reads per spin in both, the A/A step's
+  spins independent of the side; it does not model the load or what a branch costs on the chip), the
+  saturating `injected_cycles`, the controls' sweeps and bounds, F2's pair count against the power
+  formula, and each mode's pass needing every part it runs.
   Planned: `ecc_binding.zig`: secret cost refused under `.Debug` and at zero. `modules/openthread`
   host tests: secret muladd routing (one term above one, both, neither) and the image RNG's failure.
 

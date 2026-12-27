@@ -1,0 +1,1021 @@
+//! The ECC KAT image's feasibility modes on the ESP32-C6 (docs/design/esp-ecc-blinding.md,
+//! Evidence, F), run once after the node's `init`, inside its scope. Two images, one mode each,
+//! because F2 alone takes longer than the rest:
+//! - `openthread_ecc_feasibility` (`main`):
+//!   1. Gate G2: with interrupts masked, the performance counter counts `BRANCH_TAKEN`, `INST`,
+//!      `LOAD` and `STORE`, one per pass, around Prepare (fixed against random `k`, and fixed
+//!      against random `r`) and around the curve check (fixed against random points); every count
+//!      must be the same. Its positive control adds a branch on a bit of `k` inside the interval.
+//!   2. Gate G3: Prepare timed in cycles with interrupts masked, `rules.g3_pairs` pairs of fixed
+//!      against random `k`, each pair after an untimed warm-up pass and in a random order; Welch's
+//!      t of the first and second order, raw and cropped; its positive control sweeps a
+//!      `k`-dependent delay, and each step that first detects is followed by an A/A step at the
+//!      same delay, keyed to a coin instead of `k`, which must pass. Each series prints its sides'
+//!      least and largest sample, mean and variance.
+//!   3. F1: `hal.ecc.multiply` alone, timed in cycles over the CC310's classes.
+//!   4. F3: blinded key generation, peer multiplication and signing against software, and the
+//!      cost of Prepare alone.
+//!   5. The Q-window wipe check: what `hal.ecc`'s release leaves in the C6's QX, QY and QZ.
+//! - `openthread_ecc_feasibility_f2` (`f2`): F2, the blinded path through the whole
+//!   `mbedtls_ecp_mul` call with the image's RNG over `rules.f2_pairs` pairs per class, and its
+//!   positive control's delay sweep.
+//! G1, the listing gate, is a host gate: `zig build test` in `modules/p256-ct`.
+//! Its one input is the console's abort line (`rules.abort_command`); it also stops at the mode's
+//! `rules.time_limit_us`. Either ends the run where it is, as completion does. Every line goes
+//! through `print`; the image repeats the report once the run has returned. The console is read
+//! only between pairs and samples, never inside a timed or counted call; the run reports the
+//! longest time between two such reads and the parts it began and ended in.
+const std = @import("std");
+const microzig = @import("microzig");
+const ot = @import("openthread");
+const rules = @import("ecc_feasibility_rules.zig");
+const kat_rules = @import("ecc_kat_rules.zig");
+const kat = @import("ecc_kat.zig");
+const adapter = @import("ecc_provider.zig");
+const cycles = @import("cycle_counter.zig");
+const root = @import("root");
+const c = ot.c;
+const provider = ot.crypto_provider;
+const hal = microzig.hal;
+const ecc = hal.ecc;
+const core = ecc.blinding_core;
+const csr = microzig.cpu.csr;
+const Ts = rules.Ts;
+const pairs = rules.pairs;
+const Mode = rules.Mode;
+
+comptime {
+    if (hal.compatibility.chip != .esp32_c6) @compileError("the feasibility mode is the ESP32-C6's (docs/design/esp-ecc-blinding.md, F)");
+}
+
+extern fn otPlatCryptoRandomGet(buffer: [*c]u8, size: u16) c_int;
+extern fn microzig_sw_ecp_mul([*c]c.mbedtls_ecp_group, [*c]c.mbedtls_ecp_point, [*c]const c.mbedtls_mpi, [*c]const c.mbedtls_ecp_point, ?*const c.mbedtls_f_rng_t, ?*anyopaque) c_int;
+
+/// The class fixed point and the curve check's fixed point: the CAVP ECC CDH peer of `ecc_kat.zig`.
+const peer: [64]u8 = kat.cdh_qx ++ kat.cdh_qy;
+/// Fixed scalars of the gates: `k` with bit 0 set, so the controls' bit is set on the fixed side
+/// and set on about half of the random side; `r` any valid value other than `k`.
+const gate_k = rules.fixed_scalar(.whole, .high_weight).?;
+const gate_r = rules.fixed_scalar(.whole, .scalar_n_minus_one).?;
+
+/// An F1 class's samples, and the calibration batch of a G3 series' crop.
+var fixed_side: [pairs]u32 = undefined;
+var random_side: [pairs]u32 = undefined;
+var pooled: [2 * pairs]u32 = undefined;
+
+fn now_us() u64 {
+    return hal.time.get_time_since_boot().to_us();
+}
+
+/// How the run ended early, if it did.
+var stopped: ?rules.Stop = null;
+var run_start_us: u64 = 0;
+var limit_us: u64 = 0;
+var last_poll_us: u64 = 0;
+var read_line: *const fn () ?[]const u8 = undefined;
+/// How often the console is read, at most: rarely enough that the reads do not crowd the gates'
+/// short pairs, often enough that an abort lands soon after the measurement in progress.
+const poll_interval_us = 100 * std.time.us_per_ms;
+
+/// The part the run is in, for a stop's line and the longest gap between checks.
+var part: rules.Part = .gates;
+var last_check: struct { us: u64 = 0, part: rules.Part = .gates } = .{};
+/// The longest time between two calls of `stopping`, and the parts of its two ends: an abort
+/// waits at most this plus `poll_interval_us` to be read.
+var longest_gap: struct { us: u64 = 0, from: rules.Part = .gates, to: rules.Part = .gates } = .{};
+
+/// Whether the run is to stop. Called only between measurements, never inside a timed or counted
+/// call, so host traffic on the port never falls in a sample.
+fn stopping() bool {
+    if (stopped != null) return true;
+    const now = now_us();
+    const gap = now -% last_check.us;
+    if (gap > longest_gap.us) longest_gap = .{ .us = gap, .from = last_check.part, .to = part };
+    last_check = .{ .us = now, .part = part };
+    if (now -% last_poll_us < poll_interval_us) return false;
+    last_poll_us = now;
+    stopped = rules.stop_for(read_line(), now - run_start_us, limit_us);
+    return stopped != null;
+}
+
+/// `none`, `abort` or `time_limit`, for the idle loop's ready line.
+pub fn stop_name() []const u8 {
+    return if (stopped) |reason| @tagName(reason) else "none";
+}
+
+fn max_of(samples: []const u32) u32 {
+    var m: u32 = 0;
+    for (samples) |s| m = @max(m, s);
+    return m;
+}
+
+/// A random scalar of the gates' `r`, which Prepare accepts: 2 ≤ r < n.
+fn draw_r(random: std.Random) [32]u8 {
+    while (true) {
+        const r = kat_rules.scalar(random);
+        if (std.mem.readInt(u256, &r, .big) >= 2) return r;
+    }
+}
+
+/// x ‖ y of a random point, multiplied on the accelerator as a `public` request would be.
+fn random_point(random: std.Random, generator: ecc.Point(.p256)) ?[64]u8 {
+    const product = ecc.multiply(.p256, kat_rules.scalar(random), generator) catch return null;
+    return product.x ++ product.y;
+}
+
+// ---- Gates G2 and G3: the core on the chip ----
+
+/// Selects one event for the counter and starts it from zero (C6 TRM v1.2 §1.5.2 Registers
+/// 1.22-1.24); null selects `CYCLE`, as `cycle_counter.zig` does.
+fn select(event: ?rules.Event) void {
+    csr.mpcmr.write(.{ .count_en = 0, .count_sat = 0 });
+    if (event) |e| switch (e) {
+        .branch_taken => csr.mpcer.write(.{ .branch_taken = 1 }),
+        .inst => csr.mpcer.write(.{ .inst = 1 }),
+        .load => csr.mpcer.write(.{ .load = 1 }),
+        .store => csr.mpcer.write(.{ .store = 1 }),
+    } else csr.mpcer.write(.{ .cycle = 1 });
+    csr.mpccr.write_raw(0);
+    csr.mpcmr.write(.{ .count_en = 1, .count_sat = 0 });
+}
+
+/// G2's positive control: one branch on bit 0 of `k`, which the counts must show.
+noinline fn branch_on_k(k: *const [32]u8) void {
+    if ((k[31] & 1) != 0) asm volatile ("nop");
+}
+
+/// The cycle counter as `rules.delay_on` reads it. `branch` is the hook the host tests count with
+/// and emits no code here; what `delay_on`'s own branch costs on the chip is not measured apart
+/// (see `injected_cycles`).
+const ChipClock = struct {
+    pub inline fn branch(_: u8) void {}
+
+    pub inline fn read() u32 {
+        return cycles.read();
+    }
+};
+
+/// The positive controls' delay: at least `delay` cycles when bit 0 of `key` is set.
+noinline fn delay_on_key(key: *const [32]u8, delay: u32) void {
+    rules.delay_on(ChipClock, key, delay);
+}
+
+const Interval = enum { prepare, prepare_branch, prepare_delay, curve_check };
+
+/// The selected event over one interval, with interrupts masked. For the curve check `k` and `r`
+/// are the point's x and y. `key` is what the delay reads (`rules.delay_key`).
+fn count(comptime interval: Interval, k: *const [32]u8, r: *const [32]u8, key: *const [32]u8, delay: u32) u32 {
+    var s: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &s);
+    const one: [32]u8 = @as([31]u8, @splat(0)) ++ .{1};
+    const section = microzig.interrupt.enter_critical_section();
+    const start = csr.mpccr.read_raw();
+    const mask = switch (interval) {
+        .prepare => core.blind_prepare(k, r, &s),
+        .prepare_branch => mask: {
+            const m = core.blind_prepare(k, r, &s);
+            branch_on_k(k);
+            break :mask m;
+        },
+        .prepare_delay => mask: {
+            const m = core.blind_prepare(k, r, &s);
+            delay_on_key(key, delay);
+            break :mask m;
+        },
+        .curve_check => core.on_curve(k, r, &one),
+    };
+    const elapsed = csr.mpccr.read_raw() -% start;
+    section.leave();
+    std.mem.doNotOptimizeAway(mask);
+    return elapsed;
+}
+
+const Series = enum { k, r, point };
+
+/// The inputs of one side of one pair: the fixed value or a fresh random one in the series' slot.
+const Pair = struct {
+    first: u1,
+    k: [2][32]u8,
+    r: [2][32]u8,
+
+    /// Fixed against random `k`, a random `r` on each side.
+    fn of_k(random: std.Random) Pair {
+        return .{
+            .first = random.int(u1),
+            .k = .{ gate_k, kat_rules.scalar(random) },
+            .r = .{ draw_r(random), draw_r(random) },
+        };
+    }
+
+    fn draw(series: Series, random: std.Random, generator: ecc.Point(.p256)) ?Pair {
+        var pair: Pair = .{ .first = random.int(u1), .k = undefined, .r = undefined };
+        switch (series) {
+            .k => return of_k(random),
+            .r => {
+                pair.k = .{ kat_rules.scalar(random), kat_rules.scalar(random) };
+                pair.r = .{ gate_r, draw_r(random) };
+            },
+            .point => {
+                const fresh = random_point(random, generator) orelse return null;
+                pair.k = .{ peer[0..32].*, fresh[0..32].* };
+                pair.r = .{ peer[32..].*, fresh[32..].* };
+            },
+        }
+        return pair;
+    }
+};
+
+/// G2 over one interval and series: the spread of each event over both sides of every pair.
+fn g2_series(comptime print: anytype, comptime interval: Interval, series: Series, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256)) ?bool {
+    var spreads: [std.enums.values(rules.Event).len]rules.Spread = @splat(.{});
+    for (std.enums.values(rules.Event), &spreads) |event, *spread| {
+        for (0..pairs) |_| {
+            if (stopping()) return null;
+            const pair = Pair.draw(series, prng.random(), generator) orelse return null;
+            for ([_]u1{ pair.first, pair.first ^ 1 }) |side| {
+                select(event);
+                spread.add(count(interval, &pair.k[side], &pair.r[side], &pair.k[side], 0));
+            }
+        }
+    }
+    var identical = true;
+    for (spreads) |spread| identical = identical and spread.identical();
+    print("ESPECC g2 {s} series={s} branch_taken={d}..{d} inst={d}..{d} load={d}..{d} store={d}..{d} identical={}\r\n", .{
+        @tagName(interval), @tagName(series),
+        spreads[0].min,     spreads[0].max,
+        spreads[1].min,     spreads[1].max,
+        spreads[2].min,     spreads[2].max,
+        spreads[3].min,     spreads[3].max,
+        identical,
+    });
+    return identical;
+}
+
+/// One G3 series: every sample, and those at or below the crop threshold of its first `pairs`
+/// pairs.
+const PrepareSeries = struct { sides: rules.Sides, crop: u32 };
+
+/// G3: Prepare timed in cycles, fixed against random `k`, over `rules.g3_pairs` pairs; with
+/// `.prepare_delay`, followed by `delay` cycles on bit 0 of the key `keying` gives each pass
+/// (`rules.delay_key`: the pass's `k` for a control step, a coin for an A/A step). Before each
+/// pair one untimed pass on fresh inputs, so that neither side pays for fetching the core again
+/// after the console's read between pairs. The first `pairs` pairs are kept to set the crop
+/// threshold, then streamed as the rest are; every sample also goes to `prepare`, when given.
+fn g3_series(comptime interval: Interval, keying: rules.Keying, delay: u32, prng: *std.Random.DefaultPrng, prepare: ?*kat_rules.Figure) ?PrepareSeries {
+    select(null);
+    const random = prng.random();
+    var series: PrepareSeries = .{ .sides = .{}, .crop = std.math.maxInt(u32) };
+    for (0..rules.g3_pairs) |i| {
+        if (stopping()) return null;
+        const pair = Pair.of_k(random);
+        {
+            const k = kat_rules.scalar(random);
+            const r = draw_r(random);
+            const key = rules.delay_key(keying, &k, random.int(u1));
+            _ = count(interval, &k, &r, &key, delay);
+        }
+        for ([_]u1{ pair.first, pair.first ^ 1 }) |side| {
+            const key = rules.delay_key(keying, &pair.k[side], random.int(u1));
+            const elapsed = count(interval, &pair.k[side], &pair.r[side], &key, delay);
+            if (prepare) |figure| figure.add(elapsed);
+            if (i < pairs) {
+                if (side == 0) fixed_side[i] = elapsed else random_side[i] = elapsed;
+            } else series.sides.add(side == 0, elapsed, series.crop);
+        }
+        if (i == pairs - 1) {
+            series.crop = rules.crop_threshold(&fixed_side, &random_side, &pooled);
+            for (fixed_side, random_side) |f, r| {
+                series.sides.add(true, f, series.crop);
+                series.sides.add(false, r, series.crop);
+            }
+        }
+    }
+    return series;
+}
+
+/// The cycles the control's delay adds when the bit is set, over a few tries (`rules.Injected`):
+/// passes with the bit set alternate with passes with it clear, so this is the cost of taking the
+/// branch and spinning against not, under that alternation. It does not measure what the branch
+/// costs when one side always takes it and the other at random, as in a control step.
+fn injected_cycles(delay: u32) rules.Injected {
+    var set = gate_k;
+    set[31] |= 1;
+    var clear = gate_k;
+    clear[31] &= 0xfe;
+    var with: [8]u32 = undefined;
+    var without: [8]u32 = undefined;
+    for (&with, &without) |*w, *wo| {
+        w.* = count(.prepare_delay, &set, &gate_r, &set, delay);
+        wo.* = count(.prepare_delay, &clear, &gate_r, &clear, delay);
+    }
+    return .of(&with, &without);
+}
+
+fn gates(comptime print: anytype, verdict: *rules.Verdict, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256), prepare: *kat_rules.Figure) bool {
+    defer cycles.start();
+    const k = g2_series(print, .prepare, .k, prng, generator) orelse return false;
+    const r = g2_series(print, .prepare, .r, prng, generator) orelse return false;
+    const point = g2_series(print, .curve_check, .point, prng, generator) orelse return false;
+    verdict.g2 = k and r and point;
+    const control = g2_series(print, .prepare_branch, .k, prng, generator) orelse return false;
+    verdict.g2_control_fails = !control;
+    print("ESPECC g2_control prepare_branch identical={} fails={}\r\n", .{ control, !control });
+
+    const base = g3_series(.prepare, .class, 0, prng, prepare) orelse return false;
+    const raw = base.sides.raw();
+    const cropped = base.sides.cropped();
+    verdict.g3 = raw.passes() and cropped.passes();
+    print("ESPECC g3 prepare n={d} {f} {f} fixed_max_cycles={d} random_max_cycles={d} crop_cycles={d} cropped_fixed_n={d} cropped_random_n={d} {f} {f} passes={}\r\n", .{
+        rules.g3_pairs,                 raw.fields("")[0],               raw.fields("")[1],
+        base.sides.fixed.max,           base.sides.random.max,           base.crop,
+        base.sides.fixed_cropped.count, base.sides.random_cropped.count, cropped.fields("cropped_")[0],
+        cropped.fields("cropped_")[1],  verdict.g3,
+    });
+    g3_stats(print, "base", 0, base);
+
+    var sweep: rules.PrepareSweep = .{};
+    var delay: ?u32 = rules.g3_sweep.first;
+    while (delay) |d| {
+        const step = g3_series(.prepare_delay, .class, d, prng, null) orelse return false;
+        const injected = injected_cycles(d);
+        const step_raw = step.sides.raw();
+        const step_cropped = step.sides.cropped();
+        print("ESPECC g3_control delay_cycles={d} injected_cycles={d} injected_saturated={} {f} {f} crop_cycles={d} {f} {f} detects={} cropped_detects={}\r\n", .{
+            d,
+            injected.cycles,
+            injected.saturated,
+            step_raw.fields("")[0],
+            step_raw.fields("")[1],
+            step.crop,
+            step_cropped.fields("cropped_")[0],
+            step_cropped.fields("cropped_")[1],
+            step_raw.detects(),
+            step_cropped.detects(),
+        });
+        g3_stats(print, "control", d, step);
+        // The A/A step at this delay, when the step's detection needs one to count.
+        var aa: ?rules.Aa = null;
+        if (sweep.needs_aa(injected, step_raw.detects(), step_cropped.detects())) {
+            const aa_series = g3_series(.prepare_delay, .coin, d, prng, null) orelse return false;
+            const result: rules.Aa = .{ .raw = aa_series.sides.raw(), .cropped = aa_series.sides.cropped() };
+            print("ESPECC g3_aa delay_cycles={d} keying=coin {f} {f} crop_cycles={d} {f} {f} passes={} cropped_passes={}\r\n", .{
+                d,
+                result.raw.fields("")[0],
+                result.raw.fields("")[1],
+                aa_series.crop,
+                result.cropped.fields("cropped_")[0],
+                result.cropped.fields("cropped_")[1],
+                result.raw.passes(),
+                result.cropped.passes(),
+            });
+            g3_stats(print, "aa", d, aa_series);
+            aa = result;
+        }
+        delay = sweep.step(d, injected, step_raw.detects(), step_cropped.detects(), aa);
+    }
+    verdict.g3_aa_passes = sweep.aa_passes();
+    verdict.g3_control_detected = sweep.raw_within();
+    verdict.g3_control_cropped_detected = sweep.cropped_within();
+    print("ESPECC g3_control bound_cycles={d} aa_steps={d} aa_failed_delay_cycles={?d} aa_passes={} detected_injected_cycles={?d} cropped_detected_injected_cycles={?d} within_bound={} cropped_within_bound={}\r\n", .{
+        rules.g3_control_max_cycles,
+        sweep.aa_steps,
+        sweep.aa_failed_at,
+        sweep.aa_passes(),
+        if (sweep.raw) |at| at.injected.cycles else null,
+        if (sweep.cropped) |at| at.injected.cycles else null,
+        verdict.g3_control_detected,
+        verdict.g3_control_cropped_detected,
+    });
+    return true;
+}
+
+/// One G3 series' sides, raw and cropped: count, least and largest sample, mean and variance
+/// (n - 1), in cycles.
+fn g3_stats(comptime print: anytype, comptime series: []const u8, delay: u32, sides: PrepareSeries) void {
+    const Stat = struct { name: []const u8, fixed: rules.Stream, random: rules.Stream };
+    for ([_]Stat{
+        .{ .name = "raw", .fixed = sides.sides.fixed, .random = sides.sides.random },
+        .{ .name = "cropped", .fixed = sides.sides.fixed_cropped, .random = sides.sides.random_cropped },
+    }) |stat| {
+        print("ESPECC g3_stats series=" ++ series ++ " delay_cycles={d} stat={s} fixed_n={d} fixed_min={?d} fixed_max={?d} fixed_mean={d:.3} fixed_var={d:.3} random_n={d} random_min={?d} random_max={?d} random_mean={d:.3} random_var={d:.3}\r\n", .{
+            delay,
+            stat.name,
+            stat.fixed.count,
+            if (stat.fixed.count == 0) null else stat.fixed.min,
+            if (stat.fixed.count == 0) null else stat.fixed.max,
+            stat.fixed.mean,
+            stat.fixed.variance(),
+            stat.random.count,
+            if (stat.random.count == 0) null else stat.random.min,
+            if (stat.random.count == 0) null else stat.random.max,
+            stat.random.mean,
+            stat.random.variance(),
+        });
+    }
+}
+
+// ---- F1: the unblinded engine ----
+
+fn f1(comptime print: anytype, verdict: *rules.Verdict, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256)) bool {
+    const random = prng.random();
+    const fixed_point: ecc.Point(.p256) = .{ .x = kat.cdh_qx, .y = kat.cdh_qy };
+    for (std.enums.values(rules.Class)) |class| {
+        for (0..pairs) |i| {
+            if (stopping()) return false;
+            const first = random.int(u1);
+            var scalars: [2][32]u8 = .{ rules.fixed_scalar(.engine, class) orelse kat_rules.scalar(random), kat_rules.scalar(random) };
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&scalars));
+            var points: [2]ecc.Point(.p256) = .{ fixed_point, fixed_point };
+            if (class == .point) {
+                const fresh = random_point(random, generator) orelse return false;
+                points[1] = .{ .x = fresh[0..32].*, .y = fresh[32..].* };
+            }
+            for ([_]u1{ first, first ^ 1 }) |side| {
+                const start = cycles.read();
+                const product = ecc.multiply(.p256, scalars[side], points[side]) catch |err| {
+                    print("ESPECC f1 {s}: {s}\r\n", .{ rules.class_name(.engine, class), @errorName(err) });
+                    return false;
+                };
+                const elapsed = cycles.read() -% start;
+                std.mem.doNotOptimizeAway(product);
+                if (side == 0) fixed_side[i] = elapsed else random_side[i] = elapsed;
+            }
+        }
+        const ts = Ts.of(&fixed_side, &random_side);
+        verdict.f1_shows_difference = verdict.f1_shows_difference or ts.detects();
+        print("ESPECC f1 {s} n={d} {f} {f} fixed_max_cycles={d} random_max_cycles={d} detects={}\r\n", .{
+            rules.class_name(.engine, class), pairs, ts.fields("")[0], ts.fields("")[1], max_of(&fixed_side), max_of(&random_side), ts.detects(),
+        });
+    }
+    return true;
+}
+
+// ---- The wrapper `run` enters while F2 and F3 hold it ----
+
+/// What the counted wrapper saw since the last `reset`.
+const Seen = struct {
+    secret_requests: u32 = 0,
+    secret_done: u32 = 0,
+    public_requests: u32 = 0,
+    /// Cycles of the last secret `blinded_run`.
+    inner: u32 = 0,
+};
+var seen: Seen = .{};
+/// F2's positive control: the delay its timed wrapper adds after the blinded call.
+var control_delay: u32 = 0;
+
+/// The counted passes: secret requests on the blinded path, timed inside; public requests on
+/// the deployed path.
+fn counted_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, rng: provider.Rng) ?provider.Failure {
+    if (secrecy == .public) {
+        seen.public_requests += 1;
+        return adapter.deployed_run(out, scalar, point, secrecy);
+    }
+    seen.secret_requests += 1;
+    const start = cycles.read();
+    const failure = adapter.blinded_run(out, scalar, point, rng);
+    seen.inner = cycles.read() -% start;
+    if (failure == null) seen.secret_done += 1;
+    return failure;
+}
+
+/// The timed passes: the same paths, counted as the counted passes are but not timed inside, and
+/// the control's delay.
+fn timed_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, rng: provider.Rng) ?provider.Failure {
+    if (secrecy == .public) {
+        seen.public_requests += 1;
+        return adapter.deployed_run(out, scalar, point, secrecy);
+    }
+    seen.secret_requests += 1;
+    const failure = adapter.blinded_run(out, scalar, point, rng);
+    if (failure == null) seen.secret_done += 1;
+    if (control_delay != 0) delay_on_key(scalar, control_delay);
+    return failure;
+}
+
+// ---- F2: the blinded path through the whole call ----
+
+/// One mbedtls scalar and point.
+const Term = struct {
+    m: c.mbedtls_mpi,
+    p: c.mbedtls_ecp_point,
+
+    fn init(self: *Term) void {
+        c.mbedtls_mpi_init(&self.m);
+        c.mbedtls_ecp_point_init(&self.p);
+    }
+
+    fn free(self: *Term) void {
+        c.mbedtls_mpi_free(&self.m);
+        c.mbedtls_ecp_point_free(&self.p);
+    }
+
+    fn load(self: *Term, group: *const c.mbedtls_ecp_group, scalar: *const [32]u8, point: *const [64]u8) bool {
+        const encoded = [1]u8{4} ++ point.*;
+        return c.mbedtls_mpi_read_binary(&self.m, scalar, scalar.len) == 0 and
+            c.mbedtls_ecp_point_read_binary(group, &self.p, &encoded, encoded.len) == 0;
+    }
+};
+
+fn encode(group: *const c.mbedtls_ecp_group, point: *const c.mbedtls_ecp_point, bytes: *[65]u8) bool {
+    var len: usize = 0;
+    return c.mbedtls_ecp_point_write_binary(group, point, c.MBEDTLS_ECP_PF_UNCOMPRESSED, &len, bytes, bytes.len) == 0;
+}
+
+const Whole = struct { provider: u32, inner: u32 };
+
+/// The timed pass of one term: `mbedtls_ecp_mul` on the hardware group, taken once more when an
+/// entropy reseed fell in it. A sample counts only when its one secret request finished on the
+/// blinded path: one the provider declined ran in software and is no sample of it. The product
+/// goes to `bytes`.
+fn timed_whole(comptime print: anytype, group: *c.mbedtls_ecp_group, term: *const Term, bytes: *[65]u8) ?u32 {
+    adapter.kat_run = timed_run;
+    var out: c.mbedtls_ecp_point = undefined;
+    c.mbedtls_ecp_point_init(&out);
+    defer c.mbedtls_ecp_point_free(&out);
+    var retaken = false;
+    while (true) {
+        const entropy_before = root.entropy_calls;
+        const faults_before = provider.counts(.p256).faults;
+        seen = .{};
+        const start = cycles.read();
+        const rc = c.mbedtls_ecp_mul(group, &out, &term.m, &term.p, kat.stack_rng, null);
+        const elapsed = cycles.read() -% start;
+        const faulted = provider.counts(.p256).faults != faults_before;
+        switch (kat_rules.judge_call(rc, faulted, root.entropy_calls != entropy_before, retaken)) {
+            .sample => {
+                if (seen.secret_requests != 1 or seen.secret_done != 1 or seen.public_requests != 0) {
+                    print("ESPECC whole timed: secret={d}/{d} public={d}\r\n", .{ seen.secret_done, seen.secret_requests, seen.public_requests });
+                    return null;
+                }
+                return if (encode(group, &out, bytes)) elapsed else null;
+            },
+            .retake => retaken = true,
+            .fault, .call_error, .reseed_again => {
+                print("ESPECC whole timed: rc={d} faulted={} retaken={}\r\n", .{ rc, faulted, retaken });
+                return null;
+            },
+        }
+    }
+}
+
+/// One side of one F2 pair: the counted pass, whose one secret request must finish on the
+/// blinded path, and the timed pass, whose products must be equal; with `software`, also
+/// software's product, which both must equal.
+fn whole_sample(comptime print: anytype, groups: kat.Groups, scalar: *const [32]u8, point: *const [64]u8, software: bool, matches: *bool) ?Whole {
+    var term: Term = undefined;
+    term.init();
+    defer term.free();
+    if (!term.load(groups.hardware, scalar, point)) return null;
+    var counted: [65]u8 = @splat(0);
+    var timed: [65]u8 = @splat(0);
+    var reference_bytes: [65]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &counted);
+    defer std.crypto.secureZero(u8, &timed);
+    defer std.crypto.secureZero(u8, &reference_bytes);
+
+    var out: c.mbedtls_ecp_point = undefined;
+    c.mbedtls_ecp_point_init(&out);
+    defer c.mbedtls_ecp_point_free(&out);
+    adapter.kat_run = counted_run;
+    seen = .{};
+    const faults_before = provider.counts(.p256).faults;
+    const rc = c.mbedtls_ecp_mul(groups.hardware, &out, &term.m, &term.p, kat.stack_rng, null);
+    if (rc != 0 or seen.secret_requests != 1 or seen.secret_done != 1 or seen.public_requests != 0 or
+        provider.counts(.p256).faults != faults_before or !encode(groups.hardware, &out, &counted))
+    {
+        print("ESPECC whole counted: rc={d} secret={d}/{d} public={d}\r\n", .{ rc, seen.secret_done, seen.secret_requests, seen.public_requests });
+        return null;
+    }
+    const inner = seen.inner;
+    const elapsed = timed_whole(print, groups.hardware, &term, &timed) orelse return null;
+    var equal = std.mem.eql(u8, &counted, &timed);
+
+    if (software) {
+        var reference: c.mbedtls_ecp_point = undefined;
+        c.mbedtls_ecp_point_init(&reference);
+        defer c.mbedtls_ecp_point_free(&reference);
+        if (microzig_sw_ecp_mul(groups.reference, &reference, &term.m, &term.p, kat.stack_rng, null) != 0 or
+            !encode(groups.reference, &reference, &reference_bytes)) return null;
+        equal = equal and std.mem.eql(u8, &counted, &reference_bytes);
+    }
+    if (!equal) {
+        if (matches.*) print("ESPECC whole: a product differs (software compared: {})\r\n", .{software});
+        matches.* = false;
+    }
+    return .{ .provider = elapsed, .inner = inner };
+}
+
+/// The inputs of one side of an F2 or control pair.
+fn class_inputs(class: rules.Class, random: std.Random, generator: ecc.Point(.p256), scalars: *[2][32]u8, points: *[2][64]u8) bool {
+    scalars.* = .{ rules.fixed_scalar(.whole, class) orelse kat_rules.scalar(random), kat_rules.scalar(random) };
+    points.* = .{ peer, peer };
+    if (class == .point) points[1] = random_point(random, generator) orelse return false;
+    return true;
+}
+
+fn f2(comptime print: anytype, verdict: *rules.Verdict, groups: kat.Groups, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256)) bool {
+    const random = prng.random();
+    var every_class = true;
+    for (std.enums.values(rules.Class)) |class| {
+        var outer: [2]rules.Stream = .{ .{}, .{} };
+        var inner: [2]rules.Stream = .{ .{}, .{} };
+        var software_checked: u32 = 0;
+        for (0..rules.f2_pairs) |i| {
+            if (stopping()) return false;
+            const first = random.int(u1);
+            const software = i % rules.f2_software_every == 0;
+            var scalars: [2][32]u8 = undefined;
+            var points: [2][64]u8 = undefined;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&scalars));
+            if (!class_inputs(class, random, generator, &scalars, &points)) return false;
+            for ([_]u1{ first, first ^ 1 }) |side| {
+                const sample = whole_sample(print, groups, &scalars[side], &points[side], software, &verdict.results_match) orelse {
+                    print("ESPECC whole_ttest_provider {s}: pair {d} failed\r\n", .{ @tagName(class), i });
+                    return false;
+                };
+                outer[side].add(sample.provider);
+                inner[side].add(sample.inner);
+                software_checked += @intFromBool(software);
+            }
+        }
+        const ts = Ts.of_streams(outer[0], outer[1]);
+        const inner_ts = Ts.of_streams(inner[0], inner[1]);
+        every_class = every_class and ts.passes();
+        print("ESPECC whole_ttest_provider {s} config=blinded n={d} t1={d:.2} t2={d:.2} inner_t={d:.2} fixed_max_cycles={d} random_max_cycles={d} software_checked={d} passes={}\r\n", .{
+            @tagName(class), rules.f2_pairs, ts.t1, ts.t2, inner_ts.t1, outer[0].max, outer[1].max, software_checked, ts.passes(),
+        });
+    }
+    verdict.f2 = every_class;
+    return true;
+}
+
+/// F2's positive control: the timed passes of `scalar_one` with `delay` cycles after the
+/// blinded call when bit 0 of `k` is set (always on the fixed side, k = 1).
+fn f2_control_step(comptime print: anytype, groups: kat.Groups, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256), delay: u32) ?Ts {
+    control_delay = delay;
+    defer control_delay = 0;
+    const random = prng.random();
+    var sides: [2]rules.Stream = .{ .{}, .{} };
+    for (0..rules.f2_pairs) |_| {
+        if (stopping()) return null;
+        const first = random.int(u1);
+        var scalars: [2][32]u8 = undefined;
+        var points: [2][64]u8 = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&scalars));
+        if (!class_inputs(.scalar_one, random, generator, &scalars, &points)) return null;
+        for ([_]u1{ first, first ^ 1 }) |side| {
+            var term: Term = undefined;
+            term.init();
+            defer term.free();
+            if (!term.load(groups.hardware, &scalars[side], &points[side])) return null;
+            var bytes: [65]u8 = undefined;
+            defer std.crypto.secureZero(u8, &bytes);
+            sides[side].add(timed_whole(print, groups.hardware, &term, &bytes) orelse return null);
+        }
+    }
+    return Ts.of_streams(sides[0], sides[1]);
+}
+
+fn f2_control(comptime print: anytype, verdict: *rules.Verdict, groups: kat.Groups, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256)) bool {
+    const Sweep = struct {
+        groups: kat.Groups,
+        prng: *std.Random.DefaultPrng,
+        generator: ecc.Point(.p256),
+        failed: *bool,
+        fn detected(self: @This(), delay: u32) bool {
+            const ts = f2_control_step(print, self.groups, self.prng, self.generator, delay) orelse {
+                self.failed.* = true;
+                return true;
+            };
+            print("ESPECC whole_ttest_control scalar_one n={d} delay_cycles={d} t1={d:.2} t2={d:.2} detects={}\r\n", .{ rules.f2_pairs, delay, ts.t1, ts.t2, ts.detects() });
+            return ts.detects();
+        }
+    };
+    var failed = false;
+    const smallest = rules.smallest_detected(rules.f2_sweep.first, rules.f2_sweep.last, Sweep{
+        .groups = groups,
+        .prng = prng,
+        .generator = generator,
+        .failed = &failed,
+    }, Sweep.detected);
+    if (failed) return false;
+    verdict.f2_control_detected = rules.f2_control_passes(smallest);
+    print("ESPECC whole_ttest_control smallest_detected_cycles={?d} target_cycles={d} within_target={}\r\n", .{ smallest, rules.f2_control_target_cycles, verdict.f2_control_detected });
+    return true;
+}
+
+// ---- F3: cost ----
+
+const cost_samples = 16;
+const cost_operations = [_]kat_rules.Operation{ .keygen, .peer_mul, .sign };
+
+/// One call of `operation` on the blinded path (route `whole`, the counted wrapper, which must
+/// see one secret request finish) or in software (route `steps`, no wrapper), in microseconds.
+fn cost_call(comptime print: anytype, comptime operation: kat_rules.Operation, blinded: bool, groups: kat.Groups, in: *const kat.Inputs, bytes: *[65]u8) ?u64 {
+    ot.set_ecp_route(if (blinded) .whole else .steps);
+    adapter.kat_run = if (blinded) counted_run else null;
+    defer ot.set_ecp_route(.whole);
+    var out: kat.Output = undefined;
+    out.init();
+    defer out.free();
+    seen = .{};
+    const faults_before = provider.counts(.p256).faults;
+    const start = now_us();
+    const rc = kat.entry(operation, false, groups.hardware, in, &out);
+    const elapsed = now_us() - start;
+    const want: u32 = if (blinded) 1 else 0;
+    if (rc != 0 or seen.secret_requests != want or seen.secret_done != want or seen.public_requests != 0 or
+        provider.counts(.p256).faults != faults_before or !out.encode(operation, groups.hardware, bytes))
+    {
+        print("ESPECC cost {s} blinded={}: rc={d} secret={d}/{d} public={d}\r\n", .{ @tagName(operation), blinded, rc, seen.secret_done, seen.secret_requests, seen.public_requests });
+        return null;
+    }
+    return elapsed;
+}
+
+fn f3(comptime print: anytype, verdict: *rules.Verdict, groups: kat.Groups, prng: *std.Random.DefaultPrng, prepare: kat_rules.Figure) bool {
+    var in: kat.Inputs = undefined;
+    in.init();
+    defer in.free();
+    var cheaper = true;
+    inline for (cost_operations) |operation| {
+        var figures: [2]rules.Cost = .{ .{}, .{} };
+        for (0..cost_samples) |sample| {
+            if (stopping()) return false;
+            if (!in.draw(groups, prng.random())) {
+                print("ESPECC cost inputs failed\r\n", .{});
+                return false;
+            }
+            var encoded: [2][65]u8 = @splat(@splat(0));
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&encoded));
+            const first = prng.random().int(u1);
+            for ([_]u1{ first, first ^ 1 }) |side| {
+                const us = cost_call(print, operation, side == 1, groups, &in, &encoded[side]) orelse return false;
+                figures[side].add(us);
+            }
+            if (operation != .keygen and !std.mem.eql(u8, &encoded[0], &encoded[1])) {
+                print("ESPECC cost {s} sample {d}: blinded and software differ\r\n", .{ @tagName(operation), sample });
+                verdict.results_match = false;
+            }
+        }
+        const ok = rules.cheaper(figures[1], figures[0]);
+        cheaper = cheaper and ok;
+        print("ESPECC cost {s} n={d} blinded_mean_us={d} blinded_max_us={d} software_mean_us={d} software_max_us={d} cheaper={}\r\n", .{
+            @tagName(operation), cost_samples, figures[1].mean(), figures[1].max, figures[0].mean(), figures[0].max, ok,
+        });
+    }
+    print("ESPECC cost prepare n={d} mean_cycles={d} max_cycles={d}\r\n", .{ prepare.samples, prepare.mean(), prepare.max });
+    verdict.f3 = cheaper;
+    return true;
+}
+
+// ---- The C6's Q windows ----
+
+/// The image's RNG as the driver's `Rng`.
+fn fill_random(_: *anyopaque, buf: []u8) error{RngFailed}!void {
+    var rest = buf;
+    while (rest.len != 0) {
+        const n: u16 = @intCast(@min(rest.len, std.math.maxInt(u16)));
+        if (otPlatCryptoRandomGet(rest.ptr, n) != 0) return error.RngFailed;
+        rest = rest[n..];
+    }
+}
+
+/// The control of the wipe check: one mode-3 multiplication of G by 2, released as `hal.ecc`
+/// released the engine before it zeroed the C6's Q windows (K, PX and PY zeroed, then reset,
+/// memory power-down and clock off), so that the words mode 3 writes there stay for the next
+/// owner. It powers the engine up as `hal.ecc` does, reset pulse included. The run holds the
+/// node's scope, so nothing else uses the engine. The product, little-endian words of x then y,
+/// goes to `product`; true when the calculation finished.
+fn q_control(generator: ecc.Point(.p256), product: *[16]u32) bool {
+    const ECC = microzig.chip.peripherals.ECC;
+    const CPU = microzig.chip.peripherals.ECC_CPU;
+    const PCR = microzig.chip.peripherals.PCR;
+    const suffixes = .{ "0", "1", "2", "3", "4", "5", "6", "7" };
+    hal.system.enable_clocks_and_release_reset(.{ .crypto_ecc = true });
+    PCR.ECC_PD_CTRL.modify(.{ .ECC_MEM_PD = 0, .ECC_MEM_FORCE_PD = 0 });
+    hal.system.peripheral_reset(.{ .crypto_ecc = true });
+    // K = 2 and P = G, little-endian words as `hal.ecc` writes them; Q cleared, so that what the
+    // count finds there is what this calculation wrote.
+    inline for (suffixes, 0..) |w, i| {
+        @field(CPU, "K" ++ w).write(.{ .VALUE = if (i == 0) 2 else 0 });
+        @field(CPU, "PX" ++ w).write(.{ .VALUE = std.mem.readInt(u32, generator.x[28 - 4 * i ..][0..4], .big) });
+        @field(CPU, "PY" ++ w).write(.{ .VALUE = std.mem.readInt(u32, generator.y[28 - 4 * i ..][0..4], .big) });
+        inline for (.{ "QX", "QY", "QZ" }) |bank| @field(CPU, bank ++ w).write(.{ .VALUE = 0 });
+    }
+    ECC.MULT_INT_ENA.write(.{ .CALC_DONE_INT_ENA = 0 });
+    ECC.MULT_INT_CLR.write(.{ .CALC_DONE_INT_CLR = 1 });
+    ECC.MULT_CONF.write(.{ .KEY_LENGTH = 1, .WORK_MODE = 3, .MEM_CLOCK_GATE_FORCE_ON = 1, .SECURITY_MODE = 0, .START = 1 });
+    var done = false;
+    for (0..10_000_000) |_| {
+        if (ECC.MULT_INT_RAW.read().CALC_DONE_INT_RAW == 1) {
+            done = true;
+            break;
+        }
+    }
+    ECC.MULT_INT_CLR.write(.{ .CALC_DONE_INT_CLR = 1 });
+    // A calculation that did not finish is stopped by the reset pulse.
+    if (!done) hal.system.peripheral_reset(.{ .crypto_ecc = true });
+    inline for (suffixes, 0..) |w, i| {
+        product[i] = @field(CPU, "PX" ++ w).read().VALUE;
+        product[8 + i] = @field(CPU, "PY" ++ w).read().VALUE;
+    }
+    inline for (.{ "K", "PX", "PY" }) |bank| inline for (suffixes) |w| @field(CPU, bank ++ w).write(.{ .VALUE = 0 });
+    hal.system.peripheral_reset_set(.{ .crypto_ecc = true });
+    PCR.ECC_PD_CTRL.modify(.{ .ECC_MEM_PD = 1, .ECC_MEM_FORCE_PU = 0 });
+    hal.system.clocks_enable_clear(.{ .crypto_ecc = true });
+    return done;
+}
+
+fn residue(comptime print: anytype) ?u32 {
+    return ecc.q_residue_words() catch |err| {
+        print("ESPECC q_wipe q_residue_words: {s}\r\n", .{@errorName(err)});
+        return null;
+    };
+}
+
+/// The Q-window wipe check (docs/design/esp-ecc-blinding.md, Evidence, F):
+/// `hal.ecc.q_residue_words` counts the nonzero words of QX, QY and QZ as the driver's own power-up
+/// finds them, after the earlier parts' requests, after the control, and after one `multiply` and
+/// one `multiply_blinded` of G by 2. The control must leave words there; it and `multiply_blinded`
+/// must compute `multiply`'s 2G; no driver release may leave any word.
+fn q_wipe(comptime print: anytype, verdict: *rules.Verdict, generator: ecc.Point(.p256)) bool {
+    const words = 24;
+    const before = residue(print) orelse return false;
+    var product: [16]u32 = undefined;
+    const control_done = q_control(generator, &product);
+    const control_nonzero = residue(print) orelse return false;
+
+    const two: [32]u8 = @as([31]u8, @splat(0)) ++ .{2};
+    const expected = ecc.multiply(.p256, two, generator) catch |err| {
+        print("ESPECC q_wipe multiply: {s}\r\n", .{@errorName(err)});
+        return false;
+    };
+    const after_multiply = residue(print) orelse return false;
+    var expected_words: [16]u32 = undefined;
+    for (0..8) |i| {
+        expected_words[i] = std.mem.readInt(u32, expected.x[28 - 4 * i ..][0..4], .big);
+        expected_words[8 + i] = std.mem.readInt(u32, expected.y[28 - 4 * i ..][0..4], .big);
+    }
+    var dummy: u8 = 0;
+    const rng: ecc.Rng = .{ .context = &dummy, .fill = fill_random };
+    const point = generator.x ++ generator.y;
+    var out: [64]u8 = undefined;
+    ecc.multiply_blinded(&two, &point, rng, &out) catch |err| {
+        print("ESPECC q_wipe multiply_blinded: {s}\r\n", .{@errorName(err)});
+        return false;
+    };
+    const after_blinded = residue(print) orelse return false;
+
+    // The control's product and the blinded product are both 2G, as `multiply` gives it.
+    const product_ok = std.mem.eql(u32, &expected_words, &product) and std.mem.eql(u8, &out, &(expected.x ++ expected.y));
+    verdict.q_control_kept = control_done and product_ok and control_nonzero != 0;
+    verdict.q_wiped = before == 0 and after_multiply == 0 and after_blinded == 0;
+    print("ESPECC q_wipe before={d} control_nonzero={d} after_multiply={d} after_blinded={d} of={d} control_done={} product_ok={} kept={} wiped={}\r\n", .{
+        before, control_nonzero, after_multiply, after_blinded, words, control_done, product_ok, verdict.q_control_kept, verdict.q_wiped,
+    });
+    return true;
+}
+
+// ---- The run ----
+
+/// The run's checks: each prints its `SELFTEST` line and is counted.
+const Checks = struct {
+    passed: u32 = 0,
+    failed: u32 = 0,
+
+    fn check(self: *Checks, comptime print: anytype, name: []const u8, ok: bool) void {
+        if (ok) self.passed += 1 else self.failed += 1;
+        print("SELFTEST ecc_feasibility {s} {s}\r\n", .{ name, if (ok) "PASS" else "FAIL" });
+    }
+
+    /// After a part: true, with the stop counted as a failure and printed, when the run stopped
+    /// in it. The part's own checks are not printed, as they did not run whole.
+    fn ended(self: *Checks, comptime print: anytype) bool {
+        const reason = stopped orelse return false;
+        self.failed += 1;
+        print("SELFTEST ecc_feasibility STOPPED reason={s} during={s}\r\n", .{ @tagName(reason), @tagName(part) });
+        return true;
+    }
+};
+
+/// `line` is the console's next whole line, or null: `CommandLine.read_command`. Prints, in this
+/// order: the mode's lines and checks, a `STOPPED` line if the run stopped, the `abort_poll` line
+/// and the `DONE` line.
+pub fn run(comptime mode: Mode, comptime print: anytype, line: *const fn () ?[]const u8) void {
+    read_line = line;
+    run_start_us = now_us();
+    limit_us = rules.time_limit_us(mode);
+    last_poll_us = run_start_us;
+    part = switch (mode) {
+        .main => .gates,
+        .f2 => .f2,
+    };
+    last_check = .{ .us = run_start_us, .part = part };
+    longest_gap = .{ .from = part, .to = part };
+    stopped = null;
+    var checks: Checks = .{};
+    measure(mode, print, &checks);
+    print("ESPECC abort_poll longest_gap_us={d} from={s} to={s} read_interval_us={d}\r\n", .{
+        longest_gap.us, @tagName(longest_gap.from), @tagName(longest_gap.to), poll_interval_us,
+    });
+    print("SELFTEST ecc_feasibility DONE mode={s} pass={d} fail={d}\r\n", .{ @tagName(mode), checks.passed, checks.failed });
+}
+
+/// Every part of the mode and its verdict.
+fn measure(comptime mode: Mode, comptime print: anytype, checks: *Checks) void {
+    const revision = adapter.chip_revision();
+    print("ESPECC build_key chip={s} optimize={s} revision={d} (v{d}.{d}) mode=feasibility_{s} pairs={d} g3_pairs={d} f2_pairs={d} time_limit_s={d}\r\n", .{
+        @tagName(hal.compatibility.chip), @tagName(@import("builtin").mode), revision,       revision / 100, revision % 100,
+        @tagName(mode),                   pairs,                             rules.g3_pairs, rules.f2_pairs, limit_us / std.time.us_per_s,
+    });
+    cycles.start();
+    defer adapter.kat_run = null;
+    defer ot.set_ecp_route(.whole);
+
+    var group: c.mbedtls_ecp_group = undefined;
+    c.mbedtls_ecp_group_init(&group);
+    defer c.mbedtls_ecp_group_free(&group);
+    var reference: c.mbedtls_ecp_group = undefined;
+    c.mbedtls_ecp_group_init(&reference);
+    defer c.mbedtls_ecp_group_free(&reference);
+    var g: [65]u8 = undefined;
+    if (c.mbedtls_ecp_group_load(&group, c.MBEDTLS_ECP_DP_SECP256R1) != 0 or
+        c.mbedtls_ecp_group_load(&reference, c.MBEDTLS_ECP_DP_SECP256R1) != 0 or
+        !encode(&group, &group.G, &g))
+    {
+        checks.check(print, "load_group", false);
+        return;
+    }
+    const groups: kat.Groups = .{ .hardware = &group, .reference = &reference };
+    const generator: ecc.Point(.p256) = .{ .x = g[1..33].*, .y = g[33..65].* };
+
+    // The classes' random side is drawn from a generator seeded by the image's RNG, so each run
+    // draws new inputs.
+    var seed: [8]u8 = undefined;
+    if (otPlatCryptoRandomGet(&seed, seed.len) != 0) {
+        checks.check(print, "seed", false);
+        return;
+    }
+    var prng = std.Random.DefaultPrng.init(std.mem.readInt(u64, &seed, .little));
+
+    var verdict: rules.Verdict = .{};
+    switch (mode) {
+        .main => {
+            var prepare: kat_rules.Figure = .{};
+            part = .gates;
+            verdict.gates_ran = gates(print, &verdict, &prng, generator, &prepare);
+            if (checks.ended(print)) return;
+            checks.check(print, "gates_ran", verdict.gates_ran);
+            checks.check(print, "g2_counts_identical", verdict.g2);
+            checks.check(print, "g2_control_fails", verdict.g2_control_fails);
+            checks.check(print, "g3_under_threshold", verdict.g3);
+            checks.check(print, "g3_aa_passes", verdict.g3_aa_passes);
+            checks.check(print, "g3_control_detected", verdict.g3_control_detected);
+            checks.check(print, "g3_control_cropped_detected", verdict.g3_control_cropped_detected);
+            part = .f1;
+            verdict.f1_ran = f1(print, &verdict, &prng, generator);
+            if (checks.ended(print)) return;
+            checks.check(print, "f1_ran", verdict.f1_ran);
+            checks.check(print, "f1_shows_difference", verdict.f1_shows_difference);
+            ot.set_ecp_route(.whole);
+            part = .f3;
+            verdict.f3_ran = f3(print, &verdict, groups, &prng, prepare);
+            if (checks.ended(print)) return;
+            checks.check(print, "f3_ran", verdict.f3_ran);
+            checks.check(print, "f3_blinded_cheaper", verdict.f3);
+            part = .q_wipe;
+            verdict.q_wipe_ran = q_wipe(print, &verdict, generator);
+            checks.check(print, "q_wipe_ran", verdict.q_wipe_ran);
+            checks.check(print, "q_control_kept", verdict.q_control_kept);
+            checks.check(print, "q_wiped", verdict.q_wiped);
+        },
+        .f2 => {
+            // Every secret multiplication on the whole route, where `run` enters the wrapper.
+            ot.set_ecp_route(.whole);
+            part = .f2;
+            verdict.f2_ran = f2(print, &verdict, groups, &prng, generator);
+            if (checks.ended(print)) return;
+            checks.check(print, "f2_ran", verdict.f2_ran);
+            checks.check(print, "f2_under_threshold", verdict.f2);
+            part = .f2_control;
+            verdict.f2_control_ran = f2_control(print, &verdict, groups, &prng, generator);
+            if (checks.ended(print)) return;
+            checks.check(print, "f2_control_ran", verdict.f2_control_ran);
+            checks.check(print, "f2_control_detected", verdict.f2_control_detected);
+        },
+    }
+    checks.check(print, "results_match_software", verdict.results_match);
+    const p256 = provider.counts(.p256);
+    verdict.no_faults = p256.faults == 0 and p256.retries == 0;
+    checks.check(print, "p256_no_faults", verdict.no_faults);
+    switch (mode) {
+        .main => print("ESPECC feasibility mode=main f0_on_chip={} f1={} f3={} q_wiped={} results_match={} no_faults={} complete={} passes={} (G1 is the host gate; feasible needs both modes)\r\n", .{
+            verdict.f0_on_chip(), verdict.f1_shows_difference, verdict.f3, verdict.q_wiped, verdict.results_match, verdict.no_faults, verdict.complete(mode), verdict.passes(mode),
+        }),
+        .f2 => print("ESPECC feasibility mode=f2 f2={} f2_control={} results_match={} no_faults={} complete={} passes={} (feasible needs both modes)\r\n", .{
+            verdict.f2, verdict.f2_control_detected, verdict.results_match, verdict.no_faults, verdict.complete(mode), verdict.passes(mode),
+        }),
+    }
+}
