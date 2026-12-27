@@ -249,7 +249,8 @@ The ESP contract is the blinded multiplication of
 gates and qualification; this changes acceleration, not results. Software that handles secret
 values around a provider (scalar arithmetic, range and curve checks, including the bridge's
 `valid_jacobian`) must be branch-free and free of memory accesses indexed by data in the object
-code of every target and optimize mode the image binds, and must not be inlined into a caller
+code of every target and optimize mode the image binds, must scrub the stack below a check of a
+secret once it has run (`p256-ct`'s `on_curve_scrubbed` and `equal32_scrubbed`), and must not be inlined into a caller
 built at another mode, shown by a disassembly gate built from its callers; source-level masks are
 not enough on RV32, where the compiler turns selects into branches. A whole provider that passes
 the request's point to its engine unmasked qualifies for secret service only on a key whose

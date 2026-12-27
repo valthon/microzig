@@ -1,6 +1,6 @@
 # ESP32-C6/H2 ECC: blinded secret scalar multiplication (design)
 
-Covers: modules/p256-ct/, modules/openthread/src/ecp_bridge.zig, modules/openthread/src/ecp_provider.c, port/espressif/esp/src/hal/ecc.zig, port/espressif/esp/patches/esp32_h2.zon, port/espressif/esp/src/hal/radio/ble/smp_hardware.zig, examples/espressif/esp/src/ecc_multiply.zig, examples/espressif/esp/src/ecc_provider.zig, examples/espressif/esp/src/ecc_binding.zig, examples/espressif/esp/src/ecc_kat.zig, examples/espressif/esp/src/ecc_kat_rules.zig
+Covers: modules/p256-ct/, modules/openthread/src/ecp_bridge.zig, modules/openthread/src/ecp_checks.zig, modules/openthread/test/g1_bridge.zig, modules/openthread/src/ecp_provider.c, port/espressif/esp/src/hal/ecc.zig, port/espressif/esp/patches/esp32_h2.zon, port/espressif/esp/src/hal/radio/ble/smp_hardware.zig, examples/espressif/esp/src/ecc_multiply.zig, examples/espressif/esp/src/ecc_provider.zig, examples/espressif/esp/src/ecc_binding.zig, examples/espressif/esp/src/ecc_kat.zig, examples/espressif/esp/src/ecc_kat_rules.zig
 
 ## Purpose
 
@@ -17,10 +17,10 @@ The software around the engine is part of the claim: the scalar arithmetic, the 
 the curve checks of secret values run in one constant-time P-256 primitive whose object code has no
 conditional branch, predicated instruction or data-indexed memory access in any optimize mode an
 image binds, and whose entry points no caller can inline (Constant-time primitive). The same
-primitive replaces std's P-256 field arithmetic in the OpenThread bridge, which today branches on
-secret points on RV32 (Pre-existing defect). The primitive and the two-call request sequence are
-shared code, so a later provider (the EFR32MG24 Secure Engine of the XIAO MG24) supplies only an
-engine adapter (Shared code).
+primitive has replaced std's P-256 field arithmetic in the OpenThread bridge's curve checks, which
+branched on secret points on RV32 (Pre-existing defect). The primitive and the two-call request
+sequence are shared code, so a later provider (the EFR32MG24 Secure Engine of the XIAO MG24)
+supplies only an engine adapter (Shared code).
 
 It does not claim resistance to power, electromagnetic or fault-injection attacks; its claim is
 CPU-observable timing and control flow, as the CC310 design's
@@ -62,45 +62,53 @@ design's shared code. They are not David's decisions; the case each one sends to
 
 ## Code map
 
-Planned; nothing below exists yet unless marked existing.
+Each entry says whether it is done (it exists as described) or planned (a change still to make,
+to a new file or to an existing one).
 
-- `modules/p256-ct/` (new), the shared code (Shared code):
+- `modules/p256-ct/`, the shared code (Shared code), done:
   - `src/ct.zig`, the constant-time core: `Field(modulus)` with 32-bit limbs, Montgomery
     multiplication, add, sub, `from_bytes` returning an in-range mask, `to_bytes`, zero and
     equality masks and `invert` by Fermat, all private. Its public entry points are
-    `pub noinline` (Constant-time primitive): `blind_prepare(k, r) -> (s, ok_mask)`,
-    `scalar_check(k) -> mask`, `on_curve(x, y, z) -> mask` and `equal32(a, b) -> mask`.
+    `pub noinline` (Constant-time primitive), each taking big-endian 32-byte strings by pointer
+    and returning a `u32` mask: `blind_prepare(k, r, s) -> mask`, which writes
+    `s = k·r⁻¹ mod n` to `s` and returns the AND of the draw's masks, `scalar_check(k) -> mask`,
+    `on_curve(x, y, z) -> mask` and `equal32(a, b) -> mask`.
   - `src/blinded.zig`: `Blinded(Engine)`, the request sequence of the Phases table over a
     two-call engine interface (`begin`, `multiply(k, point or keep)`, `read`, `end`), with the
     draw, its rejection rules and the stack scrub. It is hardware-free, so host tests see both
     calls' scalars; it branches only on combined verdicts and reaches the core only through its
     entry points.
+  - `gate/` and `build.zig`: Gate G1 (`g1.py`, `analyze.py`, the positive controls) and
+    `add_g1`, which adds G1 over a package's own callers to that package's tests (Evidence).
 
-  Imported by the ESP port (HAL and BLE SMP), by `modules/openthread` and, prospectively, by the
-  EFR32MG24 port, always as its own module at ReleaseFast (Constant-time primitive). It is a
-  module, not `drivers/`, because it is arithmetic with no device; ports already depend on
-  modules (`riscv32-common`, `rtt`).
-- `modules/openthread/src/ecp_bridge.zig:valid_jacobian` (existing): computed with `p256-ct`
-  instead of `std.crypto.ecc.P256.Fe`; its callers (`microzig_ecp_on_curve`, the result check of
-  `microzig_ecp_multiply`, the step checks) are unchanged.
-- `modules/openthread/src/ecp_provider.c:dispatch_muladd` (existing): secret terms may be taken
-  (Generator, peer and muladd terms), with `microzig_image_rng` as their RNG.
-- `port/espressif/esp/src/hal/ecc.zig` (existing): `calculate` split into `power_up`, a
+  Imported today by `modules/openthread` (the bridge's curve checks); planned: the ESP port (HAL
+  and BLE SMP); prospective: the EFR32MG24 port. Always as its own module at ReleaseFast
+  (Constant-time primitive). It is a module, not `drivers/`, because it is arithmetic with no
+  device; ports already depend on modules (`riscv32-common`, `rtt`).
+- `modules/openthread/src/ecp_checks.zig`, done: the bridge's curve checks on `p256-ct` in place
+  of `std.crypto.ecc.P256.Fe` (Pre-existing defect): `valid_affine` for `microzig_ecp_on_curve`
+  and the result check of `microzig_ecp_multiply`, `valid_jacobian` for the double and add step
+  checks, and `valid_normalized` (`z = 1` and on the curve, one combined verdict) for the
+  normalize step check. `ecp_bridge.zig` calls them and branches only on the finished verdict;
+  `test/g1_bridge.zig` is Gate G1's root over them in `modules/openthread`'s tests.
+- `modules/openthread/src/ecp_provider.c:dispatch_muladd` (existing), planned: secret terms may be
+  taken (Generator, peer and muladd terms), with `microzig_image_rng` as their RNG.
+- `port/espressif/esp/src/hal/ecc.zig` (existing), planned: `calculate` split into `power_up`, a
   non-acquiring `run_mode3`, `zero_operands` and `power_down`, which `calculate` keeps calling under
   its own owner hold; new `multiply_blinded(scalar, point, rng, out) BlindedError!void` running
   `p256_ct.Blinded` over the ESP engine adapter (`begin`: acquire and `power_up`; `multiply`:
-  `run_mode3`; `read`; `end`: `zero_operands`, `power_down`, release) under one hold. `multiply`, `verify` and
-  `multiply_constant_latency` keep their behaviour for public callers.
-- `port/espressif/esp/patches/esp32_h2.zon` (existing): `ECC_CPU` gains `QX0`–`QZ7`
-  (H2 TRM v1.2 §20.3.3 Table 20.3-1, offsets 0x160–0x1BF), so release can zero them.
-- `port/espressif/esp/src/hal/radio/ble/smp_hardware.zig` (existing): `key_pair` and `dh` call
-  `multiply_blinded`; the debug-key comparison becomes a constant-time comparison.
-- `examples/espressif/esp/src/ecc_multiply.zig:Whole` (existing): `run` takes the secrecy and an
-  RNG; `secret` goes to the engine's blinded call; `Outcome` gains `rng_failed`.
-- `examples/espressif/esp/src/ecc_provider.zig` (existing): `run`, `deployed_run` and `kat_run`
-  take the `provider.Rng`; the adapter's RNG context keeps the C status (RNG contract).
-- `examples/espressif/esp/src/ecc_binding.zig:Entry` (existing): gains `secret_max_us`.
-- `examples/espressif/esp/src/ecc_kat.zig`, `ecc_kat_rules.zig` (existing): the gates, the
+  `run_mode3`; `read`; `end`: `zero_operands`, `power_down`, release) under one hold. `multiply`,
+  `verify` and `multiply_constant_latency` keep their behaviour for public callers.
+- `port/espressif/esp/patches/esp32_h2.zon` (existing), planned: `ECC_CPU` gains `QX0`–`QZ7` (H2 TRM
+  v1.2 §20.3.3 Table 20.3-1, offsets 0x160–0x1BF), so release can zero them.
+- `port/espressif/esp/src/hal/radio/ble/smp_hardware.zig` (existing), planned: `key_pair` and `dh`
+  call `multiply_blinded`; the debug-key comparison becomes a constant-time comparison.
+- `examples/espressif/esp/src/ecc_multiply.zig:Whole` (existing), planned: `run` takes the secrecy
+  and an RNG; `secret` goes to the engine's blinded call; `Outcome` gains `rng_failed`.
+- `examples/espressif/esp/src/ecc_provider.zig` (existing), planned: `run`, `deployed_run` and
+  `kat_run` take the `provider.Rng`; the adapter's RNG context keeps the C status (RNG contract).
+- `examples/espressif/esp/src/ecc_binding.zig:Entry` (existing), planned: gains `secret_max_us`.
+- `examples/espressif/esp/src/ecc_kat.zig`, `ecc_kat_rules.zig` (existing), planned: the gates, the
   feasibility mode and the secret qualification (Evidence).
 
 ## Invariants
@@ -183,7 +191,7 @@ point of every secret request as secret, and the dispatcher classifies without r
 | When unmasked `P` is accepted | Only on a key whose whole-call qualification passes the point class: a fixed `P` against a fresh valid `P` per call, a fresh uniformly random scalar on both sides, 256 interleaved pairs, first-order Welch \|t\| < 4.5 and second-order (dudect's centred squares) \|t\| < 4.5 (Evidence) |
 | A key that fails it | Binds no secret entry: the key does not qualify for secret points (EC-JPAKE), and since the dispatcher cannot tell a secret point from a public one, there is no scalar-only service to fall back to silently. The numbers go to David |
 | Masking the point | Designed only after such a failure: an affine re-randomisation such as `r·(P + T) − r·T` with a random point `T`, which needs a constant-time point addition in `p256-ct` and a third accelerator call |
-| Checks on `P` | `p256-ct` only: the dispatcher's curve check through the bridge's `valid_jacobian`, the SMP's peer check; never `hal.ecc`'s `canonical` or another variable-time check |
+| Checks on `P` | `p256-ct` only: the dispatcher's curve check through the bridge's `ecp_checks.valid_affine`, the SMP's peer check; never `hal.ecc`'s `canonical` or another variable-time check |
 
 ### Constant-time primitive (`p256-ct`)
 
@@ -209,9 +217,9 @@ What makes `p256-ct` hold:
 | No inlining into a caller | The module's optimize mode governs only code that stays in the module's functions: a body inlined into a caller is compiled as the caller's code. With `on_curve` a plain `pub fn`, a ReleaseSmall Thumb caller inlined its body and called its Montgomery steps through `blx r6` and `blx r11` with literal-pool targets (review 3's probe). So every public entry point is `pub noinline`, every other function of the core is private, and the inline helpers (`barrier`, `mask_of`, `zero_mask_u32`, the limb loops) are inlined only into the core's own functions. The rule covers the driver too, which is in the same module but outside the core's gate. In the probe, with the entry points as plain `pub fn`, entry bodies were inlined into their callers on every target under every release image mode, `blind_prepare` into the driver among them; with `pub noinline`, none. Gate G1 builds its root from the callers to see it |
 | No loops whose count the code could shorten | Limb loops are `inline for`; byte conversion is explicit shifts (ReleaseSmall rolls `std.mem.readInt` into a byte loop); copies are limb by limb (ReleaseSmall turns a 32-byte copy into a `memcpy` call); wipes are unrolled volatile word stores |
 | Inversion without data-dependent steps | Fermat, `x^(m − 2)`: a square-and-multiply chain over the public exponent, unrolled at compile time, so the sequence of Montgomery multiplications is the same for every input |
-| Range checks without early exit | `from_bytes` returns the borrow of `x − m` as a mask; `r ≥ 2` is the borrow of `r − 2`; `r ≠ k` is the complement of the equality mask (zero mask of the limbwise XOR); each 16-byte half of the draw buffer being nonzero is the complement of a zero mask over its four limbs; `z = 0` is a zero mask; `blind_prepare`'s `ok_mask` is the AND of the draw's masks and only that AND is branched on, by the caller |
+| Range checks without early exit | `from_bytes` returns the borrow of `x − m` as a mask; `r ≥ 2` is the borrow of `r − 2`; `r ≠ k` is the complement of the equality mask (zero mask of the limbwise XOR); each 16-byte half of the draw buffer being nonzero is the complement of a zero mask over its four limbs; `z = 0` is a zero mask; the mask `blind_prepare` returns is the AND of the draw's masks and only that AND is branched on, by the caller |
 | No secret-dependent memory index | No tables; every load and store address is the stack pointer, a pointer argument or a constant, plus a fixed offset. Gate G1 checks it on the core's code (indexed memory). The check rests on two facts it does not see, both of the core's source: every core function takes pointers and returns a mask, and each pointer parameter is `*L`, `*const L`, `*[32]u8` or `*const [32]u8`, so a callee writes at most 32 bytes through a pointer into its caller's frame. The first can be undone by the optimizer, which may promote a private function's pointer argument to the value it points at (the probe's switch control under ReleaseFast and ReleaseSafe images), so G1 also fails a core function that uses an argument register as data. Memory indexed by a secret outside the core (the driver, the dispatcher, the adapters) is excluded by the invariant that they handle secrets only by copying at fixed addresses, which rests on review |
-| Temporaries | The primitive's functions take pointers and wipe their own named locals. Registers and spill slots the compiler creates cannot be wiped from Zig; the driver scrubs a fixed region below its frame after Prepare, from a `noinline` function whose frame is that region. Frames nest, so the region is sized from the deepest call chain below the scrub's caller, the sum of the frame sizes along it (the draw, `blind_prepare`, `invert`, Montgomery multiplication), not from the largest single frame. The scrub size is a constant in the code, and Gate G1 fails, per target, when that chain needs more than the scrub function's frame |
+| Temporaries | The primitive's functions take pointers and wipe their own named locals. Registers and spill slots the compiler creates cannot be wiped from Zig; the driver scrubs a fixed region below its frame once the core has run, on every return before Acquire (a failed draw included), from a `noinline` function called from the same frame as the check and the draw, whose frame is that region. Frames nest, so the region is sized from the deepest call chain below the scrub's caller, the sum of the frame sizes along it (the draw, `blind_prepare`, `invert`, Montgomery multiplication), not from the largest single frame. The scrub size is a constant in the code, and Gate G1 fails, per target, when that chain plus the trap-entry margin (128 bytes, the ESP scheduler's preemption entry, BLE SMP adapter; `TRAP_MARGIN` in `gate/g1.py`) needs more than the scrub writes without a gap below its entry `sp`. A caller's check of a secret value leaves the same spills (for `y·y`, the limbs of `y`), so it calls the scrubbed entries, `on_curve_scrubbed` and `equal32_scrubbed`, which call the same scrub from their own frame after the check; G1 checks them as further callers of the scrub |
 
 The probe that established these rules has the module's structure: a core file (Montgomery
 multiplication, Fermat inversion, `blind_prepare` with every draw mask, `scalar_check`, `on_curve`,
@@ -234,7 +242,8 @@ reuses it with only an engine adapter.
 | The draw of `r`: at most four attempts, the zero-fill, the half checks, `2 ≤ r < n`, `r ≠ k` (RNG contract) | `Blinded`, with the masks in the core's `blind_prepare` |
 | `s = k·r⁻¹ mod n`, the range check of `k` | the core's `blind_prepare`, `scalar_check` |
 | The curve check | the core's `on_curve` |
-| The stack scrub, sized per target by G1 | `Blinded`, after Prepare |
+| The checks of a secret value by a caller (a product, a term, a step intermediate, a fresh private key): the check, then the stack scrub below its frame, on every return | `on_curve_scrubbed`, `equal32_scrubbed` in `blinded.zig`, over the core's `on_curve` and `equal32` and `Blinded`'s scrub |
+| The stack scrub, sized per target by G1 | `Blinded`, once the core has run: after the check of `k` and the last Prepare, on every return before Acquire |
 | The two-call sequence, its phases, errors and wipes | `Blinded(Engine)` |
 | The engine adapter | the provider: ESP `hal.ecc` (C6, H2); the EFR32MG24 port (prospective) |
 
@@ -331,7 +340,7 @@ after a hardware fault draws again through the original RNG (§5, Faults).
 | `s = 0` | Impossible: `k`, `r⁻¹` nonzero modulo prime `n`. |
 | `Q = O`, `R = O` | Impossible for a valid `P` of prime order and `r`, `k` in `[1, n − 1]`; the dispatcher validates `P` first. |
 | Call A's or call B's verification fails | `error.InvalidPoint`, a fault: the input was validated and a correct call A cannot produce an invalid `Q`. |
-| Result off the curve or not canonical | The bridge's constant-time curve check (now `p256-ct`) makes it a fault. |
+| Result off the curve or not canonical | The bridge's constant-time curve check (`ecp_checks.valid_affine`, on `p256-ct`) makes it a fault. |
 
 ### Generator, peer and muladd terms
 
@@ -350,23 +359,29 @@ products stays Mbed TLS's, as §5 says of the legacy muladd path: no new constan
 
 ### Pre-existing defect: std field arithmetic on secret points
 
-`ecp_bridge.zig:valid_jacobian` computes the curve equation with `std.crypto.ecc.P256.Fe`. On RV32
-that code has conditional branches (Constant-time primitive), and three callers give it secret data:
+Before this design's first commit, the bridge's `ecp_bridge.zig:valid_jacobian` computed the curve
+equation with `std.crypto.ecc.P256.Fe`. On RV32 that code has conditional branches (Constant-time
+primitive), and three callers gave it secret data:
 
 - `read_point` (`ecp_provider.c`), through `microzig_ecp_on_curve`, on every P-256 term of every
   `mbedtls_ecp_mul` and muladd, including EC-JPAKE's secret point `K` (`ecjpake.c:749-750`). This
-  runs on ESP images today, even though secret multiplication itself runs in software.
+  ran on ESP images even though secret multiplication itself runs in software.
 - `microzig_ecp_multiply`'s check of the whole result, which this design makes a secret product on
   ESP (an ECDH shared secret, EC-JPAKE's `K`).
 - The step checks (`microzig_steps_double`, `_add`, `_normalize`) on CC310 intermediates; Cortex-M4
   builds had no branch there, but nothing gated it.
 
-Fix: `valid_jacobian` moves to `p256-ct.on_curve` (Jacobian form, no inversion, same verdict
-combination), and Gate G1 runs on it for every target a `p256-ct` provider binds (ESP RV32, nRF52 Cortex-M4 and
-EFR32MG24 Cortex-M33; Shared code), with `p256-ct`
-built as its own ReleaseFast module as every image builds it (Constant-time primitive). It is the
-first commit of this design's implementation stack, ahead of `multiply_blinded`, and it is a fix
-of the PR 253 series' bridge in its own right: no ESP secret entry may be recorded before it
+Fix, done in that commit: the checks moved to `modules/openthread/src/ecp_checks.zig` on
+`p256-ct.on_curve` (Jacobian form, no inversion, same verdicts): `valid_affine` for the term and
+result checks, `valid_jacobian` for the double and add step checks, and `valid_normalized`, which
+combines `equal32(z, 1)` with `on_curve` into one verdict, for the normalize step check (Code map).
+Each calls the scrubbed entries, `on_curve_scrubbed` and `equal32_scrubbed`, so the stack below a
+check of a secret point is scrubbed once the check has run (Constant-time primitive, Temporaries).
+Gate G1 runs on them from `test/g1_bridge.zig` in `modules/openthread`'s tests for every target a
+`p256-ct` provider binds (ESP RV32, nRF52 Cortex-M4 and EFR32MG24 Cortex-M33; Shared code), with
+`p256-ct` built as its own ReleaseFast module as every image builds it (Constant-time primitive).
+It is the first commit of this design's implementation stack, ahead of `multiply_blinded`, and a
+fix of the PR 253 series' bridge in its own right: no ESP secret entry may be recorded before it
 lands.
 
 Other ESP code that touches secrets through std P-256 or variable-time code, found by reading
@@ -393,7 +408,7 @@ Other ESP code that touches secrets through std P-256 or variable-time code, fou
 | Call A | engine; task polls `CALC_DONE_INT_RAW` | `K = r`, `PX`, `PY = P` | done and valid, or `InvalidPoint`, or `Timeout` |
 | Call B | same | `K = s`, `PX`, `PY = Q` in place | done and valid, or `InvalidPoint`, or `Timeout` |
 | Release | `multiply_blinded` | engine | (on `Timeout`: reset pulse first, engine stopped) all operand windows zeroed, reset asserted, memory powered down, clock off, owner released |
-| Check and commit | bridge, dispatcher; SMP adapter | candidate | curve check passes and the result is copied, or a fault |
+| Check and commit | bridge, dispatcher; SMP adapter | candidate | curve check (`on_curve_scrubbed`, the stack below it scrubbed) passes and the result is copied, or a fault |
 | Wipe | every layer | nothing | `s`, the draw buffer, the HAL's result copy and the adapter's `product` cleared |
 
 There is one power-up and one power-down per blinded request, not one per call: the engine stays
@@ -409,6 +424,7 @@ is powered and clocked; after a `Timeout` the reset pulse stops the engine befor
 | H2 crypto clock | `hal/clocks/esp32_h2.zig` | Changing it while the engine is owned panics (`esp32_h2.zig`); the hold is longer, the rule is unchanged. |
 | `k`, `r`, `r⁻¹`, `s`, draw buffer | the blinded call's frame | wiped on every return path |
 | Result `R` | caller's `out`; `ecc_provider.zig` `product`; dispatcher `output` | each layer wipes its copy after handing it on (`whole` already zeroizes `output`) |
+| Limb products and spills of a check of a secret value (the product's curve check in the bridge and the SMP adapter, a term's in `read_point`, the nRF step checks, the SMP's debug-key comparison) | the stack below the scrubbed entry's frame | `on_curve_scrubbed` and `equal32_scrubbed` scrub `scrub_bytes` below their frame after the check, on every return; G1 fails when the check's deepest chain plus the trap-entry margin exceeds it |
 | Caller's RNG, image RNG | the caller, OpenThread | called only in Draw |
 
 ### Events × phases
@@ -468,14 +484,16 @@ policy, not a fallback for an unqualified or failing RNG. SMP has no software pa
 ### Consumer trace
 
 DRIVER_DESIGN.md §7 for the changed contracts (`multiply_blinded`, `p256_ct.Blinded`, `Whole.run`,
-`valid_jacobian`, `dispatch_muladd`):
+the bridge's curve checks, `dispatch_muladd`). "Before" is the tree this design started from; the
+bridge's rows are done, the others planned:
 
-| Consumer | Today | With this design | Errors and lifetime |
+| Consumer | Before | With this design | Errors and lifetime |
 | --- | --- | --- | --- |
 | `ecp_provider.c` `mbedtls_ecp_mul_restartable` | secret, caller RNG, ESP answer `unavailable` | blinded result on a qualified key | RNG status reaches Mbed TLS unchanged; output written only on `done` |
 | `ecp_provider.c` `dispatch_muladd` | secret terms never asked | secret term with scalar above one taken, image RNG | image RNG failure returns `MBEDTLS_ERR_ECP_RANDOM_FAILED` |
-| `ecp_provider.c` `read_point` | `microzig_ecp_on_curve` on std `Fe` | on `p256-ct` | same verdicts |
-| `ecp_bridge.zig` `microzig_ecp_multiply`, `microzig_ecp_has_multiply` | std curve check; mode query | `p256-ct` check; `has_multiply(0)` bound once a secret entry exists | — |
+| `ecp_provider.c` `read_point` | `microzig_ecp_on_curve` on std `Fe` | on `p256-ct` (`ecp_checks.valid_affine`), done | same verdicts |
+| `ecp_bridge.zig` `microzig_ecp_multiply`, `microzig_ecp_has_multiply` | std curve check; mode query | `p256-ct` check (`ecp_checks.valid_affine`), done; `has_multiply(0)` bound once a secret entry exists, planned | — |
+| `ecp_bridge.zig` `microzig_steps_double`, `_add`, `_normalize` | std curve check | `ecp_checks.valid_jacobian`, `valid_normalized` on `p256-ct`, done | same verdicts |
 | `provider.zig` `Multiply` | `secret_max_us` null on ESP | from the record | meaning as ESP's `public_max_us` |
 | `ecc_provider.zig` `run`, `deployed_run`, `kat_run` | `Rng` discarded; secret declined | `Rng` passed, wrapped with its status | `rng_failed(status)` |
 | `ecc_multiply.zig` `Whole.run`, `outcome_of` | `!public` → `unavailable` | secret → engine's blinded call; `Outcome.rng_failed`; switch stays exhaustive | `Busy` only before acceptance |
@@ -524,64 +542,210 @@ DRIVER_DESIGN.md §7 for the changed contracts (`multiply_blinded`, `p256_ct.Bli
 
 ## Evidence
 
-Nothing is implemented; this section is the plan the implementation's evidence follows.
+Gate G1 and the host tests of `p256-ct` and of the bridge's checks exist; the on-chip gates, the
+feasibility image, the qualifications and the other host tests below are the plan the rest of the
+implementation's evidence follows.
 
 - **Gate G1, disassembly (host, per commit).** Build an object with `-ffunction-sections` (each
   function in its own section, so every call is a relocation) from a root module at the image's
-  optimize mode made of the core's real callers (the HAL's `multiply_blinded` through `Blinded`,
-  the SMP's checks, the bridge's `valid_jacobian`), each calling the entry point it calls in the
-  tree, which imports `p256-ct` as its own module at ReleaseFast, as images build it. Targets: the
+  optimize mode made of the core's callers, each calling the entry point it calls in the tree,
+  which imports `p256-ct` as its own module at ReleaseFast, as images build it. Two roots exist:
+  `p256-ct`'s `gate/callers.zig` (`Blinded` over an engine adapter whose registers are extern
+  functions, and the peer and debug-key checks the SMP adapter will make) and
+  `modules/openthread`'s `test/g1_bridge.zig` over the bridge's checks in `src/ecp_checks.zig`.
+  The HAL's `multiply_blinded` and the SMP's checks join through their own packages' roots when
+  they exist (planned). Targets: the
   ESP target (`-target riscv32-freestanding-eabi -mcpu=generic_rv32+m+a+c+zicsr+zifencei`,
   `esp_rv32imac_target`), the nRF52 target (`-target thumb-freestanding-eabihf
   -mcpu=cortex_m4+vfp4d16sp`, `nrf52_target` in `port/nordic/nrf5x/build.zig`) and the EFR32MG24
   target (`-target thumb-freestanding-eabihf -mcpu=cortex_m33+fp_armv8d16sp`,
   `port/silabs/efr32/build.zig`), each under ReleaseSmall, ReleaseFast and ReleaseSafe images.
-  Disassemble with relocations (`llvm-objdump -d -r`). In the core's functions, fail on:
+  Disassemble with relocations (`llvm-objdump -d -r`, with the build's floating-point features
+  as `--mattr`, without which it prints the Cortex-M33 target's VFP instructions as
+  `<unknown>`), from an LLVM major version G1's parsing is tested against (18 and 21; any other
+  fails the gate). With `-ffunction-sections` every function starts its own section, so G1
+  attributes code by section: a symbol inside a section that is not an assembler label, or code
+  outside a function, fails the gate. A function is the core's when its section is one of
+  `ct.zig`'s (`.text.ct.` or `.text..Lct.` and the function's qualified name, after any LLVM
+  hotness prefix), whatever its symbol is called, or when its symbol carries the `ct.` prefix: a
+  core function exported under a name of its own is gated like any other.
+
+  Threat model: G1 checks compiler output. It is there to catch the compiler introducing a
+  secret-dependent branch, table, jump or call into code whose source has none. Hand-written asm
+  is out of the object check's scope and is refused at the source. Before any build, G1 reads
+  every file below the package's `src/`, subdirectories included, and fails when one is not Zig
+  source (an assembly or C file), imports anything but `std`, `builtin` and Zig files inside
+  `src/`, uses `@cImport`, places code with `linksection` or exports it to a named section (code
+  outside the sections G1 gates by: any `section` or `linksection` field, spelled `.section`, as
+  a quoted identifier such as `.@"section"`, or as `@field`'s name; a quoted name it cannot decode
+  and an `@field` whose name is not one string literal are refused too), or holds `asm` anywhere
+  but the mask barrier (`barrier` in `ct.zig`), top-level `comptime` asm included; when the
+  barrier holds more than one, or one that is not exactly `asm volatile ("" : [y] "+r" (y), );`,
+  whitespace aside (an empty template emits no instruction, and no other operand or constraint
+  is allowed); and when the package's
+  `build.zig` adds an assembly, C, object or library input to a module (`addAssemblyFile`,
+  `addCSourceFile`, `addObjectFile`, `linkLibrary` and the like). Comments and string literals
+  are not code to this check. Rules that rest on the compiler following the ABI are named as
+  such below; they do not hold for asm.
+
+  G1 reads instructions through an allowlist, one table per ISA (RV32IMAC; Thumb-2 for
+  Cortex-M4 and Cortex-M33, VFP included). Each entry gives every register the instruction reads
+  and writes, implicit ones and every destination included (the second destination of
+  `umull`, `smull`, `umlal`, `smlal` and its halfword forms, `umaal`, `smlald`, `smlsld`; both
+  core registers of `vmov Rt, Rt2, Sm, Sm1`), each memory access and how its address is formed,
+  and its effect on `sp` and `pc`. A `d` register is the pair of `s` registers it aliases. The
+  condition flags are registers: flag-setting forms write N, Z, C and V, and `adc`, `sbc`, `rrx`,
+  `sel` (GE), `mrs apsr`, every conditional form and `it` read them. The compiler saves and
+  restores the carry in the core with `mrs Rd, apsr` and `msr apsr_nzcvq, Rn`, so those two are in
+  the table, with flag semantics. An instruction or operand form the table does not have is
+  unparsed and fails the gate in a core function and in every function on the scrub's chain;
+  there is no generic fallback. That covers `msr` to anything but the APSR flags (`control`,
+  `basepri`, `psp`, ...), `mrs` of anything but the APSR, RISC-V division, CSR and atomic
+  instructions, and any write to `sp` outside the counted forms. In the core's functions, fail
+  on:
   - a conditional branch (RISC-V `beq`…`bgeu` and their pseudo and compressed forms; Thumb
-    `b<cond>` with or without `.w`/`.n`, `cbz`, `cbnz`);
+    `b<cond>` with or without `.w`/`.n`, `cbz`, `cbnz`), a local jump (`b` or `j` without a
+    relocation), a call without a relocation;
   - a Thumb `it` block of any shape;
-  - a jump or call through a register that is not a return (RISC-V `jr`/`jalr` not resolved to a
-    symbol and not a relocated `auipc` pair; Thumb `blx`/`bx` to a register other than `lr`,
-    `mov pc`, `ldr pc`, `tbb`, `tbh`). G1 resolves no register target: a call through a
-    literal-pool address or into an outlined function fails, which is why the module is built at
-    ReleaseFast (Constant-time primitive);
+  - a jump or call through a register that is not a return or a relocated call (RISC-V `jr`/`jalr`
+    other than the one of a relocated `auipc` pair; Thumb `blx` to any register, `bx` to a
+    register other than `lr`, data processing that writes `pc`, a load into `pc` other than a
+    pop, `tbb`, `tbh`). G1 resolves no register target: a call through a literal-pool address or
+    into an outlined function fails, which is why the module is built at ReleaseFast
+    (Constant-time primitive). A return (RISC-V `ret`, `jr ra`; Thumb `bx lr`, `mov pc, lr`,
+    `pop` or `ldm sp!` with `pc`, `ldr pc, [sp], #4`) and a tail call (a jump relocation: Thumb
+    `b` or `b.w`, RISC-V `j`, or the `jr` of a relocated `auipc` pair) count as such a jump unless they
+    provably go to the return address the function was entered with, with `sp` back at its entry
+    value (the taint pass below);
   - a call relocation to a double-underscore symbol or to `memcpy`, `memset`, `memmove`;
-  - a reference to a function outside the core (an outlined sequence, a caller's code);
+  - a reference to a function outside the core (an outlined sequence, a caller's code), or a
+    call to a symbol the object does not define;
   - indexed memory: a load or store whose address register, or Thumb index register, holds a value
     derived from data. A taint pass over the function's code in order, exact because a function
-    that passes the branch rule is one basic block: the stack pointer, the argument registers and
-    constants (`lui`, `auipc`, `li`, literal-pool loads) are clean, a register copied or offset
-    by an immediate from a clean one is clean, a load is clean only when it reloads a stack slot
-    that a clean register was stored to (slots tracked through every register holding `sp + c`;
-    a call dirties the 32 bytes behind each frame pointer that has reached a callee, the
-    Constant-time primitive's pointer rule), a call dirties the caller-saved registers, and any
-    other result is dirty when any register it reads is;
-  - an argument register used as data rather than as an address, copied, offset or stored to the
-    frame: a pointer argument the optimizer promoted to the value it points at.
+    that passes the branch and local-jump rules is one basic block. Clean at entry: `sp`, `pc`,
+    the RISC-V `zero`, `gp` and `tp`, and the argument registers (every core function takes
+    pointers and returns a mask); everything else, the flags included, is data. Constants (`lui`,
+    `auipc`, `li`, `movw`, `mov #imm`, literal-pool loads) are clean, a register copied or offset
+    by an immediate from a clean one is clean, a load is clean only when it reloads a
+    4-byte-aligned stack slot of the function's own frame that a clean register was stored to
+    (slots tracked through every register holding `sp + c`), and any other result, a flag
+    included, is dirty when any register or flag it reads is; a conditional write keeps a dirty
+    destination dirty. So a borrow that reaches a table index through the carry flag (`subs`,
+    `sbcs`) is data. A spilled pointer the pass cannot follow fails the gate. A call or tail call
+    counts too when an argument register the callee reads is not clean: the callee takes it as a
+    pointer (every core function takes pointers), so it is an address formed from data. The
+    registers checked are those the callee's code reads before writing them, through its own
+    calls and tail calls, and every argument register when the callee is not in the listing or is
+    on a recursive chain;
+  - an argument register read as data rather than used as an address: by an instruction
+    computing a new value from it, by a copy or immediate offset of it that writes or may write a
+    condition flag (`movs`, `adds`, `subs`: the flags are then a function of the value it holds),
+    as an index register, or stored anywhere but a slot of the frame. That is a pointer argument
+    the optimizer promoted to the value it points at; a plain copy or offset of it, and a store of
+    it to the frame, keep it a pointer.
 
-  Over the whole object, fail on a function outside the core that refers to a core function other
-  than an entry point (an inlined body), on an entry point with no symbol, on a listed caller with
-  no relocation to the entry point it must call, and on the scrub: the deepest call chain below
-  the scrub's caller, over its other callees, needing more than the scrub function's frame, a
-  recursive chain, or a stack adjustment G1 cannot parse. The deepest chain is the largest sum of
-  frame sizes along a path of the call graph, a frame being every `sp` decrement in the function
-  (RISC-V `addi sp, sp, −N`; Thumb `push`, `vpush`, `sub sp`), the edges being relocations to
-  functions, address references included. G1 prints it with its chain, per target and image mode.
+  Calls rest on compiler ABI: a call dirties the caller-saved registers and the flags, and writes
+  the caller's frame only through the frame pointers that reached it, each by at most 32 bytes
+  (the Constant-time primitive's pointer rule), so it dirties the 32 bytes behind each escaped
+  frame pointer and unmarks nothing else. G1 does not check that a callee keeps to this, and asm
+  need not; that is the source check's reason. A callee writing its caller's saved return
+  address through a pointer it was not given is the case this leaves out.
+
+  The same pass follows the return address. `lr` or `ra` holds it at entry; a register copy keeps
+  it; a 4-byte-aligned word store of it into the frame marks the slot, and a load from a marked
+  slot restores it. A slot is unmarked once `sp` has been above it (an exception may overwrite
+  it), by a store into it, and by a call that may write it through an escaped frame pointer; a
+  call clobbers `lr` and `ra`. A store the pass cannot place inside the function's own frame at
+  a known 4-byte-aligned slot unmarks every slot: a misaligned word store, a narrower store
+  crossing a slot boundary, a store at or above the entry `sp`, a store through a register that is neither `sp`-based nor an argument pointer, and
+  a store through an argument pointer with a register offset. A store through an argument
+  pointer at an immediate offset writes the caller's memory and unmarks nothing (compiler ABI, as
+  for calls).
+
+  Over the whole object, fail on a function outside the core that refers by any relocation, a call
+  or an address, to a core function other than an entry point (an inlined body), on an entry point
+  with no symbol, on a listed caller with no relocation to the entry point it must call, and on
+  the scrub: the deepest call chain below the scrub's caller, over its other callees, plus the
+  trap-entry margin, needing more than the scrub function writes without a gap below its entry `sp`, a recursive chain, or a write to `sp` that G1 cannot prove
+  to be a constant adjustment of `sp` itself, in a core function or in any function on the
+  scrub's chain (its caller, the scrub function and every function the caller reaches). `sp`
+  copied from or computed in another register, or loaded, is such a write, a frame-pointer
+  restore included. The deepest chain is the largest sum of frame sizes along a path of the call
+  graph, a frame being every `sp` decrement in the function (RISC-V `addi sp, sp, −N`; Thumb
+  `push`, `vpush`, `sub sp`, `add sp` of a negative immediate, `stmdb`/`vstmdb`/`ldmdb` with `sp!`, a load
+  or store with a negative writeback on `sp`), the edges being relocations to functions, address
+  references included. G1 prints it with its chain, per target and image mode. The written
+  bytes come from running the scrub function's code over its listing: it takes no input, so every
+  value it computes is a constant or `sp` plus a constant and every branch it takes is decided; a
+  scrub whose code G1 cannot follow this way fails. Its frame can be larger than what it writes
+  (a frame pointer's slot, a buffer it fills only in part), so the frame does not count.
+  `p256-ct`'s `build.zig` declares the module without frame pointers, and G1 builds it so: on
+  RV32 with a frame pointer, the compiler leaves a word between the scrub's saved registers and
+  its buffer that the scrub does not write. G1 takes the module's root and options from that
+  declaration (`add_g1` passes them), and fails when it leaves `omit_frame_pointer` out (the
+  module then inherits the image's setting, which G1 does not see) or sets an option G1 has no
+  flag for.
 
   What G1 cannot see: a timing difference inside an instruction (a multiply whose latency depends
-  on its operands), code outside the core handling a secret (review, Invariants), and the pointer
-  rule its indexed-memory pass assumes (review of the core's signatures).
+  on its operands), code outside the core handling a secret (review, Invariants), the pointer
+  rule its indexed-memory pass and its call rule assume (review of the core's signatures), and a
+  callee that breaks the ABI (out of scope with asm, above).
 
   Positive controls in the same run, each of which must fail for its named reason or the check is
-  broken: std's `Scalar.invert`/`mul` and `Fe` operations on RV32 (conditional branches); the core
-  at the image's mode in the Thumb ReleaseSmall builds (register-indirect calls, outlined code);
-  the core with the barrier on the finished mask only, on Thumb (`it` blocks); the core with its
-  entry points as plain `pub fn` on every target and image mode (an inlined entry body, missing
-  entry symbols); a call through a function-pointer table added to the core, on every target
+  broken. Module options: the declaration without `omit_frame_pointer`, with an option G1 has no
+  flag for, and with a root outside `src/` (each refused before any build). Source: the core with
+  an added asm block, the barrier's template set to `nop`, the barrier with an extra `"{sp}"`
+  input (not the barrier's exact statement), and the module copies the asm controls below are
+  built from (asm outside the barrier); asm in a file in a subdirectory of `src/` that the core
+  imports, and top-level `comptime` asm (asm outside the barrier); an import of a file outside the package; a C import; an assembly file beside the
+  source (not Zig source); a function with a `linksection`; an export to a named section with
+  the field spelled `.section`, `.@"section"`, `.@"sec\x74ion"` and set through `@field`; and a
+  `build.zig` adding an assembly file and one adding a C source (an input G1 does not see).
+  Compiled Zig: the design with `p256-ct` built with frame pointers, on RV32 (scrub short);
+  std's `Scalar.invert`/`mul` and `Fe` operations on RV32 (conditional branches); the core at the
+  image's mode in the Thumb ReleaseSmall builds (register-indirect calls, outlined code); the core
+  with the barrier on the finished mask only, on Thumb (`it` blocks); the core with its entry
+  points as plain `pub fn` on every target and image mode (an inlined entry body, missing entry
+  symbols); a call through a function-pointer table added to the core, on every target
   (register-indirect jump: RV32 `jalr`, Thumb `blx`); a `switch` on a data byte added to the core
   (a table load, or the promoted argument); a stack array indexed by a data byte (indexed memory);
-  the driver's scrub cut to 256 bytes (scrub short). The gate is a script in the module's tests,
-  run by `zig build test`, and by the ports' tests for their targets.
+  the borrow of a 64-bit subtraction indexing a two-entry volatile stack table, which on Thumb
+  reaches the index through the carry flag (indexed memory); a pointer argument the optimizer
+  promotes to the limb it points at, whose borrow less 5 indexes such a table (on Thumb through
+  the carry flag of a `subs` of the argument register: the promoted argument; on RV32 and in
+  ReleaseSmall images, where the code differs, the promoted argument or indexed memory); a core
+  function passing a pointer chosen by a data bit, an element of a stack table, to another core
+  function, by a call and by a tail call into a global table (indexed memory); a function of
+  `ct.zig` exported under its own name, with a loop on data (conditional branches); the driver's
+  scrub cut to 256 bytes, its buffer kept at full size with its loop writing only 256 bytes, and
+  its loop skipping one word near the top of its buffer (scrub short); a call from the core to a
+  symbol the object does not define (foreign reference). Asm in a copy of the core, each
+  breaking one rule G1 claims for compiler output, built without frame pointers as the module
+  is, so that no compiler frame around the asm makes its return fail on `sp` alone in
+  ReleaseFast and ReleaseSafe images: on
+  Thumb, jumps written as `add pc`, `mov pc` and `ldr pc` (register-indirect jump); returns
+  through `lr` or `ra` loaded from data, through the saved return-address slot after a store of
+  data over it, after a store of data at or above the entry `sp`, after a misaligned word store
+  over the slot, after a halfword store crossing into it, and after a store the pass cannot place (register-indirect jump); a tail call to
+  another core function with `lr` or `ra` loaded from data (register-indirect jump; its target is
+  exported under a fixed name so that the control resolves in ReleaseSmall images, which name the
+  core's other symbols `.Lct.*`); on Thumb, a long multiply-accumulate writing data into its
+  second destination, used as `lr` for a return (register-indirect jump) and as an index
+  (indexed memory), and `vmov r2, lr, s0, s1` before a return (register-indirect jump); on Thumb,
+  `msr control` with its value set by a `mov`, and `mrs` of `control` on its own (unparsed, each
+  by that one instruction); on Thumb, `movs` of an argument register, its flags read into an index
+  by `mrs apsr` where the target has DSP (the promoted argument); `sp` moved by a register in the core and in the driver's draw, `sp`
+  lowered through a register copy in the core, and on RV32 `sp` set from another register plus a
+  constant in the core (unparsed stack adjustment). Listings: the design listing with a function
+  header inserted inside a core function (unparsed listing); the inlinable listings with every
+  relocation from outside the core to a core internal rewritten as an address relocation (an
+  inlined body found by an address reference), and a caller and the core cut from the
+  ReleaseSmall inlinable listing, its calls to core internals removed on Thumb (leaving the
+  compiler's literal-pool address words) and rewritten as addresses on RV32 (the same). Every
+  control runs on each target it names under all three image modes. The gate
+  is a script in `p256-ct`'s tests, run by its `zig build test` with the controls and by
+  `modules/openthread`'s over the bridge's checks; the ports' tests will run it over their callers
+  (planned).
 - **Gate G2, on-chip control flow (C6 and H2).** In the KAT image, with interrupts masked, read
   `mpccr` around Prepare and around the curve check, counting one event per pass: `BRANCH_TAKEN`,
   then `INST`, then `LOAD`, then `STORE` (`mpcer`, C6/H2 TRM v1.2 Register 1.22; one counter,
@@ -630,18 +794,22 @@ Nothing is implemented; this section is the plan the implementation's evidence f
   five classes on the private key against random keys, and the point class on the peer key;
   `key_pair` through a KAT-only hook that supplies the private-key draw, same classes. Gates G1 and
   G2 cover the SMP's Prepare and checks.
-- **Host tests.** `p256-ct`'s `blinded.zig` with a fake two-call engine (the module's
+- **Host tests.** Done: `p256-ct`'s `blinded.zig` with a fake two-call engine (the module's
   `zig build test`): two calls, neither scalar equal to `k`,
   call B writes `K` only, product `k·P`; RNG error, four rejections, a silent no-fill and a zero
-  half return `RngFailed` before `begin`; `Busy` at `begin` writes nothing; every engine error after
+  half return `RngFailed` before `begin`; the stack is scrubbed once on every return, after the
+  check of `k`, the last fill and the last Prepare and before `begin`, an order the test hook
+  records as one sequence; `Busy` at `begin` writes nothing; every engine error after
   `begin` is a fault and still runs `end`; `r = k` is rejected; `k = 0` and `k ≥ n` are refused
-  before the draw. `ecc.zig` with the fake microzig
+  before the draw. `p256-ct`'s `ct.zig`: agreement with an integer reference and std over the full
+  256-bit range of `k` and `r` (top bits set, values around `n` and `2²⁵⁶ − 1`), and each draw
+  mask failing alone (`k = 0`, `k ≥ n`, `r < 2`, `r ≥ n`, `r = k`, either half zero); `on_curve`
+  and `equal32` likewise. `modules/openthread`'s `ecp_checks.zig`:
+  the three checks' verdicts on the generator, a scaled Jacobian copy, a point off the curve,
+  `z = 0` and a coordinate at `p`. Planned: `ecc.zig` with the fake microzig
   (`src/hal/test_ecc_h2_microzig.zig`, extended with the operand windows and the PCR fields):
   release zeroes `K`, `PX`, `PY`, `QX`–`QZ` before reset and power-down, and after a `Timeout` pulses
-  reset first. `p256-ct`: agreement with an integer reference and std over the full 256-bit
-  range of `k` and `r` (top bits set, values around `n` and `2²⁵⁶ − 1`), and each draw mask
-  failing alone (`k = 0`, `k ≥ n`, `r < 2`, `r ≥ n`, `r = k`, either half zero).
-  `ecc_multiply.zig`: `rng_failed` and its status, unbound revision never draws. `ecc_binding.zig`:
+  reset first. `ecc_multiply.zig`: `rng_failed` and its status, unbound revision never draws. `ecc_binding.zig`:
   secret cost refused under `.Debug` and at zero. `modules/openthread` host tests: secret muladd
   routing (one term above one, both, neither) and the image RNG's failure.
 

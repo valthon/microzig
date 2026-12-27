@@ -1,4 +1,5 @@
 const std = @import("std");
+const p256_ct = @import("p256_ct");
 
 pub const Role = enum { ftd, mtd, rcp };
 
@@ -190,6 +191,18 @@ pub fn build(b: *std.Build) void {
     software_crypto_tests.root_module.addCSourceFile(.{ .file = b.path("test/crypto.c"), .flags = tls_flags });
 
     const test_step = b.step("test", "Run host tests");
+    // Gate G1 over the bridge's curve checks, for every target a hardware provider binds.
+    for ([_]p256_ct.G1_Target{ .rv32, .m4, .m33 }) |g1_target| {
+        test_step.dependOn(p256_ct.add_g1(b, b.dependency("p256_ct", .{}).builder, .{
+            .target = g1_target,
+            .root = b.path("test/g1_bridge.zig"),
+            .modules = &.{.{ .name = "ecp_checks", .file = b.path("src/ecp_checks.zig") }},
+            .entries = "on_curve,equal32",
+            .callers = "g1_valid_jacobian=on_curve,g1_valid_affine=on_curve,g1_valid_normalized=on_curve,g1_valid_normalized=equal32," ++
+                "blinded.on_curve_scrubbed=on_curve,blinded.equal32_scrubbed=equal32",
+            .scrub = "scrub_stack",
+        }));
+    }
     test_step.dependOn(&b.addRunArtifact(software_crypto_tests).step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(radio_tests).step);
@@ -332,6 +345,10 @@ const cxx_flags: []const []const u8 = &.{
 };
 
 const tls_flags: []const []const u8 = &.{ "-std=c11", "-ffunction-sections", "-fdata-sections" };
+
+fn p256_ct_module(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    return b.dependency("p256_ct", .{ .target = target, .optimize = .fast }).module("p256_ct");
+}
 
 fn configure(
     b: *std.Build,
@@ -519,6 +536,9 @@ fn configure_platform(
     options.addOption(bool, "crypto_multiply", features.crypto_multiply);
     options.addOption(bool, "crypto_reference", features.crypto_reference);
     module.addOptions("openthread_options", options);
+    // The bridge's curve checks, always at ReleaseFast: Gate G1 holds for that build
+    // (docs/design/esp-ecc-blinding.md, Constant-time primitive).
+    module.addImport("p256_ct", p256_ct_module(b, target));
 
     const tls_headers = features.crypto_steps or features.crypto_self_test or features.test_ecp;
     const translate = translate_api(b, upstream, features.role == .rcp, target, optimize);

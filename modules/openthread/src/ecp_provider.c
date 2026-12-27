@@ -125,9 +125,9 @@ static mbedtls_ct_condition_t read_coordinate(const mbedtls_mpi *value, const mb
  * mbedtls_mpi_cmp_mpi, which scan for the top nonzero limb (bignum.c:944-948),
  * and reduces with the MPI arithmetic. Here each coordinate is read at a fixed
  * width as in read_scalar, a coordinate out of range is replaced by zero so the
- * field sees canonical bytes, the curve equation is std's constant-time P-256
- * field arithmetic in the bridge (ecp_bridge.zig), and only the final verdict
- * is branched on. The time depends on the limb counts of X, Y and Z alone.
+ * field sees canonical bytes, the curve equation is p256-ct's constant-time
+ * arithmetic in the bridge (ecp_bridge.zig, through ecp_checks.zig's
+ * valid_affine), and only the final verdict is branched on. The time depends on the limb counts of X, Y and Z alone.
  * Upstream's one other outcome, an allocation failure in its arithmetic, has
  * no counterpart: nothing here allocates. */
 static int read_point(const mbedtls_ecp_group *group, const mbedtls_ecp_point *point, microzig_affine *bytes)

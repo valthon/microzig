@@ -376,10 +376,12 @@ adapter's `run` the dispatcher and the bridge handle the same values:
   limbs above it, reads each sign as a mask and compares each coordinate with p by
   `mbedtls_mpi_core_lt_ct` (`ecp_provider.c:105-118`). A coordinate out of range is replaced
   by zero with `mbedtls_ct_mpi_uint_if_else_0`, so the bytes handed on are always canonical. The curve
-  equation is std's constant-time P-256 field arithmetic in the bridge (`ecp_bridge.zig:89-96`),
-  through `valid_jacobian` (`:98-109`), which the result check uses too; `Fe.fromBytes` compares with p by
-  `timing_safe.compare` and, on canonical bytes, never rejects. Only the final verdict is
-  branched on. The adapter's affine bytes are the ones `read_point` wrote, so the time of the
+  equation is `p256-ct`'s constant-time arithmetic in the bridge (`microzig_ecp_on_curve`,
+  through `ecp_checks.zig`'s `valid_affine`), which the result and step checks use too; it
+  compares each coordinate with p by a mask and, on canonical bytes, never rejects. Each check
+  is `p256-ct`'s `on_curve_scrubbed` (with `equal32_scrubbed` for the normalize step's z = 1), which
+  scrubs the stack below it after the check, so the limb products of a secret term (EC-JPAKE's
+  `K`), product or step intermediate do not stay there. Only the final verdict is branched on. The adapter's affine bytes are the ones `read_point` wrote, so the time of the
   point's check and conversion follows the three limb counts and no limb's value. Upstream's
   one other outcome, an allocation failure inside its arithmetic, has no counterpart, since
   `read_point` allocates nothing. A rejected point leaves no bytes behind
@@ -392,8 +394,9 @@ adapter's `run` the dispatcher and the bridge handle the same values:
   fallback, taken when no whole call ran or a recoverable fault came back, are upstream's own
   multiplication on the caller's MPI point, which runs upstream's `mbedtls_ecp_check_pubkey`
   again (`ecp.c:2633`); that is the step route's existing behavior, not the whole route's.
-- The result is checked on the curve in the bridge, by std's constant-time P-256 field
-  arithmetic (`ecp_bridge.zig:83-86`), and a point off the curve is the same fault as before.
+- The result is checked on the curve in the bridge, by `p256-ct`'s constant-time arithmetic
+  (`ecp_checks.zig`'s `valid_affine`, `ecp_bridge.zig:83-86`), and a point off the curve is the
+  same fault as before.
   The dispatcher then reads it back from 32 bytes per coordinate
   (`ecp_provider.c:183`, `:16-22`). `mbedtls_mpi_read_binary` sizes the MPI by the buffer length, not by the value
   (`bignum.c:825-843`). The commit is a swap of two structures
@@ -661,7 +664,7 @@ Failures:
 | Not initialized; mode not bound, which in the KAT image includes its route setting at `steps` (Routes); a generator term | Before hardware. The dispatcher takes the route of the last column above; not a fault, and allowed under `fail` |
 | `error.Busy` from the first bracket | `unavailable`: `call` returns it before it writes `ENABLE` (`core.zig:119`, `:129`), so nothing was accepted. Acceptance is that first `ENABLE = 1` write |
 | `error.Busy` from a later bracket, `error.HardwareFault` from any, or a zero Z before the inversion | `hardware_fault`. The dispatcher returns `MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED` (`ecp_provider.c:267-268`) with no software retry, under the image's `fail` policy (decision 5) |
-| Result not canonical or not on the curve | the bridge's constant-time curve check of every whole result turns it into the same fault (`ecp_bridge.zig:83-86`) |
+| Result not canonical or not on the curve | the bridge's constant-time curve check of every whole result, followed by the stack scrub (`p256-ct`'s `on_curve_scrubbed`), turns it into the same fault (`ecp_bridge.zig:83-86`) |
 | The software part of a verification fails (allocation, group load) | its own Mbed TLS error |
 | Any failure | The caller's output is unchanged: the result is committed from the candidate on success only (`ecp_provider.c:272`, `:359`) |
 

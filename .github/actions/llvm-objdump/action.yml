@@ -1,0 +1,16 @@
+name: Install llvm-objdump for Gate G1
+description: >
+  Install LLVM 18's llvm-objdump, a major version whose listings Gate G1's parsing is tested
+  against (TESTED_LLVM in modules/p256-ct/gate/g1.py), and point LLVM_OBJDUMP at it for the
+  job's later steps. Run it before any step whose zig build runs the gate.
+
+runs:
+  using: composite
+  steps:
+    - name: Install llvm-18
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends llvm-18
+        /usr/bin/llvm-objdump-18 --version
+        echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18" >> "$GITHUB_ENV"
