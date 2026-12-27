@@ -7,13 +7,13 @@ and Zigbee adapters and the hooks of the power driver are designs.
 
 ## Purpose
 
-[Phase 4](efr32mg24.md) gives the consumers in this repository random numbers, SHA-256, P-256 and AES-128
-blocks from hardware. The chip has two engines for this:
+[Phase 4](efr32mg24.md) gives the consumers in this repository random numbers, SHA-256, P-256, AES-128 blocks
+and the CCM of Bluetooth LE packets from hardware. The chip has two engines for this:
 
 | Engine | Reached through | Used for |
 | --- | --- | --- |
 | Secure Engine (SE), a second processor | SEMAILBOX, one command at a time | random numbers, SHA-256, P-256 |
-| RADIOAES | its own registers and DMA | AES-128 blocks |
+| RADIOAES | its own registers and DMA | AES-128 blocks, CCM of Bluetooth LE packets |
 
 **The HAL sends every AES block to RADIOAES.** It takes about 6 µs there. The shortest mailbox command takes
 about 0.2 ms (see [Timing](#timing-budget)), and the mailbox cannot be used from a radio callback. Consumers
@@ -44,7 +44,8 @@ both, the SDK is the source. "Measured" means measured on the XIAO MG24 at 78 MH
   register model on the host.
 - `hal/sha256.zig`: `compress`, which picks the SE or software, and the std-shaped `Sha256`.
 - `hal/radioaes.zig`, `radioaes_sequence.zig`: the only owner of RADIOAES. `init(seed)`, `encrypt_block`,
-  `quiet` for the power driver, and `Cipher` for `drivers/src/ieee802154/ccm.zig`.
+  `ccm_ble` for the [Bluetooth driver](efr32-ble.md) with its limit `packet_budget`, `quiet` for the power driver,
+  and `Cipher` for `drivers/src/ieee802154/ccm.zig`.
 - `hal/smp_crypto.zig`: the `SMP_Crypto` provider over both.
 - `hal/atomic.zig`: the masked section `mask_interrupts` and its fixed level, moved out of
   `hal/radio/platform.zig` so that an image without the radio has it too. `hal.radio.mask_interrupts` stays as
@@ -520,19 +521,21 @@ generator never draws it, so a second attempt would only hide a broken one.
 
 ## RADIOAES
 
-One call encrypts one AES-128 block in ECB. CCM\*, CMAC and the rest are built from it in shared code.
+`encrypt_block` encrypts one AES-128 block in ECB. CCM\*, CMAC and the rest are built from it in shared code.
+`ccm_ble` encrypts or decrypts one Bluetooth LE packet with the engine's own CCM mode, as one operation. Both run the
+same steps under the same phases.
 
 ### Operation
 
 `encrypt_block(key, input, output)`:
 
 1. Enter the masked section of `hal/atomic.zig` and take the start time. In `off` leave with `Unavailable`, in
-   `block` with `WrongContext`. Otherwise keep the phase found and set `block`.
+   `running` with `WrongContext`. Otherwise keep the phase found and set `running`.
 2. Set `CMU_CLKEN0.RADIOAES` and `CMU_RADIOCLKCTRL.EN` through the SET aliases, on every call and before any
    RADIOAES register, then DSB and ISB. The radio clock is off after a reset (measured), RAIL also controls it,
    and the SDK does the same (`sli_radioaes_acquire`). The driver never clears either.
 3. If the phase was `late`, look at `STATUS` once. Busy: set `late` again and leave with `Unavailable`. Idle: the
-   old block is over, wipe it.
+   old operation is over. DMB, then wipe its memory, which may belong to the other kind of call.
 4. Wait until `STATUS` shows fetcher, pusher and soft reset idle. At the limit set `idle` and leave with
    `Timeout`. Nothing is staged yet.
 5. Advance the mask, copy key and input to static memory, clear the error flags, enable scatter-gather in
@@ -544,38 +547,70 @@ One call encrypts one AES-128 block in ECB. CCM\*, CMAC and the rest are built f
    key, input and output, set `late`, restore BASEPRI and return `Timeout`.
 7. Wipe key, input and output, set `idle`, restore BASEPRI.
 
+`ccm_ble(key, nonce, header, payload, mic)` takes 0 to 251 bytes of payload, without the MIC, and changes them in
+place. `mic` is a union: `write` encrypts and takes the MIC, `check` decrypts and holds the received one. The payload
+length is checked first. Then the steps above run with these differences:
+
+- Step 5 stages the key, the [first blocks](#descriptors), the payload and a received MIC, sets the mode, and links
+  the descriptors for this length and direction. The payload is copied in words, since the copy is masked time.
+- In step 6 an encryption copies MIC and payload to the caller. For a decryption the engine writes the difference
+  between the MIC that it computed and the received one. Only if that is zero does the plaintext leave static memory.
+  Otherwise the call returns `AuthenticationFailed`.
+- Step 5 sets the word for the MIC or the difference to ones, so an engine that writes nothing confirms no MIC. For an
+  encryption, ones beside an unchanged payload are an `EngineFault`. For an empty payload this refuses one right MIC in
+  2^32.
+- Every error wipes the caller's payload, and the MIC of an encryption, after the masked section. So no error leaves
+  a plaintext that could go on the air, or a ciphertext that could pass for a decrypted packet.
+
+`header` is the additional data of the CCM: the first byte of the PDU with NESN, SN and MD cleared (Core Vol 6
+Part E §2.2). The caller clears them, and builds the nonce.
+
 **The masked section** raises BASEPRI to level 3 with `basepri_max` and restores the old value. This is the
 level of RAIL's own atomic sections (SDK `sl_core.h`), and it is a constant. `radio.Options.priority` cannot be
 set below 3, by a compile error, so the section always holds off every RAIL handler, whatever priority the image
 gives them. That makes the call safe from a radio callback, from lower interrupts and from the foreground, and
 no RAIL code runs between steps 1 and 7. `init` and `quiet` use the same section, and in `late` take steps 2 and
-3. Handlers above level 3 must not call it. One that interrupts a block gets `WrongContext`.
+3. Handlers above level 3 must not call it. One that interrupts a block or a packet gets `WrongContext`.
 
-**One limit covers both waits.** It has passed 30 µs after the start of the masked section, or when the call has
-looked at `STATUS` a fixed number of times. The rest of the call, copies and wiping, is part of the 6 µs that a
-whole block takes. So the section stays below the 50 µs that the 802.15.4 driver allows its own sections, on the
+**One limit covers both waits.** For a block it has passed 30 µs after the start of the masked section, or when the
+call has looked at `STATUS` a fixed number of times. The rest of the call, copies and wiping, is part of the 6 µs
+that a whole block takes. So the section stays below the 50 µs that the 802.15.4 driver allows its own sections, on the
 failure path too. A CCM\* is many blocks, and radio callbacks can run between any two of them. A handler above
-level 3 can lengthen a section, so an image that adds one has to count it.
+level 3 can lengthen a section, so an image that adds one has to count it. If it delays the last look and the engine
+is idle by then, the call succeeds: the limit ends the wait for an engine that does not answer, and a complete result
+is right at any time.
 
 **The number of looks** bounds the time when the cycle counter stands still. `clocks.wait` does not: its iteration
 limit is the budget in CPU cycles, and each iteration takes several cycles, so with a stopped counter it ends far
-too late. The driver has its own loop and divides 40 µs by the longest measured cost of one look, so a running
+too late. The driver has its own loop and divides 40 µs by the longest cost of a look, the mean of a wait, so a running
 counter ends the wait first. The shortest cost times that number must still be at least twice the longest normal
 wait. The number holds for the CPU clock at which the cost was measured, and another clock does not compile without
 its own measurement. The self-test checks both ends, and times the whole masked failure path against `hal.time`,
 with the cycle counter stopped.
 
+**The limit of a packet grows with its length.** A CCM needs three AES operations, for the two first blocks and the
+MIC, and two for each started block of 16 bytes of payload. The limit is that of a block and 180 cycles for each of
+these operations, twice what an operation costs with its share of the copies. So a packet has twice its normal time, as
+a block has, and the limit of a full packet is below the 150 µs between two packets of a connection event. The
+number of looks grows for each operation by the same time divided by the shortest cost of a look. So a stopped counter
+never ends a packet earlier than a running one could finish it, but it makes a failed call longer than the limit in
+time.
+
+A packet's section can be longer than the 50 µs of the 802.15.4 driver. That rule does not hold for `ccm_ble`: only
+an image with the Bluetooth driver calls it, and that driver counts it among its own masked sections.
+
 **After a limit in step 6** the phase is `late`. The descriptors stay as they are, for the same reason as in the
 [mailbox](#late-commands). Until the engine has finished, a call takes one look, and `init` changes neither mask nor
-descriptors. A late output block, which can be a piece of CCM\* keystream, stays unread in static memory until the
-next look that finds the engine idle wipes it.
+descriptors. A late output, which can be a piece of CCM\* keystream or the plaintext of a packet, stays unread in
+static memory until the next look that finds the engine idle wipes it. The driver keeps which words those are, so a
+block finishes a late packet and a packet a late block.
 
 `CTRL` has stop and soft-reset bits, but no source gives a sequence for them, so the driver does not use them.
 
 ### Descriptors
 
-Four fetch descriptors and one push descriptor, all static and constant after `init`. Each has a data address,
-the next address or 1, a length and a tag (`sli_protocol_crypto_radioaes.c`).
+Each descriptor has a data address, the next address or 1, a length and a tag (`sli_protocol_crypto_radioaes.c`).
+A block uses four fetch descriptors and one push descriptor, all static and constant after `init`:
 
 | Order | Data | Note |
 | --- | --- | --- |
@@ -586,6 +621,28 @@ the next address or 1, a length and a tag (`sli_protocol_crypto_radioaes.c`).
 | push | output, 16 bytes | last |
 
 Key, input and output are byte strings in FIPS 197 order, without any swap.
+
+A packet has up to six fetch and five push descriptors, static and linked for each call. Lengths and tags are those
+of `aes_ccm_radio`, which `aes_ccm_ble` calls:
+
+| Order | Data | Note |
+| --- | --- | --- |
+| 1 | mask, 4 bytes | the same word as for a block |
+| 2 | mode word: CCM, AES-128, encrypt or decrypt | configuration |
+| 3 | key, 16 bytes | configuration, key offset |
+| 4 | B0 of the CCM and the additional data, 19 bytes: 0x49, nonce, length; 0, 1, `header` | tagged as header, 13 bytes of padding |
+| 5 | payload | left out if empty; padded to 16 bytes |
+| 6 | received MIC, 4 bytes | only to decrypt; 12 bytes of padding |
+| push 1 | the first blocks again, 32 bytes | discarded, address 0 |
+| push 2 | payload | left out if empty |
+| push 3 | padding of the payload | discarded; left out if there is none |
+| push 4 | MIC, or the difference to the received one, 4 bytes | |
+| push 5 | the rest of that block, 12 bytes | discarded, last |
+
+The engine adds the padding by itself, from a count in the tag. The last fetch descriptor, whichever it is, has the
+final tag. Length and additional data are below 256 bytes, so the high bytes of their big-endian lengths are 0. The
+payload is encrypted in place in static memory, as the vendor's driver does it in the caller's. The descriptors, the
+mode and the data are apart from those of a block, and linked only into images that call `ccm_ble`.
 
 **Mask.** The engine hides its key schedule and data with a 32-bit mask, whose top bit must be set. The SDK
 starts from a random value and takes `(mask + 1) | 0x8000_0000` for each operation
@@ -609,32 +666,35 @@ stays `Unavailable`. No block ever runs with a fixed mask.
 | Phase | Hardware | Entered by | Left by |
 | --- | --- | --- | --- |
 | `off` | idle: a reset of the core also resets the EM0 and EM1 peripherals (RM Figure 12.6) | reset | `init(seed)` |
-| `idle` | no block of this driver | `init`, end of a call, a look that finds a late block finished | `encrypt_block` |
-| `block` | fetches and pushes | step 1 | the end of the same masked section |
-| `late` | may still run a block that nobody waits for | the limit in step 6 | the next `encrypt_block`, `init` or `quiet` that finds the engine idle |
+| `idle` | no operation of this driver | `init`, end of a call, a look that finds a late operation finished | `encrypt_block`, `ccm_ble` |
+| `running` | fetches and pushes | step 1 | the end of the same masked section |
+| `late` | may still run an operation that nobody waits for | the limit in step 6 | the next `encrypt_block`, `ccm_ble`, `init` or `quiet` that finds the engine idle |
 
-| Event or call | `off` | `idle` | `block` | `late` |
+| Event or call | `off` | `idle` | `running` | `late` |
 | --- | --- | --- | --- | --- |
-| engine idle, no error flag | n/a | the normal state | return the block | seen by the next look: wipe, `idle` |
-| engine idle, nothing written | n/a | n/a | `EngineFault` | the same as without an error flag |
+| engine idle, no error flag | n/a | the normal state | return the block; for a packet judge the MIC, then return the payload | seen by the next look: wipe, `idle` |
+| engine idle, nothing written | n/a | n/a | `EngineFault`; for a decryption `AuthenticationFailed` | the same as without an error flag |
 | engine idle, error flag | n/a | old flag, cleared in step 5 | wipe, `EngineFault` | the same |
-| limit passed, engine idle | n/a | n/a | before `CMD`: wipe, `idle`, `Timeout`; after it: the block counts | n/a, no limit runs |
+| limit passed, engine idle | n/a | n/a | before `CMD`: wipe, `idle`, `Timeout`; after it: the result counts | n/a, no limit runs |
 | limit passed, engine busy | n/a | n/a | before `CMD`: `idle`, `Timeout`; after it: wipe all but the descriptors, `late`, `Timeout` | n/a, no limit runs |
 | `init` | run | new seed | `WrongContext` | look; idle: wipe, new seed, `idle`; busy: `Unavailable`, nothing changes |
 | `encrypt_block` | `Unavailable` | run | `WrongContext` | look; idle: wipe, run; busy: `Unavailable` |
+| `ccm_ble` | wipe the caller's data, `Unavailable` | run | wipe the caller's data, `WrongContext` | look; idle: wipe, run; busy: wipe the caller's data, `Unavailable` |
 | `quiet` | true | true | false | look; idle: wipe, `idle`, true; busy: false |
 
 | Field | Written by | Read by | Guard |
 | --- | --- | --- | --- |
-| descriptors, mode word | `init`, always the same values, never in `late` with a busy engine | engine | constant |
-| phase, mask | `init`, caller of the block | the same; engine reads the mask | masked section |
-| key, input | caller of the block | engine | masked section; written only while the engine is idle, except to wipe |
-| output | engine | caller of the block | masked section, after the engine is idle |
+| descriptors and mode word of a block | `init`, always the same values, never in `late` with a busy engine | engine | constant |
+| descriptors and mode word of a packet | `ccm_ble` | engine | masked section; written only while the engine is idle |
+| phase, mask, which words a late operation uses | `init`, the caller of an operation | the same; engine reads the mask | masked section |
+| key, input, first blocks, received MIC | the caller of an operation | engine | masked section; written only while the engine is idle, except to wipe |
+| output, payload, MIC or difference | engine; `ccm_ble` stages the payload | the caller of an operation | masked section, after the engine is idle |
 
 `init` returns `error{ WrongContext, Unavailable }!void`. `encrypt_block` returns `radioaes.Error!void` with `Error` =
-`Unavailable`, `WrongContext`, `Timeout`, `EngineFault`.
+`Unavailable`, `WrongContext`, `Timeout`, `EngineFault`. `ccm_ble` returns `radioaes.PacketError!void`, which adds
+`InvalidLength` for more than 251 bytes and `AuthenticationFailed` for a wrong MIC.
 
-No interrupt is used, and no state remains between blocks. A radio callback may therefore run a whole CCM\*
+No interrupt is used, and no state remains between calls. A radio callback may therefore run a whole CCM\*
 between two blocks of a foreground CCM\*. What an error means is the consumer's decision: `ccm.zig` stops at the
 first failed block, so a secured frame loses one limit and not one per block.
 
@@ -646,6 +706,7 @@ first failed block, so a secured frame loses one limit and not one per block.
 | the same, `encrypt` | returns the block, `error{CryptoFailed}![16]u8` | the same; copies the output to the return value |
 | the same, `cancel` | `void` | `se.cancel` has no error either |
 | `drivers/src/ieee802154/ccm.zig` | `encrypt(output, input) !void` with the key inside | `radioaes.Cipher{ .key }`, returns `radioaes.Error!void` |
+| the Bluetooth driver's link encryption | one packet in place, with a wrong MIC apart from other errors | `radioaes.ccm_ble` as it is |
 | OpenThread and Zigbee `Entropy` | `fn ([]u8) error{EntropyUnavailable}!void` | `se.random`; every error becomes `EntropyUnavailable` |
 | OpenThread `Aes` | `fn (key, input, output) anyerror!void` | `encrypt_block` as it is. OpenThread's glue uses software after an error |
 | Zigbee `Aes` | `fn (key, input, output) error{HardwareFailure}!void` | `encrypt_block`; every error becomes `HardwareFailure`. The glue uses software then |
@@ -722,9 +783,12 @@ covers both points.
 | One RADIOAES block, the whole call | 6.8 µs | 8.4 µs; 15 µs with none of its code in the flash cache | measured, without radio traffic | ACK and CCM\* budgets |
 | Limit, P-256 command | 25 ms per attempt | | chosen | `se.zig` |
 | Limit, other commands and `init` | 10 ms | | chosen | `se.zig` |
-| Limit, RADIOAES call | 30 µs | | chosen, see [Operation](#operation) | `radioaes.zig` |
-| Cost of one look at RADIOAES `STATUS` | 12 cycles, the shortest loop | 37 cycles | measured | the number of looks |
-| Longest masked section, failure path included | | 50 µs | required by the 802.15.4 driver; 35 µs measured | `radioaes.zig` |
+| Limit, RADIOAES block | 30 µs | | chosen, see [Operation](#operation) | `radioaes.zig` |
+| `ccm_ble`, 0, 27 and 251 bytes | 11.6, 15.7 and 46.9 µs | 15.5, 16.2 and 47.9 µs | measured, without radio traffic | masked time of the Bluetooth driver |
+| Limit, `ccm_ble`, 0, 27 and 251 bytes | 37, 46 and 111 µs | | chosen, see [Operation](#operation) | `packet_budget` |
+| The same with the cycle counter stopped | | 62, 91 and 296 µs | derived: all looks at their longest cost | `packet_budget` |
+| Cost of one look at RADIOAES `STATUS`, mean of a wait | 12 cycles, the shortest loop | 32 cycles; a single look 42 | measured | the number of looks |
+| Longest masked section without `ccm_ble`, failure path included | | 50 µs | required by the 802.15.4 driver; 35 µs measured | `radioaes.zig` |
 | Longest `p256_multiply` | | 75 ms and the checks | derived: three attempts, each answered just inside its limit | the budget check, with a slow SE |
 
 The limits only detect an engine that does not answer. The self-test fails if a measured maximum reaches half of
@@ -744,6 +808,8 @@ is measured as a whole in the 802.15.4 driver.
 | Core v6.2 Vol 3 Part H §2.3.5.6.1 | the debug key pair is never used | the model returns it: `CryptoFailed` |
 | `SMP_Crypto.start` | a failed start leaves no job | each check fails in turn |
 | FIPS 197 §3 | byte order of key, input and output | descriptor addresses and tags, bytes unchanged |
+| Core Vol 6 Part E §2.1, §2.2 | B0 and B1: nonce of 13 bytes, one byte of additional data, MIC of 4 bytes, length field of 2 bytes | the sample data of Core Vol 6 Part C §1, and every length against the standard library |
+| Core Vol 6 Part B §2.4 | at most 251 bytes of payload beside the MIC | 251 runs, 252 is `InvalidLength` |
 
 ## Verification
 
@@ -779,7 +845,20 @@ other `*_sequence.zig` files do:
 - the mask across 0xffff_ffff;
 - a RADIOAES that is busy at entry, one that becomes idle only after the limit (no `CMD`), and one that finishes a
   late block before and after a second `init` and a second `encrypt_block`;
-- a block from an engine that writes nothing: `EngineFault`, and the caller's output is unchanged.
+- packets on a model that follows the descriptors and computes the CCM out of single AES blocks. It refuses any length,
+  tag, order or address that differs from [the tables](#descriptors), and shows its writes only after a barrier;
+- the Core's sample data, and every payload length in both directions, with the alignment changing between them, against
+  CBC-MAC and CTR of the standard library. Its own CCM has no public variant with a MIC of 4 bytes, so the same
+  construction is compared with it for 8 and 16 bytes;
+- a change in each byte of the MIC, payload and nonce, and in the header: `AuthenticationFailed` and no plaintext;
+- every failure of a packet, in both directions, for several lengths, with the counter running and stopped: before
+  `init`, too long, busy at entry, the limit before and after `CMD`, an error flag, and an engine that writes nothing.
+  The caller's data is wiped, the bytes behind it are not, and no key or payload stays in static memory;
+- a block from an engine that writes nothing: `EngineFault`, and the caller's output is unchanged;
+- a late packet seen by each kind of call, and a late block seen by a packet: the late output is wiped, and the next
+  results are right;
+- the limit of a packet for several lengths, in time and in looks: a result at the limit counts, one look later does
+  not.
 
 **Board.** `crypto_selftest` needs only the board.
 
@@ -788,14 +867,15 @@ other `*_sequence.zig` files do:
 | Bus security | `SEEXTDMA` is set after reset |
 | AES | FIPS 197 Appendix C.1, SP 800-38A F.1.1, RFC 4493 through `smp_crypto.zig`, Core Vol 3 Part H Appendix D |
 | CCM\* | IEEE 802.15.4-2006 Annex C through `ccm.zig`; RFC 3610 vectors through a small CCM in the test, since `ccm.zig` fixes the nonce layout of 802.15.4 |
+| CCM of packets | through `ccm_ble`: the sample data of Core Vol 6 Part C §1; random packets of every length in both directions, against the test's CCM on the standard library's AES, which the host tests compare with the library; each byte of the MIC wrong. After each call the static memory is clear |
 | SHA-256 | FIPS 180-4 "abc", empty, 448-bit and one million "a" (NIST examples); input in flash and RAM, unaligned; both sides of `min_run`, with the number of mailbox commands that each length needs; a copy that continues apart from its source |
 | P-256 | the Core's debug key pair; NIST CAVP ECC CDH vectors; k = 1 and n − 1; a key pair whose two sides agree with software |
 | Random | two requests differ, every length from 1 to 65 bytes, bytes after the slice untouched. This checks the driver, not the quality of the source |
 | Negative | point off the curve, (0, 0), coordinate ≥ p, k = 0 and n, a call from a handler and from a masked section |
 | Jobs | `random` and `sha256_blocks` during a job, `cancel` in each step, `start` while busy, `encrypt` during a job |
-| Late command | a limit of zero for the mailbox: `Timeout`, then `Unavailable`, then right answers again without a reset. The same with a `cancel` in between, which clears the job's data and keeps descriptors in use. For RADIOAES a limit that has passed before `CMD`, and one that passes right after it: `Timeout`, then right answers |
+| Late command | a limit of zero for the mailbox: `Timeout`, then `Unavailable`, then right answers again without a reset. The same with a `cancel` in between, which clears the job's data and keeps descriptors in use. For RADIOAES a limit that has passed before `CMD`, and one that passes right after it: `Timeout`, then right answers. The same for a packet, with a block after a late packet and a packet after a late block |
 | Interrupted | software, watchdog and lockup reset during `DH`, several of each: no response, a marked output block unchanged, then the known answers. Startup does not clear that block, and a tight loop records `RXINT` beside it up to the reset. A reset counts only if the last look shows the command unanswered, and each source needs one that counts. A flash erase and program beside a job: the driver has taken the response before the first flash command. With a deadline before that response: `Timeout`, no flash command, and the job goes on. With interrupts masked: `Busy`, the same way |
-| Timing | every row of the budget through the driver, with the copy of the hash input, and the whole `p256_multiply`. In an image with a time base, a mailbox wait that never succeeds, with the cycle counter stopped before the second of two multiplications: it ends at its limit, and the whole hold is measured. The cost of one look at `STATUS`, and the masked failure path, with a wait that never succeeds and the cycle counter stopped, at most 50 µs |
+| Timing | every row of the budget through the driver, with the copy of the hash input, and the whole `p256_multiply`. In an image with a time base, a mailbox wait that never succeeds, with the cycle counter stopped before the second of two multiplications: it ends at its limit, and the whole hold is measured. The cost of one look at `STATUS`, and the masked failure path, with a wait that never succeeds and the cycle counter stopped, at most 50 µs. A packet of 0, 27 and 251 bytes in both directions, below half of its limit. Its failure path, before and after `CMD`, with the counter running and stopped, against the derived limits and an allowance for copies and wiping |
 | Sleep, with the low-power phase | a `DH` that has finished, `settle`, EM2, wakeup, then `poll` gives the right result and `encrypt_block` works without a new `init` |
 | Radio | in the RAIL image `rail_engines_selftest`, [exclusive use of both engines](#rail-and-the-engines), and with a peer the ACK count unchanged by the P-256 jobs |
 

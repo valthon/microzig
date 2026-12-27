@@ -90,13 +90,18 @@ pub fn install_vectors(vectors: *mz.InterruptOptions, comptime options: Options)
         const name = @tagName(@as(mz.cpu.Interrupt, line[0]));
         if (@field(mz.options.interrupts, name) != null)
             @compileError("Interrupt " ++ name ++ " belongs to RAIL");
-        @field(vectors, name) = .{ .c = if (options.interrupt_sample) |sample| struct {
+        const handler = if (options.interrupt_sample) |sample| struct {
             fn measure() callconv(.c) void {
                 const start = hal.clocks.cycles();
                 line[1]();
                 sample(hal.clocks.cycles() -% start);
             }
-        }.measure else line[1] };
+        }.measure else line[1];
+        @field(vectors, name) = .{ .c = if (hal.options.bluetooth != null) struct {
+            fn handle() callconv(.c) void {
+                hal.ble.radio_interrupt(handler);
+            }
+        }.handle else handler };
     }
 }
 
@@ -122,7 +127,29 @@ pub fn init(comptime options: Options) void {
         @export(&gpio_clear, .{ .name = "sl_gpio_clear_pin" });
     }
     // RAIL controls when each of its lines is enabled.
-    inline for (lines) |line| irq.set_priority(line[0], options.priority);
+    set_priorities(options.priority);
+}
+
+pub inline fn set_priorities(priority: irq.Priority) void {
+    inline for (lines) |line| irq.set_priority(line[0], priority);
+}
+
+pub fn disable_lines() void {
+    inline for (lines) |line| irq.disable(line[0]);
+}
+
+/// What the Bluetooth link layer calls beyond the functions of RAIL.
+pub fn export_bluetooth_functions() void {
+    comptime {
+        @export(&unique_id, .{ .name = "SYSTEM_GetUnique" });
+    }
+}
+
+/// The factory EUI-64 (SDK em_system.c).
+fn unique_id() callconv(.c) u64 {
+    const high: u32 = @bitCast(p.DEVINFO.EUI64H.read());
+    const low: u32 = @bitCast(p.DEVINFO.EUI64L.read());
+    return @as(u64, high) << 32 | low;
 }
 
 // SDK emlib/inc/em_cmu.h encodes the enable register above the low five bits.

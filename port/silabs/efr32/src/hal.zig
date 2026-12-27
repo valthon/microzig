@@ -56,6 +56,7 @@ pub const time = @import("hal/time.zig");
 pub const ownership = @import("hal/ownership.zig");
 pub const atomic = @import("hal/atomic.zig");
 
+pub const ble = @import("hal/radio/ble.zig");
 pub const radio = @import("hal/radio/platform.zig");
 
 /// The IEEE 802.15.4 driver on RAIL, for `drivers.base.IEEE802154_Radio`. It
@@ -67,6 +68,7 @@ pub const ieee802154 = struct {
     pub const Config = driver.Config;
 
     pub fn Radio(comptime config: Config) type {
+        if (options.bluetooth != null) @compileError("Bluetooth and IEEE 802.15.4 cannot share RAIL");
         if (options.radio == null) @compileError("The IEEE 802.15.4 driver needs HAL_Options.radio");
         if (options.ieee802154_enhanced and !ownership.claimed(options.claims, .RADIOAES))
             @compileError("HAL_Options.ieee802154_enhanced needs radioaes.resources() in the HAL option `claims`");
@@ -91,6 +93,7 @@ pub const HAL_Options = struct {
     em2_debug: bool = false,
     low_power: ?power.Options = null,
     radio: ?radio.Options = null,
+    bluetooth: ?ble.Options = null,
     /// Include enhanced IEEE 802.15.4 MAC support in the radio's driver. It
     /// encrypts on RADIOAES, so `claims` has to hold `radioaes.resources()`.
     ieee802154_enhanced: bool = false,
@@ -113,6 +116,23 @@ pub const default_interrupts: microzig.InterruptOptions = blk: {
         .SMU_SECURE = .{ .c = security.fault },
         .TIMER1 = if (options.time_base == .timer1) .{ .c = time.interrupt } else null,
     };
+    if (options.bluetooth) |config| {
+        const settings = options.radio orelse @compileError("Bluetooth needs HAL_Options.radio");
+        radio.require_crystal_time();
+        if (settings.priority == .lowest) @compileError("Bluetooth needs a lower priority for SW0");
+        if (!ownership.claimed(options.claims, .SEMAILBOX)) @compileError("Bluetooth needs se.resources() in claims");
+        if (!ownership.claimed(options.claims, .RADIOAES)) @compileError("Bluetooth needs radioaes.resources() in claims");
+        if (options.ieee802154_enhanced) @compileError("Bluetooth and IEEE 802.15.4 cannot share RAIL");
+        if (microzig.options.interrupts.SW0 != null) @compileError("Interrupt SW0 belongs to Bluetooth");
+        if (config.max_power_dbm < -20 or config.max_power_dbm > 10)
+            @compileError("Bluetooth max_power_dbm must be in -20...10");
+        if (config.buffer_memory < ble.min_buffer_memory)
+            @compileError("Bluetooth buffer_memory must be at least 4096");
+        if (config.heap_size < @as(u64, config.buffer_memory) + ble.min_heap_margin)
+            @compileError("Bluetooth heap_size must exceed buffer_memory by at least 1024");
+        ble.export_functions();
+        vectors.SW0 = .{ .c = ble.sw0 };
+    }
     if (options.radio) |config| radio.install_vectors(&vectors, config);
     break :blk vectors;
 };

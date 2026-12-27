@@ -4,6 +4,51 @@ Examples and self-tests for the Seeed Studio XIAO MG24. The
 [port's README](../../../port/silabs/efr32/README.md) has how to build and flash
 them, and what the self-tests of the peripherals need.
 
+## Bluetooth LE scan
+
+`ble_observer` scans for Bluetooth LE devices and prints the address, name and
+signal strength of each advertisement at 115200 baud.
+
+```sh
+# The option downloads the closed radio and Bluetooth libraries.
+zig build -Drail-msla=true -Dexample=ble_observer -Doptimize=ReleaseSmall
+```
+
+## Bluetooth LE self-test
+
+`ble_selftest` tests the Bluetooth driver on the air. It takes two boards, some
+20 cm apart, with nothing wired between them:
+
+| Board | Image | Built in |
+| --- | --- | --- |
+| XIAO MG24 | `ble_selftest` | `examples/silabs/efr32` |
+| ESP32-H2 | `ble_mg24_peer` | `examples/espressif/esp` |
+
+```sh
+# In examples/silabs/efr32.
+zig build -Drail-msla=true -Dexample=ble_selftest -Doptimize=ReleaseSmall
+# In examples/espressif/esp.
+zig build -Dexample=ble_mg24_peer -Doptimize=ReleaseSmall
+```
+
+Start the ESP32-H2 first. It prints `H2 ready` when it can be found. Then start
+the XIAO MG24, with the debugger detached. It prints a line for each part at
+115200 baud, resets itself twice in the last one, and ends after about two
+minutes with this line:
+
+```text
+ble_selftest: PASS
+```
+
+`FAIL` names the reason in the line of the part. `INCOMPLETE` means that the peer
+was not found. The part `No polling` prints nothing for a minute. The test erases
+the scratch page behind the image. For another run reset the XIAO MG24.
+
+`losses_0x3E` counts new connections that failed because their first packets were
+lost. The test tries again, and a few of them are normal.
+
+[The driver's design](../../../docs/design/efr32-ble.md) has what each part shows.
+
 ## IEEE 802.15.4 self-test
 
 `ieee802154_selftest` tests the IEEE 802.15.4 driver on the air. It takes two

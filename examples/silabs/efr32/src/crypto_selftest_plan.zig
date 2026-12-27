@@ -90,6 +90,41 @@ pub fn ccm(cipher: anytype, nonce: [13]u8, header: []const u8, plain: []const u8
     for (output[plain.len..], mac[0..tag_len], stream[0..tag_len]) |*byte, value, mask| byte.* = value ^ mask;
 }
 
+/// Core Vol 6 Part C 1: START_ENC_RSP and a data packet of each side. The
+/// headers are those of the packets without NESN, SN and MD.
+pub const ble_key = hex("99ad1b5226a37e3e058e3b8e27c2c666");
+pub const ble_vectors = [_]struct { nonce: [13]u8, header: u8, plain: []const u8, cipher: []const u8, mic: [4]u8 }{
+    .{
+        .nonce = hex("000000008024abdcbabebaafde"),
+        .header = 0x03,
+        .plain = &hex("06"),
+        .cipher = &hex("9f"),
+        .mic = hex("cda7f448"),
+    },
+    .{
+        .nonce = hex("000000000024abdcbabebaafde"),
+        .header = 0x03,
+        .plain = &hex("06"),
+        .cipher = &hex("a3"),
+        .mic = hex("4c13a415"),
+    },
+    .{
+        .nonce = hex("010000008024abdcbabebaafde"),
+        .header = 0x02,
+        .plain = &hex("1700636465666768696a6b6c6d6e6f707131323334353637383930"),
+        .cipher = &hex("7a70d66415226df26b17839a060405596bd6564f796b5b9ce6ff32"),
+        .mic = hex("f75a6d33"),
+    },
+    .{
+        .nonce = hex("010000000024abdcbabebaafde"),
+        .header = 0x02,
+        .plain = &hex("170037363534333231304142434445464748494a4b4c4d4e4f5051"),
+        .cipher = &hex("f38881e7bd94c9c369b9a66846dd4786aa8c39ce540d0dae3adcdf"),
+        .mic = hex("89b96088"),
+    },
+};
+pub const ble_max_len = 251;
+
 /// IEEE 802.15.4-2006 Annex C.2.1 to C.2.3: beacon, data and command.
 pub const mac_address = hex("010000000048deac");
 pub const mac_vectors = [_]struct { level: u3, header: []const u8, plain: []const u8, cipher: []const u8, tag: []const u8 }{
@@ -343,15 +378,16 @@ pub fn decide(cause: Cause, armed: ?u32) Boot {
     } } };
 }
 
-const testing = std.testing;
-
-const SoftwareCipher = struct {
+/// The cipher of `ccm` on the standard library's AES.
+pub const SoftwareCipher = struct {
     key: [16]u8,
 
     pub fn encrypt(self: SoftwareCipher, output: *[16]u8, input: *const [16]u8) !void {
         Aes.initEnc(self.key).encrypt(output, input);
     }
 };
+
+const testing = std.testing;
 
 test "AES vectors" {
     for (aes_vectors) |vector| {
@@ -378,6 +414,31 @@ test "the small CCM gives the RFC's packets" {
         const len = vector.sealed.len;
         try ccm(SoftwareCipher{ .key = ccm_key }, vector.nonce, ccm_packet[0..ccm_header_len], ccm_packet[ccm_header_len..][0 .. len - vector.tag_len], output[0..len], vector.tag_len);
         try testing.expectEqualSlices(u8, vector.sealed, output[0..len]);
+    }
+}
+
+test "the small CCM gives the Core's packets" {
+    for (ble_vectors) |entry| {
+        var output: [31]u8 = undefined;
+        const sealed = output[0 .. entry.plain.len + 4];
+        try ccm(SoftwareCipher{ .key = ble_key }, entry.nonce, &.{entry.header}, entry.plain, sealed, 4);
+        try testing.expectEqualSlices(u8, entry.cipher, sealed[0..entry.plain.len]);
+        try testing.expectEqualSlices(u8, &entry.mic, sealed[entry.plain.len..]);
+    }
+}
+
+test "the small CCM agrees with the standard library for every packet length" {
+    const Ccm = std.crypto.aead.aes_ccm.Aes128Ccm8;
+    for (0..ble_max_len + 1) |len| {
+        const plain = hash_input[len..][0..len];
+        const header: u8 = @truncate(len);
+        var cipher: [ble_max_len]u8 = undefined;
+        var tag: [8]u8 = undefined;
+        Ccm.encrypt(cipher[0..len], &tag, plain, &.{header}, ble_vectors[0].nonce, ble_key);
+        var output: [ble_max_len + 8]u8 = undefined;
+        try ccm(SoftwareCipher{ .key = ble_key }, ble_vectors[0].nonce, &.{header}, plain, output[0 .. len + 8], 8);
+        try testing.expectEqualSlices(u8, cipher[0..len], output[0..len]);
+        try testing.expectEqualSlices(u8, &tag, output[len..][0..8]);
     }
 }
 

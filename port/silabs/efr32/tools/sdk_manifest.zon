@@ -108,4 +108,14 @@
         .{ .path = "rail_library/protocol/ieee802154/rail_ieee802154.h", .size = 95759, .sha256 = "4d08f0929183c32d3aafa0c87175037dc1cbc30e19443c09e0785078310d2a36" },
         .{ .path = "rail_library/protocol/ieee802154/sl_rail_ieee802154.h", .size = 97427, .sha256 = "2a7e6731cde6aa9053d2711fd4333da19084eac477cca6f3370fdffeb5bf142f" },
     },
+    .bluetooth = .{
+        .{ .path = "bluetooth_common/inc/sli_bluetooth_common_init.h", .size = 4087, .sha256 = "250e47d5b20c5720dca298525a686d0bc71951f9834d4cf1d0f0a07d15fe161d" },
+        .{ .path = "bluetooth_common/lib/build/llvm/cortex-m33/bgcommon/release/libbgcommon.a", .size = 75272, .sha256 = "1098201ee693dc32a566a5871c2d6744dd88de75238ccd51ecfd33e3e64f9c86", .lfs = true },
+        .{ .path = "bluetooth_le_controller/build/llvm/xg24/release/liblinklayer.a", .size = 6073362, .sha256 = "f82cfd1fe3a058d45d90a523f929c8c1933f022adf6be61cdfa913647002003e", .lfs = true },
+        .{ .path = "bluetooth_le_controller/generated/inc/sli_ll_context_declarations.h", .size = 2095, .sha256 = "90d53196cd70f661ec8822177dc97efe568d419e70ba0b05e5d0e764a79e33e1" },
+        .{ .path = "bluetooth_le_controller/generated/src/sli_ll_context_tables.c", .size = 2702, .sha256 = "11cc27350890d10f840b0ca8f206f5f913110ed8e72f35e5b176c50c254c7bb4" },
+        .{ .path = "bluetooth_le_controller/inc/sl_btctrl_hci.h", .size = 4948, .sha256 = "8c23c76928ff51608d292d0d5921b289b52d34e30b744f4381431303c84d530d" },
+        .{ .path = "bluetooth_le_controller/inc/sl_btctrl_linklayer.h", .size = 14318, .sha256 = "962281449e36c896568e1877bca10faad6b1328e67a8236c5b3fa4a74a2a9628" },
+        .{ .path = "bluetooth_le_controller/inc/sl_btctrl_linklayer_defs.h", .size = 5658, .sha256 = "64517c4e5d35cfbe35b2e96db2fb376c909080292c2ca2a4e8a85e3ef83ec6a5" },
+    },
 }

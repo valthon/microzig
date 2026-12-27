@@ -2,7 +2,7 @@
 
 Covers: port/silabs/efr32/src/hal/radio/, port/silabs/efr32/tools/, examples/silabs/efr32/
 
-Status: linking RAIL, the radio trial and the IEEE 802.15.4 driver are implemented. Bluetooth is a design.
+Status: linking RAIL, the radio trial, the IEEE 802.15.4 driver and the Bluetooth LE controller are implemented.
 
 Sources: "SDK" is Silicon Labs' Simplicity SDK 2026.12.0, "RM" the EFR32xG24 reference manual
 Rev 1.1, "SCH" Seeed's XIAO MG24 schematic v1.1.
@@ -65,6 +65,7 @@ archive holds only pointers, and an archive of the whole SDK is well over 100 MB
 - Applications call the EFR32 port's `link_rail_msla` for their firmware and set
   `microzig_options.hal.radio` to enable the RAIL vectors. The build exposes the vendor API as
   `@import("rail")`.
+- `RailOptions.bluetooth` adds the Bluetooth set. Its public API is `@import("btctrl")`.
 - An update of the SDK changes the version and the manifest in one PR.
 
 ## Linking RAIL
@@ -98,10 +99,11 @@ archive holds only pointers, and an archive of the whole SDK is well over 100 MB
 ## Bluetooth LE
 
 The vendor's link layer gives an HCI controller; `hal/radio/ble.zig` puts it behind
-`HCI_Transport`. It needs the multiprotocol RAIL library, a memory pool, random numbers, AES and a
-sleep timer, all from the HAL. Pairing uses the Secure Engine through `SMP_Crypto`. With both radios
-on, RAIL's scheduler shares the antenna. How the 802.15.4 driver reports a preempted operation follows
-[nRF coexistence](nrf-ble-ieee802154-coex.md).
+`HCI_Transport`. It uses the same RAIL library as the 802.15.4 driver, and memory, random numbers and AES from the
+HAL. Its design is [efr32-ble.md](efr32-ble.md).
+
+Both radios in one image need the multiprotocol RAIL library, whose scheduler shares the antenna. How the 802.15.4
+driver reports a preempted operation follows [nRF coexistence](nrf-ble-ieee802154-coex.md).
 
 ## Invariants
 

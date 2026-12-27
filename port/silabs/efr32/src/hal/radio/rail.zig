@@ -20,8 +20,9 @@ const Status = rail_calls.Status;
 /// image claims RADIOAES.
 pub fn calls(comptime with_aes: bool) rail_calls.Calls {
     comptime {
+        if (hal.options.bluetooth != null) @compileError("Bluetooth and IEEE 802.15.4 cannot share RAIL");
         platform.require_crystal_time();
-        @export(&on_assertion, .{ .name = "sl_railcb_assert_failed" });
+        export_assertion();
     }
     return .{
         .mask = mask,
@@ -178,7 +179,12 @@ fn on_timer(_: rail.sl_rail_handle_t) callconv(.c) void {
     timer_expired();
 }
 
+pub fn export_assertion() void {
+    @export(&on_assertion, .{ .name = "sl_railcb_assert_failed" });
+}
+
 fn on_assertion(_: rail.sl_rail_handle_t, code: rail.sl_rail_assert_error_codes_t, _: c_int) callconv(.c) void {
+    if (hal.options.bluetooth != null) return hal.ble.assertion(code);
     const installed = handlers orelse @panic("RAIL assertion before its start");
     installed.assertion(code);
 }
@@ -206,15 +212,26 @@ fn is_masked() bool {
     ) != 0;
 }
 
+/// Link-layer startup has no application RAIL handle. The SDK's PA helper
+/// uses SL_RAIL_EFR32_HANDLE for the same board power table.
+pub fn prepare_bluetooth() void {
+    setup_antenna();
+    rail.sl_rail_util_pa_init();
+}
+
+inline fn setup_antenna() void {
+    if (mz.config.has_board and @hasDecl(mz.board, "radio_claim")) {
+        mz.board.antenna_select.output(false);
+        mz.board.antenna_power.output(true);
+    }
+}
+
 /// RAIL finishes its start on its own, so the caller waits for `is_initialized`
 /// with the mask open, and `start_protocol` sets up what needs a started radio.
 fn start_library(new_handlers: rail_calls.Handlers) Status {
     if (handlers != null) return .invalid_state;
     handlers = new_handlers;
-    if (mz.config.has_board and @hasDecl(mz.board, "radio_claim")) {
-        mz.board.antenna_select.output(false);
-        mz.board.antenna_power.output(true);
-    }
+    setup_antenna();
     var config = std.mem.zeroes(rail.sl_rail_config_t);
     config.events_callback = on_events;
     config.p_tx_fifo_buffer = @ptrCast(&tx_fifo);

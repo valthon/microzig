@@ -52,6 +52,11 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
     }) });
     const test_step = b.step("test", "Run host tests and link firmware probes");
+    const ble_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/ble_selftest_link.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(ble_tests).step);
     test_step.dependOn(&b.addRunArtifact(reporter_tests).step);
     test_step.dependOn(&b.addRunArtifact(power_cycle_tests).step);
     test_step.dependOn(&b.addRunArtifact(reset_tests).step);
@@ -83,6 +88,7 @@ pub fn build(b: *std.Build) void {
     driver_config.addOption(bool, "asserts", true);
     const drivers = b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/root.zig"), .target = b.graph.host });
     drivers.addOptions("config", driver_config);
+    ble_tests.root_module.addImport("drivers", drivers);
     const link_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/ieee802154_link_tests.zig"),
         .target = b.graph.host,
@@ -109,9 +115,10 @@ pub fn build(b: *std.Build) void {
 
     add_radio_rejection_tests(b, mb, test_step);
 
-    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest" }) |name| {
+    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest", "ble_observer", "ble_selftest" }) |name| {
         if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
-        const radio = std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
+        const bluetooth = std.mem.startsWith(u8, name, "ble_");
+        const radio = bluetooth or std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
             if (selected != null)
@@ -119,7 +126,7 @@ pub fn build(b: *std.Build) void {
             continue;
         }
         const board = mb.ports.efr32.boards.seeed_xiao_mg24;
-        const storage = std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest") or std.mem.eql(u8, name, "crypto_selftest");
+        const storage = std.mem.eql(u8, name, "ble_selftest") or std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest") or std.mem.eql(u8, name, "crypto_selftest");
         const target = if (storage)
             storage_target(b, board, std.mem.eql(u8, name, "crypto_selftest"))
         else if (std.mem.eql(u8, name, "boot_selftest")) blk: {
@@ -133,6 +140,12 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
         });
+        if (std.mem.eql(u8, name, "ble_selftest")) {
+            const config = b.addOptions();
+            config.addOption(?u32, "packets", b.option(u32, "ble-buffer-memory", "Controller packet bytes for the stress sweep"));
+            config.addOption(?usize, "heap", b.option(usize, "ble-heap-size", "Controller heap bytes for the stress sweep"));
+            firmware.exe.root_module.addOptions("ble_memory", config);
+        }
         if (std.mem.eql(u8, name, "sleep_selftest")) {
             const config = b.addOptions();
             config.addOption([]const u8, "variant", if (sleep_variant) |variant| @tagName(variant) else "standard");
@@ -158,6 +171,7 @@ pub fn build(b: *std.Build) void {
         }
         if (radio) mb.ports.efr32.link_rail_msla(firmware.exe, .{
             .sdk_path = sdk_path,
+            .bluetooth = bluetooth,
         });
         mb.install_firmware(firmware, .{});
     }
@@ -209,6 +223,66 @@ fn add_radio_rejection_tests(b: *std.Build, mb: *MicroBuild, test_step: *std.Bui
     const needs_crystal_time = "needs HAL_Options.time_base = .timer1 on a clock plan whose em01a is not .fsrco";
     const cases = [_]struct { name: []const u8, options: []const u8, check: []const u8, diagnostic: []const u8 }{
         .{
+            .name = "bluetooth-radio",
+            .options = ".hal = .{ .bluetooth = .{} }",
+            .check = "",
+            .diagnostic = "Bluetooth needs HAL_Options.radio",
+        },
+        .{
+            .name = "bluetooth-time",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{}, .time_base = .none }",
+            .check = "",
+            .diagnostic = needs_crystal_time,
+        },
+        .{
+            .name = "bluetooth-priority",
+            .options = ".hal = .{ .radio = .{ .priority = .lowest }, .bluetooth = .{} }",
+            .check = "",
+            .diagnostic = "Bluetooth needs a lower priority for SW0",
+        },
+        .{
+            .name = "bluetooth-se",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{} }",
+            .check = "",
+            .diagnostic = "Bluetooth needs se.resources() in claims",
+        },
+        .{
+            .name = "bluetooth-aes",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{}, .claims = &.{mz.hal.se.resources()} }",
+            .check = "",
+            .diagnostic = "Bluetooth needs radioaes.resources() in claims",
+        },
+        .{
+            .name = "bluetooth-sw0",
+            .options = ".interrupts = .{ .SW0 = .{ .c = claimed } }, .hal = .{ .radio = .{}, .bluetooth = .{}, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "",
+            .diagnostic = "Interrupt SW0 belongs to Bluetooth",
+        },
+        .{
+            .name = "bluetooth-both",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{}, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "_ = mz.hal.ieee802154.Radio(.{});",
+            .diagnostic = "Bluetooth and IEEE 802.15.4 cannot share RAIL",
+        },
+        .{
+            .name = "bluetooth-power",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{ .max_power_dbm = 11 }, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "",
+            .diagnostic = "Bluetooth max_power_dbm must be in -20...10",
+        },
+        .{
+            .name = "bluetooth-packets",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{ .buffer_memory = 4095 }, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "",
+            .diagnostic = "Bluetooth buffer_memory must be at least 4096",
+        },
+        .{
+            .name = "bluetooth-heap",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{ .heap_size = 9215 }, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "",
+            .diagnostic = "Bluetooth heap_size must exceed buffer_memory by at least 1024",
+        },
+        .{
             .name = "radio-vector",
             .options = ".interrupts = .{ .FRC = .{ .c = claimed } }, .hal = .{ .radio = .{} }",
             .check = "",
@@ -252,8 +326,8 @@ fn add_radio_rejection_tests(b: *std.Build, mb: *MicroBuild, test_step: *std.Bui
                 \\pub const microzig_options: mz.Options = .{{ {s} }};
                 \\pub const panic = mz.panic;
                 \\comptime {{
-                \\    mz.export_startup();
                 \\    {s}
+                \\    mz.export_startup();
                 \\}}
                 \\pub fn main() void {{}}
                 \\fn claimed() callconv(.c) void {{}}

@@ -2,8 +2,8 @@
 
 Covers: port/silabs/efr32/, examples/silabs/efr32/
 
-Status: phases 1 to 4, the driver of phase 5 and phase 6 are implemented. Phases 1 to 4 and the driver of phase 5 pass
-their self-tests on a board. The rest describes the intended design.
+Status: phases 1 to 4, the driver of phase 5, phase 6 and the Bluetooth driver of phase 7 are implemented. All but
+phase 6 pass their self-tests on a board. The rest describes the intended design.
 
 Sources: "DS" is the EFR32MG24 data sheet Rev 1.2, "RM" the EFR32xG24 reference manual Rev 1.1, "ER"
 the EFR32MG24 errata Rev 0.9, "SCH" Seeed's XIAO MG24 schematic v1.1, and "SDK" Silicon Labs'
@@ -35,7 +35,7 @@ is tried right after the first boot, before any peripheral work depends on it.
 | 4. [Crypto](efr32mg24-crypto.md) | Secure Engine (random numbers, SHA-256, P-256) and RADIOAES (AES blocks) | published test vectors, and P-256 through the shared crypto providers |
 | 5. IEEE 802.15.4 | the driver behind `IEEE802154_Radio`, enhanced MAC included | the shared radio self-tests, then Thread and the radio co-processor examples |
 | 6. [Low power](efr32mg24-low-power.md) | EM1, EM2 and EM4, wake sources, deep sleep with the radio as a second step | timed wake, pin wake, retained memory, and a debugger that still attaches |
-| 7. Bluetooth LE | the vendor link layer under the shared [Bluetooth host](ble-host.md), then both radios at once | the host's examples; Thread and Bluetooth together |
+| 7. Bluetooth LE | [the vendor link layer](efr32-ble.md) under the shared [Bluetooth host](ble-host.md), then both radios at once | the Bluetooth self-test; Thread and Bluetooth together |
 | 8. Board extras | the on-board flash and battery voltage | each part's self-test |
 
 Zigbee follows phase 5 when the [stack choice](zigbee.md) covers chips other than Espressif's: the
