@@ -1,6 +1,6 @@
 # SAMD21 capacitive touch
 
-Covers: port/microchip/samd21/src/hal/ptc.zig, examples/microchip/samd21/src/touch_self_test.zig
+Covers: port/microchip/samd21/src/hal/ptc.zig, examples/microchip/samd21/src/touch.zig, examples/microchip/samd21/src/touch_self_test.zig
 
 Citations are those of [`samd21.md`](samd21.md): "DS" is the data sheet DS40001882L, "ER" the silicon
 errata DS80000760M, both for device variant A. "FreeTouch" is Adafruit's library of that name (MIT), the only
@@ -58,7 +58,7 @@ Each fact below is therefore marked with its source, and has a test on the board
 | `CONVERT` starts a measurement and clears at its end | FreeTouch | seen set, then clear, within the bound |
 | `ADCACCUM` = n adds up 2^n samples | FreeTouch | sum and time grow by the same factor |
 | `COMPCAP`, 14 bits, cancels the pad's own capacitance; `INTCAP`, 6 bits, sets the gain | names in FreeTouch | the reading changes in one direction while each is swept |
-| A touch raises the reading | CircuitPython compares with "greater than" | only a finger shows it |
+| A touch raises the reading | CircuitPython compares with "greater than" | only a finger shows it. The example `touch` does |
 | `RESULT` can be read with one access of 16 bits | assumed | the sums of 1 to 64 samples agree, and need both bytes |
 | `BURSTMODE` = 0xA4 and the cleared bits of the register at offset 4 | FreeTouch, without an explanation | cannot be confirmed; they are written as FreeTouch does |
 
@@ -151,6 +151,10 @@ then reported after about 60 ms.
 
     for each pad: readings[i] = touch.measure(pad); events[i] = pads[i].update(readings[i])
 
+The example `touch` does this for A1 to A7, with `drivers/src/input/touch_pad.zig`, and shows the pressed pads on the
+NeoPixels. Its thresholds are twice CircuitPython's 100, scaled from its 4 samples to 16, which is far above the noise that
+the self-test finds.
+
 `TouchPad` learns the baseline from its first readings and follows drift, so compensation need not be tuned
 per pad as long as an untouched pad reads clear of 0 and of full scale. The self-test checks that for all
 seven. A long wire on a pad can exceed the largest load, 16 to 23 pF by line (DS Table 37-61); the reading
@@ -172,6 +176,7 @@ then ends at its limit and does not follow a touch.
 | --- | --- | --- | --- |
 | Clock | 3.43 MHz; 3.21 to 3.5 MHz over the DFLL's range. From OSC8M 2 MHz; 1.95 to 2.04 MHz | 48 MHz / 14, 45 to 49 MHz (DS Table 37-52); 8 MHz / 4, 7.8 to 8.16 MHz (DS Table 37-57) | above |
 | One measurement | not documented; the self-test stores it for each number of samples | none | scan time |
+| Scan of the seven pads at the default 16 samples | below 10 ms, a choice: half of the 20 ms between scans [above](#scan) | the self-test measures it, and it stays well below | default of `samples` |
 | Bound of one measurement | 96,000 PTC clocks at the slowest rate, a choice: 30 ms at 3.21 MHz | far above any use of a pad: 64 samples of 1,500 clocks | `Timeout` |
 | Largest sum | 64 × 1023 = 65,472 | 10-bit result | fits `RESULT` and `u16` |
 | Bound of a wait for `SYNC` | 4,000 PTC clocks at the slowest rate, a choice: 1.2 ms at 3.21 MHz | far more than an access needs to cross the clock domains | `Timeout` |
@@ -217,16 +222,15 @@ of the table [above](#what-the-design-rests-on), and
 - that the pad A1 and a quarter of the supply read the same as before while the ADC converts from a timer interrupt and the
   foreground measures the pad. The spread of both is stored.
 
-The test has not run on hardware in this form. That a pull or a driven level takes the reading to a limit, and that
-`PMUXEN` has no effect on it, was measured on a Circuit Playground Express with silicon revision D.
+It has passed on a Circuit Playground Express with silicon revision D. That a pull or a driven level takes the reading
+to a limit, and that `PMUXEN` has no effect on it, was measured there too. The self-test needs the bare board: a device on a pad, such as a
+pull-up of an I2C bus, moves the reading.
 
-Unproven even by a passing self-test: that a finger is detected, and the thresholds. A person has to touch each
+The self-test cannot show that a finger is detected, nor check the thresholds. A person has to touch each
 pad while a program shows the readings. A pull is no substitute: it takes the reading to a limit, and a finger adds
-a little capacitance.
+a little capacitance. The example `touch` is such a program, and shows touches of all seven pads. With button A held it
+shows on a scale of powers of two by how much a reading rises.
 
 ## Open questions
 
-- Board: the press and release thresholds of `TouchPad` for these pads.
-- Board: the time of one measurement; 16 samples as default stand if a scan stays below 10 ms.
-- Board: the noise with ADC and PTC at the same time, which the self-test stores.
-- Board: whether the default compensation suits all seven pads. If not, the board file gets a value per pad.
+- Thresholds for a glove or a long wire on a pad. The example `touch` shows the readings for them.
