@@ -328,3 +328,9 @@ pub fn BufferedUart(comptime instance: Instance, comptime tx: hal.gpio.Pin, comp
         };
     };
 }
+
+/// Read under the caller's interrupt mask, alongside the hardware TX status.
+pub fn tx_queued(comptime instance: Instance) bool {
+    const queues = @field(owners, @tagName(instance)).queues orelse return false;
+    return queues.tx.len != 0;
+}

@@ -173,3 +173,10 @@ fn write_gpio(gpio: ?*const GPIO, high: bool) u32 {
     if (!hal.gpio.try_put(@fromBackingInt(@as(u2, @intCast(pin.port))), pin.pin, high)) return 0x21;
     return 0; // SL_STATUS_OK
 }
+
+extern fn sl_rail_is_initialized(handle: *anyopaque) bool;
+
+pub fn is_initialized() bool {
+    // SDK sl_rail_types.h: SL_RAIL_EFR32_HANDLE names the chip's radio.
+    return sl_rail_is_initialized(@ptrFromInt(0xffff_ffff));
+}

@@ -33,6 +33,12 @@ pub const Pin = struct {
         self.set_mode(.INPUTPULL);
     }
 
+    /// RM Table 24.1: DOUT selects the pull direction or enables the filter.
+    pub fn filtered_input(comptime self: Pin, comptime pull: ?Pull) void {
+        self.put(if (pull) |direction| direction == .up else true);
+        self.set_mode(if (pull != null) .INPUTPULLFILTER else .INPUT);
+    }
+
     /// A high latch releases the line. Set the latch before enabling the pad
     /// driver (EFR32xG24 RM Table 24.1).
     pub fn wired_and(comptime self: Pin, released: bool, comptime pull_up: bool, comptime filter: bool) void {

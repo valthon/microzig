@@ -87,3 +87,39 @@ test "minimum waits cover the fastest clock and counter phase" {
     try std.testing.expectEqual(@as(?u32, 0), minimum_ticks(0, 20_000_000, 60_000));
     try std.testing.expectEqual(null, minimum_ticks(longest_budget, 1_000_000, 0));
 }
+
+pub fn split_ticks(stamp: u64) struct { half_periods: u32, counter: u32 } {
+    return .{ .half_periods = @truncate(stamp / half_period), .counter = @truncate(stamp) };
+}
+
+/// For a counter that is about to start. A start on the compare value raises
+/// the compare flag, so the half period would count twice. Go on 1 us later.
+pub fn split_restart(stamp: u64) @TypeOf(split_ticks(0)) {
+    const state = split_ticks(stamp);
+    return if (state.counter == half_period) split_ticks(stamp + 1) else state;
+}
+
+test "a restart never begins on the compare value" {
+    for ([_]u64{ half_period, 3 * @as(u64, half_period), 5 * @as(u64, half_period) }) |boundary| {
+        for ([_]u64{ boundary - 1, boundary, boundary + 1 }) |stamp| {
+            const state = split_restart(stamp);
+            try std.testing.expect(state.counter != half_period);
+            const expected = if (stamp == boundary) split_ticks(stamp + 1) else split_ticks(stamp);
+            try std.testing.expectEqual(expected, state);
+        }
+    }
+    try std.testing.expectEqual(split_ticks(2 * @as(u64, half_period)), split_restart(2 * @as(u64, half_period)));
+}
+
+test "restored time never goes back" {
+    for ([_]u32{ 0, 1, 2, 3 }) |epoch| {
+        const boundary: u32 = if (epoch & 1 == 0) half_period else 0;
+        for ([_]u32{ boundary -% 1, boundary, boundary +% 1 }) |counter| {
+            const stopped = ticks(epoch, counter);
+            const restored = stopped + 31;
+            const parts = split_ticks(restored);
+            try std.testing.expectEqual(restored, ticks(parts.half_periods, parts.counter));
+            try std.testing.expectEqual(restored + 1, ticks(parts.half_periods, parts.counter +% 1));
+        }
+    }
+}

@@ -42,3 +42,14 @@ pub const radio_claim: hal.ownership.Claim = .{
 pub const battery_enable: Pin = .{ .port = .d, .index = 3 };
 pub const battery_read: Pin = .{ .port = .d, .index = 4 };
 pub const flash_cs: Pin = .{ .port = .a, .index = 6 };
+
+/// Put unused board loads and pins in their low-current states.
+/// Seeed XIAO MG24 schematic v1.1, sheets 3–6.
+pub fn quiet_pins() void {
+    inline for (.{ console_tx, console_rx, user_led, Pin{ .port = .c, .index = 8 } }) |pin| {
+        if (comptime !hal.ownership.pin_claimed(hal.claims, pin)) pin.disable();
+    }
+    inline for (.{ antenna_power, battery_enable, Pin{ .port = .d, .index = 5 } }) |pin| {
+        if (comptime !hal.ownership.pin_claimed(hal.claims, pin)) pin.output(false);
+    }
+}

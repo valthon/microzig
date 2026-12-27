@@ -2,23 +2,7 @@ const std = @import("std");
 const gpio = @import("gpio.zig");
 const TimeBase = @import("clocks/plan.zig").TimeBase;
 
-pub const Peripheral = enum {
-    USART0,
-    EUSART0,
-    EUSART1,
-    I2C0,
-    I2C1,
-    TIMER0,
-    TIMER1,
-    TIMER2,
-    TIMER3,
-    TIMER4,
-    IADC0,
-    WDOG0,
-    MSC,
-    SEMAILBOX,
-    RADIOAES,
-};
+pub const Peripheral = @import("ownership_peripheral.zig").Peripheral;
 
 pub const Resource = union(enum) {
     // The instance also owns its dedicated GPIO route registers. UART and
@@ -29,6 +13,7 @@ pub const Resource = union(enum) {
     analog_bus: gpio.AnalogBus,
     dma_channel: u3,
     sync_prs_channel: u2,
+    exti_line: u4,
 
     fn name(comptime self: Resource) []const u8 {
         return switch (self) {
@@ -36,6 +21,7 @@ pub const Resource = union(enum) {
             .pin => |pin| std.fmt.comptimePrint("P{c}{d}", .{ std.ascii.toUpper(@tagName(pin.port)[0]), pin.index }),
             .analog_bus => |bus| @tagName(bus),
             .dma_channel => |channel| std.fmt.comptimePrint("LDMA channel {d}", .{channel}),
+            .exti_line => |line| std.fmt.comptimePrint("GPIO EXTI line {d}", .{line}),
             .sync_prs_channel => |channel| std.fmt.comptimePrint("synchronous PRS channel {d}", .{channel}),
         };
     }
@@ -97,5 +83,16 @@ pub fn validate(
                 owners = owners ++ .{claim.owner};
             }
         }
+    }
+}
+
+pub fn pin_claimed(comptime claims: []const Claim, comptime pin: gpio.Pin) bool {
+    comptime {
+        for (claims) |claim| {
+            for (claim.resources) |resource| {
+                if (resource == .pin and std.meta.eql(resource.pin, pin)) return true;
+            }
+        }
+        return false;
     }
 }

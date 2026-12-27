@@ -7,6 +7,8 @@ const mz = @import("microzig");
 const hal = @import("../hal.zig");
 const atomic = @import("atomic.zig");
 const sequence = @import("radioaes_sequence.zig");
+const power_bus = @import("power_bus.zig");
+const Bus = power_bus.Bus;
 const clocks = hal.clocks;
 const p = mz.chip.peripherals;
 const aes = p.RADIOAES;
@@ -51,11 +53,14 @@ const root = @This();
 const IO = struct {
     pub const looks = root.looks;
 
-    pub fn enter(_: IO) atomic.Section {
+    const Section = if (@hasDecl(mz, "power_bus")) Bus.CriticalSection else atomic.Section;
+
+    pub fn enter(_: IO) Section {
+        if (comptime @hasDecl(mz, "power_bus")) return Bus.mask();
         return atomic.mask_interrupts();
     }
 
-    pub fn leave(_: IO, section: atomic.Section) void {
+    pub fn leave(_: IO, section: Section) void {
         section.leave();
     }
 
@@ -65,7 +70,7 @@ const IO = struct {
 
     pub fn open_clock(_: IO) void {
         clocks.enable(.radioaes);
-        hal.write_alias_bits(&p.CMU.RADIOCLKCTRL, .set, &.{"EN"});
+        Bus.alias_bits(&p.CMU.RADIOCLKCTRL, .set, &.{"EN"});
     }
 
     pub fn clock_barrier(_: IO) void {
@@ -86,7 +91,7 @@ const IO = struct {
     }
 
     pub inline fn busy(_: IO) bool {
-        return aes.STATUS.raw & (comptime hal.field_mask(&aes.STATUS, &.{ "FETCHERBSY", "PUSHERBSY", "SOFTRSTBSY" })) != 0 or
+        return Bus.read_raw(&aes.STATUS) & (comptime hal.field_mask(&aes.STATUS, &.{ "FETCHERBSY", "PUSHERBSY", "SOFTRSTBSY" })) != 0 or
             selftest.hide_idle;
     }
 
@@ -108,7 +113,7 @@ const IO = struct {
     }
 
     pub fn barrier(_: IO) void {
-        asm volatile ("dmb" ::: .{ .memory = true });
+        power_bus.dmb();
     }
 
     pub fn start(_: IO) void {
@@ -154,6 +159,15 @@ pub const Cipher = struct {
 
 /// Faults and views for `crypto_selftest`.
 pub const selftest = struct {
+    pub fn set_block_state(state: enum { idle, running, late }) void {
+        comptime @import("std").debug.assert(@hasDecl(mz, "power_bus"));
+        engine = .{ .io = .{}, .phase = switch (state) {
+            .idle => .idle,
+            .running => .block,
+            .late => .late,
+        } };
+    }
+
     /// The limit has passed.
     pub var expired = false;
     /// The engine looks busy.

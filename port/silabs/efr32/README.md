@@ -27,16 +27,15 @@ Start a RAM image (`ram_image` in the target) straight after a reset. If the
 reset cause has already been cleared, startup resets the chip and the image in
 flash runs instead.
 
-No HAL function sleeps below EM1 in phase 1. To recover, press Reset and
-attach with the board's CMSIS-DAP probe. Erase with
-`probe-rs erase --chip EFR32MG24B220F1536IM48`, then download a known-good ELF
-and reset using the commands above. With the factory firmware of the
-on-board probe, probe-rs 0.32 cannot drive the reset line and
-`--connect-under-reset` times out. If other firmware enters deep sleep
-immediately, try holding the board's Reset button, starting the
-erase command, then releasing Reset. This procedure still needs board
-verification. The one-second debugger window will come with the phase 6
-low-power driver. The MCU has no UF2 bootloader.
+Only `hal.power` sleeps below EM1, and only in an image that sets
+`HAL_Options.low_power`. The debug port does not answer in EM2 and EM4. After
+a power-on, a press on Reset or a software reset, the power driver keeps out
+of them for eight seconds. To get into a chip that sleeps, repeat
+`probe-rs reset --chip EFR32MG24B220F1536IM48` in a loop, press Reset once,
+and download a new image as soon as one try succeeds. The board's debugger
+cannot pulse the reset line with its factory firmware, so
+`--connect-under-reset` times out. The MCU has no UF2
+bootloader.
 
 The SAMD11 USB serial port runs at **115200 baud, 8N1**. On a fresh start,
 the self-test announces and requests one software reset to exercise

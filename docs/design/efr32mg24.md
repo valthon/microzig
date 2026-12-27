@@ -2,7 +2,8 @@
 
 Covers: port/silabs/efr32/, examples/silabs/efr32/
 
-Status: phases 1 to 4 are implemented and pass their self-tests on a board. Later phases describe the intended design.
+Status: phases 1 to 4 and 6 are implemented, and phases 1 to 4 pass their self-tests on a board. The other phases
+describe the intended design.
 
 Sources: "DS" is the EFR32MG24 data sheet Rev 1.2, "RM" the EFR32xG24 reference manual Rev 1.1, "ER"
 the EFR32MG24 errata Rev 0.9, "SCH" Seeed's XIAO MG24 schematic v1.1, and "SDK" Silicon Labs'
@@ -33,7 +34,7 @@ is tried right after the first boot, before any peripheral work depends on it.
 | 3. [Peripherals](efr32mg24-peripherals.md) | LDMA, EUSART and USART (UART, SPI), I2C, TIMER and PWM, IADC, watchdog, flash and the [key-value store](kv-store.md) | each driver's self-test, and stored values that survive a power cut |
 | 4. [Crypto](efr32mg24-crypto.md) | Secure Engine (random numbers, SHA-256, P-256) and RADIOAES (AES blocks) | published test vectors, and P-256 through the shared crypto providers |
 | 5. IEEE 802.15.4 | the driver behind `IEEE802154_Radio`, enhanced MAC included | the shared radio self-tests, then Thread and the radio co-processor examples |
-| 6. Low power | EM1P, EM2, EM3 and EM4, wake sources, voltage scaling | timed wake, pin wake, retained memory, and a debugger that still attaches |
+| 6. [Low power](efr32mg24-low-power.md) | EM1, EM2 and EM4, wake sources, deep sleep with the radio as a second step | timed wake, pin wake, retained memory, and a debugger that still attaches |
 | 7. Bluetooth LE | the vendor link layer under the shared [Bluetooth host](ble-host.md), then both radios at once | the host's examples; Thread and Bluetooth together |
 | 8. Board extras | the on-board flash and battery voltage | each part's self-test |
 
@@ -98,17 +99,14 @@ The USB chip on the board is a SAMD11 that offers a CMSIS-DAP probe and a serial
 hardware is needed. probe-rs, OpenOCD (its development version) and pyOCD (with the vendor's pack)
 know the chip. The chip has no USB of its own and no UF2 bootloader.
 
-No HAL function sleeps below EM1 in phase 1. Press Reset and attach with the board's CMSIS-DAP
-probe. To replace a bad image, erase and flash it using the commands in the
-[port README](../../port/silabs/efr32/README.md). Always reset after `probe-rs download`
-because resuming the flash loader can hit its breakpoint. With the factory firmware of the
-on-board probe, probe-rs 0.32 cannot drive the reset line. If the running firmware immediately
-enters deep sleep, try holding the board's Reset button, starting the erase command, then
-releasing Reset. This procedure still needs board verification.
+Only `hal.power` sleeps below EM1, and only in an image that sets `HAL_Options.low_power`. To replace
+an image that sleeps, follow the [port README](../../port/silabs/efr32/README.md). Always reset after
+`probe-rs download` because resuming the flash loader can hit its breakpoint. The factory firmware of the on-board
+probe does not drive the chip's reset line, although the board connects it.
 
-The debug port is unreachable in EM2 and below unless `EMU_CTRL.EM2DBGEN` is set. Phase 6's
-low-power driver will provide a one-second window before entering sleep below EM1 after a
-power-on or pin reset. A wake from EM4 is exempt, and `HAL_Options` will let the image disable
+The debug port is unreachable in EM2 and below unless `EMU_CTRL.EM2DBGEN` is set. The
+[power driver](efr32mg24-low-power.md#debugging-and-recovery) stays out of these modes for eight seconds after a
+power-on, pin or software reset. A wake from EM4 is exempt, and `HAL_Options` lets the image disable
 the window.
 
 Update the Secure Engine firmware only through the debug port. On parts with a date code before 2216 and
@@ -179,13 +177,13 @@ and a power-on reset also end EM4, but they are hard resets. These do not always
 | `EMU_CTRL`, with `EM2DBGEN` | yes | yes | step 5 writes the whole register |
 | `EMU_RSTCTRL` | yes | yes | step 5 writes it |
 | EMU's sleep and brown-out settings | yes | yes | untouched: a brown-out detector that is on stays on, and the power driver writes in full each register it uses |
-| Register locks of EMU, LFXO, LFRCO, SYSRTC, BURTC and DCDC | with their block | with their block | whoever writes a block unlocks it first: steps 4 and 10, the BURTC and power drivers, and the RAIL platform timeout hook |
+| Register locks of EMU, LFXO, LFRCO, SYSRTC, BURTC and DCDC | with their block | with their block | whoever writes a block unlocks it first: steps 4 and 10, the power driver, and the RAIL platform timeout hook |
 | Core voltage level | yes | yes | step 4 raises it to VSCALE2 when necessary |
 | DC-DC converter | yes | no, EM4 needs it off first (RM 12.3.8.4) | untouched in phase 1 |
-| Pin states latched for EM4 | yes, if not yet released | yes, if the image selected `SWUNLATCH` in `EMU_EM4CTRL.EM4IORETMODE` | untouched: the power driver releases them with `EMU_CMD.EM4UNLATCH` once the image has set up its pins. `EMU_STATUS.EM4IORET` tells it that they are latched; the reset cause does not |
+| Pin states latched for EM4 | yes, if not yet released | yes, if the image selected `SWUNLATCH` in `EMU_EM4CTRL.EM4IORETMODE` | untouched: the [power driver](efr32mg24-low-power.md) does not select `SWUNLATCH`, so the wake releases them |
 | LFXO, LFRCO | yes | yes | step 10 |
 | SYSRTC | yes | no | step 10 resets it if it is enabled or still disabling |
-| BURTC, BURAM | yes | yes | untouched: an image uses them to keep something across a reset. The BURTC driver stops the block before it configures it |
+| BURTC, BURAM | yes | yes | untouched, except BURTC's clock in step 10: the power driver, the only driver that uses them, reads what ended EM4 from BURTC, resets it before each use, and keeps values in BURAM |
 | Debug interface | yes | no | untouched |
 
 The figure names EMU, LFXO, BURAM, BURTC and SYSRTC. LFRCO and the DC-DC converter are taken
@@ -252,8 +250,8 @@ one of its periods is too short for this. Each self-test trial explicitly preset
 and verifies the raw counter crossing, its TIMER1 interrupt, and a single epoch advance.
 
 The DPLL stops by itself in EM2 and below (RM 9.4.3.1). The power driver therefore moves SYSCLK to FSRCO and
-disconnects the DPLL's reference before it sleeps. After waking it restores VSCALE2 before running
-steps 6 to 9 of startup again.
+disconnects the DPLL's reference before it sleeps. Hardware restores VSCALE2 on waking (RM 12.3.5.2), and
+the driver runs steps 6 to 9 of startup again.
 Then it adds the time that SYSRTC counted: with interrupts masked it writes the counter and
 `half_periods` together and clears the two flags. Time never goes back.
 
@@ -342,6 +340,4 @@ with the radio on needs that number.
 
 ## Open questions
 
-- How long SYSRTC and TIMER1 take to read coherently around EM2, which bounds the error per sleep.
-  Phase 6 measures it.
 - Whether one definition can cover the EFR32BG24 and MGM240 parts, which share the die.
