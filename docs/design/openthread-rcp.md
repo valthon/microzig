@@ -229,7 +229,12 @@ On nRF52840 the transport is the existing CDC class driver. Four things follow f
    The new `NcpBase` queues an unsolicited
    `LAST_STATUS` reset (`ncp_base.cpp`, `RESET_UNKNOWN` resolved through
    `otPlatGetResetReason`). Stack RESET reports `POWER_ON`. Platform RESET, a DTR drop, and a
-   session change report `SOFTWARE`. The first tasklet
+   session change report `SOFTWARE`. The status after a chip start carries `Init.reset_reason`,
+   which the application reads from the chip's reset flags, so the host's log tells a watchdog or
+   a fault from a power-on. Until the first settle time has passed, every reset keeps that reason:
+   a session change (USB configures after boot), a DTR drop and the RESET with which a host
+   starts, whose reply is then the first status it reads. The host accepts any reset status as
+   that reply (`spinel_driver.cpp` `HandleInitialFrame`). The first tasklet
    batch queues this status and the second hands the encoded chunk to the transport or holds it
    for DTR. Both run before another command can queue a higher-priority reply.
 
@@ -245,12 +250,12 @@ chip reset can recover from the old partial frame.
 
 | Host event | What the RCP sees | What follows |
 | --- | --- | --- |
-| `otbr-agent` or `ot-daemon` starts | DTR high, then `RESET` (stack) at once | `RESET` goes to OpenThread during the settle time; its reply is held until the settle time ends. `Radio::Init`, `LAST_STATUS` `RESET_POWER_ON`, then capability, version and API queries, then keys and counters |
+| `otbr-agent` or `ot-daemon` starts | DTR high, then `RESET` (stack) at once | `RESET` goes to OpenThread during the settle time; its reply is held until the settle time ends. `Radio::Init`, `LAST_STATUS` `RESET_POWER_ON` (for the first host after a chip start the chip's reason), then capability, version and API queries, then keys and counters |
 | it starts with radio URL `no-reset` | DTR high, no `RESET` | the host waits for an unsolicited reset status (`SpinelDriver::WaitResponse` ends only when the coprocessor is ready, set by a `LAST_STATUS` reset, `spinel_driver.cpp`); on CDC the pseudo reset at the last DTR drop, or at boot, queued one, and it is sent when the settle time ends. On UART the phase is `open` from boot, so the boot status went out before any host listened, and a `no-reset` host started later times out, as with other UART RCPs: `no-reset` on UART assumes the host resets the chip another way |
 | it stops or crashes | DTR low. The kernel source agrees: the host sets `HUPCL` (`hdlc_interface.cpp` `OpenFile`), Linux lowers DTR on last close when `HUPCL` is set (`tty_port.c` `tty_port_shutdown_locked`), and `cdc-acm` sends that as `SET_CONTROL_LINE_STATE` (`cdc-acm.c` `acm_port_dtr_rts`); the hardware run confirms it | pseudo reset (decision 4), radio off, output held, input dropped, counter records kept |
 | it restarts faster than `process` looks | a terminal change seen, DTR high now | the same pseudo reset, then the settle time (table 3) |
 | the host suspends the bus with the port open | nothing the class sees ([usb-device.md](usb-device.md): suspend has no portable class callback) | phase unchanged. On resume Linux resubmits its URBs and does not resend `SET_CONTROL_LINE_STATE` (`cdc-acm.c` `acm_resume`), so a DTR level kept through suspend is the right one. A resume that needs a reset hangs up the tty (`acm_reset_resume`), and the bus reset closes the session (table 3) |
-| chip resets (power, watchdog, fault) | on CDC the device leaves the bus; on UART nothing | on CDC the host's read ends ("RCP device disconnected (EOF)", `hdlc_interface.cpp` `Read`) and it exits. On UART the host sees an unsolicited `RESET_POWER_ON` or a timeout; with the default restoration count of 0 it exits (`DieNow`) (`radio_spinel.cpp` `HandleRcpUnexpectedReset`, `HandleRcpTimeout`). Either way its service manager restarts it |
+| chip resets (power, watchdog, fault) | on CDC the device leaves the bus; on UART nothing | on CDC the host's read ends ("RCP device disconnected (EOF)", `hdlc_interface.cpp` `Read`) and it exits. On UART the host sees an unsolicited reset status with the chip's reset reason, or a timeout; with the default restoration count of 0 it exits (`DieNow`) (`radio_spinel.cpp` `HandleRcpUnexpectedReset`, `HandleRcpTimeout`). Either way its service manager restarts it |
 | host and RCP from different releases | `PROTOCOL_VERSION`, `RCP_API_VERSION`, `RCP_MIN_HOST_API_VERSION` | the host exits unless the Spinel major and minor match and the API versions overlap (`spinel_driver.cpp`, `radio_spinel.cpp`) |
 
 A fresh host can get two reset statuses: the held one from the last pseudo reset and the reply to
@@ -370,7 +375,7 @@ try rcp.init(.{
     .transmit_with_poll_response = transmit_with_poll_response,
     .receive_intent_channel = receive_intent_channel, .recover_fault_receive = recover_fault_receive,
     .is_quarantined = is_quarantined,
-    .transport = cdc_transport, .fatal = reset, .bootloader = enter_bootloader,
+    .transport = cdc_transport, .reset_reason = reset_reason, .fatal = reset, .bootloader = enter_bootloader,
 });
 while (true) rcp.process(); // polls USB, radio events, alarms and tasklets
 ```
@@ -476,7 +481,7 @@ runs there and ends the pass), radio events, tasklets.
 
 | Event | `closed` | `settling` | `open` | Cleared |
 | --- | --- | --- | --- | --- |
-| session change (bus reset, new configuration; the runtime is recreated with DTR low) | pseudo reset; stay | pseudo reset; to `closed` | pseudo reset; to `closed` | last session value stored before the reset |
+| session change (bus reset, new configuration; the runtime is recreated with DTR low) | pseudo reset; stay | pseudo reset; to `closed` | pseudo reset; to `closed` | last session value stored after the reset |
 | terminal changed, DTR low now | none: stay | pseudo reset; to `closed` | pseudo reset; to `closed` | last terminal stored after the reset |
 | terminal changed, DTR high now (a drop and a rise latched between two passes in `settling` or `open`) | none: to `settling` as for DTR high | pseudo reset; restart the settle time | pseudo reset; to `settling` | as above |
 | DTR high, same terminal | to `settling`, settle time starts | none | none | a level, not latched |
@@ -485,7 +490,7 @@ runs there and ends the pass), radio events, tasklets.
 | HDLC chunk ready (send callback) | held | held | `send` | the chunk, at `otNcpHdlcSendDone` or `abort` |
 | chunk sent | n/a: nothing is sent | n/a | `otNcpHdlcSendDone` | by the transport when it reports it |
 | framing error | n/a: input dropped | frame dropped by the decoder, counted, logged on Spinel | same | by the decoder |
-| `RESET` stack | n/a: input dropped | Pseudo reset after the decoder returns. Abort the old chunk, disable the radio, and send `RESET_POWER_ON` from the new HDLC encoder. Transport phase unchanged. | same | request cleared when the pseudo reset starts |
+| `RESET` stack | n/a: input dropped | Pseudo reset after the decoder returns. Abort the old chunk, disable the radio, and send `RESET_POWER_ON`, or the chip's reason in the first settle time, from the new HDLC encoder. Transport phase unchanged. | same | request cleared when the pseudo reset starts |
 | `otPlatReset` (`RESET` platform) | n/a: input dropped | Pseudo reset before more input, radio events or tasklets run. Abort discards old unsent bytes. A submitted USB packet may complete. The first new frame is the reset status, with two opening flags as for stack RESET and DTR resets. Transport phase unchanged. | same | request cleared when the pseudo reset starts |
 | `RESET` bootloader | n/a: input dropped | With a hook, queue any tagged reply and wait for the transport to open and drain before entering the bootloader. Without a hook, return `UNIMPLEMENTED`. | same, with no settle delay | DTR drop or session change cancels a pending entry |
 | radio events | only events saved before the forced disable: drained, counters recorded | to the adapter and `LinkRaw`, as the node's table 3 | same | as the node's table 3 |
@@ -861,7 +866,10 @@ USB and a UF2 bootloader, over CDC:
    no ACK while the port is closed (confirms the DTR behaviour on Linux).
 5. `otbr-agent` with `no-reset` in the radio URL, started after a stop: it comes up.
 6. Host suspend and resume with `otbr-agent` running: the session continues.
-7. RCP reset while the host runs: the host exits and restarts, and the network returns.
+7. RCP reset while the host runs, under a unit with `Restart=on-failure`: the host exits and
+   restarts, and the network returns. The host does not recover on its own: OpenThread's
+   `OPENTHREAD_SPINEL_CONFIG_RCP_RESTORATION_MAX_COUNT` is 0 in `ot-br-posix`, and the LSB script
+   of step 4 leaves the agent down.
 8. CSL: an ESP sleepy child with CSL; transmissions land in its windows (sniffer timestamps).
 9. Link metrics: an ESP built as a link-metrics initiator (`CONFIG_OPENTHREAD_LINK_METRICS`, off
    by default) registers enhanced-ACK probing with the border router (the CLI's `linkmetrics

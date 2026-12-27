@@ -43,6 +43,11 @@ pub fn build(b: *std.Build) void {
     }) });
     rcp_uart_tests.root_module.addAnonymousImport("spinel_uart", .{ .root_source_file = spinel_uart });
     test_step.dependOn(&b.addRunArtifact(rcp_uart_tests).step);
+    const reset_reason = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/openthread_reset_reason.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(reset_reason).step);
     const gate_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest/ble_gate_window.zig"),
         .target = b.graph.host,

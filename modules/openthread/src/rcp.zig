@@ -55,13 +55,27 @@ pub const Rcp = struct {
     boot_pending: bool = true,
     bootloader: ?*const fn () void,
     bootloader_state: enum { idle, draining, entered } = .idle,
-    reset_reason: c.otPlatResetReason = c.OT_PLAT_RESET_REASON_POWER_ON,
+    reset_reason: c.otPlatResetReason,
+    /// A host has had the chance to read why the chip started.
+    opened: bool = false,
     processing: bool = false,
     logs: [8]Log = undefined,
     log_head: usize = 0,
     log_count: usize = 0,
 
     pub const Phase = enum { closed, settling, open };
+    /// `otPlatResetReason`, which Spinel reports to the host.
+    pub const ResetReason = enum(c.otPlatResetReason) {
+        power_on = c.OT_PLAT_RESET_REASON_POWER_ON,
+        external = c.OT_PLAT_RESET_REASON_EXTERNAL,
+        software = c.OT_PLAT_RESET_REASON_SOFTWARE,
+        fault = c.OT_PLAT_RESET_REASON_FAULT,
+        crash = c.OT_PLAT_RESET_REASON_CRASH,
+        assert = c.OT_PLAT_RESET_REASON_ASSERT,
+        other = c.OT_PLAT_RESET_REASON_OTHER,
+        unknown = c.OT_PLAT_RESET_REASON_UNKNOWN,
+        watchdog = c.OT_PLAT_RESET_REASON_WATCHDOG,
+    };
     const Log = struct { level: c.otLogLevel, line: [192:0]u8 };
 
     pub const Init = struct {
@@ -82,6 +96,8 @@ pub const Rcp = struct {
         eui64: [8]u8,
         aes: routing.Aes,
         transport: Transport,
+        /// Why the chip started, for the status sent at boot.
+        reset_reason: ResetReason,
         fatal: *const fn (radio.FatalCause) noreturn,
         /// Called from process after the bootloader command reply has drained.
         /// The RCP remains quiescent if this hook returns.
@@ -111,7 +127,9 @@ pub const Rcp = struct {
             },
             .transport = transport,
             .bootloader = args.bootloader,
+            .reset_reason = @backingInt(args.reset_reason),
             .phase = if (transport.always_open) .open else .closed,
+            .opened = transport.always_open,
             .session = transport.vtable.session(transport.context),
             .terminal = transport.vtable.terminal(transport.context),
         };
@@ -186,7 +204,8 @@ pub const Rcp = struct {
         // terminal session on top of that, such as the rise that opens it, needs no reset.
         if (self.session != session or (self.terminal != terminal and self.phase != .closed)) {
             self.phase = .closed;
-            self.pseudo_reset(c.OT_PLAT_RESET_REASON_SOFTWARE);
+            // USB configures after boot. That must not hide the chip's reason from the first host.
+            self.pseudo_reset(if (self.opened) c.OT_PLAT_RESET_REASON_SOFTWARE else self.reset_reason);
         }
         self.session = session;
         self.terminal = terminal;
@@ -196,6 +215,7 @@ pub const Rcp = struct {
         }
         if (self.phase == .settling and self.owner.now_us() -% self.settle_start >= 10_000) {
             self.phase = .open;
+            self.opened = true;
             if (self.chunk) |chunk| bus.send(context, chunk);
         }
 
@@ -206,7 +226,8 @@ pub const Rcp = struct {
         if (self.phase != .closed) for (input[0..received]) |*byte| {
             c.otNcpHdlcReceive(byte, 1);
             if (self.reset_requested) |reason| {
-                self.pseudo_reset(reason);
+                // On CDC a starting host sends RESET before the held boot status can leave.
+                self.pseudo_reset(if (self.opened) reason else self.reset_reason);
                 return;
             }
             if (self.bootloader_state == .draining) break;

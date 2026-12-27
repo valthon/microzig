@@ -118,6 +118,10 @@ fn fatal(cause: ot.FatalCause) noreturn {
 }
 
 fn init(rcp: *Rcp, medium: *sim.Medium, script: *Script, uart: bool) !*sim.SimRadio {
+    return init_after(.power_on, rcp, medium, script, uart);
+}
+
+fn init_after(reason: Rcp.ResetReason, rcp: *Rcp, medium: *sim.Medium, script: *Script, uart: bool) !*sim.SimRadio {
     const device = medium.add_radio(.{ .offset_us = 1000 });
     device.source_limit_per_kind = 16;
     try rcp.init(.{
@@ -125,6 +129,7 @@ fn init(rcp: *Rcp, medium: *sim.Medium, script: *Script, uart: bool) !*sim.SimRa
         .entropy = entropy,
         .aes = aes,
         .eui64 = .{ 2, 0, 0, 0, 0, 0, 0, 1 },
+        .reset_reason = reason,
         .fatal = fatal,
         .bootloader = script.bootloader,
         .radio = device.radio(),
@@ -272,6 +277,82 @@ test "a terminal session that ends unseen while closed needs no second reset" {
     rcp.process();
     try equal(1, script.aborts);
     try equal(.settling, rcp.phase);
+}
+
+test "boot status carries the chip's reset reason, and a stack RESET does not repeat it" {
+    // SPINEL_STATUS_RESET_* from src/lib/spinel/spinel.h.
+    const cases = [_]struct { Rcp.ResetReason, u8 }{
+        .{ .power_on, 112 }, .{ .external, 113 }, .{ .software, 114 },
+        .{ .fault, 115 },    .{ .crash, 116 },    .{ .assert, 117 },
+        .{ .other, 118 },    .{ .unknown, 119 },  .{ .watchdog, 120 },
+    };
+    for (cases, 0..) |case, seed| {
+        var medium = sim.Medium.init(std.testing.allocator, seed);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        _ = try init_after(case[0], &rcp, &medium, &script, true);
+        defer rcp.deinit();
+        rcp.process();
+        rcp.process();
+        try equal(1, count_frames(script.output[0..script.len], &.{ 0x80, 6, 0, case[1] }));
+        script.len = 0;
+        command(&rcp, &script, &stack_reset);
+        rcp.process();
+        try equal(1, count_frames(script.output[0..script.len], &reset_power_on));
+        if (case[0] != .power_on)
+            try equal(0, count_frames(script.output[0..script.len], &.{ 0x80, 6, 0, case[1] }));
+    }
+}
+
+test "USB configuration and an early drop keep the chip's reset reason until a host opens the port" {
+    var medium = sim.Medium.init(std.testing.allocator, 1);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init_after(.watchdog, &rcp, &medium, &script, false);
+    defer rcp.deinit();
+    rcp.process();
+    script.generation +%= 1;
+    rcp.process();
+    script.drive(true);
+    rcp.process();
+    script.drive(false);
+    rcp.process();
+    try equal(0, script.len);
+    for ([_]u8{ 120, 114 }) |status| {
+        script.len = 0;
+        script.drive(true);
+        rcp.process();
+        medium.advance(10_000);
+        rcp.process();
+        var reader: WireReader = .{ .wire = script.output[0..script.len] };
+        try std.testing.expectEqualSlices(u8, &.{ 0x80, 6, 0, status }, (try reader.next()).?);
+        try equal(null, try reader.next());
+        script.drive(false);
+        rcp.process();
+    }
+}
+
+test "the first host's RESET in the settle time is answered with the chip's reset reason" {
+    var medium = sim.Medium.init(std.testing.allocator, 1);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init_after(.watchdog, &rcp, &medium, &script, false);
+    defer rcp.deinit();
+    script.drive(true);
+    rcp.process();
+    command(&rcp, &script, &stack_reset);
+    try equal(0, script.len);
+    medium.advance(10_000);
+    rcp.process();
+    var reader: WireReader = .{ .wire = script.output[0..script.len] };
+    try std.testing.expectEqualSlices(u8, &.{ 0x80, 6, 0, 120 }, (try reader.next()).?);
+    try equal(null, try reader.next());
+    script.len = 0;
+    command(&rcp, &script, &stack_reset);
+    try equal(1, count_frames(script.output[0..script.len], &reset_power_on));
 }
 
 // Spinel command, property and status values from src/lib/spinel/spinel.h.
@@ -2161,8 +2242,15 @@ test "raw sleep while a poll is staged suppresses the window at TX admission" {
 test "Nordic Spinel fault and session traces" {
     const nrf = @import("nordic_fixture");
     if (!nrf.available) return error.SkipZigTest;
+    try session_traces(.Nordic, nrf);
+}
+
+const Platform = enum { Nordic, EFR32 };
+
+pub fn session_traces(comptime target: Platform, comptime platform: type) !void {
+    const label = @tagName(target);
     const Step = contract.SessionModel.Step;
-    const coex = nrf.SpinelFixture.coexistence;
+    const coex = platform.SpinelFixture.coexistence;
     var random = std.Random.DefaultPrng.init(51013);
     var divergences = std.EnumArray(Step, usize).initFill(0);
     const count = 2048;
@@ -2176,7 +2264,7 @@ test "Nordic Spinel fault and session traces" {
             const choices: []const Step = if (settling)
                 &.{ .reopen, .bus_reset, .configuration }
             else
-                nordic_actions(model);
+                session_actions(platform, model);
             next.* = choices[random.random().uintLessThan(usize, choices.len)];
             settling = switch (next.*) {
                 .dtr_edge, .bus_reset, .configuration => true,
@@ -2185,7 +2273,7 @@ test "Nordic Spinel fault and session traces" {
             };
             model.advance(next.*, channel);
         }
-        try run_nordic_trace(&trace, &divergences);
+        try run_session_trace(target, platform, &trace, &divergences);
     }
     // Cover each action from every applicable phase regardless of the PRNG.
     var directed: usize = 0;
@@ -2196,7 +2284,7 @@ test "Nordic Spinel fault and session traces" {
             .receive => &.{ .enable, .receive },
             .energy_scan => &.{ .enable, .receive, .scan_batch },
         };
-        for (nordic_actions(.{ .state = phase })) |action| {
+        for (session_actions(platform, .{ .state = phase })) |action| {
             var trace: [5]Step = undefined;
             @memcpy(trace[0..prefix.len], prefix);
             trace[prefix.len] = action;
@@ -2205,21 +2293,21 @@ test "Nordic Spinel fault and session traces" {
                 trace[len] = .gain_grant;
                 len += 1;
             }
-            try run_nordic_trace(trace[0..len], &divergences);
+            try run_session_trace(target, platform, trace[0..len], &divergences);
             directed += 1;
         }
     }
     var total: usize = 0;
     for (std.enums.values(Step)) |step| {
         const failures = divergences.get(step);
-        if (failures != 0) std.debug.print("Nordic coexistence={} {s}: {d} divergences\n", .{ coex, @tagName(step), failures });
+        if (failures != 0) std.debug.print(label ++ " coexistence={} {s}: {d} divergences\n", .{ coex, @tagName(step), failures });
         total += failures;
     }
-    std.debug.print("Nordic coexistence={}: {d} generated traces, {d} divergences\n", .{ coex, count + directed, total });
+    std.debug.print(label ++ " coexistence={}: {d} generated traces, {d} divergences\n", .{ coex, count + directed, total });
     try equal(@as(usize, 0), total);
 }
 
-fn nordic_actions(model: contract.SessionModel) []const contract.SessionModel.Step {
+fn session_actions(comptime platform: type, model: contract.SessionModel) []const contract.SessionModel.Step {
     const Step = contract.SessionModel.Step;
     const common = [_]Step{
         .phy_enable, .phy_disable,   .receive,    .scan_batch,       .finish_scan,
@@ -2230,21 +2318,21 @@ fn nordic_actions(model: contract.SessionModel) []const contract.SessionModel.St
     const faults = [_]Step{ .quarantine, .fault_disable, .fault_reset, .fault_dtr, .fault_configuration };
     const admissions = [_]Step{ .fault_scan, .fault_tx, .fault_tx_before_platform, .fault_tx_active, .fault_tx_csma };
     const pre_air = [_]Step{ .tx_miss, .tx_cca_fail };
-    if (model.state == .receive) return if (@import("nordic_fixture").SpinelFixture.coexistence)
+    if (model.state == .receive) return if (platform.SpinelFixture.coexistence)
         &(common ++ faults ++ admissions ++ pre_air ++ [_]Step{.tx_grant_loss})
     else
         &(common ++ faults ++ admissions ++ pre_air);
     return &(common ++ faults ++ admissions);
 }
 
-fn run_nordic_trace(trace: []const contract.SessionModel.Step, divergences: *std.EnumArray(contract.SessionModel.Step, usize)) !void {
-    const nrf = @import("nordic_fixture");
-    var fixture: nrf.SpinelFixture = undefined;
+fn run_session_trace(comptime target: Platform, comptime platform: type, trace: []const contract.SessionModel.Step, divergences: *std.EnumArray(contract.SessionModel.Step, usize)) !void {
+    const label = @tagName(target);
+    var fixture: platform.SpinelFixture = undefined;
     try fixture.init();
     defer fixture.release();
     var iface = fixture.radio.ieee802154_radio();
     var vtable = iface.vtable.*;
-    vtable.energy_scan = nrf.SpinelFixture.scan;
+    vtable.energy_scan = platform.SpinelFixture.scan;
     iface.vtable = &vtable;
     var clock = @import("microzig").drivers.base.ClockDevice.TestDevice.init();
     var script: Script = .{};
@@ -2268,8 +2356,14 @@ fn run_nordic_trace(trace: []const contract.SessionModel.Step, divergences: *std
             .idle_while_disabled => {
                 try iface.set_rx_on_when_idle(false);
                 try iface.set_rx_on_when_idle(true);
-                try fixture.configure_idle(false);
-                try fixture.configure_idle(true);
+                if (target == .Nordic) {
+                    try fixture.configure_idle(false);
+                    try fixture.configure_idle(true);
+                } else {
+                    // EFR32 resumes the idle policy on native enable. The
+                    // session model starts asleep, with idle reception off.
+                    try iface.set_rx_on_when_idle(false);
+                }
             },
             .gain_grant => {
                 fixture.grant();
@@ -2391,10 +2485,11 @@ fn run_nordic_trace(trace: []const contract.SessionModel.Step, divergences: *std
                 const request = if (step == .uart_reset) &platform_reset else &stack_reset;
                 try input.buffer(encode(&reset_wire, request), encode(&old_wire, &phy_enable));
                 script.input_backend = .{ .ptr = &input, .receive = Input.receive, .abort = Input.abort };
-                rcp.process();
-                rcp.process();
-                rcp.process();
+                for (0..3) |_| rcp.process();
+                // The end of a frame completes whatever is left of an old command.
                 script.input_backend = null;
+                script.input = &.{0x7e};
+                for (0..3) |_| rcp.process();
                 const reply = if (step == .uart_reset) &reset_software else &reset_power_on;
                 var reader: WireReader = .{ .wire = script.output[0..script.len] };
                 if (!std.mem.eql(u8, (try reader.next()) orelse &.{}, reply) or try reader.next() != null)
@@ -2408,15 +2503,16 @@ fn run_nordic_trace(trace: []const contract.SessionModel.Step, divergences: *std
                     .transport = script.transport(false),
                     .entropy = entropy,
                     .aes = aes,
+                    .reset_reason = .power_on,
                     .eui64 = @splat(2),
                     .fatal = fatal,
                     .radio = iface,
-                    .sleep_after_receive = nrf.Radio.sleep_after_receive,
-                    .transmit_with_poll_response = nrf.SpinelFixture.transmit,
-                    .receive_after_exchange = nrf.SpinelFixture.receive,
-                    .receive_intent_channel = nrf.Radio.receive_intent_channel,
-                    .recover_fault_receive = nrf.SpinelFixture.recover,
-                    .is_quarantined = nrf.SpinelFixture.is_quarantined,
+                    .sleep_after_receive = platform.Radio.sleep_after_receive,
+                    .transmit_with_poll_response = platform.SpinelFixture.transmit,
+                    .receive_after_exchange = platform.SpinelFixture.receive,
+                    .receive_intent_channel = platform.Radio.receive_intent_channel,
+                    .recover_fault_receive = platform.SpinelFixture.recover,
+                    .is_quarantined = platform.SpinelFixture.is_quarantined,
                     .clock = clock.clock_device(),
                 });
                 attached = true;
@@ -2456,6 +2552,8 @@ fn run_nordic_trace(trace: []const contract.SessionModel.Step, divergences: *std
                     std.mem.writeInt(u32, request[request.len - 5 ..][0..4], @truncate(iface.now_us()), .little);
                 command(&rcp, &script, &request);
                 if (step == .tx_cca_fail) try fixture.busy_cca();
+                // A missed start can finish in the driver after admission.
+                if (target == .EFR32 and step == .tx_miss) rcp.process();
                 if (step == .tx_grant_loss) {
                     try fixture.abort_tx_at_margin();
                     granted = false;
@@ -2471,14 +2569,14 @@ fn run_nordic_trace(trace: []const contract.SessionModel.Step, divergences: *std
                 while (try reader.next()) |frame| {
                     if (frame.len == 0 or frame[0] != 0x84) continue;
                     if (!std.mem.startsWith(u8, frame, expected)) {
-                        std.debug.print("Nordic {s}: unexpected TX reply {x}\n", .{ @tagName(step), frame });
+                        std.debug.print(label ++ " {s}: unexpected TX reply {x}\n", .{ @tagName(step), frame });
                         divergences.getPtr(step).* += 1;
                     }
                     replies += 1;
                 }
                 if (replies != 1 or fixture.tx_starts() != starts) {
                     if (divergences.get(step) == 0)
-                        std.debug.print("Nordic {s}: {d} replies, {d} TX starts, adapter phase {t}\n", .{ @tagName(step), replies, fixture.tx_starts() - starts, rcp.adapter.phase });
+                        std.debug.print(label ++ " {s}: {d} replies, {d} TX starts, adapter phase {t}\n", .{ @tagName(step), replies, fixture.tx_starts() - starts, rcp.adapter.phase });
                     divergences.getPtr(step).* += 1;
                 }
             },
@@ -2529,7 +2627,7 @@ fn run_nordic_trace(trace: []const contract.SessionModel.Step, divergences: *std
                 const enable = encode(&bytes, &phy_enable);
                 const receive = encode(bytes[enable.len..], &.{ 0x82, 3, 0x37, 1 });
                 script.input = bytes[0 .. enable.len + receive.len];
-                if (nrf.SpinelFixture.coexistence) fixture.lose_grant();
+                if (platform.SpinelFixture.coexistence) fixture.lose_grant();
                 switch (step) {
                     .dtr_edge => {
                         script.drive(false);
@@ -2564,16 +2662,16 @@ fn run_nordic_trace(trace: []const contract.SessionModel.Step, divergences: *std
         }
         model.advance(step, channel);
         const actual = iface.state();
-        const actual_channel = nrf.Radio.receive_intent_channel(iface.ptr);
+        const actual_channel = platform.Radio.receive_intent_channel(iface.ptr);
         if (model.state == .disabled) granted = false;
         const physical = fixture.physical_channel();
-        const expected_physical = if (model.state == .receive and (!nrf.SpinelFixture.coexistence or granted)) model.channel else null;
+        const expected_physical = if (model.state == .receive and (!platform.SpinelFixture.coexistence or granted)) model.channel else null;
         if (!std.mem.eql(u8, @tagName(actual), @tagName(model.state)) or model.channel != actual_channel or
             physical != expected_physical or
             (step == .native_enable and requests != fixture.requests()))
         {
             if (divergences.get(step) == 0) std.debug.print(
-                "Nordic {s}: expected {t}/{?}/{?}, got {t}/{?}/{?}\n",
+                label ++ " {s}: expected {t}/{?}/{?}, got {t}/{?}/{?}\n",
                 .{ @tagName(step), model.state, model.channel, expected_physical, actual, actual_channel, physical },
             );
             divergences.getPtr(step).* += 1;
