@@ -33,10 +33,8 @@ pub fn main() void {
     selftest.reopen_console();
     driver.init() catch |failure| return stop("init", failure);
     const radio = driver.ieee802154_radio();
-    const devinfo = mz.chip.peripherals.DEVINFO;
-    var extended: [8]u8 = undefined;
-    std.mem.writeInt(u32, extended[0..4], devinfo.EUI64L.raw, .little);
-    std.mem.writeInt(u32, extended[4..8], devinfo.EUI64H.raw, .little);
+    var extended = mz.hal.ieee802154.eui64();
+    std.mem.reverse(u8, &extended); // The MAC takes the least significant octet first.
     // 0xfffe and 0xffff are not addresses of a board.
     const address = std.mem.readInt(u16, extended[0..2], .little) & 0x7fff;
     start(radio, address, extended) catch |failure| return stop("start", failure);

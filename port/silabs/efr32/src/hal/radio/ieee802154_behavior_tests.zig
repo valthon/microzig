@@ -2518,3 +2518,895 @@ test "response window preserves a receive renewal" {
     try std.testing.expectEqual(@as(?u8, 20), fake_channel());
     try fake.check();
 }
+
+const contract = @import("receive_contract");
+
+fn fail_timer(radio: Interface) !void {
+    // An earlier deadline forces a new arm, even during the wait for an ACK.
+    fake.controls.refuse = .set_timer;
+    try std.testing.expectError(error.InvalidState, radio.receive_at(11, radio.now_us() + rules.window_open_lead_us + 100, 500));
+    try std.testing.expect(radio.poll().? == .fault);
+    try std.testing.expectEqual(Interface.State.disabled, radio.state());
+}
+
+const ReceiveFixture = struct {
+    driver: Driver,
+    radio: Interface,
+    idle: bool,
+    staged: ?Interface.TxRequest,
+    slept: bool,
+
+    pub fn init(self: *ReceiveFixture) !void {
+        self.radio = try start(&self.driver);
+        self.idle = false;
+        self.staged = null;
+        self.slept = false;
+    }
+
+    pub fn deinit(_: *ReceiveFixture) void {
+        Driver.chip = .{};
+    }
+
+    fn receive(self: *ReceiveFixture, channel: u8) !void {
+        try Driver.receive_after_exchange(self.radio.ptr, channel);
+        try self.radio.set_rx_on_when_idle(self.idle);
+    }
+
+    fn fault(self: *ReceiveFixture, during_tx: bool, replaced: bool) !void {
+        const radio = self.radio;
+        try fail_timer(radio);
+        try radio.enable();
+        if (try Driver.recover_fault_receive(radio.ptr, !replaced) != null) {
+            try radio.set_rx_on_when_idle(self.idle);
+        } else if (!replaced and during_tx and self.idle) try self.receive(18);
+    }
+
+    fn stage(self: *ReceiveFixture, bytes: []const u8) !void {
+        // An unread terminal prevents the driver taking the next request.
+        try self.radio.cca();
+        fake.run_for(600);
+        const request: Interface.TxRequest = .{ .channel = 18, .bytes = bytes, .csma_ca = false, .max_frame_retries = 0 };
+        try std.testing.expectError(error.Busy, Driver.transmit_with_poll_response(self.radio.ptr, &request, true));
+        self.staged = request;
+    }
+
+    fn send(self: *ReceiveFixture, action: contract.Step) !contract.Event {
+        const radio = self.radio;
+        const ack = switch (action) {
+            .tx_acked, .tx_no_ack, .tx_ack_fault, .tx_alt_fault, .retry_no_ack, .retry_ack_fault, .resume_retry => true,
+            else => false,
+        };
+        var request = self.staged orelse Interface.TxRequest{
+            .channel = 18,
+            .bytes = if (ack) asking else own,
+            .csma_ca = action == .tx_cca_fail,
+            .max_frame_retries = 0,
+            .max_csma_backoffs = 0,
+        };
+        if (self.staged != null) {
+            try std.testing.expect(radio.poll().? == .cca_done);
+            self.staged = null;
+        }
+        request.receive_after = self.idle and !self.slept;
+        self.slept = false;
+        if (action == .tx_miss or action == .tx_alt_miss) request.tx_at_us = radio.now_us();
+        try Driver.transmit_with_poll_response(radio.ptr, &request, true);
+        switch (action) {
+            .tx_acked => {
+                try acknowledge(radio, false);
+                return .acked;
+            },
+            .tx_cca_fail => fake.deliver(.{ .tx_channel_busy = true }, null),
+            .tx_fault, .tx_ack_fault, .tx_alt_fault, .retry_ack_fault => {
+                const limit = fake.now() + 5000;
+                const phase: Driver.Phase = if (ack) .ack_wait else .armed;
+                while (self.driver.phase != phase) {
+                    if (fake.now() >= limit) return error.MissingPhase;
+                    fake.run_for(1);
+                }
+                try self.fault(true, self.idle and (action == .tx_alt_fault or action == .retry_ack_fault));
+            },
+            else => fake.run_for(6000),
+        }
+        while (radio.poll()) |event| switch (event) {
+            .tx_started => {},
+            .tx_done => |done| return switch (done.status) {
+                .sent => .sent,
+                .acked => .acked,
+                .missed => .missed,
+                .no_ack => .no_ack,
+                .aborted, .failed => .aborted,
+                .channel_access_failure => .cca_fail,
+            },
+            else => return error.UnexpectedEvent,
+        };
+        return error.MissingTerminal;
+    }
+
+    pub fn step(self: *ReceiveFixture, action: contract.Step) !contract.Observation {
+        const radio = self.radio;
+        var event: contract.Event = .none;
+        switch (action) {
+            .receive_a, .receive_b, .receive_c => {
+                try self.receive(if (action == .receive_a) 20 else if (action == .receive_b) 18 else 24);
+                event = .ok;
+            },
+            .policy_on, .policy_off => {
+                self.idle = action == .policy_on;
+                try radio.set_rx_on_when_idle(self.idle);
+                event = .ok;
+            },
+            .sleep, .enable => {
+                if (action == .enable) try radio.enable();
+                self.slept = self.staged != null;
+                try Driver.sleep_after_receive(radio.ptr, true);
+                event = .ok;
+            },
+            .disable => {
+                try radio.disable();
+                self.staged = null;
+                self.slept = false;
+                event = .ok;
+            },
+            .receive_at => {
+                try radio.receive_at(20, radio.now_us() + 20000, 15000);
+                event = .ok;
+            },
+            .window_start, .window_end, .retire_poll => run_to(radio, self.driver.alarm.?.deadline + 50),
+            .scan => {
+                try radio.energy_scan(18, 128);
+                fake.run_for(2000);
+                try std.testing.expect(radio.poll().? == .energy_scan_done);
+                event = .scan_done;
+            },
+            .open_poll, .sleep_poll_tx => {
+                try Driver.transmit_with_poll_response(radio.ptr, &.{ .channel = 20, .bytes = poll_frame }, true);
+                if (action == .sleep_poll_tx) {
+                    try Driver.sleep_after_receive(radio.ptr, true);
+                    event = .acked;
+                }
+                try acknowledge(radio, true);
+            },
+            .frame, .bad_crc, .filtered => {
+                fake.hear(.{ .channel = fake_channel() orelse return error.NotListening, .bytes = if (action == .filtered) to_other else to_all, .sfd_end = fake.now() + 500, .fcs_ok = action != .bad_crc });
+                fake.run_for(2000);
+            },
+            .fault => try self.fault(false, false),
+            .fault_retune_enable => {
+                try self.fault(false, true);
+                self.idle = true;
+                try self.receive(18);
+                event = .ok;
+            },
+            .stage_tx => try self.stage(own),
+            .reject_tx => {
+                var request = self.staged.?;
+                request.channel = 5;
+                self.staged = null;
+                self.slept = false;
+                try std.testing.expect(radio.poll().? == .cca_done);
+                try std.testing.expectError(error.InvalidArgument, Driver.transmit_with_poll_response(radio.ptr, &request, true));
+                event = .rejected;
+            },
+            .retry_no_ack, .retry_ack_fault => {
+                try std.testing.expectEqual(contract.Event.no_ack, try self.send(action));
+                try self.receive(18);
+                try self.stage(asking);
+            },
+            else => {
+                event = try self.send(action);
+                if (self.idle and (action == .tx_alt_sent or action == .tx_alt_miss or action == .tx_alt_fault)) try self.receive(24);
+            },
+        }
+        if (self.staged == null) while (radio.poll()) |result| switch (result) {
+            .rx => event = .frame,
+            .rx_error, .cca_done => {},
+            else => return error.UnexpectedEvent,
+        };
+        try fake.check();
+        return .{ .event = event, .listening = if (fake_channel()) |channel| switch (channel) {
+            20 => .a,
+            18 => .b,
+            24 => .c,
+            else => return error.UnexpectedChannel,
+        } else null };
+    }
+};
+
+test "simulated RAIL follows the shared receive contract" {
+    try contract.check(ReceiveFixture);
+}
+
+test "response owns RX until expiry or an accepted start" {
+    const End = enum { expiry, cca, scan, csma, scheduled, scheduled_cca, refused, missed, other, sleep, disable, keep };
+    for (std.enums.values(End)) |how| {
+        errdefer std.debug.print("window end {t}\n", .{how});
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.receive(11);
+        try radio.transmit(&.{ .bytes = poll_frame, .channel = 20 });
+        try acknowledge(radio, true);
+        try std.testing.expectEqual(20, fake_channel());
+        try std.testing.expectEqual(11, Driver.receive_intent_channel(radio.ptr));
+        try radio.receive(20);
+        try std.testing.expect(driver.want.promise == .behind_window);
+        const until = driver.want.response_until.?;
+        try radio.set_rx_on_when_idle(false);
+        try radio.receive_at(13, radio.now_us() + 200000, 10000);
+        radio.set_pan_id(pan);
+        try std.testing.expectEqual(null, radio.poll());
+        try std.testing.expect(driver.want.promise == .behind_window);
+        switch (how) {
+            .expiry => run_to(radio, until + 1),
+            .cca => try radio.cca(),
+            .scan => try radio.energy_scan(11, 1000),
+            .csma => try radio.transmit(&.{ .channel = 11, .bytes = own }),
+            .scheduled, .scheduled_cca, .refused, .missed => {
+                const at = radio.now_us() + 5000;
+                if (how == .refused) fake.controls.refuse = .start_scheduled_tx;
+                try radio.transmit(&.{ .channel = 11, .bytes = own, .max_frame_retries = 0, .csma_ca = how == .scheduled_cca, .tx_at_us = if (how == .missed) radio.now_us() else at });
+                try std.testing.expectEqual(until, driver.want.response_until);
+                run_to(radio, at + 3000);
+                if (how == .refused or how == .missed) {
+                    try std.testing.expectEqual(Interface.TxStatus.missed, radio.poll().?.tx_done.status);
+                    try std.testing.expectEqual(until, driver.want.response_until);
+                    try std.testing.expect(driver.want.promise == .behind_window);
+                    continue;
+                }
+            },
+            .other => try radio.receive(12),
+            .sleep => try radio.sleep(),
+            .disable => try radio.disable(),
+            .keep => {
+                try Driver.sleep_after_receive(radio.ptr, false);
+                try std.testing.expectEqual(until, driver.want.response_until);
+                try std.testing.expect(driver.want.promise == .none);
+                continue;
+            },
+        }
+        try std.testing.expectEqual(null, driver.want.response_until);
+        if (how == .other or how == .sleep or how == .disable) {
+            try std.testing.expect(driver.want.promise == .none);
+        } else {
+            try std.testing.expect(driver.want.promise == .owed);
+            fake.run_for(10000);
+            try std.testing.expectEqual(20, fake_channel());
+        }
+        try fake.check();
+    }
+}
+
+test "withdrawal and replacement before, at and after the packet and ACK ends" {
+    const Action = enum { sleep, idle_off, return_request, return_idle, renew, same, retune, replace };
+    for (std.enums.values(Action)) |action| for ([_]u64{ 0, 542 }) |offset| for ([_]i64{ -100, 0, 100 }) |delta| {
+        errdefer std.debug.print("{t} offset {d} delta {d}\n", .{ action, offset, delta });
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        if (action == .return_idle) try radio.set_rx_on_when_idle(true) else try radio.receive(11);
+        if (action == .idle_off) try radio.set_rx_on_when_idle(true);
+        const frame: fake.PeerFrame = .{ .channel = 11, .bytes = to_us, .sfd_end = fake.now() + 500 };
+        fake.hear(frame);
+        fake.run_until(@intCast(@as(i64, @intCast(frame.end() + offset)) + delta));
+        const in_flight = driver.staged.part != .none;
+        switch (action) {
+            .sleep => try Driver.sleep_after_receive(radio.ptr, true),
+            .idle_off => try radio.set_rx_on_when_idle(false),
+            .return_request, .return_idle => {
+                if (action == .return_idle) try radio.set_rx_on_when_idle(false) else try Driver.sleep_after_receive(radio.ptr, false);
+                try Driver.receive_after_exchange(radio.ptr, 11);
+            },
+            .renew => try radio.receive(11),
+            .same => try Driver.receive_after_exchange(radio.ptr, 11),
+            .retune, .replace => {
+                if (in_flight) try std.testing.expectError(error.Busy, radio.receive(12));
+                try Driver.receive_after_exchange(radio.ptr, 12);
+                if (action == .replace) try Driver.receive_after_exchange(radio.ptr, 13);
+            },
+        }
+        fake.run_for(3000);
+        try std.testing.expect(radio.poll().?.rx.ack_sent);
+        const expected: ?u8 = switch (action) {
+            .sleep, .idle_off => null,
+            .renew, .return_request, .return_idle => 11,
+            .same => if (in_flight) null else 11,
+            .retune => 12,
+            .replace => 13,
+        };
+        try std.testing.expectEqual(expected, fake_channel());
+        try fake.check();
+    };
+}
+
+test "fault snapshot survives another fault until restored, replaced or discarded" {
+    const Action = enum { restore, disable, sleep, replace, discard, discard_disabled, fail_restore, fail_enable, quarantine, busy };
+    for (std.enums.values(Action)) |action| {
+        errdefer std.debug.print("{t}\n", .{action});
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.transmit(&.{ .bytes = poll_frame, .channel = 20 });
+        try acknowledge(radio, true);
+        try Driver.receive_after_exchange(radio.ptr, 20);
+        const idle = action == .fail_enable or action == .discard or action == .discard_disabled;
+        try radio.set_rx_on_when_idle(idle);
+        try fail_timer(radio);
+        try std.testing.expect(driver.want.after_fault.?.owed);
+        try std.testing.expectError(error.InvalidState, Driver.recover_fault_receive(radio.ptr, true));
+        switch (action) {
+            .disable => try radio.disable(),
+            .discard_disabled => _ = try Driver.recover_fault_receive(radio.ptr, false),
+            .fail_enable => {
+                fake.controls.refuse = .start_rx;
+                try std.testing.expectError(error.HardwareFault, radio.enable());
+                try std.testing.expect(driver.want.after_fault.?.owed);
+                continue;
+            },
+            else => {},
+        }
+        try radio.enable();
+        switch (action) {
+            .sleep => try radio.sleep(),
+            .replace => try radio.receive(12),
+            .discard => _ = try Driver.recover_fault_receive(radio.ptr, false),
+            .busy => {
+                try radio.cca();
+                try std.testing.expectError(error.Busy, Driver.recover_fault_receive(radio.ptr, true));
+                try std.testing.expect(driver.want.after_fault.?.owed);
+                fake.run_for(1000);
+            },
+            .quarantine => {
+                fake.controls.assert_at = fake.now();
+                fake.run_for(1);
+                try std.testing.expect(Driver.is_quarantined(radio.ptr));
+                try std.testing.expectEqual(null, driver.want.after_fault);
+                continue;
+            },
+            .restore => {
+                try fail_timer(radio);
+                try radio.enable();
+            },
+            .fail_restore => {
+                fake.controls.refuse = .start_rx;
+                try std.testing.expectError(error.InvalidState, Driver.recover_fault_receive(radio.ptr, true));
+                try std.testing.expect(driver.want.after_fault.?.owed);
+                try radio.enable();
+            },
+            else => {},
+        }
+        const saved = try Driver.recover_fault_receive(radio.ptr, true);
+        const restored = action == .restore or action == .fail_restore or action == .busy;
+        try std.testing.expectEqual(if (restored) @as(?u8, 20) else null, saved);
+        try std.testing.expectEqual(restored, driver.want.promise == .owed);
+        try std.testing.expectEqual(if (action == .replace) @as(?u8, 12) else saved, fake_channel());
+        try std.testing.expectEqual(null, driver.want.after_fault);
+        try fake.check();
+    }
+}
+
+test "masked hooks refuse changes and queries read memory" {
+    var driver: Driver = undefined;
+    const radio = try start(&driver);
+    try radio.receive(11);
+    try std.testing.expectError(error.InvalidArgument, Driver.receive_after_exchange(radio.ptr, 27));
+    fake.calls.mask();
+    defer fake.calls.unmask();
+    try std.testing.expectError(error.Busy, Driver.receive_after_exchange(radio.ptr, 12));
+    try std.testing.expectError(error.Busy, Driver.sleep_after_receive(radio.ptr, true));
+    try std.testing.expectError(error.Busy, Driver.recover_fault_receive(radio.ptr, false));
+    try std.testing.expectError(error.Busy, Driver.transmit_with_poll_response(radio.ptr, &.{ .bytes = own, .channel = 11 }, false));
+    try std.testing.expectEqual(11, Driver.receive_intent_channel(radio.ptr));
+    try std.testing.expect(!Driver.is_quarantined(radio.ptr));
+}
+
+test "a fault saves only what the last packet left outstanding" {
+    for ([_]bool{ false, true }) |retune| for ([_]i64{ -200, 0, 200, 542, 700 }) |delta| {
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.receive(11);
+        const frame: fake.PeerFrame = .{ .bytes = to_us, .channel = 11, .sfd_end = fake.now() + 500 };
+        fake.hear(frame);
+        fake.run_until(frame.sfd_end + 200);
+        if (retune) try Driver.receive_after_exchange(radio.ptr, 12);
+        fake.run_until(@intCast(@as(i64, @intCast(frame.end())) + delta));
+        try fail_timer(radio);
+        const count = count_frames(radio);
+        try std.testing.expectEqual(@as(usize, @intFromBool(delta >= 0)), count);
+        try radio.enable();
+        const expected: ?u8 = if (retune) 12 else if (delta < 0) 11 else null;
+        try std.testing.expectEqual(expected, try Driver.recover_fault_receive(radio.ptr, true));
+        try std.testing.expectEqual(expected, fake_channel());
+        try fake.check();
+    };
+}
+
+test "a poll needs permission at admission and at its ACK" {
+    for ([_]bool{ false, true }) |allow| for ([_]bool{ false, true }) |close| {
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.receive(11);
+        try Driver.transmit_with_poll_response(radio.ptr, &.{ .channel = 20, .bytes = poll_frame, .receive_after = true }, allow);
+        try Driver.sleep_after_receive(radio.ptr, close);
+        try acknowledge(radio, true);
+        try std.testing.expectEqual(null, Driver.receive_intent_channel(radio.ptr));
+        try std.testing.expectEqual(if (allow and !close) @as(?u8, 20) else null, fake_channel());
+        try fake.check();
+    };
+}
+
+test "a promise survives bad frames and a transmit but a good idle frame fulfils it" {
+    for ([_]bool{ false, true }) |idle| {
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.transmit(&.{ .channel = 20, .bytes = poll_frame });
+        try acknowledge(radio, true);
+        try radio.receive(20);
+        try radio.set_rx_on_when_idle(idle);
+        run_to(radio, driver.want.response_until.? + 10);
+        try radio.receive(20);
+        fake.hear(.{ .channel = 20, .bytes = to_other, .sfd_end = fake.now() + 500 });
+        fake.run_for(3000);
+        fake.hear(.{ .channel = 20, .bytes = to_all, .sfd_end = fake.now() + 500, .fcs_ok = false });
+        fake.run_for(3000);
+        try std.testing.expect(driver.want.promise == .owed);
+        try radio.transmit(&.{ .channel = 11, .bytes = own, .receive_after = true });
+        fake.run_for(10000);
+        try std.testing.expectEqual(20, fake_channel());
+        try std.testing.expect(driver.want.promise == .owed);
+        fake.hear(.{ .channel = 20, .bytes = to_all, .sfd_end = fake.now() + 500 });
+        fake.run_for(3000);
+        try std.testing.expect(driver.want.promise == .none);
+        try std.testing.expectEqual(20, fake_channel());
+        try std.testing.expectEqual(1, count_frames(radio));
+        try radio.transmit(&.{ .channel = 11, .bytes = own, .receive_after = true });
+        fake.run_for(10000);
+        try std.testing.expectEqual(11, fake_channel());
+        try fake.check();
+    }
+}
+
+test "a refused admission cannot change a poll promise or transmit permissions" {
+    var driver: Driver = undefined;
+    const radio = try start(&driver);
+    try radio.transmit(&.{ .channel = 20, .bytes = poll_frame });
+    try acknowledge(radio, true);
+    try radio.receive(20);
+    const want = driver.want;
+    const request: Interface.TxRequest = .{
+        .channel = 11,
+        .bytes = own,
+        .tx_at_us = radio.now_us() + (1 << 31) + 1000,
+        .max_frame_retries = 0,
+    };
+    try std.testing.expectError(error.InvalidArgument, Driver.transmit_with_poll_response(radio.ptr, &request, false));
+    try std.testing.expectEqualDeep(want, driver.want);
+    try std.testing.expect(!driver.tx.keep_receive and driver.tx.may_open_window);
+    try fake.check();
+}
+
+test "a frame heard during CSMA cannot fulfil a poll promise" {
+    var driver: Driver = undefined;
+    const radio = try start(&driver);
+    try radio.transmit(&.{ .channel = 20, .bytes = poll_frame });
+    try acknowledge(radio, true);
+    try Driver.receive_after_exchange(radio.ptr, 20);
+    fake.controls.cca_us = 3000;
+    try radio.transmit(&.{ .channel = 20, .bytes = own });
+    fake.hear(.{ .channel = 20, .bytes = to_all, .sfd_end = fake.now() + 500 });
+    fake.run_for(2000);
+    try std.testing.expect(radio.poll().? == .rx);
+    try std.testing.expect(driver.want.promise == .owed);
+    fake.run_for(6000);
+    try std.testing.expectEqual(20, fake_channel());
+    try std.testing.expect(driver.want.promise == .owed);
+    try fake.check();
+}
+
+test "receive after expiry with the timer pending does not acquire a promise" {
+    const Call = enum { native, exchange, recover };
+    for (std.enums.values(Call)) |call| {
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        if (call == .recover) {
+            try radio.receive(20);
+            try fail_timer(radio);
+            try radio.enable();
+        }
+        try radio.transmit(&.{ .bytes = poll_frame, .channel = 20 });
+        try acknowledge(radio, true);
+        const end = driver.want.response_until.? - fake.clock_offset;
+        fake.controls.hold = .{ .from = end - 5, .until = end + 100 };
+        fake.run_until(end + 2);
+        try std.testing.expect(driver.want.response_until != null);
+        switch (call) {
+            .native => try radio.receive(20),
+            .exchange => try Driver.receive_after_exchange(radio.ptr, 20),
+            .recover => try std.testing.expectEqual(20, try Driver.recover_fault_receive(radio.ptr, true)),
+        }
+        fake.run_for(200);
+        try radio.transmit(&.{ .bytes = own, .channel = 11, .receive_after = true });
+        fake.run_for(10000);
+        try std.testing.expectEqual(11, fake_channel());
+        try fake.check();
+    }
+}
+
+test "a fresh Receive after withdrawal cannot give a poll response to ordinary RX" {
+    const Withdraw = enum { keep, close, idle_off, idle_only };
+    const Expiry = enum { before, during, after };
+    for (std.enums.values(Withdraw)) |how| for (std.enums.values(Expiry)) |expiry| {
+        errdefer std.debug.print("{t} {t}\n", .{ how, expiry });
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.receive(20);
+        if (how == .idle_only) {
+            fake.hear(.{ .channel = 20, .bytes = to_all, .sfd_end = fake.now() + 500 });
+            fake.run_for(2000);
+            try std.testing.expectEqual(1, count_frames(radio));
+        }
+        try radio.transmit(&.{ .channel = 20, .bytes = poll_frame });
+        try acknowledge(radio, true);
+        if (how != .idle_only) try radio.receive(20);
+        if (how == .idle_only or how == .idle_off) try radio.set_rx_on_when_idle(true);
+        const end = driver.want.response_until.? - fake.clock_offset;
+        fake.hear(.{ .channel = 20, .bytes = to_us, .sfd_end = end - 700 });
+        fake.run_until(if (expiry == .before) end + 50 else end - 300);
+        switch (how) {
+            .idle_only, .idle_off => try radio.set_rx_on_when_idle(false),
+            .keep, .close => try Driver.sleep_after_receive(radio.ptr, how == .close),
+        }
+        if (expiry == .during) fake.run_until(end + 50);
+        try Driver.receive_after_exchange(radio.ptr, 20);
+        fake.run_until(end + 2000);
+        try std.testing.expect(radio.poll().?.rx.ack_sent);
+        try std.testing.expectEqual(20, fake_channel());
+        fake.hear(.{ .channel = 20, .bytes = to_all, .sfd_end = fake.now() + 500 });
+        fake.run_for(2000);
+        try std.testing.expectEqual(1, count_frames(radio));
+        try std.testing.expectEqual(null, fake_channel());
+        try fake.check();
+    };
+}
+
+test "a timed miss before submit returns has its own receive permissions at arming" {
+    const Probe = struct {
+        var keep: bool = undefined;
+        var allow: bool = undefined;
+        fn armed() void {
+            fake.controls.timer_armed = null;
+            const tx = &Driver.chip.route.?.tx;
+            keep = tx.keep_receive;
+            allow = tx.may_open_window;
+            // The timer interrupt runs on the unmask at the end of admission.
+            fake.run_for(rules.timer_min_us);
+        }
+    };
+    for ([_]bool{ false, true }) |rcp| {
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        var request: Interface.TxRequest = .{ .channel = 11, .bytes = own, .csma_ca = false, .max_frame_retries = 0, .receive_after = true };
+        if (rcp) try radio.transmit(&request) else try Driver.transmit_with_poll_response(radio.ptr, &request, false);
+        fake.run_for(5000);
+        try std.testing.expect(radio.poll().? == .tx_started);
+        try std.testing.expect(radio.poll().?.tx_done.status == .sent);
+        try radio.receive(20);
+        request.tx_at_us = radio.now_us();
+        fake.controls.timer_armed = Probe.armed;
+        if (rcp) try Driver.transmit_with_poll_response(radio.ptr, &request, false) else try radio.transmit(&request);
+        try std.testing.expect(driver.op == .none);
+        try std.testing.expectEqual(Interface.TxStatus.missed, radio.poll().?.tx_done.status);
+        try std.testing.expectEqual(if (rcp) @as(u8, 20) else 11, fake_channel());
+        try std.testing.expectEqual(rcp, Probe.keep);
+        try std.testing.expectEqual(!rcp, Probe.allow);
+        try fake.check();
+    }
+}
+
+test "SFD at each step of withdrawal and the following Receive" {
+    const Withdrawal = enum { keep, close, idle_off, discard };
+    const Boundary = enum { expired, closed, open };
+    const During = enum { withdrawal, receive };
+    for (std.enums.values(Withdrawal)) |how| for (std.enums.values(Boundary)) |boundary| {
+        // A close at withdrawal cannot leave an open window.
+        if (how == .close and boundary != .closed) continue;
+        for (std.enums.values(During)) |during| for (0..rules.mask_hold_us + 1) |tick| {
+            errdefer std.debug.print("{t} {t} {t} +{d}\n", .{ how, boundary, during, tick });
+            var driver: Driver = undefined;
+            const radio = try start(&driver);
+            try radio.transmit(&.{ .channel = 20, .bytes = poll_frame });
+            try acknowledge(radio, true);
+            try radio.receive(20);
+            if (how == .idle_off or how == .discard) try radio.set_rx_on_when_idle(true);
+            const end = driver.want.response_until.? - fake.clock_offset;
+            const withdraw_at = end - 700;
+            const receive_at = if (boundary == .expired) end + 100 else end - 300;
+            // Keep the receiver physically on through closing the response
+            // window, even when the SFD comes during the second call.
+            try radio.receive_at(20, radio.now_us() + 500, 105000);
+            const sync = (if (during == .withdrawal) withdraw_at else receive_at) + tick;
+            fake.hear(.{ .channel = 20, .bytes = to_us, .sfd_end = sync });
+            fake.run_until(withdraw_at);
+            switch (how) {
+                .keep, .close => try Driver.sleep_after_receive(radio.ptr, how == .close),
+                .idle_off => try radio.set_rx_on_when_idle(false),
+                .discard => _ = try Driver.recover_fault_receive(radio.ptr, false),
+            }
+            const close_at = fake.now();
+            if (boundary == .closed and how != .close) try Driver.sleep_after_receive(radio.ptr, true);
+            fake.run_until(receive_at);
+            try Driver.receive_after_exchange(radio.ptr, 20);
+            fake.run_until(end + 10000);
+            try std.testing.expect(radio.poll().?.rx.ack_sent);
+            // The fake samples RAIL after one tick each for time_us and get_time.
+            const from = receive_at + 2;
+            const cutoff = if (how == .close) withdraw_at + 2 else if (boundary == .closed) close_at + 2 else end;
+            const ordinary = sync >= @max(from, cutoff);
+            try std.testing.expectEqual(if (ordinary) null else @as(?u8, 20), fake_channel());
+            try fake.check();
+        };
+    };
+}
+
+test "an accepted CCA ends the response window at the admission sample" {
+    for ([_]bool{ true, false }) |before| {
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.transmit(&.{ .channel = 20, .bytes = poll_frame });
+        try acknowledge(radio, true);
+        try radio.receive(20);
+        const at = fake.now() + 500;
+        fake.hear(.{ .channel = 20, .bytes = to_us, .sfd_end = at });
+        fake.run_until(at - if (before) @as(u64, 20) else 150);
+        fake.controls.preemption = .{ .at = .start, .us = 40 };
+        try radio.cca();
+        fake.run_for(4000);
+        try std.testing.expectEqual(1, count_frames(radio));
+        try std.testing.expectEqual(null, fake_channel());
+        try fake.check();
+    }
+}
+
+test "CSMA busy excludes the overlapping frame before and after withdrawal" {
+    const Arm = enum { live, keep, close, idle_off, discard, idle_only };
+    for (std.enums.values(Arm)) |arm| for ([_]bool{ false, true }) |after_terminal| {
+        errdefer std.debug.print("{t} after terminal {}\n", .{ arm, after_terminal });
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        if (arm != .idle_only) try radio.receive(11);
+        if (arm == .idle_off or arm == .idle_only or arm == .discard) try radio.set_rx_on_when_idle(true);
+        fake.run_for(300);
+        fake.controls.cca_us = 900;
+        try radio.transmit(&.{ .channel = 11, .bytes = own, .max_csma_backoffs = 0 });
+        const sync = fake.now() + 300;
+        fake.hear(.{ .channel = 11, .bytes = to_us, .sfd_end = sync });
+        fake.run_until(sync + if (after_terminal) @as(u64, 700) else 100);
+        try std.testing.expectEqual(after_terminal, driver.op == .none);
+        switch (arm) {
+            .live => {},
+            .keep, .close => try Driver.sleep_after_receive(radio.ptr, arm == .close),
+            .idle_off, .idle_only => try radio.set_rx_on_when_idle(false),
+            .discard => _ = try Driver.recover_fault_receive(radio.ptr, false),
+        }
+        fake.run_until(sync + 800);
+        try std.testing.expectEqual(Interface.TxStatus.channel_access_failure, radio.poll().?.tx_done.status);
+        if (arm != .live) try Driver.receive_after_exchange(radio.ptr, 11);
+        fake.run_for(2000);
+        try std.testing.expect(radio.poll().?.rx.ack_sent);
+        try std.testing.expectEqual(11, fake_channel());
+        fake.hear(.{ .channel = 11, .bytes = to_all, .sfd_end = fake.now() + 500 });
+        fake.run_for(2000);
+        try std.testing.expectEqual(1, count_frames(radio));
+        try std.testing.expectEqual(null, fake_channel());
+        try fake.check();
+    };
+}
+
+test "a deferred close or retune keeps the timed commitment armed" {
+    const Deferred = enum { none, sleep, idle_off, retune };
+    const long_frame = to_us ++ @as([78]u8, @splat(1));
+    for (std.enums.values(Deferred)) |change| for ([_]bool{ false, true }) |before| {
+        errdefer std.debug.print("{t} before admission {}\n", .{ change, before });
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.receive(11);
+        if (change == .idle_off) try radio.set_rx_on_when_idle(true);
+        fake.hear(.{ .channel = 11, .bytes = long_frame, .sfd_end = fake.now() + 500 });
+        fake.run_for(1000);
+        const request: Interface.TxRequest = .{ .bytes = own, .channel = 12, .csma_ca = false, .max_frame_retries = 0, .tx_at_us = radio.now_us() + 2400 };
+        if (!before) try radio.transmit(&request);
+        switch (change) {
+            .none => {},
+            .sleep => try Driver.sleep_after_receive(radio.ptr, false),
+            .idle_off => try radio.set_rx_on_when_idle(false),
+            .retune => if (before) try Driver.receive_after_exchange(radio.ptr, 13) else try std.testing.expectError(error.Busy, Driver.receive_after_exchange(radio.ptr, 13)),
+        }
+        if (before) try radio.transmit(&request);
+        fake.run_for(8000);
+        var sent = false;
+        while (radio.poll()) |event| if (event == .tx_done) {
+            try std.testing.expectEqual(Interface.TxStatus.sent, event.tx_done.status);
+            sent = true;
+        };
+        try std.testing.expect(sent);
+        try fake.check();
+    };
+}
+
+test "window ends and transmit terminals bound late delivery independently of the arm" {
+    const End = enum { expiry, close, receive, exchange, sleep, disable, scan, cca, miss_with_rx, csma, scheduled, scheduled_cca, acked, no_ack, retry, busy, refused, abort, failed, fault };
+    const Arm = enum { live, keep, close, idle_off, discard, idle_only };
+    for (std.enums.values(End)) |how| for (std.enums.values(Arm)) |arm| for ([_]i64{ -1, 0, 1 }) |delta| {
+        errdefer std.debug.print("{t} {t} SFD {d}\n", .{ how, arm, delta });
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.transmit(&.{ .channel = 20, .bytes = poll_frame });
+        try acknowledge(radio, true);
+        const expiry = driver.want.response_until.?;
+        const entry = fake.now() + fake.clock_offset + 2;
+        switch (how) {
+            .expiry => run_to(radio, expiry + 100),
+            .close => try Driver.sleep_after_receive(radio.ptr, true),
+            .receive => try radio.receive(11),
+            .exchange => try Driver.receive_after_exchange(radio.ptr, 11),
+            .sleep => try radio.sleep(),
+            .disable => {
+                try radio.disable();
+                try radio.enable();
+            },
+            .scan => try radio.energy_scan(11, 500),
+            .cca => try radio.cca(),
+            .fault => {
+                try fail_timer(radio);
+                try radio.enable();
+            },
+            else => {
+                const timed = how == .scheduled or how == .scheduled_cca or how == .refused;
+                if (how == .refused) fake.controls.refuse = .start_scheduled_tx;
+                try radio.transmit(&.{
+                    .channel = 11,
+                    .bytes = if (how == .acked or how == .no_ack or how == .retry) asking else own,
+                    .csma_ca = how == .csma or how == .scheduled_cca or how == .busy or how == .abort or how == .failed,
+                    .max_frame_retries = if (how == .retry) 1 else 0,
+                    .receive_after = how == .miss_with_rx or how == .refused,
+                    .tx_at_us = if (timed) radio.now_us() + 5000 else if (how == .miss_with_rx) radio.now_us() else null,
+                });
+                if (how == .failed) fake.deliver(.{ .tx_underflow = true }, null);
+                if (how == .busy) fake.deliver(.{ .tx_channel_busy = true }, null);
+                if (how == .abort) try radio.sleep();
+                if (how == .acked) try acknowledge(radio, false);
+            },
+        }
+        fake.run_for(10000);
+        try std.testing.expectEqual(null, driver.want.response_until);
+        const bound = driver.want.counts_from;
+        switch (how) {
+            .expiry => try std.testing.expectEqual(expiry, bound),
+            .close, .receive, .exchange, .sleep, .disable, .scan, .cca => try std.testing.expectEqual(entry, bound),
+            .fault => try std.testing.expect(bound >= entry and bound < expiry),
+            else => try std.testing.expectEqual(driver.entered, bound),
+        }
+        while (radio.poll()) |event| try std.testing.expect(event != .fault);
+        // Inject a late packet against each form of an older request. Some
+        // endings (disable, sleep) would otherwise erase that request entirely.
+        try radio.receive(11);
+        try radio.set_rx_on_when_idle(arm == .idle_only or arm == .idle_off or arm == .discard);
+        driver.want.explicit_from = if (arm == .idle_only) null else entry - 100;
+        fake.run_for(300);
+        fake.slip_in(&.{ .channel = 11, .bytes = to_all, .sfd_end = fake.now() });
+        fake.run_for(50);
+        switch (arm) {
+            .live => {},
+            .keep, .close => try Driver.sleep_after_receive(radio.ptr, arm == .close),
+            .idle_only, .idle_off => try radio.set_rx_on_when_idle(false),
+            .discard => _ = try Driver.recover_fault_receive(radio.ptr, false),
+        }
+        if (arm != .live) try Driver.receive_after_exchange(radio.ptr, 11);
+        fake.deliver(.{ .rx_packet_received = true }, .{ .channel = 11, .bytes = to_all, .sfd_end = @intCast(@as(i64, @intCast(bound - fake.clock_offset)) + delta) });
+        try std.testing.expect(radio.poll().? == .rx);
+        try std.testing.expectEqual(if (arm != .live or delta < 0) @as(?u8, 11) else null, fake_channel());
+        try fake.check();
+    };
+}
+
+test "Receive after withdrawal waits for a frame that starts with the new request" {
+    const End = enum { lost_then_late_sync, packet, ack, ack_abort, ack_blocked, ack_underflow, filter, abort, fcs, overflow };
+    const Withdrawal = enum { keep, close, idle_off, discard };
+    for (std.enums.values(End)) |end| for (std.enums.values(Withdrawal)) |how| {
+        errdefer std.debug.print("{t} {t}\n", .{ end, how });
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        if (how == .idle_off or how == .discard) try radio.set_rx_on_when_idle(true) else try radio.receive(11);
+        try radio.receive_at(11, radio.now_us() + 500, 5000);
+        fake.run_for(800);
+        const bytes = switch (end) {
+            .lost_then_late_sync, .filter => to_other,
+            .ack, .ack_abort, .ack_blocked, .ack_underflow => to_us,
+            else => to_all,
+        };
+        const frame: fake.PeerFrame = .{ .channel = 11, .bytes = bytes, .sfd_end = fake.now(), .fcs_ok = end != .fcs };
+        fake.slip_in(&frame);
+        fake.run_for(100);
+        switch (how) {
+            .keep, .close => try Driver.sleep_after_receive(radio.ptr, how == .close),
+            .idle_off => try radio.set_rx_on_when_idle(false),
+            .discard => _ = try Driver.recover_fault_receive(radio.ptr, false),
+        }
+        if (end == .lost_then_late_sync) {
+            // The old stage is still visible when Receive samples the clock.
+            fake.controls.drop.rx_address_filtered = true;
+            fake.run_for(500);
+            fake.controls.late.rx_sync_detect = true;
+            fake.controls.late_us = 300;
+            fake.slip_in(&.{ .channel = 11, .bytes = to_all, .sfd_end = fake.now() });
+            fake.run_for(100);
+            try std.testing.expect(driver.staged.part == .arriving);
+        }
+        try Driver.receive_after_exchange(radio.ptr, 11);
+        switch (end) {
+            .ack_abort, .ack_blocked, .ack_underflow => {
+                fake.run_until(frame.end() + 100);
+                fake.deliver(.{
+                    .txack_aborted = end == .ack_abort,
+                    .txack_blocked = end == .ack_blocked,
+                    .txack_underflow = end == .ack_underflow,
+                }, null);
+            },
+            .abort => fake.deliver(.{ .rx_packet_aborted = true }, null),
+            .overflow => fake.deliver(.{ .rx_fifo_overflow = true }, null),
+            else => {},
+        }
+        fake.run_for(6000);
+        const good = switch (end) {
+            .abort, .filter, .overflow, .fcs => false,
+            else => true,
+        };
+        var delivered: usize = 0;
+        while (radio.poll()) |event| {
+            try std.testing.expect(event != .fault);
+            if (event == .rx) delivered += 1;
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(good)), delivered);
+        try std.testing.expectEqual(11, fake_channel());
+        fake.hear(.{ .channel = 11, .bytes = to_all, .sfd_end = fake.now() + 500 });
+        fake.run_for(2000);
+        try std.testing.expectEqual(1, count_frames(radio));
+        try std.testing.expectEqual(null, fake_channel());
+        try fake.check();
+    };
+}
+
+test "a fault while stopping saves a Receive behind a response as owed" {
+    const Stop = enum { sleep, disable, deinit };
+    for ([_]bool{ true, false }) |pause| for (std.enums.values(Stop)) |how| {
+        if (pause and how == .sleep) continue;
+        errdefer std.debug.print("{t}\n", .{how});
+        var driver: Driver = undefined;
+        const radio = try start(&driver);
+        try radio.transmit(&.{ .bytes = poll_frame, .channel = 20 });
+        try acknowledge(radio, true);
+        try radio.receive(20);
+        try std.testing.expect(driver.want.promise == .behind_window);
+        if (pause) {
+            fake.controls.refuse = .pause_rx_auto_ack;
+        } else {
+            fake.slip_in(&.{ .channel = 20, .bytes = to_all, .sfd_end = fake.now() });
+            fake.run_for(100);
+            fake.controls.drop.rx_packet_aborted = true;
+        }
+        switch (how) {
+            .sleep => try std.testing.expectError(error.InvalidState, radio.sleep()),
+            .disable => try radio.disable(),
+            .deinit => try std.testing.expectError(error.Busy, driver.deinit()),
+        }
+        var fault = false;
+        while (radio.poll()) |event| if (event == .fault) {
+            fault = true;
+        };
+        try std.testing.expect(fault);
+        try radio.enable();
+        try std.testing.expectEqual(20, try Driver.recover_fault_receive(radio.ptr, true));
+        try std.testing.expect(driver.want.promise == .owed);
+        try radio.transmit(&.{ .bytes = own, .channel = 11, .receive_after = true });
+        fake.run_for(10000);
+        try std.testing.expectEqual(20, fake_channel());
+        try fake.check();
+    };
+}

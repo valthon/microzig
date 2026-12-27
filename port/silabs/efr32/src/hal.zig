@@ -66,6 +66,16 @@ pub const radio = @import("hal/radio/platform.zig");
 pub const ieee802154 = struct {
     const driver = @import("hal/radio/ieee802154.zig");
 
+    /// Factory EUI-64 in network order (EFR32xG24 RM §§6.4.2.13–14).
+    pub fn eui64() [8]u8 {
+        const mem = @import("std").mem;
+        const info = microzig.chip.peripherals.DEVINFO;
+        var address: [8]u8 = undefined;
+        mem.writeInt(u32, address[0..4], info.EUI64H.raw, .big);
+        mem.writeInt(u32, address[4..8], info.EUI64L.raw, .big);
+        return address;
+    }
+
     pub const Config = driver.Config;
 
     pub fn Radio(comptime config: Config) type {

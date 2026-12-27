@@ -540,6 +540,9 @@ fn add_ieee802154_tests(b: *std.Build, test_step: *std.Build.Step) void {
     const config = b.addOptions();
     config.addOption(bool, "asserts", true);
     drivers.addOptions("config", config);
+    const contract = b.createModule(.{
+        .root_source_file = b.path("../../../modules/openthread/test/receive_contract.zig"),
+    });
     const driver_step = b.step("test-ieee802154-driver", "Run the IEEE 802.15.4 driver on a simulated radio");
     for ([_][]const u8{
         "ieee802154_fake_rail_tests.zig",
@@ -553,7 +556,10 @@ fn add_ieee802154_tests(b: *std.Build, test_step: *std.Build.Step) void {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/hal/radio/{s}", .{source})),
             .target = b.graph.host,
-            .imports = &.{.{ .name = "radio_drivers", .module = drivers }},
+            .imports = &.{
+                .{ .name = "radio_drivers", .module = drivers },
+                .{ .name = "receive_contract", .module = contract },
+            },
         }) });
         driver_step.dependOn(&b.addRunArtifact(tests).step);
     }
