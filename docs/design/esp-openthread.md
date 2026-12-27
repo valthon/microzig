@@ -809,7 +809,7 @@ declines on earlier revisions. On v0.0 and v0.1 point multiplication does not ru
 time (ESP32-H2 Series SoC Errata, ECC-11400, "Timing Attack-Related Security Vulnerability"). Both
 concern secret scalars, which the adapter declines; its `public` requests use plain
 `hal.ecc.multiply` on every revision.
-C6 has no equivalent mode (C6 TRM v1.2 §20.7). A constant-latency mode alone does not satisfy the
+C6 has no equivalent mode (C6 TRM v1.2 §20.9 Register 20.5). A constant-latency mode alone does not satisfy the
 blinding contract. Enabling secret hardware later requires both RNG/blinding integration and
 side-channel review; do not infer eligibility from a function name. BLE's existing HAL/SMP API
 is outside this migration. The blinded secret path proposed for both chips, and the qualification

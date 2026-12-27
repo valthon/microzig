@@ -6,6 +6,7 @@
         .drivers = .{ .path = "../../../drivers" },
         .link = .{ .path = "../../../modules/network/link" },
         .openthread = .{ .path = "../../../modules/openthread", .lazy = true },
+        .p256_ct = .{ .path = "../../../modules/p256-ct" },
         .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
         .@"microzig/modules/riscv32-common" = .{ .path = "../../../modules/riscv32-common" },
         .@"microzig/modules/rtt" = .{ .path = "../../../modules/rtt" },

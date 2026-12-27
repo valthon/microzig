@@ -93,13 +93,14 @@ to a new file or to an existing one).
   `test/g1_bridge.zig` is Gate G1's root over them in `modules/openthread`'s tests.
 - `modules/openthread/src/ecp_provider.c:dispatch_muladd` (existing), planned: secret terms may be
   taken (Generator, peer and muladd terms), with `microzig_image_rng` as their RNG.
-- `port/espressif/esp/src/hal/ecc.zig` (existing), planned: `calculate` split into `power_up`, a
+- `port/espressif/esp/src/hal/ecc.zig`, done: `calculate` split into `power_up`, a
   non-acquiring `run_mode3`, `zero_operands` and `power_down`, which `calculate` keeps calling under
-  its own owner hold; new `multiply_blinded(scalar, point, rng, out) BlindedError!void` running
+  its own owner hold; `multiply_blinded(scalar, point, rng, out) BlindedError!void` running
   `p256_ct.Blinded` over the ESP engine adapter (`begin`: acquire and `power_up`; `multiply`:
-  `run_mode3`; `read`; `end`: `zero_operands`, `power_down`, release) under one hold. `multiply`,
+  `run_mode3`; `read`; `end`: `zero_operands`, `power_down`, release) under one hold, then, on
+  every return, a scrub of the stack below its frame (`scrub_engine_stack`, Ownership). `multiply`,
   `verify` and `multiply_constant_latency` keep their behaviour for public callers.
-- `port/espressif/esp/patches/esp32_h2.zon` (existing), planned: `ECC_CPU` gains `QX0`–`QZ7` (H2 TRM
+- `port/espressif/esp/patches/esp32_h2.zon`, done: `ECC_CPU` has `QX0`–`QZ7` (H2 TRM
   v1.2 §20.3.3 Table 20.3-1, offsets 0x160–0x1BF), so release can zero them.
 - `port/espressif/esp/src/hal/radio/ble/smp_hardware.zig` (existing), planned: `key_pair` and `dh`
   call `multiply_blinded`; the debug-key comparison becomes a constant-time comparison.
@@ -407,7 +408,7 @@ Other ESP code that touches secrets through std P-256 or variable-time code, fou
 | Power up | `power_up` | engine | clock on, memory powered, reset pulsed (as `calculate` does today) |
 | Call A | engine; task polls `CALC_DONE_INT_RAW` | `K = r`, `PX`, `PY = P` | done and valid, or `InvalidPoint`, or `Timeout` |
 | Call B | same | `K = s`, `PX`, `PY = Q` in place | done and valid, or `InvalidPoint`, or `Timeout` |
-| Release | `multiply_blinded` | engine | (on `Timeout`: reset pulse first, engine stopped) all operand windows zeroed, reset asserted, memory powered down, clock off, owner released |
+| Release | `multiply_blinded` | engine | (on `Timeout`: reset pulse first, engine stopped) all operand windows zeroed, reset asserted, memory powered down, clock off, owner released; then the stack below `multiply_blinded`'s frame scrubbed, on every return |
 | Check and commit | bridge, dispatcher; SMP adapter | candidate | curve check (`on_curve_scrubbed`, the stack below it scrubbed) passes and the result is copied, or a fault |
 | Wipe | every layer | nothing | `s`, the draw buffer, the HAL's result copy and the adapter's `product` cleared |
 
@@ -423,6 +424,7 @@ is powered and clocked; after a `Timeout` the reset pulse stops the engine befor
 | ECC engine and operand memory | `hal.ecc` through `owner.zig` | One hold for both calls; `multiply_blinded` acquires once and calls the non-acquiring `run_mode3` twice. `calculate` keeps acquiring for itself and is never called inside a held owner. |
 | H2 crypto clock | `hal/clocks/esp32_h2.zig` | Changing it while the engine is owned panics (`esp32_h2.zig`); the hold is longer, the rule is unchanged. |
 | `k`, `r`, `r⁻¹`, `s`, draw buffer | the blinded call's frame | wiped on every return path |
+| Engine-side copies of `r`, `s` and `R` | the stack below `multiply_blinded`'s frame | on RV32 under ReleaseSmall `run` builds each operand word in a stack temporary before its register store, and `read_operand` may do the same with each result word, so `r` (call A), `s` (call B) and `R` are left in the frames of the engine calls. Both are `noinline`, so those frames lie below `multiply_blinded`'s, which scrubs a fixed region below its frame once `Blinded.run` has returned, on every return path (`engine_scrub_bytes`). The region must exceed the engine call chain's depth; no gate measures it, so a change to the engine adapter, `run` or `read_operand`, or a new optimize mode bound, rechecks it in the image's listing |
 | Result `R` | caller's `out`; `ecc_provider.zig` `product`; dispatcher `output` | each layer wipes its copy after handing it on (`whole` already zeroizes `output`) |
 | Limb products and spills of a check of a secret value (the product's curve check in the bridge and the SMP adapter, a term's in `read_point`, the nRF step checks, the SMP's debug-key comparison) | the stack below the scrubbed entry's frame | `on_curve_scrubbed` and `equal32_scrubbed` scrub `scrub_bytes` below their frame after the check, on every return; G1 fails when the check's deepest chain plus the trap-entry margin exceeds it |
 | Caller's RNG, image RNG | the caller, OpenThread | called only in Draw |
@@ -806,12 +808,16 @@ implementation's evidence follows.
   mask failing alone (`k = 0`, `k ≥ n`, `r < 2`, `r ≥ n`, `r = k`, either half zero); `on_curve`
   and `equal32` likewise. `modules/openthread`'s `ecp_checks.zig`:
   the three checks' verdicts on the generator, a scaled Jacobian copy, a point off the curve,
-  `z = 0` and a coordinate at `p`. Planned: `ecc.zig` with the fake microzig
-  (`src/hal/test_ecc_h2_microzig.zig`, extended with the operand windows and the PCR fields):
-  release zeroes `K`, `PX`, `PY`, `QX`–`QZ` before reset and power-down, and after a `Timeout` pulses
-  reset first. `ecc_multiply.zig`: `rng_failed` and its status, unbound revision never draws. `ecc_binding.zig`:
-  secret cost refused under `.Debug` and at zero. `modules/openthread` host tests: secret muladd
-  routing (one term above one, both, neither) and the image RNG's failure.
+  `z = 0` and a coordinate at `p`. `ecc.zig` on a register model of each chip
+  (`src/hal/test_ecc_fake.zig`, with `test_ecc_h2_microzig.zig` and `test_ecc_c6_microzig.zig`):
+  `multiply_blinded` returns `k·P` from two calls, neither given `k`, call B writing no point and
+  one power-up per request; release zeroes every window the chip has (`K`, `PX`, `PY`, and on the
+  H2 `QX`–`QZ`) before reset and power-down, on the blinded and the public paths; after a `Timeout`
+  in either call reset is pulsed first and no operand is written while the engine runs; an RNG
+  failure and `Busy` write no register; the engine scrub runs once on every return, after the
+  release.
+  Planned: `ecc_binding.zig`: secret cost refused under `.Debug` and at zero. `modules/openthread`
+  host tests: secret muladd routing (one term above one, both, neither) and the image RNG's failure.
 
 ## Open questions
 
@@ -828,5 +834,3 @@ implementation's evidence follows.
 - If a key fails with blinding: software, fixed-time padding, or no secret service on that key.
 - Where the shared Welch accumulator lives, so the nRF and ESP self-tests import one copy
   (`examples/nordic/nrf5x/src/selftest/welch.zig` today).
-- `hal/ecc.zig` and OpenThread §5 cite C6 TRM v1.2 §20.7 for the C6's lack of a security mode; the
-  register description (§20.9 Register 20.5) says so. Correct the citation in the implementing PR.

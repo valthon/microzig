@@ -92,6 +92,13 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const esp_image_dep = b.dependency("microzig/tools/esp-image", .{});
     const esp_image_mod = esp_image_dep.module("esp_image");
 
+    // hal/ecc.zig's blinded multiplication on the C6 and H2, at ReleaseFast whatever the image's
+    // optimize mode: Gate G1 holds for that build (modules/p256-ct).
+    const p256_ct_mod = b.dependency("p256_ct", .{
+        .target = b.resolveTargetQuery(esp_rv32imac_target),
+        .optimize = .fast,
+    }).module("p256_ct");
+
     const esp_wifi_sys_dep = b.lazyDependency("esp-wifi-sys", .{}) orelse return null;
     const esp_wifi_driver_mod = make_esp_wifi_driver_module(b, esp_wifi_sys_dep, "esp32c3", esp32_c3_zig_target);
 
@@ -215,6 +222,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .name = "esp-wifi-driver",
                     .module = esp32_c6_wifi_driver_mod,
                 },
+                .{ .name = "p256_ct", .module = p256_ct_mod },
             }) catch @panic("OOM"),
         },
         .linker_script = .{
@@ -281,6 +289,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .module = esp_image_mod,
                 },
                 .{ .name = "esp-h2-radio-blobs", .module = h2_blobs },
+                .{ .name = "p256_ct", .module = p256_ct_mod },
             }) catch @panic("OOM"),
         },
         .linker_script = .{
@@ -1654,17 +1663,25 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    const ecc_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/hal/ecc.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    ecc_tests.root_module.addImport("microzig", b.createModule(.{
-        .root_source_file = b.path("src/hal/test_ecc_h2_microzig.zig"),
-    }));
-    test_step.dependOn(&b.addRunArtifact(ecc_tests).step);
+    // The ECC driver on each chip's register model; p256-ct at ReleaseFast, as images import it.
+    const ecc_p256_ct = b.dependency("p256_ct", .{ .target = target, .optimize = .fast }).module("p256_ct");
+    for ([_][]const u8{ "src/hal/test_ecc_h2_microzig.zig", "src/hal/test_ecc_c6_microzig.zig" }) |fake| {
+        const ecc_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/ecc.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        ecc_tests.root_module.addImport("microzig", b.createModule(.{
+            .root_source_file = b.path(fake),
+        }));
+        ecc_tests.root_module.addImport("p256_ct", ecc_p256_ct);
+        ecc_tests.root_module.addImport("shared-registers", b.createModule(.{
+            .root_source_file = b.path("src/shared_registers.zig"),
+        }));
+        test_step.dependOn(&b.addRunArtifact(ecc_tests).step);
+    }
 
     const h2_clock_tests = b.createModule(.{
         .root_source_file = b.path("src/hal/test_clocks_h2.zig"),

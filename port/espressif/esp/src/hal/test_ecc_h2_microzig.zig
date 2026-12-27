@@ -1,5 +1,17 @@
+//! The `microzig` of the ESP32-H2 `hal/ecc.zig` host tests.
+const fake = @import("test_ecc_fake.zig");
+
 pub const config = .{ .chip_name = "ESP32-H2" };
-pub const chip = .{ .peripherals = .{ .EFUSE = .{ .RD_MAC_SYS_3 = RevisionRegister{} } } };
+pub const interrupt = fake.interrupt;
+pub const ecc_test = fake.ecc_test;
+pub const chip = struct {
+    pub const peripherals = struct {
+        pub const ECC = fake.peripherals(.h2).ECC;
+        pub const ECC_CPU = fake.peripherals(.h2).ECC_CPU;
+        pub const PCR = fake.peripherals(.h2).PCR;
+        pub const EFUSE = .{ .RD_MAC_SYS_3 = RevisionRegister{} };
+    };
+};
 
 const RevisionRegister = struct {
     const Fields = struct {

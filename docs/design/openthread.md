@@ -242,7 +242,7 @@ providers receive randomized projective points from Mbed TLS, without `f_rng` in
 passed RNG for an established blinding implementation of their own; ignoring it is ineligible
 for secret service, even on a constant-latency engine. The former ESP whole hook dropped this
 RNG, so an ESP binding routes secret requests to software until it implements that contract.
-C6's mode is variable latency; H2 revision ≥1.2 has a security mode (C6 TRM v1.2 §20.7; H2 TRM
+C6's mode is variable latency; H2 revision ≥1.2 has a security mode (C6 TRM v1.2 §20.9 Register 20.5; H2 TRM
 v1.2 §20.4.3). Those are hardware features, not a proof of the provider's side-channel safety.
 The ESP contract is the blinded multiplication of
 [esp-ecc-blinding.md](esp-ecc-blinding.md); no ESP secret entry is recorded before it passes its
