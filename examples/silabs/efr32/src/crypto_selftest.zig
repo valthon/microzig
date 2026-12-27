@@ -103,7 +103,25 @@ fn right_block() bool {
     return std.mem.eql(u8, &block, answer.cipher);
 }
 
-/// Wait until a RADIOAES block that missed its limit has finished.
+/// The Core's sample packets in both directions.
+fn right_packets() bool {
+    var ok = true;
+    for (&plan.ble_vectors) |*entry| {
+        var buffer: [27]u8 = undefined;
+        const payload = buffer[0..entry.plain.len];
+        @memcpy(payload, entry.plain);
+        var mic: [4]u8 = undefined;
+        radioaes.ccm_ble(&plan.ble_key, &entry.nonce, entry.header, payload, .{ .write = &mic }) catch return false;
+        ok = ok and std.mem.eql(u8, payload, entry.cipher) and std.mem.eql(u8, &mic, &entry.mic);
+        // From the vector, so that a wrong encryption does not spoil it.
+        @memcpy(payload, entry.cipher);
+        radioaes.ccm_ble(&plan.ble_key, &entry.nonce, entry.header, payload, .{ .check = &entry.mic }) catch return false;
+        ok = ok and std.mem.eql(u8, payload, entry.plain);
+    }
+    return ok;
+}
+
+/// Wait until an operation of RADIOAES that missed its limit has finished.
 fn wait_quiet() bool {
     for (0..10_000) |_| if (radioaes.quiet()) return true;
     return false;
@@ -451,6 +469,59 @@ fn check_ccm(results: *Results) !void {
     results.check("ccm", ok, "RFC 3610", .{});
 }
 
+fn check_packets(results: *Results) !void {
+    results.check("ccm ble", right_packets() and radioaes.selftest.packet_wiped(), "Core Vol 6 Part C 1", .{});
+
+    var seed: u64 = undefined;
+    try se.random(std.mem.asBytes(&seed));
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    var wrong: u32 = 0;
+    var wrong_len: usize = 0;
+    for (0..plan.ble_max_len + 1) |len| {
+        var key: [16]u8 = undefined;
+        var nonce: [13]u8 = undefined;
+        random.bytes(&key);
+        random.bytes(&nonce);
+        const header = random.int(u8);
+        // The bytes around the payload have to stay, at each alignment.
+        const offset = len / 16 % 4;
+        var plain: [plan.ble_max_len + 9]u8 = undefined;
+        random.bytes(&plain);
+        var sealed: [plan.ble_max_len + 4]u8 = undefined;
+        try plan.ccm(plan.SoftwareCipher{ .key = key }, nonce, &.{header}, plain[offset..][0..len], sealed[0 .. len + 4], 4);
+
+        var buffer = plain;
+        const payload = buffer[offset..][0..len];
+        var mic: [4]u8 = undefined;
+        try radioaes.ccm_ble(&key, &nonce, header, payload, .{ .write = &mic });
+        var ok = std.mem.eql(u8, payload, sealed[0..len]) and std.mem.eql(u8, &mic, sealed[len..][0..4]) and
+            radioaes.selftest.packet_wiped();
+        @memcpy(payload, sealed[0..len]);
+        try radioaes.ccm_ble(&key, &nonce, header, payload, .{ .check = sealed[len..][0..4] });
+        ok = ok and std.mem.eql(u8, &buffer, &plain) and radioaes.selftest.packet_wiped();
+        if (!ok) {
+            wrong += 1;
+            wrong_len = len;
+        }
+    }
+    results.check("ccm all", wrong == 0, "every length against software, {d} wrong, last {d} bytes", .{ wrong, wrong_len });
+
+    var ok = true;
+    for (&plan.ble_vectors) |*entry| {
+        for (0..4) |i| {
+            var buffer: [27]u8 = undefined;
+            const payload = buffer[0..entry.cipher.len];
+            @memcpy(payload, entry.cipher);
+            var mic = entry.mic;
+            mic[i] ^= 0x10;
+            ok = fails(radioaes.ccm_ble(&plan.ble_key, &entry.nonce, entry.header, payload, .{ .check = &mic }), error.AuthenticationFailed) and
+                std.mem.allEqual(u8, payload, 0) and radioaes.selftest.packet_wiped() and ok;
+        }
+    }
+    results.check("ccm mic", ok and right_packets(), "each byte wrong: refused and wiped", .{});
+}
+
 // SHA-256
 
 var ram_input: [plan.hash_input.len + 4]u8 align(4) = undefined;
@@ -754,6 +825,57 @@ fn check_late_block(results: *Results) void {
     results.check("late after", ok, "Timeout, Unavailable, then right answers", .{});
 }
 
+/// An encryption of `len` bytes that fails and leaves nothing behind.
+fn packet_fails(len: usize, err: radioaes.PacketError) bool {
+    return failed_packet_us(len, err) != null;
+}
+
+/// The time of the call alone, or null if it does not fail as it should.
+fn failed_packet_us(len: usize, err: radioaes.PacketError) ?u32 {
+    const entry = &plan.ble_vectors[0];
+    var payload: [plan.ble_max_len]u8 = @splat(0xa5);
+    var mic: [4]u8 = @splat(0xa5);
+    const since = time.get_time_since_boot();
+    const outcome = radioaes.ccm_ble(&plan.ble_key, &entry.nonce, entry.header, payload[0..len], .{ .write = &mic });
+    const us = elapsed(since);
+    const right = fails(outcome, err) and std.mem.allEqual(u8, payload[0..len], 0) and std.mem.allEqual(u8, &mic, 0);
+    return if (right) us else null;
+}
+
+fn check_late_packet(results: *Results) void {
+    const faults = &radioaes.selftest;
+    faults.expired = true;
+    var ok = packet_fails(plan.ble_max_len, error.Timeout) and faults.packet_wiped() and radioaes.quiet();
+    faults.expired = false;
+    ok = ok and right_packets();
+
+    // A packet and a block find an operation of the other kind.
+    for ([_]bool{ false, true }) |late_packet| {
+        faults.after_start = .expire;
+        ok = (if (late_packet) packet_fails(plan.ble_max_len, error.Timeout) else encrypt_fails(error.Timeout)) and ok;
+        faults.after_start = .none;
+        faults.expired = false;
+        faults.hide_idle = true;
+        ok = packet_fails(27, error.Unavailable) and encrypt_fails(error.Unavailable) and !radioaes.quiet() and ok;
+        faults.hide_idle = false;
+        ok = wait_quiet() and faults.packet_wiped() and faults.wiped() and ok;
+
+        // The same without a wait: the engine is most likely still busy, and
+        // the next call may be refused.
+        faults.after_start = .expire;
+        ok = (if (late_packet) packet_fails(plan.ble_max_len, error.Timeout) else encrypt_fails(error.Timeout)) and ok;
+        faults.after_start = .none;
+        faults.expired = false;
+        var answered = false;
+        for (0..10_000) |_| {
+            answered = if (late_packet) right_block() else right_packets();
+            if (answered) break;
+        }
+        ok = ok and answered and right_block() and right_packets() and faults.packet_wiped() and faults.wiped();
+    }
+    results.check("late packet", ok, "Timeout, Unavailable, then right answers", .{});
+}
+
 // Flash
 
 /// What the first flash command of a call finds.
@@ -1043,6 +1165,9 @@ fn measure_blocks(results: *Results, first_cycles: u32) !void {
     // than those of another image, so the lower bound is measured apart.
     const faults = &radioaes.selftest;
     var looks: Times = .{};
+    // The number of looks bounds a wait through their sum. A single look can
+    // be dearer, when it waits for the flash.
+    var dearest: u32 = 0;
     for (0..20) |_| {
         faults.stamps = &look_stamps;
         faults.hide_idle = true;
@@ -1053,11 +1178,13 @@ fn measure_blocks(results: *Results, first_cycles: u32) !void {
         if (!missed or seen < 3) return error.Timeout;
         // The first stamp is the start of the call.
         for (look_stamps[2..seen], look_stamps[1 .. seen - 1]) |now, before| looks.add(now -% before);
+        const count: u32 = @intCast(seen - 2);
+        dearest = @max(dearest, (look_stamps[seen - 1] -% look_stamps[1] + count - 1) / count);
     }
     started = clocks.cycles();
     const floor = cheapest_looks(1000) / 1000;
-    results.check("t look", clocks.cycles() != started and looks.most <= radioaes.look_cycles.longest and floor >= radioaes.look_cycles.shortest, "cycles {d}/{d}/{d}, cheapest {d}, bounds {d} to {d}", .{
-        looks.least, looks.mean(), looks.most, floor, radioaes.look_cycles.shortest, radioaes.look_cycles.longest,
+    results.check("t look", clocks.cycles() != started and dearest <= radioaes.look_cycles.longest and floor >= radioaes.look_cycles.shortest, "cycles {d}/{d}/{d}, dearest wait {d} each, cheapest {d}, bounds {d} to {d}", .{
+        looks.least, looks.mean(), looks.most, dearest, floor, radioaes.look_cycles.shortest, radioaes.look_cycles.longest,
     });
 
     // With the cycle counter stopped only the number of looks ends a call.
@@ -1086,6 +1213,72 @@ fn measure_blocks(results: *Results, first_cycles: u32) !void {
     });
 }
 
+/// Copies, set-up and wiping beside the wait of a packet that fails. Derived:
+/// a byte costs at most about ten cycles in all of them.
+fn packet_overhead_us(len: usize) u32 {
+    return @intCast(10 + len / 8);
+}
+
+/// A packet that fails in its first wait, and one that fails after the start.
+fn time_failed_packets(len: usize, before: *Times, after: *Times) bool {
+    const faults = &radioaes.selftest;
+    var ended = true;
+    for (0..20) |_| {
+        faults.hide_idle = true;
+        if (failed_packet_us(len, error.Timeout)) |us| before.add(us) else ended = false;
+        faults.hide_idle = false;
+
+        faults.after_start = .hide_idle;
+        if (failed_packet_us(len, error.Timeout)) |us| after.add(us) else ended = false;
+        faults.after_start = .none;
+        faults.hide_idle = false;
+        ended = wait_quiet() and ended;
+    }
+    return ended;
+}
+
+fn measure_packets(results: *Results) !void {
+    clocks.start_cycle_counter();
+    const entry = &plan.ble_vectors[0];
+    inline for (.{ 0, 27, plan.ble_max_len }) |len| {
+        const budget = radioaes.packet_budget(len);
+        const digits = std.fmt.comptimePrint("{d}", .{len});
+        var payload: [len]u8 = @splat(0x5a);
+        var mic: [4]u8 = undefined;
+        var encrypt: Times = .{};
+        var decrypt: Times = .{};
+        const started = clocks.cycles();
+        for (0..100) |_| {
+            var since = clocks.cycles();
+            try radioaes.ccm_ble(&plan.ble_key, &entry.nonce, entry.header, &payload, .{ .write = &mic });
+            encrypt.add(clocks.cycles() -% since);
+            since = clocks.cycles();
+            try radioaes.ccm_ble(&plan.ble_key, &entry.nonce, entry.header, &payload, .{ .check = &mic });
+            decrypt.add(clocks.cycles() -% since);
+        }
+        const counting = clocks.cycles() != started;
+        const most = budget.cycles / 2;
+        results.check("t ccm " ++ digits, counting and encrypt.most < most and decrypt.most < most and std.mem.allEqual(u8, &payload, 0x5a), "cycles {d}/{d}/{d} and {d}/{d}/{d}, below {d}", .{
+            encrypt.least, encrypt.mean(), encrypt.most, decrypt.least, decrypt.mean(), decrypt.most, most,
+        });
+
+        // The time ends a wait, then with the counter stopped the looks do.
+        const mhz = clocks.rates.cpu / 1_000_000;
+        const looks: u32 = @intCast(budget.looks);
+        inline for (.{ false, true }) |stopped| {
+            const limit_us = (if (stopped) looks * radioaes.look_cycles.longest else budget.cycles) / mhz + packet_overhead_us(len);
+            var before: Times = .{};
+            var after: Times = .{};
+            if (stopped) stop_cycle_counter();
+            const ended = time_failed_packets(len, &before, &after);
+            if (stopped) clocks.start_cycle_counter();
+            results.check((if (stopped) "t looks " else "t late ") ++ digits, ended and right_packets() and before.most <= limit_us and after.most <= limit_us, "failed call us {d}/{d}/{d} and {d}/{d}/{d}, at most {d}", .{
+                before.least, before.mean(), before.most, after.least, after.mean(), after.most, limit_us,
+            });
+        }
+    }
+}
+
 /// The first block after the start, before anything is in the caches.
 fn first_block() !u32 {
     clocks.start_cycle_counter();
@@ -1112,6 +1305,7 @@ pub fn main() void {
 
     run(&results, "aes", check_aes(&results));
     run(&results, "ccm", check_ccm(&results));
+    run(&results, "ccm ble", check_packets(&results));
     run(&results, "sha256", check_hash(&results));
     run(&results, "p256", check_multiplications(&results));
     check_small_scalars(&results);
@@ -1121,10 +1315,12 @@ pub fn main() void {
     run(&results, "jobs", check_jobs(&results));
     run(&results, "late", check_late(&results));
     check_late_block(&results);
+    check_late_packet(&results);
     run(&results, "flash", check_flash(&results));
     run(&results, "times", measure_mailbox(&results));
     check_stopped_wait(&results);
     run(&results, "aes times", measure_blocks(&results, first_cycles));
+    run(&results, "ccm times", measure_packets(&results));
     results.check("mailbox", se.selftest.unexpected() == 0, "no response without a command", .{});
     frame.flush();
     results.repeat("crypto_selftest");

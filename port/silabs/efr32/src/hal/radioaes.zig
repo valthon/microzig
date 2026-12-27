@@ -1,8 +1,8 @@
-//! AES-128 blocks on RADIOAES, for radio callbacks and foreground code. See
-//! docs/design/efr32mg24-crypto.md.
+//! AES-128 blocks and the CCM of Bluetooth LE packets on RADIOAES, for radio
+//! callbacks and foreground code. See docs/design/efr32mg24-crypto.md.
 //!
-//! Each block runs in one masked section, which holds off RAIL and every
-//! interrupt of its priority or below.
+//! Each block or packet runs in one masked section, which holds off RAIL and
+//! every interrupt of its priority or below.
 const mz = @import("microzig");
 const hal = @import("../hal.zig");
 const atomic = @import("atomic.zig");
@@ -15,19 +15,27 @@ const aes = p.RADIOAES;
 
 pub const Error = sequence.Error;
 pub const InitError = sequence.InitError;
+pub const PacketError = sequence.PacketError;
+pub const Budget = sequence.Budget;
+pub const Mic = sequence.Mic;
 pub const Block = sequence.Block;
 
-/// The longest time from the start of the masked section to the last look.
+/// The longest time from the start of a block's masked section to its last
+/// look. A packet has `packet_budget`.
 pub const limit_us = 30;
 
-/// Cost of one look at STATUS with its loop, in CPU cycles. These are bounds
-/// for a CPU at 78 MHz; `crypto_selftest` fails if a look is outside them.
+/// Cost of one look at STATUS with its loop, in CPU cycles, as the mean of a
+/// wait. These are bounds for a CPU at 78 MHz; `crypto_selftest` fails if a
+/// wait is outside them.
 pub const look_cycles = struct {
     pub const shortest = 12;
     pub const longest = 38;
 };
 /// The longest block at 78 MHz, set up and polled.
 const block_cycles = 471;
+/// What a packet may take for each of its AES operations. Its data and polling
+/// included, `crypto_selftest` measures about half of this.
+const packet_operation_cycles = 180;
 
 /// The longest time that the looks of one call take. It is above `limit_us`,
 /// so that the cheapest looks still cover a slow block.
@@ -44,6 +52,18 @@ pub const looks = blk: {
     break :blk count;
 };
 
+const block_budget: Budget = .{ .cycles = clocks.cpu_cycle_budget(limit_us).?, .looks = looks };
+
+/// The limit of one packet: that of a block, and a part for each AES operation.
+/// The looks cover that part at their lowest cost.
+pub fn packet_budget(len: usize) Budget {
+    const blocks = sequence.packet_blocks(len);
+    return .{
+        .cycles = block_budget.cycles + blocks * packet_operation_cycles,
+        .looks = block_budget.looks + blocks * (packet_operation_cycles / look_cycles.shortest),
+    };
+}
+
 pub fn resources() hal.ownership.Claim {
     return .{ .owner = "RADIOAES", .resources = &.{.{ .peripheral = .RADIOAES }} };
 }
@@ -51,7 +71,8 @@ pub fn resources() hal.ownership.Claim {
 const root = @This();
 
 const IO = struct {
-    pub const looks = root.looks;
+    pub const block_budget = root.block_budget;
+    pub const packet_budget = root.packet_budget;
 
     const Section = if (@hasDecl(mz, "power_bus")) Bus.CriticalSection else atomic.Section;
 
@@ -86,8 +107,8 @@ const IO = struct {
         return now;
     }
 
-    pub inline fn expired(_: IO, elapsed: u32) bool {
-        return elapsed >= (comptime clocks.cpu_cycle_budget(limit_us).?) or selftest.expired;
+    pub inline fn expired(_: IO, elapsed: u32, cycles_max: u32) bool {
+        return elapsed >= cycles_max or selftest.expired;
     }
 
     pub inline fn busy(_: IO) bool {
@@ -127,6 +148,7 @@ const IO = struct {
 };
 
 var engine: sequence.Engine(IO) = .{ .io = .{} };
+var packet: sequence.Packet = .{};
 
 /// Take 32 random bits for the mask that hides the key schedule, from
 /// `se.random` or the radio's entropy. Call it in the foreground before the
@@ -143,7 +165,20 @@ pub fn encrypt_block(key: *const Block, input: *const Block, output: *Block) Err
     return engine.encrypt(key, input, output);
 }
 
-/// No block is running, also not one that missed its limit.
+/// Encrypt or decrypt one Bluetooth LE packet in place, with interrupts masked
+/// for the whole packet. `packet_budget` limits the wait for the engine; the
+/// checks and copies around it add to the masked time. `payload` has 0 to 251
+/// bytes, without the MIC. `header` is the first byte of the PDU with NESN, SN
+/// and MD cleared (Core Vol 6 Part E 2.2).
+///
+/// `payload` changes to plaintext only if the MIC is right, otherwise the call
+/// returns `error.AuthenticationFailed`. Every error wipes `payload`, and the
+/// MIC of an encryption.
+pub fn ccm_ble(key: *const Block, nonce: *const [13]u8, header: u8, payload: []u8, mic: Mic) PacketError!void {
+    return engine.ccm_ble(&packet, key, nonce, header, payload, mic);
+}
+
+/// Nothing is running, also not an operation that missed its limit.
 pub fn quiet() bool {
     return engine.quiet();
 }
@@ -163,7 +198,7 @@ pub const selftest = struct {
         comptime @import("std").debug.assert(@hasDecl(mz, "power_bus"));
         engine = .{ .io = .{}, .phase = switch (state) {
             .idle => .idle,
-            .running => .block,
+            .running => .running,
             .late => .late,
         } };
     }
@@ -174,13 +209,20 @@ pub const selftest = struct {
     pub var hide_idle = false;
     pub var after_start: enum { none, expire, hide_idle } = .none;
     /// Takes the cycle count at the start of a call, at each look and before
-    /// a block starts: at most `looks` + 2 of them for one call.
+    /// the engine starts: at most two more than the looks of the budget.
     pub var stamps: ?[*]u32 = null;
 
     pub fn wiped() bool {
-        for ([_]*const volatile [4]u32{ &engine.key, &engine.input, &engine.output }) |words| {
-            for (words) |*word| if (word.* != 0) return false;
-        }
+        return zero(&engine.data);
+    }
+
+    pub fn packet_wiped() bool {
+        return zero(&packet.data);
+    }
+
+    fn zero(data: anytype) bool {
+        const words: *const volatile [@sizeOf(@TypeOf(data.*)) / 4]u32 = @ptrCast(data);
+        for (words) |*word| if (word.* != 0) return false;
         return true;
     }
 };
