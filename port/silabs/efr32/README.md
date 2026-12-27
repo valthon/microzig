@@ -69,6 +69,15 @@ debugger resets the chip in the middle of its run, it can report
 [the peripheral design](../../../docs/design/efr32mg24-peripherals.md) for the
 drivers' contracts.
 
+`board_selftest` checks the on-board SPI NOR flash and reads battery voltage.
+It **erases the last 4 KiB of external flash**. Leave D15–D17 free.
+No battery is required. Use `board.flash_claim` with `board.open_flash` for
+the shared SPI NOR driver, or `board.battery_claim` with `board.Battery_ADC`
+and `board.battery_mv` for the switched divider. Both use the TIMER1 time base.
+The voltage has not been compared with a meter.
+For the 19.5 MHz flash setting, set normal slew to 6 on ports A and B
+as in `board_selftest`. This affects other outputs on those ports.
+
 `crypto_selftest` checks the Secure Engine and RADIOAES drivers. It resets the
 chip several times before its first report, also through a lockup and the
 watchdog, so run it with the debugger detached. It also writes the storage

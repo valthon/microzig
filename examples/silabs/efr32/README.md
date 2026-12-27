@@ -4,6 +4,17 @@ Examples and self-tests for the Seeed Studio XIAO MG24. The
 [port's README](../../../port/silabs/efr32/README.md) has how to build and flash
 them, and what the self-tests of the peripherals need.
 
+## On-board flash and battery voltage
+
+`zig build -Dexample=board_selftest -Doptimize=ReleaseSmall` builds a
+no-wires test. Leave D15–D17 free. **Each boot erases the last 4 KiB of
+the external SPI NOR flash.** The test prints the JEDEC ID and size,
+writes and verifies all 16 pages and times a second 4 KiB read after
+deep power-down and wake. It prints SCK in Hz and read throughput in B/s,
+then leaves the chip awake. It reports the lowest and highest of 50 battery
+readings in mV. No battery is needed. USB can put a voltage on the
+empty battery pad. Look for `board_selftest: PASS` at 115200 baud.
+
 ## Bluetooth LE scan
 
 `ble_observer` scans for Bluetooth LE devices and prints the address, name and
