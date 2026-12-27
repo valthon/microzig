@@ -52,6 +52,7 @@ pub inline fn write_alias_bits(register: anytype, alias: RegisterAlias, comptime
 pub const clocks = @import("hal/clocks.zig");
 pub const security = @import("hal/security.zig");
 pub const power = @import("hal/power.zig");
+pub const drivers = @import("hal/drivers.zig");
 pub const time = @import("hal/time.zig");
 pub const ownership = @import("hal/ownership.zig");
 pub const atomic = @import("hal/atomic.zig");

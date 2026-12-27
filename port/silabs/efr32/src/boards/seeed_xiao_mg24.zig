@@ -1,4 +1,5 @@
-const hal = @import("microzig").hal;
+const mz = @import("microzig");
+const hal = mz.hal;
 const Pin = hal.gpio.Pin;
 
 // Seeed XIAO MG24 schematic v1.1, sheets 4–6.
@@ -43,13 +44,49 @@ pub const battery_enable: Pin = .{ .port = .d, .index = 3 };
 pub const battery_read: Pin = .{ .port = .d, .index = 4 };
 pub const flash_cs: Pin = .{ .port = .a, .index = 6 };
 
+pub const battery_claim: hal.ownership.Claim = .{
+    .owner = "battery divider",
+    .resources = hal.adc.resources(.IADC0, battery_read) ++ &[_]hal.ownership.Resource{.{ .pin = battery_enable }},
+};
+pub const Battery_ADC = hal.adc.AdcWithGain(battery_read, .half);
+
+/// Pass an initialized converter. The divider is off between readings.
+pub fn battery_mv(adc: *Battery_ADC) hal.adc.Error!u16 {
+    if (hal.options.time_base != .timer1) @compileError("battery_mv requires the TIMER1 time base");
+    battery_enable.output(true);
+    defer battery_enable.put(false);
+    // TPS22916C switching characteristics: 3 ms typical at 1.8 V.
+    hal.time.sleep_us(10_000);
+    return @import("battery.zig").millivolts(try adc.sample_pin(hal.clocks.cpu_deadline(200)));
+}
+
+// SCH sheet 7, U8. DS Table 6.7 routes EUSART0 on ports A and B.
+pub const flash_sck = pins[17];
+pub const flash_mosi = pins[15];
+pub const flash_miso = pins[16];
+pub const flash_claim: hal.ownership.Claim = .{
+    .owner = "on-board SPI NOR",
+    .resources = hal.spi.resources(.eusart0, flash_sck, flash_mosi, flash_miso) ++ hal.spi.selection_resources(flash_cs),
+};
+pub const FlashBus = hal.spi.Host(.eusart0, flash_sck, flash_mosi, flash_miso);
+pub const FlashDevice = FlashBus.Device(flash_cs);
+/// Set normal slew to 6 on ports A and B before use (a port-wide choice).
+/// See the peripheral design for the mode 0 timing budget at 19.5 MHz.
+pub const flash_config: hal.spi.Config = .{ .max_hz = 20_000_000 };
+
+/// Keep the adapter, device and bus stationary while using the returned flash.
+pub fn open_flash(adapter: *FlashDevice.Adapter) mz.drivers.storage.SPI_NOR.InitError!mz.drivers.storage.SPI_NOR {
+    return .init(adapter.datagram_device(), hal.drivers.clock_device());
+}
+
 /// Put unused board loads and pins in their low-current states.
-/// Seeed XIAO MG24 schematic v1.1, sheets 3–6.
+/// Seeed XIAO MG24 schematic v1.1, sheets 3–7.
 pub fn quiet_pins() void {
-    inline for (.{ console_tx, console_rx, user_led, Pin{ .port = .c, .index = 8 } }) |pin| {
+    if (comptime !hal.ownership.pin_claimed(hal.claims, flash_cs)) flash_cs.output(true);
+    inline for (.{ flash_miso, console_tx, console_rx, user_led, Pin{ .port = .c, .index = 8 } }) |pin| {
         if (comptime !hal.ownership.pin_claimed(hal.claims, pin)) pin.disable();
     }
-    inline for (.{ antenna_power, battery_enable, Pin{ .port = .d, .index = 5 } }) |pin| {
+    inline for (.{ flash_sck, flash_mosi, antenna_power, battery_enable, Pin{ .port = .d, .index = 5 } }) |pin| {
         if (comptime !hal.ownership.pin_claimed(hal.claims, pin)) pin.output(false);
     }
 }

@@ -103,6 +103,7 @@ pub fn build(b: *std.Build) void {
         "src/hal/spi_logic.zig",
         "src/hal/timer_sequence.zig",
         "src/hal/adc_sequence.zig",
+        "src/boards/battery.zig",
         "src/hal/voltage_limits.zig",
         "src/hal/reset_causes.zig",
     }) |source| {

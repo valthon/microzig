@@ -33,6 +33,12 @@ const adc_div = @max(if (hs_div == 1) 1 else 2, ceil_div(fastest, hs_div * 10_00
 const timebase = ceil_div(fastest, hs_div * 1_000_000 * 1_000_000);
 
 pub fn Adc(comptime pin: ?gpio.Pin) type {
+    return AdcWithGain(pin, .unity);
+}
+
+pub const Gain = enum { half, unity };
+
+pub fn AdcWithGain(comptime pin: ?gpio.Pin, comptime analog_gain: Gain) type {
     comptime {
         if (pin) |pad| pad.validate();
         if (hs_div > 4 or adc_div > 1024 or timebase > 128 or slowest < hs_div * adc_div * 100_000 * 1_000_000)
@@ -49,7 +55,7 @@ pub fn Adc(comptime pin: ?gpio.Pin) type {
             if (limit.expired()) return error.Timeout;
             clocks.enable(.iadc0);
             self.mode = .reset_needed;
-            var hw: Hardware = .{ .trace = null };
+            var hw: Hardware = .{ .trace = null, .analog_gain = analog_gain };
             try sequence.disable(&hw, limit);
             if (limit.expired()) return error.Timeout;
             if (pin) |pad| if (!self.allocated) {
@@ -136,6 +142,7 @@ pub const Trace = struct {
 };
 
 const Hardware = struct {
+    analog_gain: Gain = .unity,
     trace: ?*Trace,
     last_status: ?Snapshot = null,
 
@@ -144,18 +151,20 @@ const Hardware = struct {
         adc.CTRL.write(hal.register_value(&adc.CTRL, .{ .HSCLKRATE = hs_div - 1, .TIMEBASE = timebase - 1 }));
     }
 
-    pub fn configure_fields(_: @This()) void {
+    pub fn configure_fields(self: @This()) void {
         const cfg = &adc.CFG[0];
+        const setting: @TypeOf(cfg.CFG.read().ANALOGGAIN) = if (self.analog_gain == .half) .ANAGAIN0P5 else .ANAGAIN1;
         cfg.CFG.write(hal.register_value(&cfg.CFG, .{
             .ADCMODE = .NORMAL,
-            .ANALOGGAIN = .ANAGAIN1,
+            .ANALOGGAIN = setting,
             .OSRHS = .HISPD2,
             .REFSEL = .VBGR,
             .DIGAVG = .AVG1,
         }));
         cfg.SCHED.write(hal.register_value(&cfg.SCHED, .{ .PRESCALE = adc_div - 1 }));
 
-        // SDK IADC_init NORMAL/1x/OSR2, with its MG24 VBGR value of 1210 mV.
+        // RM §23.3.6.1: NORMAL/OSR2 uses the same gain and offset
+        // calibration for 0.5x and 1x. SDK IADC_init uses 1210 mV for VBGR.
         const gain = @backingInt(p.DEVINFO.IADC0GAIN0.read().GAINCANA1);
         const offset: i16 = @bitCast(@backingInt(p.DEVINFO.IADC0NORMALOFFSETCAL0.read().OFFSETANA1NORM));
         const gain_low: u13 = @truncate(gain);
