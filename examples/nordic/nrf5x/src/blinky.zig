@@ -15,6 +15,9 @@ pub fn main() !void {
     board.init();
 
     while (true) {
+        // On boards with a UF2 bootloader, an earlier image can have left a watchdog running.
+        if (@hasDecl(board, "feed_bootloader_fallback")) board.feed_bootloader_fallback();
+
         board.led1.toggle();
         time.sleep_ms(500);
 

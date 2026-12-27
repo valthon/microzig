@@ -21,6 +21,8 @@ pub fn main() void {
     ble.init(.crystal) catch @panic("MPSL initialization failed");
     ble.enable() catch @panic("SDC initialization failed");
     var host = Host.init(ble.transport());
+    // The chip has no public address, and the controller does not advertise without an address.
+    host.identity = .{ .random_static = hal.ble.static_address() catch @panic("no BLE address") };
     host.initialize() catch @panic("BLE host initialization failed");
     host.advertise_nonconnectable(&.{ 2, 1, 6, 5, 9, 'c', 'o', 'e', 'x' }) catch @panic("BLE advertising failed");
 
@@ -43,6 +45,8 @@ pub fn main() void {
     }
     var next_send = iface.now_us() +| 1_000_000;
     while (true) {
+        // An earlier image, `usb_cdc` for example, can have left a watchdog running.
+        microzig.board.feed_bootloader_fallback();
         hal.ble.service();
         while (iface.poll()) |event| {
             if (event == .fault) @panic("802.15.4 fault");
