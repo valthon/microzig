@@ -135,6 +135,8 @@ boards: struct {
         suzuduino_uno_v1b: *const microzig.Target,
         lana_tny: *const microzig.Target,
         qtpy_ch32v203: *const microzig.Target,
+        /// The QT Py CH32V203 with the image behind the UF2 loader in uf2_loader/.
+        qtpy_ch32v203_uf2: *const microzig.Target,
         nano_ch32v203: *const microzig.Target,
     },
     ch32v305: struct {
@@ -261,6 +263,16 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     });
 
+    const board_qtpy_ch32v203_uf2 = board_qtpy_ch32v203.derive(.{
+        .preferred_binary_format = .{ .uf2 = .{ .family_id = .CH32V } },
+        .chip = behind_uf2_loader(b, board_qtpy_ch32v203.chip),
+        .board = .{
+            .name = "Adafruit QT Py CH32V203 (UF2 loader)",
+            .url = "https://learn.adafruit.com/adafruit-qt-py-ch32v203",
+            .root_source_file = b.path("src/boards/QTPY_CH32V203_UF2.zig"),
+        },
+    });
+
     const board_nano_ch32v203 = chip_ch32v203x8.derive(.{
         .board = .{
             .name = "nanoCH32V203",
@@ -295,6 +307,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 .suzuduino_uno_v1b = board_suzuduino_uno_v1b,
                 .lana_tny = board_lana_tny,
                 .qtpy_ch32v203 = board_qtpy_ch32v203,
+                .qtpy_ch32v203_uf2 = board_qtpy_ch32v203_uf2,
                 .nano_ch32v203 = board_nano_ch32v203,
             },
             .ch32v305 = .{
@@ -306,6 +319,80 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             },
         },
     };
+}
+
+const uf2_loader_size = 8 * kib;
+
+/// The flash behind the loader, up to the end of the non-zero-wait area
+/// (CH32V203DS0 Table 2-1). Only the first 32 KiB of flash are zero-wait.
+fn behind_uf2_loader(b: *std.Build, chip: microzig.Chip) microzig.Chip {
+    var result = chip;
+    const regions = b.allocator.dupe(microzig.MemoryRegion, chip.memory_regions) catch @panic("out of memory");
+    regions[0].offset = uf2_loader_size;
+    regions[0].length = 224 * kib - uf2_loader_size;
+    result.memory_regions = regions;
+    return result;
+}
+
+/// The UF2 loader for the CH32V203 (docs/design/ch32v203-uf2-loader.md).
+fn add_uf2_loader(b: *std.Build) *std.Build.Step.Compile {
+    const loader = b.addExecutable(.{
+        .name = "ch32v203_uf2_loader.elf",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .riscv32,
+                .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+                .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .a, .c }),
+                .os_tag = .freestanding,
+                .abi = .none,
+            }),
+            .optimize = .small,
+            .strip = true,
+            .unwind_tables = .none,
+            .sanitize_c = .off,
+            .stack_protector = false,
+            .omit_frame_pointer = true,
+        }),
+        .use_llvm = true,
+        .use_lld = true,
+    });
+    loader.root_module.addAssemblyFile(b.path("uf2_loader/startup.S"));
+    loader.root_module.addCSourceFiles(.{
+        .root = b.path("uf2_loader"),
+        .files = &.{ "boot.c", "policy.c", "upload.c", "usb.c" },
+        .flags = &.{
+            "-std=gnu23",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-strict-aliasing",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        },
+    });
+    loader.setLinkerScript(b.path("uf2_loader/loader.ld"));
+    loader.link_gc_sections = true;
+    loader.bundle_compiler_rt = false;
+    return loader;
+}
+
+fn add_uf2_loader_tests(b: *std.Build) *std.Build.Step.Compile {
+    const tests = b.createModule(.{
+        .root_source_file = b.path("uf2_loader/tests.zig"),
+        .target = b.graph.host,
+        .link_libc = true,
+    });
+    for ([_][]const u8{ "policy", "upload" }) |name| {
+        tests.addImport(name, b.addTranslateC(.{
+            .root_source_file = b.path(b.fmt("uf2_loader/{s}.h", .{name})),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }).createModule());
+        tests.addCSourceFile(.{ .file = b.path(b.fmt("uf2_loader/{s}.c", .{name})), .flags = &.{"-std=gnu23"} });
+    }
+    return b.addTest(.{ .root_module = tests });
 }
 
 fn variant_module(b: *std.Build, variant: Variant, flash_size: u64) *std.Build.Module {
@@ -335,6 +422,9 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
+    b.installArtifact(add_uf2_loader(b));
+    test_step.dependOn(&b.addRunArtifact(add_uf2_loader_tests(b)).step);
+
     const core = b.createModule(.{
         .root_source_file = b.path("../../../core/src/microzig.zig"),
         .target = b.graph.host,
@@ -358,6 +448,7 @@ pub fn build(b: *std.Build) void {
         "src/hals/dma.zig",
         "src/hals/eth/checksum.zig",
         "src/hals/peripheral_tests.zig",
+        "src/boards/uf2_loader.zig",
     }) |source| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(source),
