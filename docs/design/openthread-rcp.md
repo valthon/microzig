@@ -210,9 +210,10 @@ On nRF52840 the transport is the existing CDC class driver. Four things follow f
 
 1. The transport's `abort` drops the unsent tail and any held chunk and reports no `sent` for
    them. It discards unread input buffered in the transport before the reset. One USB packet already submitted may complete because `CDC.zig` `flush` hands ownership
-   to the IN endpoint. That packet may contain whole frames or a fragment. No other bytes
+   to the IN endpoint. On a UART the octets already in the transmit
+   FIFO may go out in the same way. Either may contain whole frames or a fragment. No other bytes
    from the old instance are sent. The new instance generates its reset status first and
-   sends two opening HDLC flags. If the submitted packet ends in an escape, the host
+   sends two opening HDLC flags. If those bytes end in an escape, the host
    consumes the first flag as escaped data and the second restores framing
    (`hdlc.cpp` `Decoder::Decode`).
 2. `otInstanceFinalize` stops SubMac timers and calls platform disable. RCP disable seals
@@ -646,6 +647,8 @@ point and its synchronous cross-channel stop. Both paths keep an already active
 ordinary receive on the same channel without renewing the one-shot. If Sleep
 or an idle-policy change cleared the intent while a frame still owns the arm,
 same-channel Receive restores the arm's request. A valid frame consumes it.
+A driver that cannot tell which frame is in progress may start that Receive afresh and listen for
+one more frame ([EFR32MG24](efr32-openthread.md#which-frame-satisfies-a-request)).
 CRC failure or address filtering leaves it armed for the next frame.
 
 `ncp_base_radio.cpp`'s `LinkRawEnergyScanDone` explicitly requests Receive on the
