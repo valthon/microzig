@@ -5,8 +5,8 @@ const clocks = hal.clocks;
 pub const Error = error{Timeout};
 pub const fifo_depth = 16; // EFR32xG24 RM §§21.3.2.5.1, 21.3.2.6.1.
 
-/// Start UART I/O after configuring with EN clear. The route and clock must remain
-/// available until disable succeeds.
+/// Start UART I/O after configuring with EN clear. The clock must remain on
+/// until disable succeeds.
 pub fn enable(reg: anytype, divider: u20, limit: clocks.Deadline) Error!void {
     try enable_io(Mmio(@TypeOf(reg)){ .reg = reg, .divider = divider }, limit);
 }
