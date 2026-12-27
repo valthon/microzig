@@ -254,7 +254,7 @@ fn configure(
         module.addCSourceFiles(.{ .root = sources.upstream.path("src/cli"), .files = sources.cli, .flags = cxx_flags });
         module.addCSourceFile(.{ .file = b.path("src/cli.cpp"), .flags = cxx_flags });
     }
-    add_abi(b, module);
+    add_abi(b, module, &.{});
     if (features.sha256_block) {
         module.addCMacro("MBEDTLS_SHA256_PROCESS_ALT", "1");
         module.addCSourceFile(.{ .file = b.path("src/sha256_alt.c"), .flags = tls_flags });
@@ -327,7 +327,9 @@ fn translate_api(
         .root_source_file = b.path(if (rcp) "include/microzig-openthread-rcp.h" else "include/microzig-openthread.h"),
         .target = target,
         .optimize = optimize,
-        .link_libc = false,
+        // A host needs libc's headers on the include path; a freestanding target gets
+        // foundationlibc's from the caller.
+        .link_libc = target.result.os.tag != .freestanding,
     });
     translate.addIncludePath(upstream.path("include"));
     return translate;
@@ -342,7 +344,9 @@ fn configure_radio_adapter(b: *std.Build, module: *std.Build.Module, c: *std.Bui
     }));
     module.addIncludePath(b.path("include"));
     module.addIncludePath(upstream.path("include"));
-    add_abi(b, module);
+    // The mirrors in abi-layout.h have the firmware targets' bitfield layout. A Windows host
+    // would lay the C side out differently. No other C file is in this module to disagree.
+    add_abi(b, module, &.{"-mno-ms-bitfields"});
 }
 
 fn configure_rcp(
@@ -353,7 +357,7 @@ fn configure_rcp(
     optimize: std.lang.Optimize,
 ) void {
     configure_platform(b, module, upstream, target, optimize, .{ .role = .rcp });
-    add_abi(b, module);
+    add_abi(b, module, &.{});
     module.addCMacro("OPENTHREAD_CONFIG_FILE", "\"openthread-core-microzig-rcp-config.h\"");
     module.addCMacro("OPENTHREAD_FTD", "0");
     module.addCMacro("OPENTHREAD_MTD", "0");
@@ -584,8 +588,8 @@ fn add_rcp_host_test(b: *std.Build, sources: Sources, rcp: *std.Build.Module, mi
     b.step("test-rcp-host", "Run OpenThread POSIX CLI against the simulated RCP").dependOn(&run.step);
 }
 
-fn add_abi(b: *std.Build, module: *std.Build.Module) void {
-    module.addCSourceFile(.{ .file = b.path("src/abi.c"), .flags = &.{ "-std=c11", "-ffunction-sections", "-fdata-sections" } });
+fn add_abi(b: *std.Build, module: *std.Build.Module, comptime extra_flags: []const []const u8) void {
+    module.addCSourceFile(.{ .file = b.path("src/abi.c"), .flags = &[_][]const u8{ "-std=c11", "-ffunction-sections", "-fdata-sections" } ++ extra_flags });
 }
 
 fn add_test_microzig(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
