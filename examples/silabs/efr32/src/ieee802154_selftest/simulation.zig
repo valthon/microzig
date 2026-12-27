@@ -23,6 +23,7 @@ pub const Preamble = simulated.rail_calls.Preamble;
 pub const TxOptions = simulated.rail_calls.TxOptions;
 pub const RxOptions = simulated.rail_calls.RxOptions;
 pub const DuringRx = simulated.rail_calls.DuringRx;
+pub const IdleMode = simulated.rail_calls.IdleMode;
 pub const max_psdu_len = simulated.rail_calls.max_psdu_len;
 
 /// What the trial leaves for the judgement.

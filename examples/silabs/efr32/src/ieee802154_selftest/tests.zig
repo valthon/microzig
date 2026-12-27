@@ -671,6 +671,7 @@ const Sabotage = enum {
     csl_period_altered,
     calibration_ignored,
     calibration_at_once,
+    abort_left_out,
 
     /// Parts that are there to find it.
     fn parts(self: Sabotage) []const cases.Part {
@@ -699,6 +700,7 @@ const Sabotage = enum {
             .destination_altered => &.{ .link, .timed_tx, .fault, .mask_time },
             .csl_period_altered => &.{.csl},
             .calibration_ignored, .calibration_at_once => &.{.timed_under_traffic},
+            .abort_left_out => &.{.scan_after_ack},
         };
     }
 
@@ -714,6 +716,7 @@ const Sabotage = enum {
     var stale: [128]u8 = undefined;
     var stale_len: usize = 0;
     var last_packet: ?simulation.Packet = null;
+    var is_closed = false;
     var last_bytes: [simulation.max_psdu_len]u8 = undefined;
     var events: *const fn (simulation.Events) void = undefined;
 
@@ -815,6 +818,12 @@ const Sabotage = enum {
                 right.tx_fifo[6] ^= 0x10;
                 return right.set_tx_fifo(len);
             }
+            /// The driver closes the receiver, and does not abort what is left.
+            fn idle(mode: simulation.IdleMode, wait: bool) Status {
+                const was_closed = is_closed;
+                is_closed = mode == .idle;
+                return if (was_closed and mode == .abort) .ok else right.idle(mode, wait);
+            }
             fn scheduled(channel: u8, options: simulation.TxOptions, start: u32, during_rx: simulation.DuringRx) Status {
                 return right.start_scheduled_tx(channel, options, if (self == .launch_late) start +% 30 else start -% 30, during_rx);
             }
@@ -847,6 +856,7 @@ const Sabotage = enum {
             .no_destination_ignored => table.set_accept_no_destination = wrong.on,
             .rx_options_ignored => table.config_rx_options = wrong.rx_options,
             .destination_altered => table.set_tx_fifo = wrong.give,
+            .abort_left_out => table.idle = wrong.idle,
         }
         return table;
     }
@@ -858,6 +868,7 @@ test "a wrong driver does not pass" {
         tried.insert(part);
         var tally: judge.Tally = .{};
         Sabotage.last_packet = null;
+        Sabotage.is_closed = false;
         const wanted = try run_part(sabotage.Tried(), part, stride_of(part), &tally, null);
         errdefer std.debug.print("{t} passes {t}\n", .{ sabotage, part });
         try expect(!tally.passed(wanted, is_busy(part)));
