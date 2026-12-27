@@ -145,6 +145,14 @@ pub fn build(b: *std.Build) void {
     add_spi_trace_tests(b, test_step);
     add_power_register_tests(b, test_step);
     add_ieee802154_tests(b, test_step);
+    const ble_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/hal/radio/ble_tests.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "radio_drivers", .module = i2c_drivers }},
+    }) });
+    const ble_step = b.step("test-ble", "Run the Bluetooth controller and memory tests");
+    ble_step.dependOn(&b.addRunArtifact(ble_tests).step);
+    test_step.dependOn(ble_step);
     add_clock_rejection_tests(b, test_step);
     add_ownership_rejection_tests(b, test_step);
     add_power_rejection_tests(b, test_step);

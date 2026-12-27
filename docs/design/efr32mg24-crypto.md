@@ -44,7 +44,7 @@ both, the SDK is the source. "Measured" means measured on the XIAO MG24 at 78 MH
   register model on the host.
 - `hal/sha256.zig`: `compress`, which picks the SE or software, and the std-shaped `Sha256`.
 - `hal/radioaes.zig`, `radioaes_sequence.zig`: the only owner of RADIOAES. `init(seed)`, `encrypt_block`,
-  `ccm_ble` for the Bluetooth driver with its limit `packet_budget`, `quiet` for the power driver,
+  `ccm_ble` for the [Bluetooth driver](efr32-ble.md) with its limit `packet_budget`, `quiet` for the power driver,
   and `Cipher` for `drivers/src/ieee802154/ccm.zig`.
 - `hal/smp_crypto.zig`: the `SMP_Crypto` provider over both.
 - `hal/atomic.zig`: the masked section `mask_interrupts` and its fixed level, moved out of

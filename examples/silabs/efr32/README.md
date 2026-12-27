@@ -4,6 +4,16 @@ Examples and self-tests for the Seeed Studio XIAO MG24. The
 [port's README](../../../port/silabs/efr32/README.md) has how to build and flash
 them, and what the self-tests of the peripherals need.
 
+## Bluetooth LE scan
+
+`ble_observer` scans for Bluetooth LE devices and prints the address, name and
+signal strength of each advertisement at 115200 baud.
+
+```sh
+# The option downloads the closed radio and Bluetooth libraries.
+zig build -Drail-msla=true -Dexample=ble_observer -Doptimize=ReleaseSmall
+```
+
 ## IEEE 802.15.4 self-test
 
 `ieee802154_selftest` tests the IEEE 802.15.4 driver on the air. It takes two

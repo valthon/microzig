@@ -109,9 +109,10 @@ pub fn build(b: *std.Build) void {
 
     add_radio_rejection_tests(b, mb, test_step);
 
-    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest" }) |name| {
+    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest", "ble_observer" }) |name| {
         if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
-        const radio = std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
+        const bluetooth = std.mem.startsWith(u8, name, "ble_");
+        const radio = bluetooth or std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
             if (selected != null)
@@ -158,6 +159,7 @@ pub fn build(b: *std.Build) void {
         }
         if (radio) mb.ports.efr32.link_rail_msla(firmware.exe, .{
             .sdk_path = sdk_path,
+            .bluetooth = bluetooth,
         });
         mb.install_firmware(firmware, .{});
     }
@@ -209,6 +211,66 @@ fn add_radio_rejection_tests(b: *std.Build, mb: *MicroBuild, test_step: *std.Bui
     const needs_crystal_time = "needs HAL_Options.time_base = .timer1 on a clock plan whose em01a is not .fsrco";
     const cases = [_]struct { name: []const u8, options: []const u8, check: []const u8, diagnostic: []const u8 }{
         .{
+            .name = "bluetooth-radio",
+            .options = ".hal = .{ .bluetooth = .{} }",
+            .check = "",
+            .diagnostic = "Bluetooth needs HAL_Options.radio",
+        },
+        .{
+            .name = "bluetooth-time",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{}, .time_base = .none }",
+            .check = "",
+            .diagnostic = needs_crystal_time,
+        },
+        .{
+            .name = "bluetooth-priority",
+            .options = ".hal = .{ .radio = .{ .priority = .lowest }, .bluetooth = .{} }",
+            .check = "",
+            .diagnostic = "Bluetooth needs a lower priority for SW0",
+        },
+        .{
+            .name = "bluetooth-se",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{} }",
+            .check = "",
+            .diagnostic = "Bluetooth needs se.resources() in claims",
+        },
+        .{
+            .name = "bluetooth-aes",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{}, .claims = &.{mz.hal.se.resources()} }",
+            .check = "",
+            .diagnostic = "Bluetooth needs radioaes.resources() in claims",
+        },
+        .{
+            .name = "bluetooth-sw0",
+            .options = ".interrupts = .{ .SW0 = .{ .c = claimed } }, .hal = .{ .radio = .{}, .bluetooth = .{}, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "",
+            .diagnostic = "Interrupt SW0 belongs to Bluetooth",
+        },
+        .{
+            .name = "bluetooth-both",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{}, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "_ = mz.hal.ieee802154.Radio(.{});",
+            .diagnostic = "Bluetooth and IEEE 802.15.4 cannot share RAIL",
+        },
+        .{
+            .name = "bluetooth-power",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{ .max_power_dbm = 11 }, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "",
+            .diagnostic = "Bluetooth max_power_dbm must be in -20...10",
+        },
+        .{
+            .name = "bluetooth-packets",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{ .buffer_memory = 4095 }, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "",
+            .diagnostic = "Bluetooth buffer_memory must be at least 4096",
+        },
+        .{
+            .name = "bluetooth-heap",
+            .options = ".hal = .{ .radio = .{}, .bluetooth = .{ .heap_size = 9215 }, .claims = &.{ mz.hal.se.resources(), mz.hal.radioaes.resources() } }",
+            .check = "",
+            .diagnostic = "Bluetooth heap_size must exceed buffer_memory by at least 1024",
+        },
+        .{
             .name = "radio-vector",
             .options = ".interrupts = .{ .FRC = .{ .c = claimed } }, .hal = .{ .radio = .{} }",
             .check = "",
@@ -252,8 +314,8 @@ fn add_radio_rejection_tests(b: *std.Build, mb: *MicroBuild, test_step: *std.Bui
                 \\pub const microzig_options: mz.Options = .{{ {s} }};
                 \\pub const panic = mz.panic;
                 \\comptime {{
-                \\    mz.export_startup();
                 \\    {s}
+                \\    mz.export_startup();
                 \\}}
                 \\pub fn main() void {{}}
                 \\fn claimed() callconv(.c) void {{}}
