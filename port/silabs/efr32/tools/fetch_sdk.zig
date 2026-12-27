@@ -16,14 +16,26 @@ const Manifest = struct {
 };
 
 pub const manifest: Manifest = @import("sdk_manifest.zon");
+/// The sets that a build can ask for by name.
+const Set = enum {
+    radio,
+    bluetooth,
+
+    fn files(set: Set) []const File {
+        return switch (set) {
+            .radio => manifest.radio,
+            .bluetooth => manifest.bluetooth,
+        };
+    }
+};
 const source_base = "https://raw.githubusercontent.com/SiliconLabsSoftware/sisdk-release/v";
 const lfs_batch = "https://artifacts.silabs.net/artifactory/api/lfs/gsdk/objects/batch";
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len < 3 or args.len > 4 or !std.mem.eql(u8, args[2], "radio"))
-        return error.ExpectedOutputDirectoryRadioAndOptionalSdkPath;
+    if (args.len < 3 or args.len > 4) return error.ExpectedOutputDirectorySetAndOptionalSdkPath;
+    const set = std.meta.stringToEnum(Set, args[2]) orelse return error.UnknownSdkSet;
 
     try check_manifest(manifest);
     const cwd = IO.Dir.cwd();
@@ -34,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     const offline = if (args.len == 4) try cwd.openDir(init.io, args[3], .{}) else null;
     defer if (offline) |dir| dir.close(init.io);
 
-    for (manifest.radio) |file| {
+    for (set.files()) |file| {
         install_file(init.gpa, init.io, output, offline, file) catch |err| {
             std.log.err("SDK {s}: {s}", .{ file.path, @errorName(err) });
             return err;
@@ -144,6 +156,24 @@ test "pinned manifest is valid and rejects duplicate and escaping paths" {
         .version = manifest.version,
         .radio = &.{escaping},
     }));
+    try std.testing.expectError(error.InvalidSdkPath, check_manifest(.{
+        .version = manifest.version,
+        .radio = &.{file},
+        .bluetooth = &.{escaping},
+    }));
+}
+
+test "a set is chosen by its name and has its own library" {
+    const cases = [_]struct { name: []const u8, library: []const u8 }{
+        .{ .name = "radio", .library = "librail_efr32xg24_llvm_release.a" },
+        .{ .name = "bluetooth", .library = "liblinklayer.a" },
+    };
+    for (cases) |case| {
+        const set = std.meta.stringToEnum(Set, case.name).?;
+        for (set.files()) |file| {
+            if (std.mem.eql(u8, std.fs.path.basename(file.path), case.library)) break;
+        } else return error.LibraryNotInSet;
+    }
 }
 
 test "verification rejects wrong size and same-size wrong hash" {

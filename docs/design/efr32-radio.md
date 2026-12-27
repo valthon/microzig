@@ -65,6 +65,7 @@ archive holds only pointers, and an archive of the whole SDK is well over 100 MB
 - Applications call the EFR32 port's `link_rail_msla` for their firmware and set
   `microzig_options.hal.radio` to enable the RAIL vectors. The build exposes the vendor API as
   `@import("rail")`.
+- `RailOptions.bluetooth` adds the Bluetooth set. Its public API is `@import("btctrl")`.
 - An update of the SDK changes the version and the manifest in one PR.
 
 ## Linking RAIL

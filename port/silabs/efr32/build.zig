@@ -652,6 +652,8 @@ fn clock_config(comptime sysclk: []const u8, comptime em01a: []const u8, comptim
 
 pub const RailOptions = struct {
     sdk_path: ?[]const u8 = null,
+    /// Also link the Bluetooth LE link layer, and expose its public API as "btctrl".
+    bluetooth: bool = false,
 };
 
 /// Link the IEEE 802.15.4 RAIL library and expose its public API as "rail" to
@@ -660,18 +662,11 @@ pub const RailOptions = struct {
 pub fn link_rail_msla(port: Self, zig: *std.Build.Step.Compile, options: RailOptions) void {
     const b = port.chips.efr32mg24b220f1536im48.dep.builder;
     const firmware = zig.root_module;
-    const fetch = b.addRunArtifact(b.addExecutable(.{
+    const fetch = b.addExecutable(.{
         .name = "fetch_silabs_sdk",
         .root_module = sdk_fetch_module(b),
-    }));
-    const sdk = fetch.addOutputDirectoryArg2("sisdk-radio", .{});
-    fetch.addArg("radio");
-    if (options.sdk_path) |path| {
-        const offline: std.Build.LazyPath = .{ .cwd_relative = path };
-        fetch.addDirectoryArg2(offline, .{});
-        for (@import("tools/fetch_sdk.zig").manifest.radio) |file|
-            fetch.addFileInput(offline.path(b, file.path));
-    }
+    });
+    const sdk = fetch_sdk_set(b, fetch, "radio", options.sdk_path);
 
     const libc = b.dependency("foundation_libc", .{
         .target = firmware.resolved_target.?,
@@ -705,10 +700,54 @@ pub fn link_rail_msla(port: Self, zig: *std.Build.Step.Compile, options: RailOpt
         firmware.addCSourceFile(.{ .file = sdk.path(b, path), .flags = &.{"-ffreestanding"} });
     firmware.addObjectFile(sdk.path(b, "rail_library/autogen/librail_release/librail_efr32xg24_llvm_release.a"));
     // One module, so that the application and the HAL have the same types.
+    const hal = firmware.import_table.get("microzig").?.import_table.get("hal").?;
     const api = translate.createModule();
     firmware.addImport("rail", api);
-    const core = firmware.import_table.get("microzig").?;
-    core.import_table.get("hal").?.addImport("rail", api);
+    hal.addImport("rail", api);
+
+    if (!options.bluetooth) return;
+    const bluetooth = fetch_sdk_set(b, fetch, "bluetooth", options.sdk_path);
+    const controller = b.addTranslateC(.{
+        .root_source_file = b.path("src/hal/radio/btctrl_api.h"),
+        .target = firmware.resolved_target.?,
+        .optimize = firmware.optimize.?,
+        .link_libc = false,
+    });
+    controller.addCFlags(&.{ "-mcpu", "cortex_m33" });
+    controller.addIncludePath(libc.getEmittedIncludeTree());
+    controller.addIncludePath(sdk.path(b, platform ++ "common/inc"));
+    controller.addIncludePath(bluetooth.path(b, link_layer ++ "inc"));
+    firmware.addIncludePath(bluetooth.path(b, "bluetooth_common/inc"));
+    firmware.addIncludePath(bluetooth.path(b, link_layer ++ "generated/inc"));
+    // The vendor's project generator selects a feature with a macro in the component catalog.
+    firmware.addCSourceFile(.{
+        .file = bluetooth.path(b, link_layer ++ "generated/src/sli_ll_context_tables.c"),
+        .flags = &.{ "-ffreestanding", "-DSL_CATALOG_BLUETOOTH_FEATURE_CONNECTION_PRESENT=1" },
+    });
+    firmware.addObjectFile(bluetooth.path(b, link_layer ++ "build/llvm/xg24/release/liblinklayer.a"));
+    firmware.addObjectFile(bluetooth.path(b, "bluetooth_common/lib/build/llvm/cortex-m33/bgcommon/release/libbgcommon.a"));
+    const controller_api = controller.createModule();
+    firmware.addImport("btctrl", controller_api);
+    hal.addImport("btctrl", controller_api);
+}
+
+/// Get one set of the SDK manifest, from Silicon Labs or from the copy at `sdk_path`.
+fn fetch_sdk_set(
+    b: *std.Build,
+    tool: *std.Build.Step.Compile,
+    comptime set: []const u8,
+    sdk_path: ?[]const u8,
+) std.Build.LazyPath {
+    const fetch = b.addRunArtifact(tool);
+    const sdk = fetch.addOutputDirectoryArg2("sisdk-" ++ set, .{});
+    fetch.addArg(set);
+    if (sdk_path) |path| {
+        const offline: std.Build.LazyPath = .{ .cwd_relative = path };
+        fetch.addDirectoryArg2(offline, .{});
+        for (@field(@import("tools/fetch_sdk.zig").manifest, set)) |file|
+            fetch.addFileInput(offline.path(b, file.path));
+    }
+    return sdk;
 }
 
 fn sdk_fetch_module(b: *std.Build) *std.Build.Module {
@@ -721,6 +760,7 @@ fn sdk_fetch_module(b: *std.Build) *std.Build.Module {
 const phys = "rail_library/plugin/sl_rail_util_built_in_phys/";
 const pa = "rail_library/plugin/sl_rail_util_pa_conversions/";
 const platform = "platform_core/platform/";
+const link_layer = "bluetooth_le_controller/";
 const rail_sources = [_][]const u8{
     phys ++ "sl_rail_util_built_in_phys.c",
     phys ++ "efr32xg24/sl_rail_ble_config_39MHz.c",
