@@ -52,6 +52,8 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-touch_self_test", .file = "src/touch_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-spi_flash", .file = "src/spi_flash.zig" },
         .{ .target = board, .name = "circuit_playground_express-spi_flash_self_test", .file = "src/spi_flash_self_test.zig", .self_test = true, .ram_end = backup_address },
+        .{ .target = board, .name = "circuit_playground_express-sound_level", .file = "src/sound_level.zig" },
+        .{ .target = board, .name = "circuit_playground_express-microphone_self_test", .file = "src/microphone_self_test.zig", .self_test = true, .needs_48_mhz = true },
     };
 
     for (available_examples) |example| {

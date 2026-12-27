@@ -7,6 +7,7 @@ test {
     _ = @import("ticks.zig");
     _ = @import("flash.zig");
     _ = @import("gpio_pad.zig");
+    _ = @import("events.zig");
     _ = @import("dmac_rules.zig");
     _ = @import("dmac_tests.zig");
     _ = @import("adc.zig");
@@ -28,6 +29,8 @@ test {
     _ = @import("ws2812.zig");
     _ = @import("ws2812_tests.zig");
     _ = @import("ptc_tests.zig");
+    _ = @import("pdm_decimator.zig");
+    _ = @import("pdm_microphone_tests.zig");
 }
 
 const Fake = struct {

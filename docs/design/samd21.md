@@ -37,6 +37,8 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
 - `port/microchip/samd21/src/hal/gpio.zig`, `hal/flash.zig`, `hal/drivers.zig`: pins, internal
   flash, and the adapters to the base driver interfaces.
 - `port/microchip/samd21/src/hal/dmac.zig`: DMA channels, described in [DMAC](samd21-dmac.md).
+- `port/microchip/samd21/src/hal/events.zig`: the owner of each channel of the event system. Its registers belong
+  to these drivers, and nobody resets it.
 - `port/microchip/samd21/src/hal/adc.zig`: analog readings, described in [ADC](samd21-adc.md).
 - `port/microchip/samd21/src/hal/eic.zig`: pin interrupts and pin events, described in
   [external interrupts](samd21-eic.md).
@@ -391,7 +393,7 @@ until the test overwrites it.
 | 10 NeoPixels | PB23 | SERCOM5 as SPI, fed by DMAC |
 | LIS3DH accelerometer | PA00, PA01, interrupt PA13 | SERCOM1 I2C, EIC |
 | 2 MB SPI flash | PA16, PA20, PA21, select PB22 | SERCOM3 SPI, DMAC |
-| Microphone (PDM) | clock PA10, data PA08 | I2S receive, DMAC |
+| Microphone (PDM) | clock PA10, data PA08 | I2S receive on a generator of its own, DMAC ring |
 | Speaker and its amplifier's shutdown | PA02, PA30 | DAC, DMAC paced by TC5 |
 | Infrared transmit, receive, proximity | PA23, PA12, PA04 | TCC0 carrier and TCC1 envelope with DMAC; EIC, event system and TC3; ADC |
 | Light sensor, thermistor | PA11, PA09 | ADC |
@@ -431,6 +433,8 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
 | `drivers/src/storage/spi_nor.zig`, [below](#the-spi-flash) | the SPI flash; portable | nothing |
+| rings in `hal/dmac.zig` ([DMAC](samd21-dmac.md#rings)) | audio in both directions; `dma_self_test` covers them | nothing |
+| `hal/pdm_microphone.zig` ([audio](samd21-audio.md)) | the microphone | the rings |
 
 These examples show the devices at work on the board:
 
@@ -438,6 +442,7 @@ These examples show the devices at work on the board:
 | --- | --- |
 | `infrared` | sending and receiving a frame, proximity |
 | `spi_flash` | identity and size, a read, and a write to a spare sector |
+| `sound_level` | the microphone's level on the NeoPixels |
 
 ### The SPI flash
 

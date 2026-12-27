@@ -7,7 +7,7 @@
 | `blinky` toggles PA17 using HAL time | yes | yes |
 | `buttons` shows both buttons and the slide switch on the red LED | yes | no |
 | `startup_self_test` checks startup, clocks, time and flash | yes | yes |
-| `dma_self_test` checks the DMA channels | yes | yes |
+| `dma_self_test` checks the DMA channels and rings | yes | yes |
 | `spi_self_test` checks the SPI driver with the board's flash chip | yes | no |
 | `i2c_self_test` checks the I2C driver with the board's accelerometer | yes | no |
 | `uart_self_test` checks the UART driver on pads A2, A5 and A7 | yes | no |
@@ -20,6 +20,8 @@
 | `touch_self_test` checks the touch driver on pads A1 to A7 | yes | no |
 | `spi_flash` reads the flash chip and writes to a spare sector; pad A7 sends the results at 115200 baud | yes | no |
 | `spi_flash_self_test` checks the flash chip's driver | yes | no |
+| `sound_level` shows on the ten NeoPixels how loud it is at the microphone | yes | no |
+| `microphone_self_test` checks the microphone's driver, and that the microphone gives a signal | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -78,6 +80,7 @@ The first four bytes name the test:
 - `IR21`: infrared
 - `TO21`: touch
 - `FL21`: flash chip
+- `MI21`: microphone
 
 ## Startup self-test
 
@@ -157,18 +160,31 @@ and temperature. Multi-part serial uniqueness requires multiple devices.
 
 ## DMA self-test
 
-`dma_self_test` claims all channels and copies between buffers in RAM with every channel and
+`dma_self_test` claims all channels and rings and copies between buffers in RAM with every channel and
 every beat size, by software trigger, once with `poll` and once with the interrupt. It checks each
 beat after its own trigger and the memory on both sides of the buffer. It then stops transfers before
 the first beat, between two triggers and in the middle of a block, and checks that the first
 destination stays as it was while the same channel runs further transfers.
 
+SERCOM3 supplies triggers in SPI mode. It has no pins, so nothing on the board sees a signal.
+
+Then it runs rings, endless transfers through the two halves of a buffer. Timer TC3 triggers a beat every 960 CPU
+cycles, and TC4 counts the triggers. A ring stores that count at each beat, so the values in its buffer count up, and
+a beat that is missing, double or in a wrong place shows. For the other direction one ring writes a register that
+does nothing while SERCOM3 is off, and the second ring reads it back. The ordinary channels start, end and stop
+transfers beside them all the time.
+
+- Both rings run for thousands of halves, and are stopped and started again at random times.
+- Interrupts are masked until just before or after the end of a half, or for longer. The ring must go on, and report a
+  pause for the half that began late and for no other one. The time at which the driver arms a channel again is aimed
+  at the end of the other half, in steps of single cycles, and the record says what happened on both sides of it.
+- Both rings are started and stopped in each order.
+
 Its last part writes to an address without memory. After such a bus error the DMAC completes one transfer
 without copying anything, which the driver has to absorb. The next copies on the same channel and on another one
 must be right, and so must one that was under way on another channel. If the DMAC loses a transfer before anybody
-has seen the error, that transfer must not end as `done`.
-
-SERCOM3 supplies triggers in SPI mode. It has no pins, so nothing on the board sees a signal.
+has seen the error, that transfer must not end as `done`. A ring that runs beside such an error may go on or
+report it, and one that uses that address must report it. Both must then run as before.
 
 ## SPI self-test
 
@@ -294,6 +310,20 @@ overwrites the RAM, loses the content of the sector.
 The test also reads the chip's identity, compares short reads with a long one, and compares the sectors on both sides
 before and after.
 
+## Microphone self-test
+
+`microphone_self_test` measures the time to the first samples, their rate, and how much CPU time a `read`
+takes. It reads with interrupts masked, and once too late, which must report the lost samples. Then it masks interrupts
+for longer than two halves of the DMA ring, many times. The ring pauses, and afterwards it must go on and report the gap.
+
+Then the I2S sends known bits to its own receiver, through a second DMA ring: a tone and random bits. The samples
+that the driver makes of them must be those that the filter gives for the same bits in memory. The pins take no
+part in this, and it does not show that the I2S receives the most significant bit first.
+
+At the end it listens to the microphone. The samples must change and stay below full scale, so do not
+make a loud noise during the test. The record keeps their range and level: compare them between a quiet
+and a noisy room. The test needs a 48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
+
 ## Flash result
 
 The self-test linker reserves row **0x0003FF00–0x0003FFFF**. Each run erases
@@ -392,10 +422,10 @@ the `connect` to the other generator after it and 7 for the last `disconnect`.
 | Offset | Field |
 | --- | --- |
 | 0x00 | Magic bytes `44 4D 32 31` (`DM21`) |
-| 0x04 | Version, currently 1 |
+| 0x04 | Version, currently 3 |
 | 0x08–0x0C | Pass and fail bitmasks |
 | 0x10 | Nominal CPU frequency in Hz |
-| 0x14–0x1C | Channels whose copy failed, for beats of 1, 2 and 4 bytes. Bits 0–11 are the runs with `poll`, bits 16–27 those with the interrupt |
+| 0x14–0x1C | Channels whose copy failed, for beats of 1, 2 and 4 bytes. Bits 4–11 are the runs with `poll` on channels 4 to 11, bits 20–27 those with the interrupt |
 | 0x20–0x2C | Outcome codes, below: stop before the first beat, between triggers, in a block, then a bus error and a copy on the same channel |
 | 0x30 | Beats moved when the transfer in the block test was stopped |
 | 0x34 | Result of the access to an address without memory: 0 none, 1 done, 2 bus error |
@@ -403,12 +433,23 @@ the `connect` to the other generator after it and 7 for the last `disconnect`.
 | 0x40 | CPU cycles of the same measurement with nothing to wait for |
 | 0x44–0x48 | Beats moved between buffers by a request that stays active, and the CPU cycles until the end or until the test gave up |
 | 0x4C–0x54 | Outcome codes: a bus error and a copy on another channel, a bus error during a transfer on another channel, and a transfer that ends before the error is handled |
-| 0x58–0xB8 | Zero |
+| 0x58–0x6C | What went wrong with rings in checks 8 to 13, one mask for each, below. 0xFFFFFFFF if the check did not run |
+| 0x70 | Halves of rings that ran without a pause |
+| 0x74–0x78 | Transfers on ordinary channels beside rings: ended, and stopped |
+| 0x7C | Rings stopped at a random time |
+| 0x80 | Late interrupts |
+| 0x84–0x88 | Pauses after them, and those that lost no trigger |
+| 0x8C–0x98 | Late interrupts by the time from the end of the other half to the return of `on_half`: 16 bytes for the 512 CPU cycles before that end, 32 cycles each, the earliest first. 255 stands for more |
+| 0x9C | Bits 0–15: steps of that time with a pause. Bits 16–31: steps with a case that had none |
+| 0xA0 | How many different values of that time occurred, of 512 |
+| 0xA4–0xA8 | Signed: the latest such time without a pause, and the earliest one with a pause, in CPU cycles |
+| 0xAC | Rings beside a bus error: those that went on in the low half, those that reported it in the high half |
+| 0xB0–0xB8 | Zero |
 | 0xBC | CRC-32 |
 
 | Bit | Check |
 | --- | --- |
-| 0 | Twelve channels, then `NoChannel` |
+| 0 | Eight channels and two rings, then `NoChannel` |
 | 1 | Copies with every channel and beat size |
 | 2 | Stop before the first beat |
 | 3 | Stop between two triggers |
@@ -416,11 +457,23 @@ the `connect` to the other generator after it and 7 for the last `disconnect`.
 | 5 | An address without memory gives `bus_error`, and no other transfer is lost without a report |
 | 6 | A request that is already active starts the transfer |
 | 7 | A software trigger is served within 64 CPU cycles, less those of the measurement |
+| 8 | Each value of a ring from memory arrives in its place |
+| 9 | Both rings make one beat for each trigger, without a pause |
+| 10 | A ring stops at any time, with the beats of all triggers before, and starts again with its first beat |
+| 11 | After a late interrupt a ring goes on, and reports a pause exactly for the half that began late |
+| 12 | Both rings start and stop in each order |
+| 13 | A bus error on a ring or beside it is reported at most once, and the ring works after it |
 
 Outcome codes are 0 on success, 1 not run, 2 the first transfer went wrong, 3 the stop
 timed out, 4 the next transfer on the channel went wrong and 5 the first destination changed
 after the stop. The beats at 0x44 are 256 if the controller takes an active
 request again after each beat; the test does not judge this value.
+
+Bits of the masks for rings: 0 `start` failed, 1 no half ended in time, 2 halves out of turn, 3 the values in a half do
+not count up, 4 triggers and beats differ in number between two halves without a report of a pause, 5 wrong first
+beat, 6 wrong beats at the stop, 7 a pause reported for the wrong half, 8 a pause not reported, 9 a bus error where
+none belongs or none where one does, 10 memory changed after the stop, 11 a transfer on an ordinary channel went
+wrong, 12 the late interrupts did not cover the whole time around the end of the other half.
 
 ### SPI record
 
@@ -780,6 +833,51 @@ another one, and 8 an error of the SPI bus's `init`.
 
 After a hang or a panic between the erase and the restore, the text of the hang record starts with `restored.` or `NOT
 RESTORED.`
+
+### Microphone record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `4D 49 32 31` (`MI21`) |
+| 0x04 | Version, currently 3 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | DSU.DID. Bits 8–11 are the silicon revision, 0 for A, whose I2S does not work |
+| 0x18 | First unexpected result, below |
+| 0x1C–0x20 | Results of `init` and `start` |
+| 0x24 | CPU cycles from `start` to the first samples, nominally 5,767,168 and the time of a `read` |
+| 0x28 | Average CPU cycles of a half of the ring, nominally 720,896 |
+| 0x2C–0x30 | Shortest and longest `read` in CPU cycles that did not wait for samples |
+| 0x34 | Halves that a late `read` reported as lost |
+| 0x38 | Gaps reported where none is expected |
+| 0x3C | Receive overruns, without those of the start-up |
+| 0x40 | Loop-back: position in the pattern, in words, of the first sample. 0xFFFFFFFF if no position fits |
+| 0x44–0x48 | Loop-back: samples that differ by more than 1, and halves without one, of 8 |
+| 0x4C | I2S.INTFLAG at the end of the loop-back |
+| 0x50–0x54 | Microphone: lowest and highest sample, signed |
+| 0x58–0x5C | Microphone: signed sum of 4,096 samples, and the average of their squares |
+| 0x60–0x64 | First four samples after a restart, 16 bits each, before the offset of the microphone has faded |
+| 0x68 | Times, of 32, that the ring paused, went on and reported the gap |
+| 0x6C | Bus errors of the DMAC after a pause |
+| 0x70 | What went wrong after a pause, a mask: bit 0 a `read` or a new start failed, 1 the ring did not pause, 2 wrong count of lost halves or overruns, 3 no gap reported, 4 a gap reported later, 5 a bus error |
+| 0x74–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | `init`, `start`, `stop` and `deinit` in the wrong order give the documented results |
+| 1 | The first samples come after eight halves, and before nine |
+| 2 | The time of a half is within 156 CPU cycles of the nominal one, without a gap |
+| 3 | A `read` takes less than half of the time that its samples last |
+| 4 | Reads after interrupts were masked have no gap, and one with interrupts masked gives `Timeout` |
+| 5 | A `read` after three halves reports two of them as lost |
+| 6 | After interrupts were masked for longer than two halves, the ring goes on and `read` reports the gap once |
+| 7 | Loop-back of the pattern |
+| 8 | No error during the loop-back, and a restart that undoes its settings |
+| 9 | The microphone's samples change and are not at full scale |
+
+Results are 0 for none, 1 `Busy`, 2 `NotSupported`, 3 `Timeout`, 4 `ChannelInUse`, 5 `ChannelLocked`, 6
+`NoChannel`, 7 `BusError`, 8 `NotRunning`, 9 another error, and 255 not run.
 
 ### Hang record
 

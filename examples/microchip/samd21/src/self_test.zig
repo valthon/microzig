@@ -69,7 +69,11 @@ pub fn cycle_counter() u32 {
 pub fn cycles_since(start: u32) u32 {
     const now = cycle_counter();
     // The counter runs down.
-    return if (start >= now) start - now else start + systick.LOAD.read().RELOAD + 1 - now;
+    return if (start >= now) start - now else start + cycle_period() - now;
+}
+
+pub fn cycle_period() u32 {
+    return systick.LOAD.read().RELOAD + 1;
 }
 
 fn write(bytes: *const [record_pages * hal.flash.page_size]u8) bool {

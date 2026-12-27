@@ -1,8 +1,12 @@
 //! Descriptor encoding and channel choice of the DMA controller. Pure, so the host tests it.
-//! "DS" is DS40001882L, "ER" the errata DS80000760M.
+//! "DS" is DS40001882L.
 const std = @import("std");
 
 pub const channel_count = 12;
+
+pub const ring_count = 2;
+/// Two for each ring. The lowest ones, since only these have event inputs and outputs (DS 20.8.19).
+pub const ring_channel_count = 2 * ring_count;
 
 /// The unit of one bus access. Its bytes move together.
 pub const Beat = enum(u2) {
@@ -43,10 +47,12 @@ pub const Descriptor = extern struct {
     count: u16,
     source: u32,
     destination: u32,
+    /// 0 ends the transfer after this block.
     next: u32,
 
     pub const Control = packed struct(u16) {
         valid: bool,
+        /// 1 gives an event at the end of the block.
         event_output: u2 = 0,
         /// 1 sets the completion flag at the end of the block. Without it none is set (DS 20.8.22).
         block_action: u2 = 1,
@@ -77,20 +83,31 @@ pub fn encode(source: Address, destination: Address, beat: Beat, count: usize) e
         .count = beats,
         .source = source.encode(beat, beats),
         .destination = destination.encode(beat, beats),
-        // No links, so ER 1.7.2 cannot occur.
         .next = 0,
     };
 }
 
 pub const Phase = enum { free, idle, running, stuck };
 
-/// The highest free channel. ER 1.7.2 wants linked channels below all others, so the low numbers
-/// go last.
+/// A free channel for one-block transfers, the highest first.
 pub fn choose_channel(phases: *const [channel_count]Phase) ?u4 {
     var channel: u4 = channel_count;
-    while (channel > 0) {
+    while (channel > ring_channel_count) {
         channel -= 1;
         if (phases[channel] == .free) return channel;
+    }
+    return null;
+}
+
+/// The DMAC channel for a half of a ring.
+pub fn ring_channel(ring: u1, half: u1) u2 {
+    return @as(u2, ring) * 2 + half;
+}
+
+/// The lowest free one. Both channels of a ring have the same phase.
+pub fn choose_ring(phases: *const [channel_count]Phase) ?u1 {
+    for (0..ring_count) |ring| {
+        if (phases[ring_channel(@intCast(ring), 0)] == .free) return @intCast(ring);
     }
     return null;
 }
@@ -139,6 +156,19 @@ test "the highest free channel is chosen" {
     try expect(10, choose_channel(&phases));
     phases = @splat(.idle);
     try expect(null, choose_channel(&phases));
-    phases[0] = .free;
-    try expect(0, choose_channel(&phases));
+    phases[ring_channel_count] = .free;
+    try expect(ring_channel_count, choose_channel(&phases));
+}
+
+test "one-block transfers and rings never share a channel" {
+    const expect = std.testing.expectEqual;
+    var phases: [channel_count]Phase = @splat(.free);
+    try expect(0, choose_ring(&phases));
+    phases[0..2].* = @splat(.idle);
+    try expect(1, choose_ring(&phases));
+    phases[2..4].* = @splat(.running);
+    try expect(null, choose_ring(&phases));
+    phases = @splat(.idle);
+    phases[0..ring_channel_count].* = @splat(.free);
+    try expect(null, choose_channel(&phases));
 }
