@@ -131,7 +131,9 @@ and leaves no job active.
 The caller advances an active job with `step`. A null result means it needs another step. A
 result or error ends the job and wipes provider job storage. The caller owns returned secrets
 and wipes them when finished. Calling `step` without an active job violates the contract.
-`cancel` wipes a pending job and is a no-op when idle.
+`cancel` wipes a pending job and is a no-op when idle. If hardware missed its
+limit and may still write to that storage, the provider wipes what it holds now, never returns
+what arrives later, and wipes that before it uses the storage again.
 
 On nRF52840 the provider slices P-256 across steps. Key-pair draws check for entropy without
 waiting inside a step. `random` can wait up to an entropy deadline and may write a prefix

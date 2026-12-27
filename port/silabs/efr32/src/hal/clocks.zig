@@ -125,6 +125,8 @@ pub const Gate = enum {
     gpio,
     buram,
     burtc,
+    semailbox,
+    radioaes,
 };
 
 pub fn enable(comptime gate: Gate) void {
@@ -133,12 +135,19 @@ pub fn enable(comptime gate: Gate) void {
 
 pub fn disable(comptime gate: Gate) void {
     switch (gate) {
-        // Startup and shared bus gates stay open once enabled (startup design, invariants).
-        .msc, .sysrtc, .gpio, .ldma, .prs => @compileError("This EFR32 gate stays open"),
+        // Startup, shared bus and crypto gates stay open once enabled (startup and crypto designs).
+        .msc, .sysrtc, .gpio, .ldma, .prs, .semailbox, .radioaes => @compileError("This EFR32 gate stays open"),
         .timer1 => if (hal.options.time_base == .timer1) @compileError("TIMER1 belongs to the time base"),
         else => {},
     }
     gate_write(gate, .clear);
+}
+
+/// Goes between an opened gate and the first access to a register behind it.
+/// The write to the gate has then completed, and no later instruction has run
+/// before (Armv8-M Architecture Reference Manual, B7.2.10 and B7.2.12).
+pub fn gate_barrier() void {
+    asm volatile ("dsb\nisb" ::: .{ .memory = true });
 }
 
 pub const KernelClock = struct {
@@ -202,7 +211,7 @@ fn wait_bits_or_panic(register: anytype, comptime names: []const []const u8, com
 fn gate_write(comptime gate: Gate, action: hal.RegisterAlias) void {
     const fields = comptime gate_fields(gate);
     switch (gate) {
-        .eusart0, .eusart1, .msc => hal.write_alias_bits(&cmu.CLKEN1, action, fields),
+        .eusart0, .eusart1, .msc, .semailbox => hal.write_alias_bits(&cmu.CLKEN1, action, fields),
         else => hal.write_alias_bits(&cmu.CLKEN0, action, fields),
     }
 }
@@ -228,6 +237,8 @@ fn gate_fields(comptime gate: Gate) []const []const u8 {
         .gpio => &.{"GPIO"},
         .buram => &.{"BURAM"},
         .burtc => &.{"BURTC"},
+        .semailbox => &.{"SEMAILBOXHOST"},
+        .radioaes => &.{"RADIOAES"},
     };
 }
 

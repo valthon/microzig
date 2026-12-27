@@ -2,7 +2,7 @@
 
 Covers: port/silabs/efr32/, examples/silabs/efr32/
 
-Status: phases 1 to 3 have firmware. Later phases describe the intended design.
+Status: phases 1 to 4 are implemented and pass their self-tests on a board. Later phases describe the intended design.
 
 Sources: "DS" is the EFR32MG24 data sheet Rev 1.2, "RM" the EFR32xG24 reference manual Rev 1.1, "ER"
 the EFR32MG24 errata Rev 0.9, "SCH" Seeed's XIAO MG24 schematic v1.1, and "SDK" Silicon Labs'
@@ -31,7 +31,7 @@ is tried right after the first boot, before any peripheral work depends on it.
 | 1. Boot | chip, board, register definitions, startup, clocks, time base, GPIO, UART | the LED blinks, the serial port reports the reset cause and the measured clocks, time agrees with the 32 kHz crystal, and the self-test confirms [what a reset leaves alone](#what-a-reset-leaves-alone) |
 | 2. Radio trial | RAIL linked into an image, no driver yet | IEEE 802.15.4 frames exchanged with another chip in both directions, with hardware ACKs, on both antennas |
 | 3. [Peripherals](efr32mg24-peripherals.md) | LDMA, EUSART and USART (UART, SPI), I2C, TIMER and PWM, IADC, watchdog, flash and the [key-value store](kv-store.md) | each driver's self-test, and stored values that survive a power cut |
-| 4. Crypto | Secure Engine (AES, SHA, ECC, TRNG) and RADIOAES | published test vectors, and P-256 through the shared crypto providers |
+| 4. [Crypto](efr32mg24-crypto.md) | Secure Engine (random numbers, SHA-256, P-256) and RADIOAES (AES blocks) | published test vectors, and P-256 through the shared crypto providers |
 | 5. IEEE 802.15.4 | the driver behind `IEEE802154_Radio`, enhanced MAC included | the shared radio self-tests, then Thread and the radio co-processor examples |
 | 6. Low power | EM1P, EM2, EM3 and EM4, wake sources, voltage scaling | timed wake, pin wake, retained memory, and a debugger that still attaches |
 | 7. Bluetooth LE | the vendor link layer under the shared [Bluetooth host](ble-host.md), then both radios at once | the host's examples; Thread and Bluetooth together |

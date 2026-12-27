@@ -16,6 +16,13 @@ const Model = struct {
     now: u32 = 0,
     elapsed_per_command: u32 = 0,
     last_deadline: Deadline = .{ .start = 0, .budget = 0 },
+    /// Time that a job of the Secure Engine still needs.
+    job: u32 = 0,
+    masked: bool = false,
+    settles: usize = 0,
+    settle_limit: ?Deadline = null,
+    commands: usize = 0,
+    locked: bool = false,
 
     const Deadline = struct { start: u32, budget: u32 };
 
@@ -43,12 +50,24 @@ const Model = struct {
         return self.words[address / 4];
     }
 
-    pub fn page_locked(_: *Model, _: usize) bool {
-        return false;
+    pub fn page_locked(self: *Model, _: usize) bool {
+        return self.locked;
+    }
+
+    pub fn settle(self: *Model, limit: ?Deadline) error{ Timeout, Busy }!void {
+        self.settles += 1;
+        if (self.masked and self.job != 0) return error.Busy;
+        self.settle_limit = limit;
+        const left = if (limit) |deadline| deadline.budget -| (self.now -% deadline.start) else self.job;
+        self.now +%= @min(self.job, left);
+        self.job -|= left;
+        if (self.job != 0) return error.Timeout;
     }
 
     pub fn mutate(self: *Model, address: usize, op: sequence.Operation, limit: Deadline, _: u32) Error!void {
         std.debug.assert(address % 8 == 0);
+        if (self.job != 0) @panic("flash command during a job");
+        self.commands += 1;
         self.last_deadline = limit;
         self.now +%= @min(self.elapsed_per_command, limit.budget);
         if (self.elapsed_per_command >= limit.budget) return error.Timeout;
@@ -135,4 +154,71 @@ test "MSC starts each word with its own budget and caps it at the caller deadlin
     try sequence.issue(&bounded, 0, .erase, @as(?Model.Deadline, null), 50, 0);
     try std.testing.expectEqual(Model.Deadline{ .start = 5, .budget = 50 }, bounded.last_deadline);
     try std.testing.expectEqual(@as(usize, 1), bounded.erases);
+}
+
+test "a job is waited for before the first flash command, without a limit if the caller has none" {
+    for ([_]bool{ false, true }) |erase| {
+        var flash: Model = .{ .job = 1_000 };
+        const words: [8]u8 = @splat(0x42);
+        if (erase)
+            try sequence.erase_page(&flash, 0, @as(?Model.Deadline, null), 10, 0)
+        else
+            try sequence.program_words(&flash, 0, &words, @as(?Model.Deadline, null), 10, 0);
+        try std.testing.expectEqual(@as(usize, 1), flash.settles);
+        try std.testing.expectEqual(@as(?Model.Deadline, null), flash.settle_limit);
+        try std.testing.expectEqual(@as(u32, 1_000), flash.now);
+        try std.testing.expectEqual(@as(usize, if (erase) 1 else 2), flash.commands);
+    }
+    var flash: Model = .{ .job = 1_000 };
+    try sequence.program_words(&flash, 0, &.{}, @as(?Model.Deadline, null), 10, 0);
+    // Nothing to program.
+    const ones: [8]u8 = @splat(0xff);
+    try sequence.program_words(&flash, 0, &ones, @as(?Model.Deadline, null), 10, 0);
+    flash.words[2] = 7;
+    try std.testing.expectError(error.NotErased, sequence.program_words(&flash, 0, &@as([8]u8, @splat(0)), @as(?Model.Deadline, null), 10, 0));
+    try std.testing.expectEqual(@as(usize, 0), flash.settles);
+}
+
+test "a job that outlasts the caller's deadline stops the call before the first flash command" {
+    const words: [8]u8 = @splat(0x42);
+    for ([_]bool{ false, true }) |erase| {
+        var flash: Model = .{ .job = 1_000, .now = 0xffff_fff8 };
+        flash.words[5] = 7;
+        const before = flash.words;
+        const call: ?Model.Deadline = .{ .start = flash.now, .budget = 400 };
+        const result = if (erase)
+            sequence.erase_page(&flash, 0, call, 10, 0)
+        else
+            sequence.program_words(&flash, 0, &words, call, 10, 0);
+        try std.testing.expectError(error.Timeout, result);
+        try std.testing.expectEqual(@as(usize, 0), flash.commands);
+        try std.testing.expectEqualSlices(u32, &before, &flash.words);
+        // The job has only used up the caller's time.
+        try std.testing.expectEqual(@as(u32, 600), flash.job);
+        try std.testing.expectEqual(@as(u32, 392), flash.now);
+    }
+    // A job that ends in time leaves the rest of it to the flash command.
+    var flash: Model = .{ .job = 395 };
+    try sequence.erase_page(&flash, 0, @as(?Model.Deadline, .{ .start = 0, .budget = 400 }), 10, 0);
+    try std.testing.expectEqual(Model.Deadline{ .start = 395, .budget = 5 }, flash.last_deadline);
+}
+
+test "a job that cannot be waited for stops the call before the first flash command" {
+    const words: [8]u8 = @splat(0x42);
+    for ([_]bool{ false, true }) |erase| {
+        var flash: Model = .{ .job = 1_000, .masked = true };
+        const none: ?Model.Deadline = null;
+        const result = if (erase)
+            sequence.erase_page(&flash, 0, none, 10, 0)
+        else
+            sequence.program_words(&flash, 0, &words, none, 10, 0);
+        try std.testing.expectError(error.Busy, result);
+        try std.testing.expectEqual(@as(usize, 0), flash.commands);
+    }
+}
+
+test "a locked page is refused without a wait" {
+    var flash: Model = .{ .job = 1_000, .locked = true };
+    try std.testing.expectError(error.Locked, sequence.erase_page(&flash, 0, @as(?Model.Deadline, null), 10, 0));
+    try std.testing.expectEqual(@as(usize, 0), flash.settles);
 }

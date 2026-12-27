@@ -1,5 +1,12 @@
-//! Foreground crypto provider for a single SMP session at a time.
+//! Foreground crypto provider for a single SMP session at a time. Call it with
+//! interrupts enabled, since hardware may need them or a long wait.
 //! All P-256 coordinates, scalars and shared X values are big-endian.
+//!
+//! `encrypt` wipes its own staging. `cancel`, and a `step` that returns a result
+//! or an error, wipe the storage of the job they end. If hardware missed its
+//! limit and may still write to that storage, they wipe what it holds now. What
+//! the hardware writes later is never returned, and the provider wipes it before
+//! it uses that storage again.
 const SMP_Crypto = @This();
 
 ptr: *anyopaque,
@@ -31,7 +38,8 @@ pub fn random(self: SMP_Crypto, out: []u8) Error!void {
 }
 
 /// Encrypt one AES-128 block synchronously. Key, block and result use
-/// FIPS-197 byte order. The provider wipes its staging before returning.
+/// FIPS-197 byte order. The provider wipes the staging of this call before
+/// returning, with the exception above for late hardware. An active job goes on.
 pub fn encrypt(self: SMP_Crypto, key: *const [16]u8, block: *const [16]u8) Error![16]u8 {
     return self.vtable.encrypt_fn(self.ptr, key, block);
 }
@@ -45,13 +53,15 @@ pub fn start(self: SMP_Crypto, job: Job) Error!void {
 }
 
 /// Advance the active job once. Null means more steps are needed. A result
-/// or error ends the job and wipes provider storage. The caller owns any
-/// returned secret. Calling without an active job violates the contract.
+/// or error ends the job and wipes its storage, with the exception above
+/// for late hardware. The caller owns any returned secret. Calling
+/// without an active job violates the contract.
 pub fn step(self: SMP_Crypto) Error!?Result {
     return self.vtable.step_fn(self.ptr);
 }
 
-/// Wipe a pending job. A provider with no active job does nothing.
+/// End and wipe a pending job, with the exception above for late hardware.
+/// A provider with no active job does nothing.
 pub fn cancel(self: SMP_Crypto) void {
     self.vtable.cancel_fn(self.ptr);
 }

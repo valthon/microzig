@@ -16,6 +16,8 @@ pub const Peripheral = enum {
     IADC0,
     WDOG0,
     MSC,
+    SEMAILBOX,
+    RADIOAES,
 };
 
 pub const Resource = union(enum) {
@@ -57,6 +59,17 @@ const timer: Claim = .{
     .owner = "TIMER1 time base",
     .resources = &.{.{ .peripheral = .TIMER1 }},
 };
+
+pub fn claimed(comptime claims: []const Claim, comptime instance: Peripheral) bool {
+    comptime {
+        for (claims) |claim| {
+            for (claim.resources) |resource| {
+                if (resource == .peripheral and resource.peripheral == instance) return true;
+            }
+        }
+        return false;
+    }
+}
 
 pub fn validate(
     comptime time_base: TimeBase,

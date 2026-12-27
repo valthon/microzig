@@ -20,6 +20,14 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/rail_events_plan.zig"),
         .target = b.graph.host,
     }) });
+    const crypto_plan_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/crypto_selftest_plan.zig"),
+        .target = b.graph.host,
+    }) });
+    const watch_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/address_watch.zig"),
+        .target = b.graph.host,
+    }) });
     const reporter_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest_reporter.zig"),
         .target = b.graph.host,
@@ -34,6 +42,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(reset_tests).step);
     test_step.dependOn(&b.addRunArtifact(ack_plan_tests).step);
     test_step.dependOn(&b.addRunArtifact(events_plan_tests).step);
+    test_step.dependOn(&b.addRunArtifact(crypto_plan_tests).step);
+    test_step.dependOn(&b.addRunArtifact(watch_tests).step);
 
     const measure_tests = b.addSystemCommand(&.{ "python3", "-B" });
     measure_tests.addFileArg(b.path("tools/test_rail_measure.py"));
@@ -70,7 +80,7 @@ pub fn build(b: *std.Build) void {
         probe.get_emitted_elf().addStepDependencies(test_step);
     }
 
-    for ([_][]const u8{ "blinky", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events" }) |name| {
+    for ([_][]const u8{ "blinky", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_engines_selftest" }) |name| {
         const radio = std.mem.startsWith(u8, name, "rail_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
@@ -79,19 +89,12 @@ pub fn build(b: *std.Build) void {
             continue;
         }
         const board = mb.ports.efr32.boards.seeed_xiao_mg24;
-        const storage = std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest");
+        const storage = std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest") or std.mem.eql(u8, name, "crypto_selftest");
         const target = if (storage)
-            storage_target(b, board)
+            storage_target(b, board, std.mem.eql(u8, name, "crypto_selftest"))
         else if (std.mem.eql(u8, name, "boot_selftest")) blk: {
             const retained = board.derive(.{ .linker_script = .{ .file = b.path("src/boot_retained.ld") } });
-            const regions = board.chip.memory_regions;
-            const ram = regions[1];
-            const size = 64;
-            const layout = b.allocator.alloc(microzig.MemoryRegion, regions.len + 1) catch @panic("out of memory");
-            @memcpy(layout[0..regions.len], regions);
-            layout[1].length -= size;
-            layout[regions.len] = .{ .name = "RESET_RAM", .offset = ram.offset + ram.length - size, .length = size, .access = .rw };
-            retained.chip.memory_regions = layout;
+            retained.chip.memory_regions = with_reset_ram(b, board.chip.memory_regions, 64);
             break :blk retained;
         } else board;
         const firmware = mb.add_firmware(.{
@@ -120,7 +123,30 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn storage_target(b: *std.Build, board: *const microzig.Target) *const microzig.Target {
+/// Move the end of the RAM into a region of its own.
+fn with_reset_ram(b: *std.Build, regions: []const microzig.MemoryRegion, size: u64) []const microzig.MemoryRegion {
+    const ram = regions[1];
+    const layout = b.allocator.alloc(microzig.MemoryRegion, regions.len + 1) catch @panic("out of memory");
+    @memcpy(layout[0..regions.len], regions);
+    layout[1].length -= size;
+    layout[regions.len] = .{ .name = "RESET_RAM", .offset = ram.offset + ram.length - size, .length = size, .access = .rw };
+    return layout;
+}
+
+/// Startup leaves this section alone.
+const crypto_retained =
+    \\SECTIONS {
+    \\    .crypto_retained (NOLOAD) : {
+    \\        crypto_retained = .;
+    \\        . = ORIGIN(RESET_RAM) + LENGTH(RESET_RAM);
+    \\    } > RESET_RAM
+    \\}
+    \\
+;
+/// `crypto_selftest` checks that its record fits.
+const crypto_retained_size = 1024;
+
+fn storage_target(b: *std.Build, board: *const microzig.Target, retained: bool) *const microzig.Target {
     // The XIAO self-tests use the last four main-flash pages. The factory
     // tuning data is in User Data and DEVINFO (EFR32xG24 RM §6.2).
     const storage_size = 4 * 8192;
@@ -128,10 +154,10 @@ fn storage_target(b: *std.Build, board: *const microzig.Target) *const microzig.
     const end = regions[0].offset + regions[0].length;
     regions[0].length -= storage_size;
     const script = b.addWriteFiles().add("storage.ld", b.fmt(
-        "efr32_flash_storage_start = 0x{x};\nefr32_flash_storage_end = 0x{x};\n",
-        .{ end - storage_size, end },
+        "efr32_flash_storage_start = 0x{x};\nefr32_flash_storage_end = 0x{x};\n{s}",
+        .{ end - storage_size, end, if (retained) crypto_retained else "" },
     ));
     const target = board.derive(.{ .linker_script = .{ .file = script } });
-    target.chip.memory_regions = regions;
+    target.chip.memory_regions = if (retained) with_reset_ram(b, regions, crypto_retained_size) else regions;
     return target;
 }

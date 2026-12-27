@@ -339,6 +339,12 @@ enabled NMI path RAM-safe. (DS Table 4.11, RM §6.3.12 and §6.8
 MSC_WRITECTRL/WRITECMD/STATUS/IF, SDK `em_msc.c:writeBurst` and
 `MSC_ErasePage`.)
 
+In an image that claims the Secure Engine, an erase or a program first waits
+for a running engine command. The wait counts against the caller's deadline.
+Without a deadline the command's own limit ends it. Where interrupts are
+masked the call returns `Busy` instead
+([Sleep and flash](efr32mg24-crypto.md#sleep-and-flash)).
+
 ### Packing and recovery
 
 RM §6.3.12 permits two programs per 64-bit double-word per erase. Use its
