@@ -4,7 +4,8 @@
 //! The commands and times are those of
 //! - GigaDevice GD25Q16C, data sheet rev. 3.0,
 //! - Winbond W25Q16JV, data sheet rev. H,
-//! - Cypress S25FL216K, data sheet 002-00719 rev. *K.
+//! - Cypress S25FL216K, data sheet 002-00719 rev. *K,
+//! - Puya P25Q32SH, data sheet v2.0.
 
 const std = @import("std");
 const mdf = @import("../root.zig");
@@ -18,6 +19,8 @@ const Command = enum(u8) {
     enable_write = 0x06,
     erase_sector = 0x20,
     read_identity = 0x9f,
+    release = 0xab,
+    power_down = 0xb9,
 };
 
 const Status = packed struct(u8) {
@@ -73,6 +76,8 @@ pub const SPI_NOR = struct {
     pub fn init(device: DatagramDevice, clock: ClockDevice) InitError!SPI_NOR {
         var flash: SPI_NOR = .{ .device = device, .clock = clock, .identity = undefined, .size = undefined };
         clock.sleep_us(select_us);
+        // A processor reset can leave the chip asleep. A busy chip ignores ABh.
+        try flash.wake();
         // A busy chip does not answer with its identity.
         var status: Status = undefined;
         flash.wait_until_ready(erase_us, &status) catch |err| {
@@ -86,6 +91,25 @@ pub const SPI_NOR = struct {
         if (id[2] < 16 or id[2] > 24) return error.UnknownCapacity;
         flash.size = @as(u32, 1) << @intCast(id[2]);
         return flash;
+    }
+
+    /// Wait for any previous operation. Only wake may follow this command.
+    pub fn deep_power_down(flash: SPI_NOR) DatagramDevice.AnyError!void {
+        try flash.wait_for_previous();
+        try flash.power_command(.power_down);
+    }
+
+    /// Release without reading the electronic signature. Retry after a bus error.
+    pub fn wake(flash: SPI_NOR) DatagramDevice.AnyError!void {
+        try flash.power_command(.release);
+    }
+
+    fn power_command(flash: SPI_NOR, opcode: Command) DatagramDevice.AnyError!void {
+        // B9h and ABh, AC characteristics tDP and tRES1 in the four
+        // data sheets above. Allow margin over Puya's 3 and 8 us.
+        // Even a failed transfer may have clocked the entire command.
+        defer flash.clock.sleep_us(20);
+        try flash.send(&.{&.{@backingInt(opcode)}});
     }
 
     pub fn read(flash: SPI_NOR, address: u32, buffer: []u8) Error!void {

@@ -270,7 +270,7 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 | ClockDevice | DS18B20, ICM_20948, MPU_6050, MLX90640 and TLV493D | They use sleep to sequence wire operations or device commands. |
 | DatagramDevice | SSD1306, SH1106, ST77xx, SharpMemory LCD and WS2812 | They bracket display or color writes with selection. |
 | DatagramDevice | MPU_6050 and nRF24L01 | They select the bus for register writes and combined command/read calls. |
-| ClockDevice, DatagramDevice | SPI_NOR | It selects the chip for each command, since deselecting starts a write, and polls the chip's status against a deadline. |
+| ClockDevice, DatagramDevice | SPI_NOR | It selects the chip for each command, since deselecting starts a write, and polls the chip's status against a deadline. Init wakes the chip before polling, since it can outlive a processor reset. Serialize all commands. After deep_power_down only wake is valid. Both commands wait with CS high before returning. |
 | DatagramDevice | PCA9685 | It reads and writes an already usable link, with no selection calls. |
 | Digital_IO | DebouncedButton, RotaryEncoder and KeyboardMatrix | They configure direction and bias and sample inputs. The matrix also drives columns. |
 | Digital_IO | SSD1306, SH1106, ST77xx, SharpMemory LCD and HD44780 | They drive control pins or the parallel data bus. SharpMemory's display-enable pin is optional. |
