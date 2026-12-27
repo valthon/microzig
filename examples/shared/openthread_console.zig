@@ -149,6 +149,11 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
             longest_command_us = @max(longest_command_us, Board.now_us() - processed);
         }
 
+        /// Drop a partial command when the serial driver reports lost input.
+        pub fn discard_input() void {
+            lines.clear();
+        }
+
         /// The command is borrowed until the next call. The board's own commands run here.
         pub fn read_command() ?[]const u8 {
             const connection: ?u64 = if (Board.connection()) |number| number else null;
