@@ -6,7 +6,7 @@ Covers: port/silabs/efr32/src/hal/, examples/silabs/efr32/src/
 
 [Phase 3](efr32mg24.md) adds buffered UART, SPI and I²C hosts, TIMER/PWM,
 one-shot IADC, watchdog and internal flash for the [key-value store](kv-store.md).
-SPI uses private polled LDMA for longer transfers. The drivers run in EM0/EM1
+SPI and the EUSART0 DMA UART share polled LDMA. The drivers run in EM0/EM1
 with fixed clocks while active. Each has a bare XIAO MG24 self-test.
 
 ## Code map
@@ -19,7 +19,9 @@ on the host against a traced register model.
 - `hal/uart_buffered.zig:BufferedUart`, `uart_buffered_state.zig`: interrupt-driven UART and its
   FIFO and ring rules. `uart_receive.zig` classifies frames, `uart_stream.zig` is the stream adapter.
 - `hal/eusart_sequence.zig`: EUSART enable, disable and errata steps shared by UART and SPI.
-- `hal/spi.zig:Host`, `spi_logic.zig`, `spi_ldma.zig`: SPI host, transfer planning, private LDMA.
+- `hal/spi.zig:Host`, `spi_logic.zig`, `spi_ldma.zig`: SPI host, transfer planning and paired DMA.
+- `hal/ldma.zig`: channel registers, descriptors and stop sequence for SPI and UART.
+- `hal/uart_dma.zig:DmaUart`, `uart_dma_state.zig`: foreground polled EUSART0 and its RX ring.
 - `hal/i2c.zig:Host`, `i2c_transaction.zig`, `i2c_timing.zig`: I²C host, transaction and
   recovery, divider and wire budget.
 - `hal/timer.zig`, `timer_sequence.zig`: counter, one-shot compare, PWM.
@@ -40,9 +42,11 @@ on the host against a traced register model.
   CPU or faults (RM §4.2.4.4).
 - **First failure wins.** Cleanup never replaces the error that caused it, unless the caller has to
   retry the cleanup. That error has its own name.
-- **No buffer outlives its call.** LDMA is quiet and detached before a transfer returns. If it
-  cannot be stopped, the chip resets.
+- **DMA buffers remain borrowed until detached.** SPI detaches before returning. The DMA UART
+  owns its stationary ring and descriptor while open and borrows TX data until completion or
+  abort. If a channel cannot be stopped, the chip resets.
 - **Flash is mutated from RAM** with interrupts masked, one word or page at a time.
+  No DMA reads or writes flash during a mutation (RM §6.3.12).
 
 ## Configuration
 
@@ -52,9 +56,8 @@ and panic console, debug and radio pins, and TIMER1 when it supplies the time
 base. USART and EUSART instances are exclusive across UART and SPI. A panic
 uses its configured console or the LED. Use fixed PRS routes only in the TIMER
 test. A combined image must account for RAIL's hardware and vectors. SPI
-transfers need LDMA to themselves although a radio callback can preempt them,
-and LDMA must be idle during a flash mutation, so such an image never assigns
-RAIL a DMA channel (SDK `sl_rail.h:sl_rail_use_dma`). ([Startup and board map](efr32mg24.md), [RAIL ownership](efr32-radio.md),
+and UART own distinct LDMA channels. DMA must stay out of flash during a
+mutation. The combined image assigns no DMA channel to RAIL (SDK `sl_rail.h:sl_rail_use_dma`). ([Startup and board map](efr32mg24.md), [RAIL ownership](efr32-radio.md),
 RM §§11, 13, 24.3.1, 24.3.9, 24.3.12, 25.5.)
 
 Use the Secure image's SMU attribution for each peripheral, route and DMA
@@ -77,10 +80,13 @@ MGM240S KiCad schematic*. SDK file names refer to the Silicon Labs SDK.
 
 ## LDMA
 
-Keep the register sequence private to the SPI host. At most one foreground
-transfer owns the fixed pair, channel 0 for RX and channel 1 for TX, with
-fixed arbitration priority for both. The software-copy self-test uses one of
-those channels in its own image. Use direct descriptors with count-minus-one
+Set `CTRL.NUMFIXED` to 4. SPI owns channels 0 (RX) and 1 (TX), the
+EUSART0 DMA UART owns 2 (RX) and 3 (TX). Each driver prepares and stops
+only its own channels. The copy self-test uses channel 0 in its own image.
+ERROR is shared and cleared by the first observer. A missed fault ends at
+the SPI deadline, the UART TX deadline or RX FIFO overrun on a disabled
+channel. UART RX links to its own four-word descriptor in SRAM.
+SPI and UART TX use direct descriptors with count-minus-one
 encoding, DONEIEN set and global IEN clear. Use one-byte SPI blocks, so the RX
 channel can win arbitration between TX bytes. Set IGNORESREQ except on USART0
 RX: the USART raises a full request only with two bytes in its receive buffer
@@ -93,16 +99,57 @@ disjoint SRAM ranges. (RM §§20.3.9, 21.3.8, 25.3.1–6, 25.4.1, 25.5,
 
 | Phase | Foreground and hardware |
 | --- | --- |
-| Prepare | With channels disabled and their old producers detached, set REQDIS, issue REQCLEAR, clear DONE, CHDONE and shared ERROR, and install descriptors. Publish SRAM writes before arming. Select the current producer only after the clear. Enable both channels, admit RX requests first, then allow TX requests to clock data. For a copy select NONE and start with SWREQ. |
+| Prepare | With channels disabled and their old producers detached, set REQDIS, issue REQCLEAR, clear only DONE and CHDONE, and install descriptors. Publish SRAM writes before arming. Select the current producer only after the clear. Enable both channels, admit RX requests first, then allow TX requests to clock data. For a copy select NONE and start with SWREQ. |
 | Transfer | Poll both DONE bits and shared ERROR with IRQs disabled at LDMA. ERROR wins over DONE and fails the entire pair. SPI FIFO faults and deadline expiry also stop the pair. The SPI host separately waits for the shifter. |
-| Stop | Set REQDIS on both channels and issue CHDIS. Wait for CHBUSY and CHSTATUS to clear, since the last block can finish in flight. Select NONE to detach the producers, recheck ERROR before clearing flags, then issue REQCLEAR and verify REQPEND clear. Leave requests disabled and order DMA visibility before returning buffers. If a channel cannot be stopped within cleanup budget, reset the MCU without returning to the caller. |
+| Stop | Set REQDIS on both channels and issue CHDIS. Wait for CHBUSY and CHSTATUS to clear, since the last block can finish in flight. Select NONE to detach the producers, clear ERROR only if the stop sample saw it set, then issue REQCLEAR and verify REQPEND clear. Leave requests disabled and order DMA visibility before returning buffers. After 10 ms check once more and reset the MCU if the channel still has not stopped. |
 
-Use the stop sequence on success and failure. CHERROR identifies only the most
+SPI uses the stop sequence on success and failure. CHERROR identifies only the most
 recent failing channel and is diagnostic only. Neither DONE nor request disable
 ends hardware access to the buffers by itself. (RM §§25.3.5–6, 25.3.9–10,
 25.7.4, 25.7.10–14, 25.7.17–20.)
 
 ## USART and EUSART UART
+
+`DmaUart` runs in one foreground context without IRQ service. Use HF 8N1,
+16× oversampling and single-frame watermarks (RM §§21.3.2.3, 21.3.2.14).
+Both `DmaUart` and `hal.drivers.clock_device()` require TIMER1. Reject rates
+above 921600 baud. At that rate a 653 µs callback spans about 60 octets.
+The 64-octet reserve covers the interval from the final ring read to the
+following DST sample. See the [serial tables](efr32-openthread.md#design-tables-serial-port).
+
+TX is routed and released as in `BufferedUart`, above.
+
+| DMA event or call | Open behavior |
+| --- | --- |
+| `init` | Validate the rate, then take the foreground owner flag shared across EUSART0 pin choices or return Busy. Initialize LDMA and detach both channels, configure clocks and routes, reset EUSART, clear RX errors and DONE and read STATUS. Arm the empty ring before enabling TX and RX. |
+| `poll` / `receive` | Read time, DST, DONE and ERROR, EUSART errors, then time. Judge errors first. Measure from the previous first timestamp to the current second timestamp. Through 1536 octet times count modulo 2048, otherwise require DONE clear and a nonnegative raw delta. On wrap clear DONE and read the clock again. Report loss if the time from the first read through the clear exceeds half the remaining distance to the next wrap in octet times at the requested baud. Use DMB before and after copying. Sample again with the copied bytes still unread. On loss report Lost immediately and discard the copy, otherwise consume those bytes. |
+| RX loss | Above 1984 unread octets, uncertain lap count, RXOF, FERR or PERR, drop unread data and report Lost once before subsequent bytes. Restart RX on every loss. Shared ERROR seen during sampling or stop also cuts TX. |
+| `send` / `sent` | Check SRAM and idle phase in every build. Mark TX busy before enabling each transfer of up to 2048 octets and set its deadline after enabling. Read time before DONE. DONE wins over expiry at twice the wire time plus 10 ms. On expiry detach and clear TX, preserving RX. |
+| `write` / `flush` | Copy into SRAM when free. Flush waits for the last transfer and STATUS.TXC within the deadline. |
+| `abort` / `deinit` | Abort cuts busy TX and restarts RX without reporting loss. Deinit and failed setup disable EUSART, detach both channels, close routes and clock, then wait two octets at the old rate before releasing ownership if TX could have started. Flush before deinit to preserve queued output. Init, abort and deinit clear all transfer state. |
+
+TIMER1 can run from FSRCO (−14% to +6%, DS Table 4.28) independently
+of the UART. With a 2% fast host, 1536 nominal octet times cover fewer
+than 1823 whole octets. At a DONE clear at least 65 positions remain.
+Half that interval leaves room for clock error, a partial frame, 16 FIFO
+entries and one pending LDMA store. Even a fast TIMER1 leaves over 1.8
+wire times plus 9 ms for TX. UART command and channel stop limits use
+the minimum CPU frequency, and the TX pause uses the maximum.
+
+For every RX restart leave the receiver on. Stop and detach RX DMA before
+clearing RXOF, FERR, PERR and DONE. Read STATUS, pop while RXFL is set
+(up to 64 times), then clear RXUF alone. Reset position and unread to zero,
+sample time and arm the descriptor at ring start. An empty FIFO alone
+cannot rule out an LDMA store in flight (RM §§21.3.2.6.1, 25.7.11–13).
+
+To cut TX, stop and detach its channel, disable TX, clear the FIFO and
+enable TX again. Keep TX busy through each command and the two-octet
+pause so a panic write cannot start early (RM §21.3.2.5.1). ERROR and timeout retire
+only the running part. EUSART command waits have a 10 ms limit and a
+final status check. Expiry returns Timeout during setup and resets the
+chip during teardown or TX recovery.
+
+### Buffered UART
 
 Keep the polling boot/panic `Uart`. `BufferedUart` uses 8N1, HF clock, 16×
 oversampling and EUSART RX watermark one. Report the actual baud and reject
@@ -445,9 +492,9 @@ foreground NVM3 with its radio on. NVM3 can repack during a write and
 erases through MSC (`sl_zigbee_token.c`, `nvm3_generic.h` Repacking,
 `nvm3_hal_flash.c`).
 
-LDMA is idle during every flash mutation because SPI DMA and flash both
-finish in the same foreground context before returning, and the combined
-image admits no autonomous DMA user. Thread settings and Zigbee datasets
+No DMA may read or write flash during a mutation (RM §6.3.12). The UART
+continues between SRAM and EUSART0, with the descriptor, ring and TX
+source in SRAM. SPI finishes in the foreground before a store call begins. Thread settings and Zigbee datasets
 call the store inline. In particular, `otPlatSettingsSet` persists a
 frame-counter reservation before returning success even while the radio is
 receiving. Size the watchdog and account for UART service gaps against

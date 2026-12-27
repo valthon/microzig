@@ -293,7 +293,7 @@ pub fn Host(comptime instance: Instance, comptime sck: Pin, comptime mosi: Pin, 
                 fn fail(self: *Self, reset_us: u32) void {
                     cut_clock();
                     // A late DMA fault cannot replace the transfer's first error.
-                    ldma.stop(dma, ldma.pair, clocks.cpu_deadline(cleanup_us)) catch {};
+                    ldma.stop(dma, ldma.pair, clocks.cpu_deadline(10_000)) catch {};
                     self.release_select();
                     // reset records whether the bus can be reused.
                     self.bus.reset(clocks.cpu_deadline(reset_us)) catch {};
@@ -358,7 +358,7 @@ pub fn Host(comptime instance: Instance, comptime sck: Pin, comptime mosi: Pin, 
                             for (bus.tx_buf[0..len]) |*byte| byte.* = if (output.next()) |src| src.* else 0xff;
                             try bus.stage(len, limit);
                             if ((Serial{}).fault()) return error.FifoFault;
-                            try ldma.stop(dma, ldma.pair, clocks.cpu_deadline(cleanup_us));
+                            try ldma.stop(dma, ldma.pair, clocks.cpu_deadline(10_000));
                             if ((Serial{}).fault()) return error.FifoFault;
                             bus.dma_bytes += len;
                             for (bus.rx_buf[0..len]) |byte| {
@@ -397,7 +397,7 @@ pub fn Host(comptime instance: Instance, comptime sck: Pin, comptime mosi: Pin, 
                     hal.write_alias_bits(&reg.IF, .clear, &.{"TXC"});
                     Serial.send(0xff);
                     try Serial.ready(rx_ready, limit);
-                    try ldma.stop(dma, ldma.rx, clocks.cpu_deadline(cleanup_us));
+                    try ldma.stop(dma, ldma.rx, clocks.cpu_deadline(10_000));
                     const first = Serial.receive();
                     if (first != 'S' or clocks.wait_bits(&reg.STATUS, &.{rx_ready}, true, clocks.cpu_deadline(0))) return false;
 
@@ -419,7 +419,7 @@ pub fn Host(comptime instance: Instance, comptime sck: Pin, comptime mosi: Pin, 
                     dma.admit(ldma.tx);
                     try ldma.wait(dma, Serial{}, ldma.pair, limit);
                     try Serial.ready("TXC", limit);
-                    try ldma.stop(dma, ldma.pair, clocks.cpu_deadline(cleanup_us));
+                    try ldma.stop(dma, ldma.pair, clocks.cpu_deadline(10_000));
                     if (bus.rx_buf[0] != 'F') return false;
                     if ((Serial{}).fault()) return error.FifoFault;
                     passed = true;
@@ -566,10 +566,10 @@ pub fn check_dma_copy(comptime T: type, src: []const T, dst: []T, limit: clocks.
             .word = T == u32,
         }}, limit) catch |err| break :blk err;
         if (limit.expired()) break :blk error.Timeout;
-        dma.software_request();
+        dma.software_request(ldma.rx);
         break :blk ldma.wait(dma, Check{}, ldma.rx, limit);
     };
-    const stopped = ldma.stop(dma, ldma.rx, clocks.cpu_deadline(cleanup_us));
+    const stopped = ldma.stop(dma, ldma.rx, clocks.cpu_deadline(10_000));
     try result;
     try stopped;
 }

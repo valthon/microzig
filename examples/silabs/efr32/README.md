@@ -205,3 +205,27 @@ core registers.
 
 For the UART check, verify that each numbered Drivers UART pair has
 a complete before line and a complete after line.
+
+## XIAO MG24 DMA UART
+
+Build `zig build -Dexample=uart_dma_selftest -Doptimize=ReleaseSmall` and
+load the image with the board's debug probe. SWD remains available. Run
+`python3 tools/uart_dma_selftest.py PORT` with pyserial on the USB bridge.
+The flash cases **erase and program the reserved scratch page** used by
+`flash_selftest`. The script checks all four rates with simultaneous reads
+and writes, then repeats with 1 ms masked pauses and with flash traffic.
+At each rate the host also sends zeros at half speed, restores the rate,
+pauses, checks that the loss counter advanced and verifies 4096 echoed
+bytes without another loss.
+
+Every byte echoes, including commands. A frame consists of NUL, ASCII
+`MG24`, opcode, one argument byte, opcode XOR argument XOR 0xa5, and 0x7e.
+`B` selects 115200, 230400, 460800 or 921600 by index 0–3. The
+board echoes the command and sends `BAUD <rate>` followed by LF at the old
+rate. The host verifies that line before switching. Three seconds without
+a valid command restores 115200. At 115200 only three seconds of silence
+clear an incomplete command. `P` enables
+(1) or disables (0) pauses. With argument zero, `K` keeps the rate active,
+`F` starts a page cycle and `C` appends a decimal line giving received
+octets, losses, pauses, verified pages and flash failures. Send rate and
+counter commands separately and wait for their responses.

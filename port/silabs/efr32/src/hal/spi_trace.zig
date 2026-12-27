@@ -56,7 +56,7 @@ test "LDMA initialization and Prepare publish exact pair descriptors before admi
     ldma.init();
     _ = try expect_order(0, &.{
         write(&dma.EN, 0, 1),
-        write(&dma.CTRL, 0, 2 << 24),
+        write(&dma.CTRL, 0, 4 << 24),
         write(&dma.IEN, 0, 0),
         write(&dma.REQDIS, set, 3),
         write(&dma.CHDIS, 0, 3),
@@ -80,7 +80,7 @@ test "LDMA initialization and Prepare publish exact pair descriptors before admi
             write(&dma.REQDIS, set, 3),
             write(&dma.REQCLEAR, 0, 3),
             write(&dma.CHDONE, clear, 3),
-            write(&dma.IF, clear, 0x80000003),
+            write(&dma.IF, clear, 3),
             write(&rx.CFG, 0, 0),
             write(&rx.LOOP, 0, 0),
             write(&rx.CTRL, 0, rx_control),
@@ -158,9 +158,9 @@ test "LDMA Stop requests MCU reset for stuck busy, enabled or pending state" {
     for (0..3) |stuck| {
         m.* = .{ .expect_reset = true };
         switch (stuck) {
-            0 => m.busy_reads = &.{1},
-            1 => m.enabled_reads = &.{1},
-            2 => m.pending_reads = &.{1},
+            0 => m.busy_reads = &.{ 1, 1 },
+            1 => m.enabled_reads = &.{ 1, 1 },
+            2 => m.pending_reads = &.{ 1, 1 },
             else => unreachable,
         }
         const pid = linux.fork();
@@ -539,4 +539,46 @@ test "SPI Connect configures legacy USART and selects EUSART0 kernel clock" {
             });
         }
     }
+}
+
+test "LDMA UART self-link and stop preserve the SPI pair" {
+    try Fixture.map();
+    defer Fixture.unmap();
+    const shared = @import("ldma.zig");
+    const io = shared.Registers{};
+    const words: *[4]u32 = @ptrFromInt(Fixture.address);
+    m.seed(&dma.CHSTATUS, 3);
+    m.seed(&dma.IF, 3);
+    m.seed(&xbar.CH[0].REQSEL, 0xf0000);
+    shared.init();
+    try shared.stop(io, 12, clocks.cpu_deadline(10_000));
+    io.configure(2, .{ .src = @intFromPtr(&p.EUSART0.RXDATA), .dst = Fixture.address + 16, .count = 2047, .request = .eusart0 }, words);
+    // RM §§25.3.7.1, 25.7.25–28: absolute self-link, byte, fixed
+    // source, one per full request, IF.DONE at every descriptor.
+    try testing.expectEqual([4]u32{ 0x03907ff0, @intFromPtr(&p.EUSART0.RXDATA), 0x20000010, 0x20000002 }, words.*);
+    try testing.expectEqual(words[3], @as(u32, @bitCast(dma.CH[2].LINK.read())));
+    io.enable(12);
+    m.seed(&dma.IF, 15);
+    try testing.expectEqual(15, io.flags().done);
+    try shared.stop(io, 12, clocks.cpu_deadline(100));
+    try testing.expectEqual(3, io.flags().done);
+    try testing.expectEqual(3, @backingInt(dma.CHSTATUS.read().CHSTATUS));
+    try testing.expectEqual(0xf0000, @as(u32, @bitCast(xbar.CH[0].REQSEL.read())));
+    try testing.expectEqual(0, @as(u32, @bitCast(xbar.CH[2].REQSEL.read())));
+    try testing.expectEqual(0, @as(u32, @bitCast(xbar.CH[3].REQSEL.read())));
+}
+
+test "LDMA Stop rechecks after expiry and leaves a later shared ERROR pending" {
+    m.* = .{
+        .busy_reads = &.{ 3, 0 },
+        .enabled_reads = &.{ 3, 0 },
+        .pending_reads = &.{ 1, 0 },
+        .dma_flags = &.{0},
+    };
+    // The scripted IF read misses ERROR, which is set by the time IF_CLR is written.
+    m.seed(&dma.IF, 0x80000003);
+    try ldma.stop(.{}, 3, clocks.cpu_deadline(0));
+    try testing.expect((ldma.Registers{}).flags().fault);
+    try testing.expectEqual(0, m.busy_reads.len);
+    try testing.expectEqual(0, m.pending_reads.len);
 }

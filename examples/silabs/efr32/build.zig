@@ -66,6 +66,15 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(watch_tests).step);
     test_step.dependOn(&b.addRunArtifact(aes_probe_tests).step);
 
+    const uart_protocol = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/uart_dma_protocol.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(uart_protocol).step);
+    const uart_host = b.addSystemCommand(&.{ "python3", "-B" });
+    uart_host.addFileArg(b.path("tools/test_uart_dma_selftest.py"));
+    test_step.dependOn(&uart_host.step);
+
     const measure_tests = b.addSystemCommand(&.{ "python3", "-B" });
     measure_tests.addFileArg(b.path("tools/test_rail_measure.py"));
     test_step.dependOn(&measure_tests.step);
@@ -115,7 +124,7 @@ pub fn build(b: *std.Build) void {
 
     add_radio_rejection_tests(b, mb, test_step);
 
-    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "board_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest", "ble_observer", "ble_selftest" }) |name| {
+    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "uart_dma_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "board_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest", "ble_observer", "ble_selftest" }) |name| {
         if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
         const bluetooth = std.mem.startsWith(u8, name, "ble_");
         const radio = bluetooth or std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
@@ -126,7 +135,7 @@ pub fn build(b: *std.Build) void {
             continue;
         }
         const board = mb.ports.efr32.boards.seeed_xiao_mg24;
-        const storage = std.mem.eql(u8, name, "ble_selftest") or std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest") or std.mem.eql(u8, name, "crypto_selftest");
+        const storage = std.mem.eql(u8, name, "uart_dma_selftest") or std.mem.eql(u8, name, "ble_selftest") or std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest") or std.mem.eql(u8, name, "crypto_selftest");
         const target = if (storage)
             storage_target(b, board, std.mem.eql(u8, name, "crypto_selftest"))
         else if (std.mem.eql(u8, name, "boot_selftest")) blk: {
