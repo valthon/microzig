@@ -6,5 +6,5 @@
         .example_support = .{ .path = "../../shared" },
         .microzig = .{ .path = "../../.." },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "tools" },
+    .paths = .{ "README.md", "build.zig", "build.zig.zon", "src", "tools" },
 }

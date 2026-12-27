@@ -538,7 +538,9 @@ One call encrypts one AES-128 block in ECB. CCM\*, CMAC and the rest are built f
 5. Advance the mask, copy key and input to static memory, clear the error flags, enable scatter-gather in
    `CTRL`, write `FETCHADDR` and `PUSHADDR`, DMB. Check the limit again. If it has passed, send nothing and go to
    step 7 with `Timeout`. Otherwise start both with one write to `CMD`.
-6. Poll `STATUS` until both are idle, then check the error flags in `IF`. DMB, copy the output. At the limit wipe
+6. Poll `STATUS` until both are idle, then DMB, so that no write of the engine comes after the wipe. Check the error
+   flags in `IF` and copy the output. An output that is still zero from the last wipe is an `EngineFault`: as a piece of
+   CCM\* keystream it would leave the plaintext as it is. One right block in 2^128 is refused with it. At the limit wipe
    key, input and output, set `late`, restore BASEPRI and return `Timeout`.
 7. Wipe key, input and output, set `idle`, restore BASEPRI.
 
@@ -614,6 +616,7 @@ stays `Unavailable`. No block ever runs with a fixed mask.
 | Event or call | `off` | `idle` | `block` | `late` |
 | --- | --- | --- | --- | --- |
 | engine idle, no error flag | n/a | the normal state | return the block | seen by the next look: wipe, `idle` |
+| engine idle, nothing written | n/a | n/a | `EngineFault` | the same as without an error flag |
 | engine idle, error flag | n/a | old flag, cleared in step 5 | wipe, `EngineFault` | the same |
 | limit passed, engine idle | n/a | n/a | before `CMD`: wipe, `idle`, `Timeout`; after it: the block counts | n/a, no limit runs |
 | limit passed, engine busy | n/a | n/a | before `CMD`: `idle`, `Timeout`; after it: wipe all but the descriptors, `late`, `Timeout` | n/a, no limit runs |
@@ -775,7 +778,8 @@ other `*_sequence.zig` files do:
 - `compress` and `p256_multiply` while a job runs: software and `Unavailable`, no wait, and the job unchanged;
 - the mask across 0xffff_ffff;
 - a RADIOAES that is busy at entry, one that becomes idle only after the limit (no `CMD`), and one that finishes a
-  late block before and after a second `init` and a second `encrypt_block`.
+  late block before and after a second `init` and a second `encrypt_block`;
+- a block from an engine that writes nothing: `EngineFault`, and the caller's output is unchanged.
 
 **Board.** `crypto_selftest` needs only the board.
 

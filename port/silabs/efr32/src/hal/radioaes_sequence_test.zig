@@ -32,6 +32,8 @@ pub const Model = struct {
     written: ?struct { address: u32, block: [16]u8 } = null,
     error_flag: bool = false,
     fail_next: bool = false,
+    /// The engine becomes idle without an output.
+    mute_next: bool = false,
     /// Cycles that pass while the descriptors are written.
     staging_cycles: u32 = 100,
     interrupt: ?*const fn () void = null,
@@ -89,7 +91,8 @@ pub const Model = struct {
     pub fn finish(self: *Model) void {
         self.busy_for = 0;
         if (self.pending) |result| {
-            self.written = .{ .address = result.address, .block = result.block };
+            if (!self.mute_next) self.written = .{ .address = result.address, .block = result.block };
+            self.mute_next = false;
             self.pending = null;
             if (self.fail_next) self.error_flag = true;
             self.fail_next = false;
@@ -398,6 +401,17 @@ test "an error flag spoils the block, an old one does not" {
     try expectError(error.EngineFault, h.engine.encrypt(&key, &plaintext, &out));
     try expect(h.wiped() and std.mem.allEqual(u8, &out, 0xaa));
     try expect(h.model.error_flag);
+    try h.known_answer();
+}
+
+test "an engine that writes nothing gives no block" {
+    var h: Harness = undefined;
+    try h.ready();
+    try h.known_answer();
+    h.model.mute_next = true;
+    var out: [16]u8 = @splat(0xaa);
+    try expectError(error.EngineFault, h.engine.encrypt(&key, &plaintext, &out));
+    try expect(std.mem.allEqual(u8, &out, 0xaa) and h.wiped());
     try h.known_answer();
 }
 
