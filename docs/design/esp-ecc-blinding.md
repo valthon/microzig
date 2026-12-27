@@ -1,0 +1,664 @@
+# ESP32-C6/H2 ECC: blinded secret scalar multiplication (design)
+
+Covers: modules/p256-ct/, modules/openthread/src/ecp_bridge.zig, modules/openthread/src/ecp_provider.c, port/espressif/esp/src/hal/ecc.zig, port/espressif/esp/patches/esp32_h2.zon, port/espressif/esp/src/hal/radio/ble/smp_hardware.zig, examples/espressif/esp/src/ecc_multiply.zig, examples/espressif/esp/src/ecc_provider.zig, examples/espressif/esp/src/ecc_binding.zig, examples/espressif/esp/src/ecc_kat.zig, examples/espressif/esp/src/ecc_kat_rules.zig
+
+## Purpose
+
+Run P-256 multiplications by a secret scalar on the ECC accelerator of the ESP32-C6 and ESP32-H2
+without letting the accelerator's timing follow the scalar: each secret request becomes two
+accelerator calls whose scalars are fresh random values independent of the secret. The consumers
+are OpenThread's Mbed TLS (key generation, ECDSA signing, ECDH, every EC-JPAKE multiplication and
+the secret muladd terms, [OpenThread §5](openthread.md#5-one-hardware-crypto-provider)) and the ESP
+BLE SMP adapter (`key_pair`, `dh`). A build binds the blinded path for one chip, chip revision and
+optimize mode only after the gates and the on-board qualification of that key pass; a key that
+does not pass binds no secret service, and the decision goes to David with the measured numbers.
+
+The software around the engine is part of the claim: the scalar arithmetic, the range checks and
+the curve checks of secret values run in one constant-time P-256 primitive whose object code has no
+conditional branch, predicated instruction or data-indexed memory access in any optimize mode an
+image binds, and whose entry points no caller can inline (Constant-time primitive). The same
+primitive replaces std's P-256 field arithmetic in the OpenThread bridge, which today branches on
+secret points on RV32 (Pre-existing defect). The primitive and the two-call request sequence are
+shared code, so a later provider (the EFR32MG24 Secure Engine of the XIAO MG24) supplies only an
+engine adapter (Shared code).
+
+It does not claim resistance to power, electromagnetic or fault-injection attacks; its claim is
+CPU-observable timing and control flow, as the CC310 design's
+([CC310 Constant time](nrf-cc310.md#constant-time)). It does not change public verification,
+results, or the Mbed TLS software path, and it adds no new scalar-multiplication algorithm.
+
+This is its own document rather than a section of `esp-openthread.md`: that document is already far
+beyond the length the [index](README.md) asks of one subsystem, the blinded function belongs to the
+HAL and serves BLE SMP as well, and the CC310 counterpart is a document of its own.
+
+## Decisions
+
+David's decisions, 2026-12-27, quoted: "1) as recommended. 2) test and give me real numbers. 3) yeah,
+include it". What each one means here:
+
+1. **Secret muladd and EC-JPAKE on blinded hardware (David).** OpenThread §5 is amended: secret
+   muladd terms, which carry no caller RNG, are blinded with the image RNG (RNG contract), and every
+   EC-JPAKE multiplication runs on the blinded path once its key qualifies. Alternatives recorded:
+   leave secret muladd in Mbed TLS software (the previous contract), or bind only `mbedtls_ecp_mul`.
+2. **H2 at revision 1.2 or later: open until measured (David asked for real numbers).** The H2
+   qualification runs blinding with `SECURITY_MODE = 1` and blinding alone side by side, same
+   classes, timings, t-tests and counter gate; the choice is David's from those numbers. Until then
+   no H2 secret entry is recorded. Alternatives recorded: the security mode alone (ineligible under
+   §5, which requires blinding), blinding alone, both.
+3. **ESP BLE SMP on the blinded path in this stack (David).** `smp_hardware.zig` `key_pair` and
+   `dh` call `multiply_blinded` with the SMP's own RNG and get their own qualification (Evidence).
+   Alternative recorded: a separate issue after the Thread work.
+
+Two rulings from coordination with the XIAO MG24 (EFR32MG24) Thread work, which reuses this
+design's shared code. They are not David's decisions; the case each one sends to David is named.
+
+- **(a) Secret point.** `P` enters call A unmasked, with the random scalar `r`. That is accepted
+  only on a key whose whole-call qualification passes the point class; a key that fails it does not
+  qualify for secret points, with no silent fallback, and goes to David with the numbers
+  (Secret point).
+- **(b) Shared code.** `modules/p256-ct` holds the draw of `r` and its rejection rules,
+  `k·r⁻¹ mod n`, the curve check, the stack scrub and the two-call driver generic over an engine;
+  a provider supplies only its engine adapter. G1 and G2 run per target (Shared code).
+
+## Code map
+
+Planned; nothing below exists yet unless marked existing.
+
+- `modules/p256-ct/` (new), the shared code (Shared code):
+  - `src/ct.zig`, the constant-time core: `Field(modulus)` with 32-bit limbs, Montgomery
+    multiplication, add, sub, `from_bytes` returning an in-range mask, `to_bytes`, zero and
+    equality masks and `invert` by Fermat, all private. Its public entry points are
+    `pub noinline` (Constant-time primitive): `blind_prepare(k, r) -> (s, ok_mask)`,
+    `scalar_check(k) -> mask`, `on_curve(x, y, z) -> mask` and `equal32(a, b) -> mask`.
+  - `src/blinded.zig`: `Blinded(Engine)`, the request sequence of the Phases table over a
+    two-call engine interface (`begin`, `multiply(k, point or keep)`, `read`, `end`), with the
+    draw, its rejection rules and the stack scrub. It is hardware-free, so host tests see both
+    calls' scalars; it branches only on combined verdicts and reaches the core only through its
+    entry points.
+
+  Imported by the ESP port (HAL and BLE SMP), by `modules/openthread` and, prospectively, by the
+  EFR32MG24 port, always as its own module at ReleaseFast (Constant-time primitive). It is a
+  module, not `drivers/`, because it is arithmetic with no device; ports already depend on
+  modules (`riscv32-common`, `rtt`).
+- `modules/openthread/src/ecp_bridge.zig:valid_jacobian` (existing): computed with `p256-ct`
+  instead of `std.crypto.ecc.P256.Fe`; its callers (`microzig_ecp_on_curve`, the result check of
+  `microzig_ecp_multiply`, the step checks) are unchanged.
+- `modules/openthread/src/ecp_provider.c:dispatch_muladd` (existing): secret terms may be taken
+  (Generator, peer and muladd terms), with `microzig_image_rng` as their RNG.
+- `port/espressif/esp/src/hal/ecc.zig` (existing): `calculate` split into `power_up`, a
+  non-acquiring `run_mode3`, `zero_operands` and `power_down`, which `calculate` keeps calling under
+  its own owner hold; new `multiply_blinded(scalar, point, rng, out) BlindedError!void` running
+  `p256_ct.Blinded` over the ESP engine adapter (`begin`: acquire and `power_up`; `multiply`:
+  `run_mode3`; `read`; `end`: `zero_operands`, `power_down`, release) under one hold. `multiply`, `verify` and
+  `multiply_constant_latency` keep their behaviour for public callers.
+- `port/espressif/esp/patches/esp32_h2.zon` (existing): `ECC_CPU` gains `QX0`–`QZ7`
+  (H2 TRM v1.2 §20.3.3 Table 20.3-1, offsets 0x160–0x1BF), so release can zero them.
+- `port/espressif/esp/src/hal/radio/ble/smp_hardware.zig` (existing): `key_pair` and `dh` call
+  `multiply_blinded`; the debug-key comparison becomes a constant-time comparison.
+- `examples/espressif/esp/src/ecc_multiply.zig:Whole` (existing): `run` takes the secrecy and an
+  RNG; `secret` goes to the engine's blinded call; `Outcome` gains `rng_failed`.
+- `examples/espressif/esp/src/ecc_provider.zig` (existing): `run`, `deployed_run` and `kat_run`
+  take the `provider.Rng`; the adapter's RNG context keeps the C status (RNG contract).
+- `examples/espressif/esp/src/ecc_binding.zig:Entry` (existing): gains `secret_max_us`.
+- `examples/espressif/esp/src/ecc_kat.zig`, `ecc_kat_rules.zig` (existing): the gates, the
+  feasibility mode and the secret qualification (Evidence).
+
+## Invariants
+
+- The accelerator never receives the secret scalar `k`. It receives `r` and `s = k·r⁻¹ mod n`,
+  with `r` drawn for this request and never reused, `r ∉ {0, 1, k}`.
+- Every value derived from `k`, `r`, a secret point or a secret result is handled only by
+  `p256-ct` (or written to the engine): no other code branches on it, compares it with an
+  early-exit function, or indexes memory with it. Only combined verdicts (accept, reject) are
+  branched on.
+- The object code of `p256-ct`'s core has no conditional branch, no predicated instruction (Thumb
+  `it`), no jump or call through a register other than a return, no compiler-rt or `mem*` call, no
+  load or store whose address derives from data and no reference to code outside the core; and no
+  caller's object code holds a copy of a core function's body: each entry point is called, not
+  inlined. Both hold for each target and optimize mode an image binds (Gate G1). The driver
+  (`blinded.zig`) branches only on combined verdicts. A Debug build binds no secret entry.
+- Every RNG draw happens before the owner is acquired; no RNG callback runs while the accelerator
+  is owned.
+- An RNG failure fails the request: it is never `unavailable`, never retried in software, and the
+  accelerator is never started with an unblinded or partly drawn scalar (RNG contract, Failure).
+- One owner hold covers both calls. `error.Busy` can only arrive at acquisition, before any write.
+  Acceptance is the first operand write after the owner is acquired.
+- The intermediate point `Q = r·P` never leaves the engine: call B multiplies the `PX`, `PY`
+  contents that call A left.
+- Operand memory (`K`, `PX`, `PY`, and on the H2 `QX`, `QY`, `QZ`) is zeroed while powered and
+  clocked, before reset and power-down, on every path that wrote it (Release).
+- A secret request on a chip, revision or optimize mode without a qualified secret entry never
+  reaches the accelerator: the record holds no secret entry and the request runs in software as
+  today, by capability selection before acceptance.
+
+## Design tables
+
+### Scheme
+
+**Choice: multiplicative scalar splitting.** For a request `k·P` with `1 ≤ k < n`:
+
+1. Draw `r` uniformly in `[2, n − 1] \ {k}` (RNG contract).
+2. Prepare: `s = k·r⁻¹ mod n` with `p256-ct`.
+3. Call A: `Q = r·P` on the accelerator, mode 3 (verify, then multiply).
+4. Call B: mode 3 again with `K = s` and `PX`, `PY` left as call A wrote them. `R = s·Q = k·P`.
+5. Read `R`, zero operand memory, power down, release, wipe.
+
+Why this one. The accelerator constrains the choice:
+
+| Alternative | Why not |
+| --- | --- |
+| Additive scalar blinding `k + t·n` | The scalar memory is 32 bytes and the engine operates on 256-bit data (C6 TRM v1.2 §20.3.2.1 Table 20.3-1, §20.3.2.2; H2 TRM v1.2 §20.3.3 Table 20.3-1, §20.3.4). A longer scalar cannot be loaded. |
+| Randomized projective coordinates of the input (Coron 1999; the CC310's secret mode, Mbed TLS `ecp_randomize_jac`, `ecp.c:1679-1720`) | Every multiplication mode takes an affine point; the Jacobian modes complete `Z = 1` in hardware (C6 TRM v1.2 §20.4.2.4; H2 TRM v1.2 §20.4.2.4). |
+| Additive splitting `k = k₁ + k₂`, two calls on `P`, software addition | Both calls see `P`, which is secret in EC-JPAKE's last multiplication (`ecjpake.c:749-750`), and it needs a constant-time point addition and affine conversion in software. |
+| H2 point addition or modular division (H2 TRM v1.2 §20.4.2 Table 20.4-2 modes 5, 11) | §20.4.3 promises constant latency only for modes 0, 3, 4 and 7; the C6 has neither mode. |
+| H2 security mode alone | Ineligible under §5 (a whole provider must blind with an RNG), absent on the C6 (`SECURITY_MODE` reserved, C6 TRM v1.2 §20.9 Register 20.5) and on H2 before 1.2 (ESP32-H2 Errata v1.4 §3.12, ECC-11400). |
+| Padding to a fixed time or dummy operations (ESP-IDF `CONFIG_MBEDTLS_HARDWARE_ECDSA_SIGN_MASKING_CM`, `..._CONSTANT_TIME_CM`, v6.1.1 `components/mbedtls/Kconfig`) | Hides the duration, not the dependence; kept as an option if a key fails with blinding (Open questions). |
+
+**What each call sees, and what a timing test can see.** Write the request's time as
+`T = T_prep(k, r) + T_A(r, P) + T_B(s, Q) + T_rest`. For fixed `k` and `P`, as `r` runs over its
+range, `r` is uniform and independent of `k`, and so is `s` (over the nonzero residues other than
+`1` and `k`) and `Q` (over the points other than `O`, `P`, `k·P`). So `E[T_A]` cannot depend on `k`,
+nor can `E[T_B]` when the engine's latency depends on its scalar alone or its point alone. The mean
+of `T` can still depend on `k` through `T_prep`, through `T_rest` (the result check and the software
+around the calls), through `P`, or through an engine latency that depends on `s` and `Q` jointly or
+on the result `R = s·Q`, which the fixed-scalar classes fix. A first-order test (means) sees those.
+It cannot see the dependence blinding leaves by construction: `(r, k·r⁻¹)` is a bijection of `r`
+whose joint law depends on `k`, so `Var(T)` contains `2·Cov(T_A(r), T_B(k·r⁻¹))`, which a scalar-
+dependent engine (the C6) makes depend on `k` while the mean does not. The qualification therefore
+adds a second-order test (Evidence); this design claims first- and second-order independence at the
+qualification's sample size and nothing above it. Blinding also turns the engine's own variation
+into noise, which raises the size of a software leak the whole-call test can detect; the software
+interval is therefore checked separately, without that noise (Gates G2 and G3).
+
+### Secret point
+
+Blinding splits the scalar, not the point: call A receives `P` unmasked, with the random scalar
+`r`. In EC-JPAKE's last multiplication `P` is derived from the shared secret
+(`ecjpake.c:749-750`), and the provider cannot tell such a point from a public one: §5 treats the
+point of every secret request as secret, and the dispatcher classifies without reading it (ruling
+(a)).
+
+| Rule | How |
+| --- | --- |
+| When unmasked `P` is accepted | Only on a key whose whole-call qualification passes the point class: a fixed `P` against a fresh valid `P` per call, a fresh uniformly random scalar on both sides, 256 interleaved pairs, first-order Welch \|t\| < 4.5 and second-order (dudect's centred squares) \|t\| < 4.5 (Evidence) |
+| A key that fails it | Binds no secret entry: the key does not qualify for secret points (EC-JPAKE), and since the dispatcher cannot tell a secret point from a public one, there is no scalar-only service to fall back to silently. The numbers go to David |
+| Masking the point | Designed only after such a failure: an affine re-randomisation such as `r·(P + T) − r·T` with a random point `T`, which needs a constant-time point addition in `p256-ct` and a third accelerator call |
+| Checks on `P` | `p256-ct` only: the dispatcher's curve check through the bridge's `valid_jacobian`, the SMP's peer check; never `hal.ecc`'s `canonical` or another variable-time check |
+
+### Constant-time primitive (`p256-ct`)
+
+Why std's P-256 cannot serve on these chips: the fiat backend is 64-bit on every target, and on
+RV32IMAC (C6 and H2 TRM v1.2, chapter 1 Features) the compiler lowers its `u64` carries and its mask
+selects (`cmovznzU64`) into conditional branches, since the base ISA has no conditional move.
+Disassembly of Zig 0.17.1 builds for the port's target (`esp_rv32imac_target`,
+`port/espressif/esp/build.zig`) shows conditional branches in `Scalar.invert`, `mul`, `fromBytes`,
+`toBytes` and in `Fe.mul`, `add`, `sub`, in ReleaseSmall, ReleaseFast and ReleaseSafe, some of them
+on secret-derived values (the divstep swap condition, the final conditional subtraction). The
+Cortex-M4 build of the same `Fe` operations has none, so the nRF's evidence does not transfer.
+`Scalar.pow` does not compile in 0.17.1 (`scalar.zig` calls `fe.pow` with one argument). Mbed TLS's
+constant-time core (`bignum_core.c`, `mbedtls_ct_*`) is not linked by the BLE images and its header
+is library-internal.
+
+What makes `p256-ct` hold:
+
+| Rule | How |
+| --- | --- |
+| No 64-bit carries in the source | 32-bit limbs; each product and carry is a `u64` of `u32` operands (`mul`/`mulhu`, `add`/`sltu`), so no `u64` overflow check is lowered |
+| No selects the compiler can see | The barrier is an empty `asm volatile` with a `"+r"` operand (Mbed TLS does the same: `mbedtls_ct_compiler_opaque`, `MBEDTLS_CT_ASM`, `library/constant_time_impl.h`). It goes on the value each mask's bit is derived from, before the bit is computed: the OR of the limbs for a zero or equality mask, the borrow and carry for a range or reduction mask; the finished mask `0 -% bit` passes through it again. A barrier on the finished mask alone is not enough: the optimizer still sees where the bit came from (`acc == 0`) and emits a compare and a predicated select ahead of the barrier, as Thumb `it eq; moveq.w` in all three release modes showed in the review probe. Selects are `(a & m) | (b & ~m)` |
+| No code-size transforms | `p256-ct` is its own module, built with `optimize = .ReleaseFast` in every image whatever the image's mode (`std.Build.Module.CreateOptions.optimize`; on the command line, a per-module `-O` before `-M`). In a ReleaseSmall build for Thumb, LLVM moves repeated sequences into `OUTLINED_FUNCTION_n` and calls functions through registers loaded from literal pools (`blx r6`), whose targets objdump does not resolve. Zig 0.17.1 has no switch for the outliner on Zig code: `zig build-obj --help` lists none, `CreateOptions` (`lib/std/Build/Module.zig`) has no such field, and there is no per-function optimize mode. With the module at ReleaseFast, Gate G1 finds neither on any of its targets under ReleaseSmall, ReleaseFast and ReleaseSafe images; at the image's own mode the Thumb ReleaseSmall builds (Cortex-M4 and Cortex-M33) fail G1 |
+| No inlining into a caller | The module's optimize mode governs only code that stays in the module's functions: a body inlined into a caller is compiled as the caller's code. With `on_curve` a plain `pub fn`, a ReleaseSmall Thumb caller inlined its body and called its Montgomery steps through `blx r6` and `blx r11` with literal-pool targets (review 3's probe). So every public entry point is `pub noinline`, every other function of the core is private, and the inline helpers (`barrier`, `mask_of`, `zero_mask_u32`, the limb loops) are inlined only into the core's own functions. The rule covers the driver too, which is in the same module but outside the core's gate. In the probe, with the entry points as plain `pub fn`, entry bodies were inlined into their callers on every target under every release image mode, `blind_prepare` into the driver among them; with `pub noinline`, none. Gate G1 builds its root from the callers to see it |
+| No loops whose count the code could shorten | Limb loops are `inline for`; byte conversion is explicit shifts (ReleaseSmall rolls `std.mem.readInt` into a byte loop); copies are limb by limb (ReleaseSmall turns a 32-byte copy into a `memcpy` call); wipes are unrolled volatile word stores |
+| Inversion without data-dependent steps | Fermat, `x^(m − 2)`: a square-and-multiply chain over the public exponent, unrolled at compile time, so the sequence of Montgomery multiplications is the same for every input |
+| Range checks without early exit | `from_bytes` returns the borrow of `x − m` as a mask; `r ≥ 2` is the borrow of `r − 2`; `r ≠ k` is the complement of the equality mask (zero mask of the limbwise XOR); each 16-byte half of the draw buffer being nonzero is the complement of a zero mask over its four limbs; `z = 0` is a zero mask; `blind_prepare`'s `ok_mask` is the AND of the draw's masks and only that AND is branched on, by the caller |
+| No secret-dependent memory index | No tables; every load and store address is the stack pointer, a pointer argument or a constant, plus a fixed offset. Gate G1 checks it on the core's code (indexed memory). The check rests on two facts it does not see, both of the core's source: every core function takes pointers and returns a mask, and each pointer parameter is `*L`, `*const L`, `*[32]u8` or `*const [32]u8`, so a callee writes at most 32 bytes through a pointer into its caller's frame. The first can be undone by the optimizer, which may promote a private function's pointer argument to the value it points at (the probe's switch control under ReleaseFast and ReleaseSafe images), so G1 also fails a core function that uses an argument register as data. Memory indexed by a secret outside the core (the driver, the dispatcher, the adapters) is excluded by the invariant that they handle secrets only by copying at fixed addresses, which rests on review |
+| Temporaries | The primitive's functions take pointers and wipe their own named locals. Registers and spill slots the compiler creates cannot be wiped from Zig; the driver scrubs a fixed region below its frame after Prepare, from a `noinline` function whose frame is that region. Frames nest, so the region is sized from the deepest call chain below the scrub's caller, the sum of the frame sizes along it (the draw, `blind_prepare`, `invert`, Montgomery multiplication), not from the largest single frame. The scrub size is a constant in the code, and Gate G1 fails, per target, when that chain needs more than the scrub function's frame |
+
+The probe that established these rules has the module's structure: a core file (Montgomery
+multiplication, Fermat inversion, `blind_prepare` with every draw mask, `scalar_check`, `on_curve`,
+`equal32`) and the driver over a fake two-call engine. It is checked on the host against an integer
+reference and std's scalar arithmetic over the whole 256-bit range of `k` and `r` (top bits set,
+the values around `n` and `2²⁵⁶ − 1`, `r = k`, either half zero), and the driver against std's point
+multiplication (two calls, neither scalar `k`, the product `k·G`, the RNG failures before `begin`),
+in all four optimize modes; and through Gate G1, from a root of its callers, on the three targets
+under the three release image modes, with its positive controls. The implementation is that probe
+grown into the module, under the same gate.
+
+### Shared code (`p256-ct`)
+
+Ruling (b): everything a provider's secret path needs that is not its engine lives in
+`modules/p256-ct`, so the EFR32MG24 Secure Engine provider (XIAO MG24, Cortex-M33; prospective)
+reuses it with only an engine adapter.
+
+| Piece | Where |
+| --- | --- |
+| The draw of `r`: at most four attempts, the zero-fill, the half checks, `2 ≤ r < n`, `r ≠ k` (RNG contract) | `Blinded`, with the masks in the core's `blind_prepare` |
+| `s = k·r⁻¹ mod n`, the range check of `k` | the core's `blind_prepare`, `scalar_check` |
+| The curve check | the core's `on_curve` |
+| The stack scrub, sized per target by G1 | `Blinded`, after Prepare |
+| The two-call sequence, its phases, errors and wipes | `Blinded(Engine)` |
+| The engine adapter | the provider: ESP `hal.ecc` (C6, H2); the EFR32MG24 port (prospective) |
+
+The engine contract, one hold for both calls: `begin` acquires and powers up, and writes nothing
+when it returns `Busy`; `multiply(k, point)` runs one verified multiplication, and with no point it
+takes the engine's last result as its input, so `Q` stays inside the engine; `read` returns the
+last result; `end` zeroes operand memory, powers down and releases, and runs on every path after a
+successful `begin`. An engine that cannot keep `Q` inside between calls needs its own design of
+where `Q` lives; the MG24 adapter's design says which, and qualifies its own keys.
+
+G1 runs for every target a provider of `p256-ct` binds: the ESP RV32IMAC target, the nRF52
+Cortex-M4 (the bridge's step checks) and the EFR32MG24 Cortex-M33
+(`-mcpu=cortex_m33+fp_armv8d16sp`, `port/silabs/efr32/build.zig`). G2 and G3 are on-chip and per
+target; their ESP form below uses the RISC-V performance counters, and another target's provider
+design names the counters it uses.
+
+### RNG contract
+
+**Sources.**
+
+| Request | RNG |
+| --- | --- |
+| `mbedtls_ecp_mul` (key generation, signing, ECDH, EC-JPAKE `ecjpake.c:680`, `:749-750`, `:1010-1012`) | the caller's `f_rng`/`p_rng`, passed as today (`ecp_provider.c:whole`) |
+| Secret muladd terms (no caller RNG) | the image RNG, `microzig_image_rng` |
+| BLE SMP `key_pair`, `dh` | the SMP adapter's `random` (`smp_hardware.zig`), TRNG words through `hal.rng.ble_random_u32` / `c6_ble_random_u32` |
+
+**The image RNG** (decision 1). `microzig_image_rng(ctx, out, len)` in `ecp_provider.c` calls
+`otPlatCryptoRandomGet` and returns 0 on `OT_ERROR_NONE`, otherwise `MBEDTLS_ERR_ECP_RANDOM_FAILED`.
+In OpenThread v2026.12.0 that is a CTR_DRBG (`src/core/crypto/crypto_platform_mbedtls.cpp`,
+`otPlatCryptoRandomGet`), the same generator DTLS gives EC-JPAKE as `f_rng`
+(`MbedTls::CryptoSecurePrng`, `src/core/crypto/mbedtls.cpp`). Seeding: `otPlatCryptoRandomInit`
+seeds it from `otPlatEntropyGet` as its one strong source, which on ESP is the TRNG read only while
+a noise source is known to run ([ESP design §10](esp-openthread.md#10-entropy)). Reseed: from the
+same source every `MBEDTLS_CTR_DRBG_RESEED_INTERVAL` requests (Mbed TLS 3.6.8 `ctr_drbg.h`, default
+kept; `ctr_drbg.c` reseeds before generating). Failure: a failed reseed returns before any output
+(`ctr_drbg.c`, `mbedtls_ctr_drbg_random_with_add`). A failed seed at init is not caught after the
+fact. `otPlatCryptoRandomInit` ignores the seed's status in release images: its `OT_ASSERT(rval ==
+0)` (`crypto_platform_mbedtls.cpp:565-566`) is empty because `OPENTHREAD_CONFIG_ASSERT_ENABLE`
+defaults to 0 under `NDEBUG` (`src/core/config/misc.h:352-357`), `modules/openthread/build.zig`
+sets it only for RCP fixture builds and host tests, and Zig defines `NDEBUG` for C in ReleaseSmall
+and ReleaseFast, not in ReleaseSafe. A CTR_DRBG whose seed failed has the all-zero key the seed
+loads before it asks for entropy (`ctr_drbg.c:576`, `:583`) and `reseed_counter = -1` from init
+(`:84`; only a successful seed sets 0, `:497`). It generates without error, and asks for a reseed
+only once the counter has climbed from −1 past the reseed interval (`:632`, `:689`): every draw
+until then comes from a fixed stream that returns success and passes every Draw check below.
+
+The guard is the entropy source. **Requirement: every `otPlatEntropyGet` an image links fills the
+whole buffer and returns `OT_ERROR_NONE`, or does not return.** Then the seed cannot fail on
+entropy (`handleMbedtlsEntropyPoll`, `crypto_platform_mbedtls.cpp:537-550`, is the only source
+added), nor can a reseed. The implementations in the tree, both meeting it by calling the radio
+adapter's `fail(.entropy)`, which is `noreturn` (`modules/openthread/src/radio.zig:270`):
+
+| Implementation | Linked by |
+| --- | --- |
+| `modules/openthread/src/platform.zig:6-9` | FTD and MTD images (`root.zig` imports it when the role is not RCP), the ones that link Mbed TLS and this DRBG |
+| `modules/openthread/src/rcp.zig:279-283` | RCP images, which link no Mbed TLS (`build.zig` returns before adding it) |
+
+A port, test image or later package that supplies its own `otPlatEntropyGet` must meet the same
+requirement; a design that adds one names it here. A node with no entropy source is fatal (ESP
+design §9 table). The image RNG is not used outside the dispatcher's secret muladd terms.
+
+**Draw.** For each of at most four attempts: zero the 32-byte buffer, call the RNG, then accept
+when the RNG returned success, neither 16-byte half of the buffer is all zero, `2 ≤ r < n` and
+`r ≠ k`, all computed as masks in `p256-ct` with only the verdict branched on. The zero-fill and
+the half check exist because OpenThread's DTLS RNG discards the DRBG's error and reports success
+(`CryptoSecurePrng` ignores `FillBuffer`'s result): a DRBG that writes nothing, or stops between
+its 16-byte output blocks (`ctr_drbg.c` writes block by block), leaves a zero half, which is
+rejected. With `n` within `2²²⁴` of `2²⁵⁶`, an honest draw is rejected with probability below
+`2⁻³¹` (the half check adds below `2⁻¹²⁶`), so four rejections in a row are below `2⁻¹²⁴`.
+
+**Failure.** Every RNG failure fails closed: the request does not reach the engine, does not
+become `unavailable`, and is not retried in software.
+
+| Cause | HAL (`multiply_blinded`) | OpenThread consumer sees | BLE SMP sees |
+| --- | --- | --- | --- |
+| RNG callback returns nonzero status `c` | `error.RngFailed`; the adapter's RNG context holds `c` | `Failure.rng_failed(c)`, bridge status 3, `mbedtls_ecp_mul` returns `c` (the dispatcher maps `MICROZIG_ECP_RNG` to `rng_error`, never to software) | `CryptoFailed` |
+| Four rejected draws (includes a silent no-fill) | `error.RngFailed`, context status 0 | `rng_failed(MBEDTLS_ERR_ECP_RANDOM_FAILED)`, the status Mbed TLS uses for the same case (`ecp.c:1715-1717`) | `CryptoFailed` |
+| Image RNG failure (secret muladd) | as the callback case, `c = MBEDTLS_ERR_ECP_RANDOM_FAILED` | `mbedtls_ecp_muladd` returns it; EC-JPAKE and the DTLS handshake fail | — |
+| TRNG word timeout in SMP `random` | `error.RngFailed` | — | `CryptoFailed`; `controller_key`/`controller_dh` return `sm_key_err` |
+
+The HAL's RNG type is `Rng = struct { context: *anyopaque, fill: *const fn (*anyopaque, []u8)
+error{RngFailed}!void }`. The HAL knows no Mbed TLS status: `ecc_provider.zig` wraps the
+`provider.Rng` in a context `{ rng, status: c_int }` whose `fill` stores the C status and returns
+`RngFailed` when it is nonzero, and `deployed_run` maps `error.RngFailed` to `rng_failed(status)`,
+or to `rng_failed(MBEDTLS_ERR_ECP_RANDOM_FAILED)` when the stored status is 0. A software retry
+after a hardware fault draws again through the original RNG (§5, Faults).
+
+**Degenerate cases.**
+
+| Case | Handling |
+| --- | --- |
+| `r ∈ {0, 1}` | Rejected by the draw. `r = 1` would give call B the secret scalar. |
+| `r = k` | Rejected by the draw, so `s ≠ 1` and call B never meets the C6's scalar-one behaviour (`hal.ecc` `multiply_mode`). The rejection reveals only `r = k`. |
+| `s = 0` | Impossible: `k`, `r⁻¹` nonzero modulo prime `n`. |
+| `Q = O`, `R = O` | Impossible for a valid `P` of prime order and `r`, `k` in `[1, n − 1]`; the dispatcher validates `P` first. |
+| Call A's or call B's verification fails | `error.InvalidPoint`, a fault: the input was validated and a correct call A cannot produce an invalid `Q`. |
+| Result off the curve or not canonical | The bridge's constant-time curve check (now `p256-ct`) makes it a fault. |
+
+### Generator, peer and muladd terms
+
+| Request | Entry | Route |
+| --- | --- | --- |
+| Key generation `d·G` (`ecp.c:3136-3140`), ECDSA nonce `k·G` (`ecdsa.c:426-429`) | `mbedtls_ecp_mul` with the caller's RNG | blinded |
+| ECDH, EC-JPAKE `ecjpake.c:680`, `:749-750`, `:1010-1012` | same | blinded; the point may be secret (Secret point) |
+| Secret muladd term with scalar above one: ZKP check `h·X + r·G` (`ecjpake.c:293`, both terms), `derive_k`'s `m_xm2_s·Xp2` (`ecjpake.c:746-748`, the other term has scalar 1) | `mbedtls_ecp_muladd` through the default entry | taken term blinded with the image RNG; the other term and the sum in the hardware-free software copy, as the one-term composition does today |
+| Muladd with scalars 0 or ±1 only (`ecjpake_ecp_add3`, `ecjpake.c:554-555`) | same | unchanged: Mbed TLS software |
+| Public ECDSA verification | `microzig_ecp_verify_muladd` | unchanged: public calls of `multiply` |
+
+For secret terms the dispatcher decides "scalar above one" from `check_term`'s constant-time
+magnitude bytes, never with `mbedtls_mpi_cmp_int` (which scans limbs); the verdict it branches on is
+the one upstream's `mbedtls_ecp_mul_shortcuts` also branches on. The software addition of the two
+products stays Mbed TLS's, as §5 says of the legacy muladd path: no new constant-time claim for it.
+
+### Pre-existing defect: std field arithmetic on secret points
+
+`ecp_bridge.zig:valid_jacobian` computes the curve equation with `std.crypto.ecc.P256.Fe`. On RV32
+that code has conditional branches (Constant-time primitive), and three callers give it secret data:
+
+- `read_point` (`ecp_provider.c`), through `microzig_ecp_on_curve`, on every P-256 term of every
+  `mbedtls_ecp_mul` and muladd, including EC-JPAKE's secret point `K` (`ecjpake.c:749-750`). This
+  runs on ESP images today, even though secret multiplication itself runs in software.
+- `microzig_ecp_multiply`'s check of the whole result, which this design makes a secret product on
+  ESP (an ECDH shared secret, EC-JPAKE's `K`).
+- The step checks (`microzig_steps_double`, `_add`, `_normalize`) on CC310 intermediates; Cortex-M4
+  builds had no branch there, but nothing gated it.
+
+Fix: `valid_jacobian` moves to `p256-ct.on_curve` (Jacobian form, no inversion, same verdict
+combination), and Gate G1 runs on it for every target a `p256-ct` provider binds (ESP RV32, nRF52 Cortex-M4 and
+EFR32MG24 Cortex-M33; Shared code), with `p256-ct`
+built as its own ReleaseFast module as every image builds it (Constant-time primitive). It is the
+first commit of this design's implementation stack, ahead of `multiply_blinded`, and it is a fix
+of the PR 253 series' bridge in its own right: no ESP secret entry may be recorded before it
+lands.
+
+Other ESP code that touches secrets through std P-256 or variable-time code, found by reading
+`modules/openthread/src`, `examples/espressif/esp/src`, `port/espressif/esp/src/hal/ecc.zig` and
+`smp_hardware.zig`:
+
+| Site | Secret | Fix in this stack |
+| --- | --- | --- |
+| `hal/ecc.zig` `multiply_mode`: `std.mem.order` and `allEqual` on the scalar, `canonical` on the point | SMP's private key and peer point today; EC-JPAKE's `P` if reused | secret callers use `multiply_blinded`, whose checks are `p256-ct` masks; `multiply_mode` stays for public callers |
+| `smp_hardware.zig` `key_pair`: `std.mem.eql` of the private key with the debug key | the private key | constant-time equality mask, verdict branched on |
+| `smp_hardware.zig` `key_pair`, `dh`: `ecc.multiply` with the private key | the private key | `multiply_blinded` (decision 3) |
+| `selftest_ecc.zig`, `ecc_kat_rules.zig` (std P-256) | none: fixed test vectors in test images | none |
+| `drivers/src/ble/smp.zig` `TestCrypto` (std P-256) | none: host-test fake | none |
+
+### Phases
+
+| Phase | Who acts | Holds | Ends when |
+| --- | --- | --- | --- |
+| Validate | dispatcher (`check_term`); SMP: `p256-ct` range and curve masks | nothing | term accepted or rejected on a combined verdict |
+| Draw | `p256_ct.Blinded` inside `multiply_blinded`, task | RNG buffer | `r` accepted, or `RngFailed` |
+| Prepare | same, the `p256-ct` core | `k`, `r`, `r⁻¹`, `s` limbs | `s` computed; Montgomery forms of `k`, `r` and `r⁻¹` wiped; stack scrubbed |
+| Acquire | `owner.acquire` | owner flag | owned, or `Busy` (nothing written) |
+| Power up | `power_up` | engine | clock on, memory powered, reset pulsed (as `calculate` does today) |
+| Call A | engine; task polls `CALC_DONE_INT_RAW` | `K = r`, `PX`, `PY = P` | done and valid, or `InvalidPoint`, or `Timeout` |
+| Call B | same | `K = s`, `PX`, `PY = Q` in place | done and valid, or `InvalidPoint`, or `Timeout` |
+| Release | `multiply_blinded` | engine | (on `Timeout`: reset pulse first, engine stopped) all operand windows zeroed, reset asserted, memory powered down, clock off, owner released |
+| Check and commit | bridge, dispatcher; SMP adapter | candidate | curve check passes and the result is copied, or a fault |
+| Wipe | every layer | nothing | `s`, the draw buffer, the HAL's result copy and the adapter's `product` cleared |
+
+There is one power-up and one power-down per blinded request, not one per call: the engine stays
+powered between call A and call B so that `Q` stays in `PX`, `PY`. Zeroing happens while the memory
+is powered and clocked; after a `Timeout` the reset pulse stops the engine before the writes
+(neither TRM documents operand writes while a calculation runs).
+
+### Ownership
+
+| Resource | Owner | Rule |
+| --- | --- | --- |
+| ECC engine and operand memory | `hal.ecc` through `owner.zig` | One hold for both calls; `multiply_blinded` acquires once and calls the non-acquiring `run_mode3` twice. `calculate` keeps acquiring for itself and is never called inside a held owner. |
+| H2 crypto clock | `hal/clocks/esp32_h2.zig` | Changing it while the engine is owned panics (`esp32_h2.zig`); the hold is longer, the rule is unchanged. |
+| `k`, `r`, `r⁻¹`, `s`, draw buffer | the blinded call's frame | wiped on every return path |
+| Result `R` | caller's `out`; `ecc_provider.zig` `product`; dispatcher `output` | each layer wipes its copy after handing it on (`whole` already zeroizes `output`) |
+| Caller's RNG, image RNG | the caller, OpenThread | called only in Draw |
+
+### Events × phases
+
+| Event | Draw | Prepare | Acquire | Call A | Call B | Release | Cleared |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| RNG error or fourth rejection | `RngFailed` | — | — | — | — | — | n/a |
+| `Busy` | — | — | `Busy`: OpenThread `unavailable` (software, capability selection); SMP `CryptoFailed` | impossible (held) | impossible | — | n/a |
+| `CALC_DONE` (`MULT_INT_RAW`) | — | — | — | completion of A: read `VERIFICATION_RESULT`, then clear, then start B | completion of B: read result | latch from an earlier call: impossible, cleared before each start | `MULT_INT_CLR` before each `START` (A and B) and after each completion; interrupt enable stays 0 |
+| Verification false | — | — | — | `InvalidPoint`: fault | `InvalidPoint`: fault | — | with `CALC_DONE` |
+| Poll bound reached | — | — | — | `Timeout`: fault | `Timeout`: fault | reset pulse before zeroing | n/a |
+| Result fails curve check | — | — | — | — | — | fault (bridge; SMP `CryptoFailed`) | n/a |
+| Revision differs from the bound one | `unavailable` before Draw (`Whole.run`) | | | | | | n/a |
+
+A fault follows the image's policy, `retry_software` on both ESP Thread images
+([OpenThread §5](openthread.md#5-one-hardware-crypto-provider), Faults): the dispatcher reruns the
+request in Mbed TLS software with the caller's RNG and counts it. That is the documented fault
+policy, not a fallback for an unqualified or failing RNG. SMP has no software path: every failure is
+`CryptoFailed`.
+
+### Entry points × phases
+
+| Entry point | Draw–Prepare | Acquire–Release |
+| --- | --- | --- |
+| OpenThread `run` via `mbedtls_ecp_mul` or secret muladd (task) | runs | runs |
+| BLE SMP `key_pair`, `dh` (task; refuses in an ISR, `can_use_keys`) | runs; another request's Draw does not block it | `Busy` while another request holds the engine: `CryptoFailed` |
+| `hal.ecc.multiply`, `verify` (public callers, self-tests) | — | `Busy` while held |
+| H2 crypto clock change | — | panics while owned |
+| Interrupts | unaffected | unaffected: the HAL polls with interrupts enabled |
+
+### Timing budget
+
+| Quantity | Bound | Source |
+| --- | --- | --- |
+| One accelerator call | not documented; measured | No TRM states a latency (C6 TRM v1.2 §20.4, H2 TRM v1.2 §20.4). H2 §20.4.3: constant latency per operation in the security mode, at the maximum runtime; ESP-IDF v6.1.1 `esp_ecc.c` says it "increases the time taken (by almost 50%)". |
+| Poll bound | the HAL's iteration bound per call, then `Timeout` | `ecc.zig:calculate`; two waits per request |
+| Prepare | not documented: the multiply instruction's latency is in neither TRM | measured by Gate G3 |
+| `secret_max_us` | the largest of the qualification's secret runs and secret holds with an injected fault and its software retry, rounded up to a microsecond | the same meaning as ESP's `public_max_us` (`ecc_kat.zig`, the `qualify public` line); a maximum over the sample on a randomized-latency engine, not a bound, as `public_max_us` is |
+
+### Spec rules
+
+| Rule | Source | Where it holds | Host test |
+| --- | --- | --- | --- |
+| Operands 256-bit; `K`, `PX`, `PY` 32 bytes | C6 TRM v1.2 §20.3.2.1 Table 20.3-1, §20.3.2.2; H2 TRM v1.2 §20.3.3 Table 20.3-1, §20.3.4 | multiplicative splitting | — (design choice) |
+| Inputs affine; Jacobian modes complete `Z = 1` | C6 and H2 TRM v1.2 §20.4.2.4 | no projective blinding | — |
+| Mode 3 verifies, then multiplies; outputs in `PX`, `PY` | C6 TRM v1.2 §20.4.2.3; H2 TRM v1.2 §20.4.2.3 | both calls mode 3; call B reuses `PX`, `PY` | `blinded.zig`: call B writes `K` only |
+| H2 mode 3 also writes `Jx`, `Jy`, `Jz` to `QX`, `QY`, `QZ` | H2 TRM v1.2 §20.4.2.3, Table 20.3-1 | Release zeroes the Q windows (patch) | `ecc.zig` test with the fake microzig: every window zero after release, before reset |
+| Jacobian modes leave `Qz` in `K` on the C6 | C6 TRM v1.2 §20.4.2.4 | `K` zeroed on release | same test, C6 windows |
+| `SECURITY_MODE = 1`: constant latency, modes 0, 3, 4, 7 | H2 TRM v1.2 §20.4.3, `ECC_MULT_SECURITY_MODE` | H2 ≥ 1.2, per decision 2 | `require_h2_security_mode` test (existing) |
+| ESP-IDF sets the security mode from revision 1.2 | ESP-IDF v6.1.1 `esp32h2/include/hal/ecc_ll.h` (`>= 102`) | `require_h2_security_mode` (existing) | same |
+| `SECURITY_MODE` reserved on the C6 | C6 TRM v1.2 §20.9 Register 20.5 | C6: field 0 | — |
+| H2 v0.0, v0.1 multiplication not constant time | ESP32-H2 Errata v1.4 §3.12, ECC-11400 | early H2 revisions unbound | `ecc_binding.zig` revision tests (existing) |
+| No ECC erratum for the C6 | ESP32-C6 Errata v1.3 | none; latency measured | — |
+| H2 clock and reset sequence | H2 TRM v1.2 §20.5; ESP-IDF v6.1.1 `esp_crypto_periph_clk.c`, `ecc_ll.h` | `power_up`, `power_down`, once per request | existing H2 clock tests |
+| Performance counter: one counter, event mask in `mpcer`, enable in `mpcmr`, value in `mpccr`; several events selected count as one | C6 TRM v1.2 §1.5.2 Registers 1.22–1.24; H2 TRM v1.2 §1.5.2 Registers 1.22–1.24 | Gates G2, G3 select one event per pass | — (on-chip) |
+
+### Consumer trace
+
+DRIVER_DESIGN.md §7 for the changed contracts (`multiply_blinded`, `p256_ct.Blinded`, `Whole.run`,
+`valid_jacobian`, `dispatch_muladd`):
+
+| Consumer | Today | With this design | Errors and lifetime |
+| --- | --- | --- | --- |
+| `ecp_provider.c` `mbedtls_ecp_mul_restartable` | secret, caller RNG, ESP answer `unavailable` | blinded result on a qualified key | RNG status reaches Mbed TLS unchanged; output written only on `done` |
+| `ecp_provider.c` `dispatch_muladd` | secret terms never asked | secret term with scalar above one taken, image RNG | image RNG failure returns `MBEDTLS_ERR_ECP_RANDOM_FAILED` |
+| `ecp_provider.c` `read_point` | `microzig_ecp_on_curve` on std `Fe` | on `p256-ct` | same verdicts |
+| `ecp_bridge.zig` `microzig_ecp_multiply`, `microzig_ecp_has_multiply` | std curve check; mode query | `p256-ct` check; `has_multiply(0)` bound once a secret entry exists | — |
+| `provider.zig` `Multiply` | `secret_max_us` null on ESP | from the record | meaning as ESP's `public_max_us` |
+| `ecc_provider.zig` `run`, `deployed_run`, `kat_run` | `Rng` discarded; secret declined | `Rng` passed, wrapped with its status | `rng_failed(status)` |
+| `ecc_multiply.zig` `Whole.run`, `outcome_of` | `!public` → `unavailable` | secret → engine's blinded call; `Outcome.rng_failed`; switch stays exhaustive | `Busy` only before acceptance |
+| `ecc_binding.zig` `Entry`, `bind`, `record_error` | `{ chip, optimize, revision, public_max_us }`, one entry per key | adds `secret_max_us`; `record_error` refuses a zero secret cost and a secret cost under `.Debug` | one entry per key, one revision per entry, as today |
+| `ecc_kat.zig` | `adapter_secret_declined`; `secret qualifies=false reason=no_blinding` | becomes `adapter_secret_served` on a bound revision and `adapter_secret_declined_other_revision` otherwise; gates, feasibility mode, secret qualification | Evidence |
+| `selftest_ecc.zig` | known answers through `multiply` | adds `multiply_blinded` with a fixed test RNG and a failing RNG | — |
+| BLE SMP `smp_hardware.zig` | `ecc.multiply`, unblinded, `std.mem.eql` | `multiply_blinded` with `random`; constant-time debug-key test | all errors `CryptoFailed` |
+| H2 clocks | panics on change while owned | unchanged rule | — |
+| `hal.ecc` `multiply_blinded` | — | `p256_ct.Blinded` over the ESP engine adapter | engine errors after `begin` are faults and still run `end` |
+| EFR32MG24 Secure Engine provider (prospective, Thread on the XIAO MG24) | not designed | `p256_ct.Blinded` over its own engine adapter; the core for its checks; G1 on Cortex-M33; its own qualification per key, the point class included | the engine contract above; its design names where `Q` lives and its on-chip counters |
+
+## Prior art
+
+- [nRF52840 CryptoCell CC310](nrf-cc310.md): the whole-multiply qualification this design copies
+  (the five classes, 256 interleaved pairs per class, Welch's t at 4.5 after dudect, the provider t
+  deciding, counted and timed passes, record entries per build key, the factor draw and its
+  statuses). It differs in the blinding (the CC310 randomizes the projective point, which the ESP's
+  affine input forbids) and in the software primitive: the CC310 path relies on std's `Fe` on
+  Cortex-M4, which does not carry over to RV32. Its record shows why the whole call decides: a class
+  failed on variable-time scalar import in Mbed TLS, fixed by constant-time `read_scalar`.
+- `modules/openthread/src/ecp_provider.c`: constant-time `read_scalar` and `read_point`, the
+  address-only generator test, candidate-then-commit, the one-term muladd composition; reused.
+- Mbed TLS 3.6.8 (pinned): `mbedtls_ct_compiler_opaque` and `MBEDTLS_CT_ASM`
+  (`library/constant_time_impl.h`), the model for `p256-ct`'s barrier; randomized Jacobian
+  coordinates in the comb (`ecp.c:1679-1720`, only with `f_rng`, `:2076-2079`); muladd without an
+  RNG (`mbedtls_ecp_muladd_restartable`, `ecp.c:2771`; its shortcuts `mbedtls_ecp_mul_shortcuts`,
+  `ecp.c:2736-2760`); the constant-time inverse of the ECDSA nonce (`ecdsa.c:305`,
+  `bignum_core.c`).
+- `port/espressif/esp/src/cpus/esp_riscv.zig`: `mpcer`, `mpcmr`, `mpccr` CSR definitions, read
+  today by `hal/sleep_h2.zig` and the 802.15.4 driver; the gates use them.
+- [ESP design §9](esp-openthread.md#9-crypto-on-the-accelerators) and `ecc_kat.zig`: known answers,
+  counted runs, the public qualification and its record entry. The secret work extends that image.
+- ESP-IDF v6.1.1 (latest stable): `components/mbedtls/port/ecc/ecc_alt.c` replaces Mbed TLS's
+  multiplication and ignores `f_rng`; `esp_ecc.c` enables the H2 security mode and sends the scalar
+  as is. v6.2-beta1's `ecc_alt.c` is the same file; its `esp_ecc.c` adds `curve_from_len`. Only the
+  default branch adds range checks of the scalar (`esp_ecc.c`), and its coordinate checks in
+  `ecc_alt.c` use `mbedtls_mpi_cmp_*`, which is not constant time. None blinds. This design differs
+  because §5 does not accept an engine mode in place of blinding, and the C6 has no such mode.
+
+## Shared patterns
+
+- [OpenThread §5](openthread.md#5-one-hardware-crypto-provider): provider descriptor, failure
+  classes, fault policy, record per build key, the amended muladd and RNG rules.
+- [ESP design §10](esp-openthread.md#10-entropy): the TRNG behind the image RNG.
+- [ESP32-H2 BLE controller](esp32-h2-ble.md): the ECC block's single owner shared with BLE SMP.
+
+## Evidence
+
+Nothing is implemented; this section is the plan the implementation's evidence follows.
+
+- **Gate G1, disassembly (host, per commit).** Build an object with `-ffunction-sections` (each
+  function in its own section, so every call is a relocation) from a root module at the image's
+  optimize mode made of the core's real callers (the HAL's `multiply_blinded` through `Blinded`,
+  the SMP's checks, the bridge's `valid_jacobian`), each calling the entry point it calls in the
+  tree, which imports `p256-ct` as its own module at ReleaseFast, as images build it. Targets: the
+  ESP target (`-target riscv32-freestanding-eabi -mcpu=generic_rv32+m+a+c+zicsr+zifencei`,
+  `esp_rv32imac_target`), the nRF52 target (`-target thumb-freestanding-eabihf
+  -mcpu=cortex_m4+vfp4d16sp`, `nrf52_target` in `port/nordic/nrf5x/build.zig`) and the EFR32MG24
+  target (`-target thumb-freestanding-eabihf -mcpu=cortex_m33+fp_armv8d16sp`,
+  `port/silabs/efr32/build.zig`), each under ReleaseSmall, ReleaseFast and ReleaseSafe images.
+  Disassemble with relocations (`llvm-objdump -d -r`). In the core's functions, fail on:
+  - a conditional branch (RISC-V `beq`…`bgeu` and their pseudo and compressed forms; Thumb
+    `b<cond>` with or without `.w`/`.n`, `cbz`, `cbnz`);
+  - a Thumb `it` block of any shape;
+  - a jump or call through a register that is not a return (RISC-V `jr`/`jalr` not resolved to a
+    symbol and not a relocated `auipc` pair; Thumb `blx`/`bx` to a register other than `lr`,
+    `mov pc`, `ldr pc`, `tbb`, `tbh`). G1 resolves no register target: a call through a
+    literal-pool address or into an outlined function fails, which is why the module is built at
+    ReleaseFast (Constant-time primitive);
+  - a call relocation to a double-underscore symbol or to `memcpy`, `memset`, `memmove`;
+  - a reference to a function outside the core (an outlined sequence, a caller's code);
+  - indexed memory: a load or store whose address register, or Thumb index register, holds a value
+    derived from data. A taint pass over the function's code in order, exact because a function
+    that passes the branch rule is one basic block: the stack pointer, the argument registers and
+    constants (`lui`, `auipc`, `li`, literal-pool loads) are clean, a register copied or offset
+    by an immediate from a clean one is clean, a load is clean only when it reloads a stack slot
+    that a clean register was stored to (slots tracked through every register holding `sp + c`;
+    a call dirties the 32 bytes behind each frame pointer that has reached a callee, the
+    Constant-time primitive's pointer rule), a call dirties the caller-saved registers, and any
+    other result is dirty when any register it reads is;
+  - an argument register used as data rather than as an address, copied, offset or stored to the
+    frame: a pointer argument the optimizer promoted to the value it points at.
+
+  Over the whole object, fail on a function outside the core that refers to a core function other
+  than an entry point (an inlined body), on an entry point with no symbol, on a listed caller with
+  no relocation to the entry point it must call, and on the scrub: the deepest call chain below
+  the scrub's caller, over its other callees, needing more than the scrub function's frame, a
+  recursive chain, or a stack adjustment G1 cannot parse. The deepest chain is the largest sum of
+  frame sizes along a path of the call graph, a frame being every `sp` decrement in the function
+  (RISC-V `addi sp, sp, −N`; Thumb `push`, `vpush`, `sub sp`), the edges being relocations to
+  functions, address references included. G1 prints it with its chain, per target and image mode.
+
+  What G1 cannot see: a timing difference inside an instruction (a multiply whose latency depends
+  on its operands), code outside the core handling a secret (review, Invariants), and the pointer
+  rule its indexed-memory pass assumes (review of the core's signatures).
+
+  Positive controls in the same run, each of which must fail for its named reason or the check is
+  broken: std's `Scalar.invert`/`mul` and `Fe` operations on RV32 (conditional branches); the core
+  at the image's mode in the Thumb ReleaseSmall builds (register-indirect calls, outlined code);
+  the core with the barrier on the finished mask only, on Thumb (`it` blocks); the core with its
+  entry points as plain `pub fn` on every target and image mode (an inlined entry body, missing
+  entry symbols); a call through a function-pointer table added to the core, on every target
+  (register-indirect jump: RV32 `jalr`, Thumb `blx`); a `switch` on a data byte added to the core
+  (a table load, or the promoted argument); a stack array indexed by a data byte (indexed memory);
+  the driver's scrub cut to 256 bytes (scrub short). The gate is a script in the module's tests,
+  run by `zig build test`, and by the ports' tests for their targets.
+- **Gate G2, on-chip control flow (C6 and H2).** In the KAT image, with interrupts masked, read
+  `mpccr` around Prepare and around the curve check, counting one event per pass: `BRANCH_TAKEN`,
+  then `INST`, then `LOAD`, then `STORE` (`mpcer`, C6/H2 TRM v1.2 Register 1.22; one counter,
+  Register 1.24). Fixed `k` against random `k`, and fixed against random `r`, 256 interleaved pairs
+  each: every count must be identical across all samples (the interval is noise-free), in each
+  optimize mode the record would bind. Positive control: a test build with one branch on a bit of
+  `k` added to Prepare must fail.
+- **Gate G3, low-noise Prepare timing.** The same interval timed in `CYCLE` events with interrupts
+  masked, fixed against random `k`, Welch's t (first and second order). Positive control: a build
+  with a `k`-dependent delay of a few cycles must reach |t| ≥ 4.5; the run prints the smallest
+  delay detected.
+- **F, C6 feasibility image, first.** A mode of the ESP ECC KAT image for the ESP32-C6, before any
+  binding work, in ReleaseSmall:
+  - F0: G1, G2 and G3 pass, with their positive controls failing as they must.
+  - F1, the unblinded engine: `hal.ecc.multiply` timed in cycles, the CC310 classes against random
+    scalars on one point (scalar 2 in place of scalar 1), and the point class. Expected to fail; if
+    every class passes, the harness cannot see a known variable latency and F2 proves nothing.
+  - F2, the blinded prototype through the whole `mbedtls_ecp_mul` call with the image's deployed
+    RNG: the five classes, first-order and second-order (dudect's centred squares) provider t,
+    counted and timed passes, every result compared with software; inner t of the HAL call beside it.
+  - F2 positive control: the same run with a known `k`-dependent delay injected after the calls;
+    the run prints the smallest injected delay its whole-call test detects, which bounds what F2's
+    passes mean.
+  - F3, cost: mean and maximum of blinded key generation, peer multiplication and signing against
+    software, and Prepare alone.
+  - Pass: F0, every F2 class under 4.5 in both orders in one complete run, every result matches, F1
+    shows at least one class at or over 4.5, F2's control is detected, F3's blinded means are below
+    software's. Otherwise the work stops and goes to David with the t values and costs.
+- **Qualification, per key.** F0 and F2 with its control on each chip, revision and optimize mode
+  to bind. On the H2 at revision 1.2 or later both configurations, blinding with the security mode
+  and blinding alone, interleaved in one sitting with the same classes (decision 2). A t at or over
+  4.5 stands until its cause is found. The point class (the CC310's, with the second order)
+  decides whether the key may take secret points; a key whose point class fails binds no secret
+  entry and goes to David with its numbers (Secret point). Per class the KAT prints:
+
+  ```
+  ESPECC whole_ttest_provider <class> config=<blinded|blinded_secure> n=<pairs> t1=<t> t2=<t> inner_t=<t> fixed_max_cycles=<c> random_max_cycles=<c> passes=<bool>
+  ```
+
+  and `ESPECC qualify secret config=<…> qualifies=<bool> gates=<bool> t_under_threshold=<bool>
+  faster=<bool> secret_max_us=<us> revision=<rev>`. A passing key's entry is
+  `{ chip, optimize, revision, public_max_us, secret_max_us }` with a comment naming the board and
+  self-test. A change that can move the figures (Zig, Mbed TLS, OpenThread, the HAL, `p256-ct`,
+  the adapter, the dispatcher) reruns it in the same PR.
+- **BLE SMP qualification (decision 3).** `dh` through `Provider.start`/`step` timed in cycles: the
+  five classes on the private key against random keys, and the point class on the peer key;
+  `key_pair` through a KAT-only hook that supplies the private-key draw, same classes. Gates G1 and
+  G2 cover the SMP's Prepare and checks.
+- **Host tests.** `p256-ct`'s `blinded.zig` with a fake two-call engine (the module's
+  `zig build test`): two calls, neither scalar equal to `k`,
+  call B writes `K` only, product `k·P`; RNG error, four rejections, a silent no-fill and a zero
+  half return `RngFailed` before `begin`; `Busy` at `begin` writes nothing; every engine error after
+  `begin` is a fault and still runs `end`; `r = k` is rejected; `k = 0` and `k ≥ n` are refused
+  before the draw. `ecc.zig` with the fake microzig
+  (`src/hal/test_ecc_h2_microzig.zig`, extended with the operand windows and the PCR fields):
+  release zeroes `K`, `PX`, `PY`, `QX`–`QZ` before reset and power-down, and after a `Timeout` pulses
+  reset first. `p256-ct`: agreement with an integer reference and std over the full 256-bit
+  range of `k` and `r` (top bits set, values around `n` and `2²⁵⁶ − 1`), and each draw mask
+  failing alone (`k = 0`, `k ≥ n`, `r < 2`, `r ≥ n`, `r = k`, either half zero).
+  `ecc_multiply.zig`: `rng_failed` and its status, unbound revision never draws. `ecc_binding.zig`:
+  secret cost refused under `.Debug` and at zero. `modules/openthread` host tests: secret muladd
+  routing (one term above one, both, neither) and the image RNG's failure.
+
+## Open questions
+
+- B1 fallback: if G1 or G2 cannot be met for some optimize mode, that mode binds no secret entry;
+  whether to ship such a mode at all is David's.
+- The H2 Q-window patch: whether mode 3 also writes the Q windows on the C6 is undocumented (its
+  Table 20.3-1 lists none); the C6 zeroes what it has.
+- H2 revisions before 1.2 and a second revision of one key: the record serves one revision per
+  (chip, optimize); serving more needs the key to include the revision and `Whole` to serve a set.
+- OpenThread's DTLS RNG discards DRBG errors (`CryptoSecurePrng`); the draw's checks catch a DRBG
+  that writes nothing or stops between blocks. Drawing `mbedtls_ecp_mul`'s blinding from the image
+  RNG instead (same generator, errors visible) would need a further §5 amendment; David's call.
+- The H2 configuration (decision 2) after its numbers.
+- If a key fails with blinding: software, fixed-time padding, or no secret service on that key.
+- Where the shared Welch accumulator lives, so the nRF and ESP self-tests import one copy
+  (`examples/nordic/nrf5x/src/selftest/welch.zig` today).
+- `hal/ecc.zig` and OpenThread §5 cite C6 TRM v1.2 §20.7 for the C6's lack of a security mode; the
+  register description (§20.9 Register 20.5) says so. Correct the citation in the implementing PR.

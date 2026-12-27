@@ -812,7 +812,8 @@ concern secret scalars, which the adapter declines; its `public` requests use pl
 C6 has no equivalent mode (C6 TRM v1.2 §20.7). A constant-latency mode alone does not satisfy the
 blinding contract. Enabling secret hardware later requires both RNG/blinding integration and
 side-channel review; do not infer eligibility from a function name. BLE's existing HAL/SMP API
-is outside this migration.
+is outside this migration. The blinded secret path proposed for both chips, and the qualification
+that would bind it, is designed in [ESP32-C6/H2 ECC blinded secret multiplication](esp-ecc-blinding.md).
 
 The provider is image-wide because Mbed TLS entry points lack a Node identity. Multiple nodes
 and host tests share its immutable capabilities/policy, with independent hash contexts; host

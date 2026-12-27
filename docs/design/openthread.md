@@ -122,7 +122,7 @@ pin and these boundaries before changing code; no dependency bump is part of thi
 | `SHA256_PROCESS_ALT` | Delete this module-level route. It is adequate for ESP and CC310, but cannot represent a hash that leases a non-restorable engine between updates. A block helper remains an adapter implementation detail. |
 | `mbedtls_ecp_mul[_restartable]` overrides | Keep one module dispatcher at all four public multiply/muladd names, using the ESP force-include/rename technique. A validated whole multiply is preferred when the provider supports the request's secrecy mode and takes the term: every term, or every term but those by the group's generator object, as the descriptor says. The dispatcher reads no coordinate to decide, since the point of a secret request may be secret. This uses ESP's scalar engine and the CC310 job without constructing a new scalar algorithm in the module. |
 | `MBEDTLS_ECP_INTERNAL_ALT` | Use double, add-mixed, normalize and normalize-many behind the same dispatcher when steps exist. This preserves Mbed TLS's comb, scalar handling and randomization for CC310. No hardware `RANDOMIZE_JAC`; RNG runs outside brackets. No `ECP_NO_FALLBACK`: missing capabilities are ordinary software work. |
-| Multiply-add | A module composition, not a required hardware method. Validate both terms first. Through the public verification entry, with both scalars above one: two terms the provider takes use two whole multiplies and the software addition; one such term uses one whole multiply, then the private software copy computes the other term and the sum on a freshly loaded group, with the whole result as a term of scalar one; no such term, and every request through the default entry, uses Mbed TLS's point-step path. ECDSA verification and EC-JPAKE both reach it; a multiply-only hook alone is insufficient. Do not add a native muladd slot before there is a consumer that benefits. |
+| Multiply-add | A module composition, not a required hardware method. Validate both terms first. Through the public verification entry, with both scalars above one: two terms the provider takes use two whole multiplies and the software addition; one such term uses one whole multiply, then the private software copy computes the other term and the sum on a freshly loaded group, with the whole result as a term of scalar one; no such term uses Mbed TLS's point-step path. Through the default entry (secret), a term is taken when the provider binds `secret`, takes the term and the term's own scalar is above one, decided from `check_term`'s constant-time magnitude; its whole multiply gets the image RNG (below), and the other term and the sum run in the private software copy as above; with no such term the request uses the point-step path. ECDSA verification and EC-JPAKE both reach it; a multiply-only hook alone is insufficient. Do not add a native muladd slot before there is a consumer that benefits. |
 | `MBEDTLS_ECP_ALT` | Reject whole-module replacement: it would duplicate group/MPI/key management and software support merely to change arithmetic. |
 | PSA drivers | Reuse capability and multipart-context concepts, not the PSA ABI. This configuration has no PSA core; moving to it would also require tracing the configured legacy EC-JPAKE path. A future PSA migration must prove that coverage, not assume that an ECDH/sign driver accelerates EC-JPAKE point operations. |
 
@@ -160,7 +160,7 @@ upstream Mbed TLS on the caller's output.
 | Member | Arguments and result | Obligation |
 | --- | --- | --- |
 | `Sha256` (associated context type) | `init`, `starts`, `update(bytes)`, `finish(out[32])`, `clone_into(dst)`, `free` | Starts at the SHA-256 IV; owns count, partial block and any lease. No allocation. Clone is an independent continuation, not a copied lease. Free is idempotent and wipes state. The adapter implements the complete Mbed TLS SHA API, including one-shot calls; SHA-224 is rejected since this image does not enable it. |
-| `p256.multiply` (optional) | `run(scalar, affine, secrecy, rng) -> Affine`; `generator: bool`, true unless the descriptor says otherwise | Scalar 1 ≤ k < n, finite valid point. `secrecy` is `secret` or `public`; secret service requires constant-time control flow and blinding, and treats the point as secret like the scalar: EC-JPAKE multiplies by a point derived from its shared secret (Mbed TLS `ecjpake.c:749-750`). The RNG is the exact Mbed TLS callback/context, with its errors preserved. `generator` false leaves terms by the group's generator to steps/software. The dispatcher recognises such a term by the address the caller passed (`point == &group->G`), never by comparing coordinates, and the provider gets no callback that sees a point before `run`, so no route decision reads a value that may be secret. Absence, an unbound mode or a term not taken routes to steps/software before hardware starts. |
+| `p256.multiply` (optional) | `run(scalar, affine, secrecy, rng) -> Affine`; `generator: bool`, true unless the descriptor says otherwise | Scalar 1 ≤ k < n, finite valid point. `secrecy` is `secret` or `public`; secret service requires constant-time control flow and blinding, and treats the point as secret like the scalar: EC-JPAKE multiplies by a point derived from its shared secret (Mbed TLS `ecjpake.c:749-750`). The RNG is the exact Mbed TLS callback/context, with its errors preserved; for a secret muladd term, which carries no caller RNG, it is the image RNG. `generator` false leaves terms by the group's generator to steps/software. The dispatcher recognises such a term by the address the caller passed (`point == &group->G`), never by comparing coordinates, and the provider gets no callback that sees a point before `run`, so no route decision reads a value that may be secret. Absence, an unbound mode or a term not taken routes to steps/software before hardware starts. |
 | `p256.steps` (optional complete set) | `double_jac(out, in)`, `add_mixed(out, jac, affine)`, `normalize_jac(inout)` | Same meanings as the existing CC310 steps. Double accepts infinity; mixed add handles equal/opposite operands. Glue handles input infinity by copying, rejects mixed Q.Z other than 0/1, and canonicalizes result infinity to Mbed TLS (1,1,0). Normalize requires nonzero Z. `normalize_jac_many` validates the entire table before calling normalize per entry. |
 | `fault_policy` | `{ sha256, p256 }`, each `fail` or `retry_software`; both default `fail` | Immutable per image, selected by the image author, not by a node or an untrusted request. Applies to all methods of that operation family. No caller-by-caller weakening during DTLS or signing. |
 
@@ -208,7 +208,7 @@ Mbed TLS clone returns void. Do not copy a peripheral owner token with a C struc
 | --- | --- |
 | No capability, unsupported revision/secrecy, a generator term the provider does not take, or engine busy before acceptance | Select steps/software. This is capability selection, not recovery after a hardware fault; it is permitted under `fail`. Never wait for another hash context's lease. |
 | Invalid scalar, noncanonical/off-curve public point, forbidden infinity, malformed mixed point | Return the Mbed TLS input/key error before dispatch. Do not retry invalid input or reduce a scalar/coordinate to make it valid. Preserve muladd's upstream special scalar rules (0 and ±1), identity results and aliasing through software shortcuts. |
-| RNG failure, allocation failure in Mbed TLS conversion | Propagate the corresponding error, never retry as a hardware fault. A private software retry obtains any new blinding randomness through the original RNG; it does not reuse a failed draw. |
+| RNG failure, allocation failure in Mbed TLS conversion | Propagate the corresponding error, never retry as a hardware fault, never select software as if the provider were unavailable, and never start hardware with a scalar that is not fully blinded. An image-RNG failure is `MBEDTLS_ERR_ECP_RANDOM_FAILED`. A private software retry obtains any new blinding randomness through the original RNG; it does not reuse a failed draw. |
 | Accepted hardware operation times out, faults, or reports an impossible result | Clean up; default `fail` maps to `MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED`. Under explicit `retry_software`, recompute from intact original inputs only after cleanup. A bad hardware output is a fault, not a bad peer key. |
 | Cleanup cannot prove DMA/access ended | Fatal before releasing borrowed storage. Software retry cannot make continuing hardware access safe. |
 
@@ -244,8 +244,30 @@ for secret service, even on a constant-latency engine. The former ESP whole hook
 RNG, so an ESP binding routes secret requests to software until it implements that contract.
 C6's mode is variable latency; H2 revision ≥1.2 has a security mode (C6 TRM v1.2 §20.7; H2 TRM
 v1.2 §20.4.3). Those are hardware features, not a proof of the provider's side-channel safety.
-The initial migration advertises no ESP secret capability until the RNG/blinding contract is
-implemented and reviewed; this changes acceleration, not results. Public ECDSA verify can use
+The ESP contract is the blinded multiplication of
+[esp-ecc-blinding.md](esp-ecc-blinding.md); no ESP secret entry is recorded before it passes its
+gates and qualification; this changes acceleration, not results. Software that handles secret
+values around a provider (scalar arithmetic, range and curve checks, including the bridge's
+`valid_jacobian`) must be branch-free and free of memory accesses indexed by data in the object
+code of every target and optimize mode the image binds, and must not be inlined into a caller
+built at another mode, shown by a disassembly gate built from its callers; source-level masks are
+not enough on RV32, where the compiler turns selects into branches. A whole provider that passes
+the request's point to its engine unmasked qualifies for secret service only on a key whose
+whole-call point class passes, first and second order
+([ESP ECC blinding](esp-ecc-blinding.md#secret-point)). CC310 does not pass the point unmasked: it
+starts from a projective point behind its randomizing bracket ([CC310](nrf-cc310.md)).
+
+The image RNG is OpenThread's crypto generator, `otPlatCryptoRandomGet`: a CTR_DRBG seeded by
+`otPlatCryptoRandomInit` from `otPlatEntropyGet` (the TRNG, per port), reseeded from the same
+source at Mbed TLS's reseed interval. A seed that fails is not caught downstream: the
+`OT_ASSERT` in `otPlatCryptoRandomInit` compiles to nothing in release images (assertions default
+off under `NDEBUG`, which Zig defines for C in ReleaseSmall and ReleaseFast), and the unseeded
+generator then emits a fixed stream without an error until its first reseed. So every `otPlatEntropyGet` an image links
+fills the whole buffer or does not return; this package's implementations call the adapter's
+`noreturn` `fail(.entropy)` on any entropy error
+([ESP ECC blinding](esp-ecc-blinding.md#rng-contract)). The dispatcher adapts it to the `f_rng`
+shape, mapping any OpenThread error to `MBEDTLS_ERR_ECP_RANDOM_FAILED`.
+It is used only for secret muladd terms, which Mbed TLS's muladd API gives no RNG. Public ECDSA verify can use
 the whole engine. Treat every EC-JPAKE multiplication and muladd as secret-capable data,
 including calls lacking `f_rng`; API shape does not prove secrecy. The default public ECP
 symbols classify every request as secret. To retain public verification acceleration without
@@ -255,9 +277,11 @@ verification entry. That entry calls the same dispatcher with `public` classific
 tests prove signing and `ecjpake.c` never use this entry; dependency updates recheck the call
 sites. No global current-operation flag or guess based on RNG presence is used.
 
-Mbed TLS retains its upstream software/step composition for unclassified muladd. Its muladd API
-does not offer the constant-time guarantee of RNG-bearing `ecp_mul`; retaining that legacy
-EC-JPAKE path is not a new claim that the whole protocol is constant-time. The provider must
+Mbed TLS retains its upstream software/step composition for unclassified muladd terms the
+provider does not take, and for the addition of a muladd's two products. Its muladd API does not
+offer the constant-time guarantee of RNG-bearing `ecp_mul`; blinding the taken terms with the
+image RNG, and retaining the legacy addition, is not a new claim that the whole protocol is
+constant-time. The provider must
 not add secret-dependent branches or remove existing randomization. No new scalar algorithm
 is designed here.
 
