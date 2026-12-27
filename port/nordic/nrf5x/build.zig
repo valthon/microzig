@@ -736,6 +736,7 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
                 .root_source_file = b.path("../../../examples/nordic/nrf5x/src/openthread_rcp_uart.zig"),
                 .target = b.graph.host,
             });
+            uart_fixture.addAnonymousImport("spinel_uart", .{ .root_source_file = b.path("../../../examples/shared/spinel_uart.zig") });
             const contract_test = b.addTest(.{
                 .root_module = b.createModule(.{
                     .root_source_file = ot_dep.path("test/rcp_tests.zig"),

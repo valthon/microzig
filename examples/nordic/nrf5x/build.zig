@@ -31,10 +31,17 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&offline.step);
     }
 
+    const spinel_uart = b.dependency("example_support", .{}).path("spinel_uart.zig");
+    const framing_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = spinel_uart,
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(framing_tests).step);
     const rcp_uart_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/openthread_rcp_uart.zig"),
         .target = b.graph.host,
     }) });
+    rcp_uart_tests.root_module.addAnonymousImport("spinel_uart", .{ .root_source_file = spinel_uart });
     test_step.dependOn(&b.addRunArtifact(rcp_uart_tests).step);
     const gate_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest/ble_gate_window.zig"),
@@ -282,6 +289,7 @@ pub fn build(b: *std.Build) void {
             }), .{});
         }
         if (is_rcp) {
+            fw.exe.root_module.addAnonymousImport("spinel_uart", .{ .root_source_file = spinel_uart });
             const openthread = b.dependencyLazy("openthread", .{
                 .target = fw.exe.root_module.resolved_target.?,
                 .optimize = fw_optimize,
