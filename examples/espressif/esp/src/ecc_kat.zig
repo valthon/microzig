@@ -72,7 +72,7 @@ var public_index: u32 = 0;
 /// Faults the KAT reported on purpose, which the provider's fault and retry counts must equal.
 var injected: u32 = 0;
 
-fn counted_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy) ?provider.Failure {
+fn counted_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, _: provider.Rng) ?provider.Failure {
     switch (secrecy) {
         .secret => counts.secret_requests += 1,
         .public => counts.public_requests += 1,
@@ -112,13 +112,13 @@ fn main_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const
 }
 
 /// The timed passes of main's way: the same multiplication with nothing counted around it.
-fn main_timed(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy) ?provider.Failure {
+fn main_timed(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, _: provider.Rng) ?provider.Failure {
     return main_run(out, scalar, point, secrecy);
 }
 
 /// The retry pass's wrapper: the deployed path on the accelerator, then a fault in place of the
 /// product of the chosen public request.
-fn faulting_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy) ?provider.Failure {
+fn faulting_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, _: provider.Rng) ?provider.Failure {
     const failure = adapter.deployed_run(out, scalar, point, secrecy);
     if (secrecy == .secret) return failure;
     defer public_index += 1;

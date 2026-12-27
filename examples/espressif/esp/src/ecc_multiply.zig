@@ -1,9 +1,11 @@
 //! The ECC accelerator's whole P-256 multiplication as OpenThread's provider takes it
-//! (docs/design/esp-openthread.md §9). The accelerator has no blinding and the C6 has no
-//! constant-latency mode, so only `public` requests reach it; a `secret` request is declined
-//! before the engine is touched and runs in Mbed TLS software. So is any request on a chip
-//! revision other than the one the binding's cost was measured on. Free of the HAL, so the host
-//! tests below run it against a fake engine; `ecc_provider.zig` binds it to `hal.ecc`.
+//! (docs/design/esp-openthread.md §9). `run` serves `public` requests on the plain engine call; a
+//! `secret` request is declined before the engine is touched and runs in Mbed TLS software. So is
+//! any request on a chip revision other than the one the binding's cost was measured on.
+//! `run_blinded` is the secret path of docs/design/esp-ecc-blinding.md, the blinded engine call
+//! with the request's RNG; no deployed binding routes to it until a key qualifies. Free of the
+//! HAL, so the host tests below run it against a fake engine; `ecc_provider.zig` binds it to
+//! `hal.ecc`.
 const std = @import("std");
 
 /// What one request came to; the provider maps every case but `done` to its `Failure`.
@@ -45,6 +47,83 @@ pub fn Whole(comptime engine: type, comptime bound_revision: ?u16) type {
             if (bound_revision) |bound| if (engine.revision() != bound) return .unavailable;
             out.* = engine.multiply(scalar.*, point.*) catch |err| return outcome_of(err);
             return .done;
+        }
+
+        /// `out` = `scalar`·`point` through the engine's blinded call, `engine.multiply_blinded`
+        /// (`hal.ecc`), drawing its blinding from `rng`, the request's C RNG (`call`, `context`,
+        /// as Mbed TLS's `f_rng`). On a revision other than the bound one nothing is drawn and
+        /// the engine is not touched. Writes `out` only on `done`; wipes its copies.
+        pub fn run_blinded(out: *engine.Point, scalar: *const [32]u8, point: *const engine.Point, rng: anytype) BlindedOutcome {
+            if (bound_revision) |bound| if (engine.revision() != bound) return .unavailable;
+            var status: RngStatus(@TypeOf(rng)) = .{ .rng = rng };
+            var coordinates: [64]u8 = point.x ++ point.y;
+            defer std.crypto.secureZero(u8, &coordinates);
+            var result: [64]u8 = undefined;
+            defer std.crypto.secureZero(u8, &result);
+            engine.multiply_blinded(scalar, &coordinates, status.as_engine_rng(engine.Rng), &result) catch |err|
+                return blinded_outcome_of(err, status.status);
+            out.* = .{ .x = result[0..32].*, .y = result[32..64].* };
+            return .done;
+        }
+    };
+}
+
+/// Mbed TLS 3.6.8 include/mbedtls/ecp.h: the status for a failed draw that has no status of its
+/// own, as `mbedtls_ecp_mul` uses for its own rejected draws (`ecp.c`).
+pub const ecp_random_failed: c_int = -0x4D00;
+
+/// What one blinded request came to (docs/design/esp-ecc-blinding.md, RNG contract, Failure).
+pub const BlindedOutcome = union(enum) {
+    done,
+    unavailable,
+    invalid_input,
+    hardware_fault,
+    /// The RNG failed, or every draw was rejected: the request fails with this status, never in
+    /// software.
+    rng_failed: c_int,
+};
+
+/// The answer to every error of `hal.ecc.multiply_blinded`. `status` is the last C status the
+/// RNG returned: a nonzero status is passed on; zero means the draws were rejected, which fails
+/// as Mbed TLS fails its own.
+///
+/// - `InvalidScalar`: a scalar outside [1, n), which only a caller other than the dispatcher can
+///   pass; nothing was drawn.
+/// - `RngFailed`: before the engine was touched.
+/// - `Busy`: another caller owns the accelerator, after the draw and before anything was
+///   written. Software takes the request, as for a mode the image does not bind.
+/// - `Timeout`, `InvalidPoint`: a fault of the accelerator, as for `outcome_of`.
+pub fn blinded_outcome_of(err: anytype, status: c_int) BlindedOutcome {
+    return switch (err) {
+        error.InvalidScalar => .invalid_input,
+        error.RngFailed => .{ .rng_failed = if (status != 0) status else ecp_random_failed },
+        error.Busy => .unavailable,
+        error.Timeout => .hardware_fault,
+        error.InvalidPoint => .hardware_fault,
+    };
+}
+
+/// The engine's RNG over a C callback: keeps the callback's last status, and fails the fill when
+/// it is nonzero. A null callback fails with status 0.
+fn RngStatus(comptime Callback: type) type {
+    return struct {
+        rng: Callback,
+        status: c_int = 0,
+
+        const Self = @This();
+
+        fn as_engine_rng(self: *Self, comptime EngineRng: type) EngineRng {
+            return .{ .context = self, .fill = fill };
+        }
+
+        fn fill(context: *anyopaque, buffer: []u8) error{RngFailed}!void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            const call = self.rng.call orelse {
+                self.status = 0;
+                return error.RngFailed;
+            };
+            self.status = call(self.rng.context, buffer.ptr, buffer.len);
+            if (self.status != 0) return error.RngFailed;
         }
     };
 }
@@ -94,8 +173,12 @@ const testing = std.testing;
 const Fake = struct {
     pub const Point = struct { x: [32]u8, y: [32]u8 };
     pub const Error = error{ Timeout, InvalidPoint, InvalidScalar, Busy };
+    pub const BlindedError = error{ InvalidScalar, RngFailed, Busy, InvalidPoint, Timeout };
+    pub const Rng = struct { context: *anyopaque, fill: *const fn (*anyopaque, []u8) error{RngFailed}!void };
     var calls: u32 = 0;
     var answer: Error!Point = undefined;
+    /// The blinded call draws once, then answers this, or the draw's error.
+    var blinded_answer: BlindedError![64]u8 = undefined;
     var chip_revision: u16 = 102;
 
     pub fn revision() u16 {
@@ -107,6 +190,36 @@ const Fake = struct {
         _ = point;
         calls += 1;
         return answer;
+    }
+
+    pub fn multiply_blinded(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) BlindedError!void {
+        _ = scalar;
+        _ = point;
+        calls += 1;
+        var draw: [32]u8 = undefined;
+        try rng.fill(rng.context, &draw);
+        out.* = try blinded_answer;
+    }
+};
+
+const C_Rng = struct {
+    call: ?*const fn (?*anyopaque, [*]u8, usize) callconv(.c) c_int,
+    context: ?*anyopaque,
+};
+
+const TestRng = struct {
+    status: c_int = 0,
+    draws: u32 = 0,
+
+    fn call(context: ?*anyopaque, buffer: [*]u8, len: usize) callconv(.c) c_int {
+        const self: *TestRng = @ptrCast(@alignCast(context.?));
+        self.draws += 1;
+        @memset(buffer[0..len], 0x5c);
+        return self.status;
+    }
+
+    fn c(self: *TestRng) C_Rng {
+        return .{ .call = call, .context = self };
     }
 };
 
@@ -206,4 +319,64 @@ test "the tally's report gives one line per mode and fits its buffer at every co
     const full: Tally.Counts = .{ .done = max, .unavailable = max, .invalid_input = max, .hardware_fault = max };
     tally = .{ .public = full, .secret = full };
     try testing.expectEqual(Tally.report_max, tally.report(&buffer).len);
+}
+
+test "a blinded request returns the engine's product" {
+    Fake.calls = 0;
+    Fake.blinded_answer = product.x ++ product.y;
+    var random: TestRng = .{};
+    var out = untouched;
+    try testing.expectEqual(BlindedOutcome.done, Whole(Fake, 102).run_blinded(&out, &test_scalar, &input, random.c()));
+    try testing.expectEqual(1, Fake.calls);
+    try testing.expectEqual(1, random.draws);
+    try testing.expectEqual(product, out);
+}
+
+test "an RNG failure fails the blinded request with the RNG's own status" {
+    Fake.calls = 0;
+    Fake.blinded_answer = product.x ++ product.y;
+    var random: TestRng = .{ .status = -0x34 };
+    var out = untouched;
+    try testing.expectEqual(BlindedOutcome{ .rng_failed = -0x34 }, Whole(Fake, null).run_blinded(&out, &test_scalar, &input, random.c()));
+    try testing.expectEqual(untouched, out);
+}
+
+test "rejected draws fail the blinded request as Mbed TLS fails its own" {
+    Fake.calls = 0;
+    Fake.blinded_answer = error.RngFailed;
+    var random: TestRng = .{};
+    var out = untouched;
+    try testing.expectEqual(BlindedOutcome{ .rng_failed = ecp_random_failed }, Whole(Fake, null).run_blinded(&out, &test_scalar, &input, random.c()));
+    try testing.expectEqual(untouched, out);
+    const no_callback: C_Rng = .{ .call = null, .context = null };
+    try testing.expectEqual(BlindedOutcome{ .rng_failed = ecp_random_failed }, Whole(Fake, null).run_blinded(&out, &test_scalar, &input, no_callback));
+}
+
+test "every blinded engine error has its answer and leaves the output alone" {
+    const cases = [_]struct { Fake.BlindedError, BlindedOutcome }{
+        .{ error.InvalidScalar, .invalid_input },
+        .{ error.Busy, .unavailable },
+        .{ error.Timeout, .hardware_fault },
+        .{ error.InvalidPoint, .hardware_fault },
+    };
+    for (cases) |case| {
+        Fake.blinded_answer = case[0];
+        var random: TestRng = .{};
+        var out = untouched;
+        try testing.expectEqual(case[1], Whole(Fake, null).run_blinded(&out, &test_scalar, &input, random.c()));
+        try testing.expectEqual(untouched, out);
+    }
+}
+
+test "a blinded request on a revision other than the bound one never draws" {
+    Fake.calls = 0;
+    Fake.blinded_answer = product.x ++ product.y;
+    defer Fake.chip_revision = 102;
+    Fake.chip_revision = 101;
+    var random: TestRng = .{};
+    var out = untouched;
+    try testing.expectEqual(BlindedOutcome.unavailable, Whole(Fake, 102).run_blinded(&out, &test_scalar, &input, random.c()));
+    try testing.expectEqual(0, random.draws);
+    try testing.expectEqual(0, Fake.calls);
+    try testing.expectEqual(untouched, out);
 }

@@ -497,8 +497,8 @@ bridge's rows are done, the others planned:
 | `ecp_bridge.zig` `microzig_ecp_multiply`, `microzig_ecp_has_multiply` | std curve check; mode query | `p256-ct` check (`ecp_checks.valid_affine`), done; `has_multiply(0)` bound once a secret entry exists, planned | — |
 | `ecp_bridge.zig` `microzig_steps_double`, `_add`, `_normalize` | std curve check | `ecp_checks.valid_jacobian`, `valid_normalized` on `p256-ct`, done | same verdicts |
 | `provider.zig` `Multiply` | `secret_max_us` null on ESP | from the record | meaning as ESP's `public_max_us` |
-| `ecc_provider.zig` `run`, `deployed_run`, `kat_run` | `Rng` discarded; secret declined | `Rng` passed, wrapped with its status | `rng_failed(status)` |
-| `ecc_multiply.zig` `Whole.run`, `outcome_of` | `!public` → `unavailable` | secret → engine's blinded call; `Outcome.rng_failed`; switch stays exhaustive | `Busy` only before acceptance |
+| `ecc_provider.zig` `run`, `deployed_run`, `kat_run`, `blinded_run` | `Rng` discarded; secret declined | `Rng` passed to `kat_run`; `blinded_run` serves a secret request on the blinded path with the request's `Rng`, wrapped with its status, done; `deployed_run` still declines secret requests until a key qualifies | `rng_failed(status)` |
+| `ecc_multiply.zig` `Whole.run`, `outcome_of` | `!public` → `unavailable` | `Whole.run_blinded` beside `run`: the bound revision checked before any draw, then the engine's blinded call; `BlindedOutcome.rng_failed` carries the status; both switches exhaustive; `run`'s `Outcome`, which the tally counts, unchanged, done | `Busy` only before acceptance |
 | `ecc_binding.zig` `Entry`, `bind`, `record_error` | `{ chip, optimize, revision, public_max_us }`, one entry per key | adds `secret_max_us`; `record_error` refuses a zero secret cost and a secret cost under `.Debug` | one entry per key, one revision per entry, as today |
 | `ecc_kat.zig` | `adapter_secret_declined`; `secret qualifies=false reason=no_blinding` | becomes `adapter_secret_served` on a bound revision and `adapter_secret_declined_other_revision` otherwise; gates, feasibility mode, secret qualification | Evidence |
 | `selftest_ecc.zig` | known answers through `multiply` | adds `multiply_blinded` with a fixed test RNG and a failing RNG | — |
@@ -816,6 +816,9 @@ implementation's evidence follows.
   in either call reset is pulsed first and no operand is written while the engine runs; an RNG
   failure and `Busy` write no register; the engine scrub runs once on every return, after the
   release.
+  `ecc_multiply.zig`: the blinded product, `rng_failed` with the RNG's status, rejected draws as
+  `MBEDTLS_ERR_ECP_RANDOM_FAILED`, every engine error's answer with the output untouched, and a
+  revision other than the bound one never drawing.
   Planned: `ecc_binding.zig`: secret cost refused under `.Debug` and at zero. `modules/openthread`
   host tests: secret muladd routing (one term above one, both, neither) and the image RNG's failure.
 
