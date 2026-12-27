@@ -52,6 +52,11 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
     }) });
     const test_step = b.step("test", "Run host tests and link firmware probes");
+    const ble_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/ble_selftest_link.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(ble_tests).step);
     test_step.dependOn(&b.addRunArtifact(reporter_tests).step);
     test_step.dependOn(&b.addRunArtifact(power_cycle_tests).step);
     test_step.dependOn(&b.addRunArtifact(reset_tests).step);
@@ -83,6 +88,7 @@ pub fn build(b: *std.Build) void {
     driver_config.addOption(bool, "asserts", true);
     const drivers = b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/root.zig"), .target = b.graph.host });
     drivers.addOptions("config", driver_config);
+    ble_tests.root_module.addImport("drivers", drivers);
     const link_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/ieee802154_link_tests.zig"),
         .target = b.graph.host,
@@ -109,7 +115,7 @@ pub fn build(b: *std.Build) void {
 
     add_radio_rejection_tests(b, mb, test_step);
 
-    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest", "ble_observer" }) |name| {
+    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest", "ble_observer", "ble_selftest" }) |name| {
         if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
         const bluetooth = std.mem.startsWith(u8, name, "ble_");
         const radio = bluetooth or std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
@@ -120,7 +126,7 @@ pub fn build(b: *std.Build) void {
             continue;
         }
         const board = mb.ports.efr32.boards.seeed_xiao_mg24;
-        const storage = std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest") or std.mem.eql(u8, name, "crypto_selftest");
+        const storage = std.mem.eql(u8, name, "ble_selftest") or std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest") or std.mem.eql(u8, name, "crypto_selftest");
         const target = if (storage)
             storage_target(b, board, std.mem.eql(u8, name, "crypto_selftest"))
         else if (std.mem.eql(u8, name, "boot_selftest")) blk: {
@@ -134,6 +140,12 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
         });
+        if (std.mem.eql(u8, name, "ble_selftest")) {
+            const config = b.addOptions();
+            config.addOption(?u32, "packets", b.option(u32, "ble-buffer-memory", "Controller packet bytes for the stress sweep"));
+            config.addOption(?usize, "heap", b.option(usize, "ble-heap-size", "Controller heap bytes for the stress sweep"));
+            firmware.exe.root_module.addOptions("ble_memory", config);
+        }
         if (std.mem.eql(u8, name, "sleep_selftest")) {
             const config = b.addOptions();
             config.addOption([]const u8, "variant", if (sleep_variant) |variant| @tagName(variant) else "standard");

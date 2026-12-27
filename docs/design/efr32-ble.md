@@ -2,7 +2,7 @@
 
 Covers: port/silabs/efr32/src/hal/radio/
 
-Status: implemented.
+Status: implemented. The self-test runs on a XIAO MG24 with an ESP32-H2 as its peer.
 
 Sources: "LL" is the public headers and the Zlib sources of the Bluetooth controller in Simplicity SDK 2026.12.0,
 `bluetooth_le_controller/`, cited by file or symbol. "RAIL" is `sl_rail.h` of the same SDK. "Core" is the Bluetooth Core
@@ -415,3 +415,37 @@ Host tests run the state machine with a fake controller behind `ble_calls.zig`, 
 packets and fail at every step of a call, also between the check of the phase in SW0 and its call into the library,
 before and after it has accepted a packet. Heap, pools, generator
 and the descriptors of the CCM have tests of their own.
+
+[`ble_selftest`](../../examples/silabs/efr32/src/ble_selftest.zig) runs on a XIAO MG24 with the shared host. Its peer is
+an ESP32-H2 with [`ble_mg24_peer`](../../examples/espressif/esp/src/ble_mg24_peer.zig). The
+[README](../../examples/silabs/efr32/README.md#bluetooth-le-self-test) has how to build and read it.
+
+- **Verdict.** `PASS` needs every part, no controller fault and no engine failure that the test did not inject, judged
+  after the last line of a part. Only a first scan that does not find the peer is `NO_PEER`, and then the run is
+  `INCOMPLETE`.
+- **After a failure** the parts that build on it are skipped. No polling, Engine failure and Fault open their own links,
+  so they still run after a failure in Flash or in one of themselves, from an HCI reset and with the bond kept. The
+  verdict stays `FAIL`.
+- **Lost connections.** A new connection can end with 0x3E, Connection Failed to be Established, if the first packets
+  are lost (Core Vol 6 Part B §4.5.2). Both centrals try up to three times for that reason only, and count it in the
+  line of the part.
+- **Resets.** Fault resets the chip, since a fault is final. Backup RAM carries the number of boots, the time, the
+  verdict and a random token over a reset. A record is used up when it is read, and is read back before the reset, so
+  the image cannot restart for ever. Any other reset starts a new run.
+- **Measurements** are maxima in CPU cycles. The time in SW0 includes interrupts above it. In this image a further mask
+  surrounds each call of the AES engine, so the longest masked section is an upper bound. The library's own sections are
+  not measured.
+
+| Part | Shows |
+| --- | --- |
+| Start | the address is that of DEVINFO, and the supported commands arrive. Twenty HCI resets are each answered, without a restart of the chip and with the same memory use. PendSV keeps its priority |
+| CCM | the Core's sample data, and random packets of every length against software AES, through the functions that the library calls: encryption, decryption, and a wrong MIC with a wiped payload, each within its limit |
+| Scan and advertise | the MG24 finds the peer, and the peer finds the MG24 by name and public address and connects |
+| Peripheral and central | in each role, values written and read back, and numbered notifications acknowledged in order |
+| Pairing | Numeric Comparison with the same number on both sides, then a new link encrypted from the stored bond. The test accepts the number by itself, so it shows the protocol and not a human check |
+| Load | 64 numbered notifications on an encrypted link while the MG24 computes P-256 key pairs, in bursts longer than 50 ms without a poll. None is lost or out of order |
+| Flash | [page erases](#flash-writes-during-a-link) at three offsets from a packet, for each set of connection parameters, in the scratch page of the linker script. The link has to carry data afterwards. A trial with the short interval waits under the mask until a radio line is pending, erases a page, and measures how long the interrupt waited. It has to run within 1 ms after the mask is released |
+| No polling | [full packet memory](#memory-under-load), twice. The scan accepts only the peer's address. The peer sends notifications until its own controller returns no credit for 11 s, longer than the supervision timeout, resets, and reports on the next link how many it had handed over. All that it no longer held have to come out in order, the same number in both fills, with ten reports, the disconnection and the answer to a command that was sent meanwhile. Then a new link works |
+| Engine failure | one failed encryption and one failed decryption, injected at the packet engine. Each ends the link at the receiver with a MIC failure, and encrypted data flows again on the next link. The peer looks for the plaintext in the data that it receives; what its controller refused is not visible to it |
+| End of link | the peer resets without a disconnection. The link ends with Connection Timeout after the negotiated time, and a new one works |
+| Fault | an assertion with a packet waiting, and a fault inside `send_command`. Each entry point answers as in [table 4](#4-entry-points--phases), latched interrupts do not enter the library, and the peer sees the link time out |

@@ -1502,6 +1502,7 @@ pub fn build(b: *std.Build) void {
             .flashless = false,
             .lwip = true,
         } },
+        .{ .name = "ble_mg24_peer", .file = "src/ble_mg24_peer.zig", .chips = &.{.esp32_h2}, .ble = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ble_hci", .file = "src/selftest_ble_hci.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .ble = true, .features = .{ .image_boot_only = true } },
         .{ .ble = true, .name = "selftest_ble_gate_peer", .file = "src/selftest_ble_gate_peer.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ble_smp", .file = "src/selftest_ble_smp.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .ble = true, .features = .{ .image_boot_only = true } },
@@ -2051,6 +2052,12 @@ pub fn build(b: *std.Build) void {
                 options.addOption(SmpMethod, "method", smp_method);
                 options.addOption(?u48, "peer_address", smp_peer_address);
                 fw.exe.root_module.addOptions("smp_options", options);
+            }
+            if (std.mem.eql(u8, example.name, "ble_mg24_peer")) {
+                fw.exe.root_module.addImport("bench", b.createModule(.{
+                    .root_source_file = mz_dep.path("examples/silabs/efr32/src/ble_selftest_link.zig"),
+                    .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+                }));
             }
             if (example.ble_options) add_ble_options(b, fw, ble_scan_seconds, ble_peer_name);
             if (example.ble_options or example.antenna_option) add_antenna_option(b, fw, antenna);
