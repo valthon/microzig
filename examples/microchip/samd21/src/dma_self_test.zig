@@ -57,12 +57,15 @@ const Step = enum(u32) {
     blink,
 };
 
+var current_step: Step = .claims;
+
 fn enter(step: Step) void {
+    current_step = step;
     self_test.enter(step);
 }
 
-/// The other four of the DMAC's channels are for the two rings.
-const channel_count = 8;
+/// Of the DMAC's other channels, four are for the two rings and one is the driver's own.
+const channel_count = 7;
 const magic = 0x31324d44; // "DM21"
 
 const Record = extern struct {
@@ -187,10 +190,10 @@ fn run(record: *Record) void {
     });
     record.other_outcomes[0] = @backingInt(outcome: {
         const refused = refused_access(record, channel, .interrupt);
-        break :outcome if (refused == .ok) after_stop(channels[7], &.{}) else refused;
+        break :outcome if (refused == .ok) after_stop(channels[6], &.{}) else refused;
     });
-    record.other_outcomes[1] = @backingInt(bus_error_during_transfer(record, channel, channels[7]));
-    record.other_outcomes[2] = @backingInt(transfer_before_recovery(channel, channels[7]));
+    record.other_outcomes[1] = @backingInt(bus_error_during_transfer(record, channel, channels[6]));
+    record.other_outcomes[2] = @backingInt(transfer_before_recovery(channel, channels[6]));
     record.mark(.bus_error, record.outcomes[3] == 0 and std.mem.allEqual(u32, &record.other_outcomes, 0));
     enter(.ring_bus_error);
     failing_access = .{ .record = record, .channel = channel };
@@ -227,7 +230,7 @@ fn run_rings(record: *Record, rings: [2]dmac.Ring, channels: []const dmac.Channe
 }
 
 fn clear_watchdog() void {
-    enter(.ring_late);
+    enter(current_step);
 }
 
 fn is_no_channel(claimed: anytype) bool {
@@ -586,8 +589,9 @@ fn measure_beat(record: *Record, channel: dmac.Channel) void {
         record.beat_cycles_min = @min(record.beat_cycles_min, cycles);
         record.beat_cycles_max = @max(record.beat_cycles_max, cycles);
     }
-    // One NeoPixel byte lasts 128 cycles at 48 MHz, and its channel can wait for one other beat.
-    record.mark(.beat_cost, completed and record.beat_cycles_max -| record.empty_cycles < 64);
+    // One NeoPixel byte lasts 128 cycles at 48 MHz. Its channel can wait for the beat in progress and for a word of the
+    // driver's own, so three have to fit.
+    record.mark(.beat_cost, completed and record.beat_cycles_max -| record.empty_cycles < 128 / 3);
 }
 
 fn measure_level_trigger(record: *Record, channel: dmac.Channel) void {

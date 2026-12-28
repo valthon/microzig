@@ -6,7 +6,7 @@ const rules = @import("dmac_rules.zig");
 const testing = std.testing;
 
 const count = rules.channel_count;
-const claimable = count - rules.ring_channel_count;
+const claimable = rules.claimable_count;
 
 /// Applies `CHID` selection, enable protection, flag clearing and the event system. Every method is one register
 /// access. The scheduled event runs before the access with its number, whatever the interrupt
@@ -27,6 +27,7 @@ const Model = struct {
         priority: dmac.Priority = .level0,
         trigger: dmac.Trigger = .software,
     };
+    const Fetch = struct { channel: u4, beats_left: u16 };
     const Event = union(enum) {
         complete: u4,
         bus_error: u4,
@@ -38,6 +39,8 @@ const Model = struct {
         half_beat: u1,
         /// The end of one half and at once of the other one.
         two_halves: u1,
+        /// The DMAC reads the descriptor of the channel for its next beat. The beat comes after the access that follows.
+        fetch: Fetch,
         /// This wait does not end any more.
         never: dmac.Wait,
         /// An interrupt of another peripheral.
@@ -60,6 +63,13 @@ const Model = struct {
     /// Not in the data sheet: after a bus error the DMAC names the failed channel as active, also after its reset.
     /// The next transfer that it serves, on any channel, completes without a copy and ends this state.
     loses_next: bool = false,
+    fetched: ?Fetch = null,
+    /// Seen on the chip: a channel that is disabled while the DMAC reads its descriptor is off at once, but the DMAC
+    /// goes on naming it as active, also after a reset, until another channel is served. That the descriptor is
+    /// written back then is the worst that the data sheet allows (DS 20.6.2.5), and was not seen.
+    held: ?Fetch = null,
+    /// Channels that were enabled while the DMAC still held their old descriptor. It would go on with that one.
+    stale_starts: usize = 0,
     /// A block that has ended since the channel was enabled lost a beat.
     lost: [count]bool = @splat(false),
     requested: ?u4 = null,
@@ -106,6 +116,10 @@ const Model = struct {
     const EventChannel = struct { clocked: bool = false, generator: u7 = 0 };
 
     fn access(model: *Model) void {
+        if (model.fetched) |fetch| {
+            model.fetched = null;
+            model.serve(fetch.channel);
+        }
         if (model.event_at == model.accesses) {
             const event = model.event;
             if (model.then) |then| {
@@ -134,6 +148,10 @@ const Model = struct {
             .half_error => |ring| model.end_half(ring, .bus_error),
             .half_beat => |ring| if (model.moving(ring)) |channel| model.serve(channel),
             .two_halves => |ring| for (0..2) |_| model.end_half(ring, .complete),
+            .fetch => |fetch| {
+                const channel = model.channels[fetch.channel];
+                if (channel.enabled and !channel.waits) model.fetched = fetch;
+            },
             .never => |wait| model.never = wait,
             .isr => |isr| model.waiting_isr = isr,
         }
@@ -150,6 +168,7 @@ const Model = struct {
     fn end(model: *Model, channel: u4, how: End) void {
         const state = &model.channels[channel];
         if (!state.enabled or state.waits) return;
+        model.write_held_back(channel);
         if (how == .bus_error) {
             state.enabled = false;
             state.flags.transfer_error = true;
@@ -225,11 +244,24 @@ const Model = struct {
     /// The DMAC moves a beat of the channel, or loses it.
     fn serve(model: *Model, channel: u4) void {
         const state = &model.channels[channel];
-        if (!state.enabled or state.waits or !model.loses_next) return;
+        if (!state.enabled or state.waits) return;
+        model.write_held_back(channel);
+        if (!model.loses_next) return;
         state.loses_block = true;
         if (state.in_ring) model.lost_beats[channel / 2] += 1;
         model.active = null;
         model.loses_next = false;
+    }
+
+    fn write_held_back(model: *Model, served: u4) void {
+        const held = model.held orelse return;
+        if (held.channel == served) return;
+        model.held = null;
+        const slot = &model.write_back.?[held.channel];
+        slot.* = model.descriptors.?[held.channel];
+        // DS 20.10.1.
+        slot.control.valid = false;
+        slot.count = held.beats_left;
     }
 
     /// The host's pointers do not fit into a descriptor.
@@ -333,7 +365,7 @@ const Model = struct {
             .controller_disabled => return !model.controller_enabled,
             .controller_reset => model.in_controller_reset = false,
             .channel_disabled => return !model.channels[model.selected].enabled,
-            .channel_written_back => return model.active != channel,
+            .channel_written_back => return if (model.held) |held| held.channel != channel else model.active != channel,
             .channel_reset => model.in_channel_reset = false,
             .channel_complete => return model.channels[model.selected].flags.complete,
         }
@@ -351,12 +383,14 @@ const Model = struct {
 
     pub fn disable_channel(model: *Model) void {
         model.access();
-        if (!model.never_ends(.channel_disabled)) model.channels[model.selected].enabled = false;
+        if (model.never_ends(.channel_disabled)) return;
+        model.channels[model.selected].enabled = false;
+        const fetch = model.fetched orelse return;
+        if (fetch.channel == model.selected) model.held = fetch;
     }
 
     pub fn reset_channel(model: *Model) void {
         model.access();
-        std.debug.assert(model.active != model.selected or model.loses_next);
         // DS 20.8.18.
         if (model.channels[model.selected].enabled) return;
         model.channels[model.selected] = .{};
@@ -441,6 +475,7 @@ const Model = struct {
         std.debug.assert(!channel.flags.complete and !channel.flags.transfer_error);
         std.debug.assert(model.descriptors.?[model.selected].control.valid);
         channel.enabled = true;
+        if (model.held) |held| model.stale_starts += @intFromBool(held.channel == model.selected);
         model.lost[model.selected] = false;
         if (channel.in_ring) {
             channel.waits = true;
@@ -1192,6 +1227,21 @@ test "a channel that does not recover from a bus error is stuck until a stop suc
     }
 }
 
+test "a start that has to recover from the bus error of a stuck channel starts its own channel" {
+    var bench: Bench = .{};
+    bench.init();
+    const failing = try bench.claim();
+    const other = try bench.claim();
+    try bench.controller.start(failing, transfer(5, null));
+    bench.model.never = .channel_complete;
+    bench.model.end(failing, .bus_error);
+    try testing.expectEqual(.bus_error, bench.controller.poll(failing));
+    try testing.expectEqual(.stuck, bench.controller.phases[failing]);
+    bench.model.never = null;
+    try bench.controller.start(other, transfer(7, null));
+    try bench.expect_copy(other);
+}
+
 test "a stuck channel's bus error makes the results of the others doubtful until it recovers" {
     for ([_]dmac.Wait{ .channel_disabled, .channel_complete }) |event| {
         var bench: Bench = .{};
@@ -1219,7 +1269,128 @@ test "a stuck channel's bus error makes the results of the others doubtful until
     }
 }
 
-test "stop waits for its own descriptor also after a bus error on another channel" {
+const Stopper = enum { stop, stop_twice_after_a_hang };
+
+/// The DMAC reads the channel's descriptor before one of the accesses of a stop. Returns false when the stop was
+/// over before that.
+fn run_with_fetch(beats_left: u16, how: Stopper, others_run: bool, after: usize, held: *usize) !bool {
+    var bench: Bench = .{};
+    bench.init();
+    const channel = try bench.claim();
+    const other = try bench.claim();
+    try bench.controller.start(channel, transfer(8, null));
+    if (others_run) try bench.controller.start(other, transfer(5, null));
+    bench.model.schedule(after, .{ .fetch = .{ .channel = channel, .beats_left = beats_left } });
+    if (how == .stop_twice_after_a_hang) {
+        bench.model.never = .channel_complete;
+        const before = bench.model.accesses;
+        bench.controller.stop(channel) catch |err| {
+            try testing.expectEqual(error.Timeout, err);
+            try testing.expect(bench.model.held != null and bench.model.accesses - before < 1_100);
+            try testing.expectError(error.Timeout, bench.controller.start(channel, transfer(4, null)));
+            try testing.expectError(error.Timeout, bench.controller.stop(channel));
+            held.* += 1;
+        };
+        bench.model.never = null;
+    }
+    const written = bench.model.write_back.?[channel];
+    try bench.controller.stop(channel);
+    const inside = bench.model.event_at == null;
+    bench.model.event_at = null;
+    if (!std.meta.eql(written, bench.model.write_back.?[channel])) held.* += 1;
+
+    // Nothing of the old transfer is left for the next one.
+    try testing.expectEqual(null, bench.model.held);
+    try testing.expectEqual(Model.Channel{}, bench.model.channels[channel]);
+    if (others_run) try testing.expect(bench.model.channels[other].enabled);
+    const settled = bench.model.write_back.?[channel];
+    try bench.controller.start(channel, transfer(4, null));
+    if (others_run) try bench.expect_copy(other);
+    try testing.expectEqual(settled, bench.model.write_back.?[channel]);
+    try testing.expectEqual(0, bench.model.stale_starts);
+    try bench.expect_copy(channel);
+    return inside;
+}
+
+test "a stop that meets the fetch of the descriptor ends, with or without a channel beside it" {
+    for ([_]Stopper{ .stop, .stop_twice_after_a_hang }) |how| {
+        for ([_]bool{ false, true }) |others_run| {
+            for (1..9) |beats_left| {
+                var held: usize = 0;
+                var after: usize = 0;
+                while (try run_with_fetch(@intCast(beats_left), how, others_run, after, &held)) after += 1;
+                try testing.expect(held > 0);
+            }
+        }
+    }
+}
+
+test "a stop that meets the fetch leaves the others alone when they are served during it" {
+    var bench: Bench = .{};
+    bench.init();
+    const channel = try bench.claim();
+    const other = try bench.claim();
+    for (0..40) |gap| {
+        for ([_]Model.Event{ .{ .beat = other }, .{ .complete = other } }) |event| {
+            var results: Results = .{};
+            try bench.controller.start(channel, transfer(8, null));
+            try bench.controller.start(other, transfer(5, results.callback()));
+            // The third access disables the channel.
+            bench.model.schedule(2, .{ .fetch = .{ .channel = channel, .beats_left = 3 } });
+            bench.model.then = .{ .gap = gap, .event = event };
+            try bench.controller.stop(channel);
+            try testing.expectEqual(null, bench.model.held);
+            while (bench.model.event_at != null) bench.model.access();
+            if (event == .beat) bench.model.end(other, .complete);
+            bench.model.service();
+            try testing.expectEqual(Results{ .done = 1 }, results);
+            try testing.expect(!bench.model.lost[other]);
+        }
+    }
+}
+
+test "a stop that meets the fetch and a bus error on another channel at the same time" {
+    // The error comes before or after the fetch, and somebody has seen it before the stop or not.
+    for ([_]bool{ false, true }) |seen| {
+        for (0..40) |gap| {
+            var bench: Bench = .{};
+            bench.init();
+            const channel = try bench.claim();
+            const failing = try bench.claim();
+            const bystander = try bench.claim();
+            var results: Results = .{};
+            var others: Results = .{};
+            try bench.controller.start(channel, transfer(8, null));
+            try bench.controller.start(failing, transfer(5, results.callback()));
+            try bench.controller.start(bystander, transfer(5, others.callback()));
+            if (seen) {
+                bench.model.never = .channel_complete;
+                bench.model.end(failing, .bus_error);
+                bench.model.service();
+                try testing.expectEqual(.stuck, bench.controller.phases[failing]);
+                bench.model.never = null;
+                bench.model.schedule(2, .{ .fetch = .{ .channel = channel, .beats_left = 3 } });
+            } else {
+                bench.model.schedule(2, .{ .fetch = .{ .channel = channel, .beats_left = 3 } });
+                bench.model.then = .{ .gap = gap, .event = .{ .bus_error = failing } };
+            }
+            try bench.controller.stop(channel);
+            while (bench.model.event_at != null) bench.model.access();
+            try testing.expectEqual(Results{ .bus_errors = 1 }, results);
+            bench.model.end(bystander, .complete);
+            bench.model.service();
+            if (bench.model.lost[bystander]) try testing.expectEqual(Results{ .bus_errors = 1 }, others);
+            if (seen) try bench.controller.stop(failing);
+            for ([_]u4{ channel, failing, bystander }) |next| {
+                try bench.controller.start(next, transfer(4, null));
+                try bench.expect_copy(next);
+            }
+            try testing.expectEqual(0, bench.model.stale_starts);
+        }
+    }
+}
+
+test "a descriptor that stays after a bus error on another channel is written back before the stop ends" {
     var bench: Bench = .{};
     bench.init();
     const failing = try bench.claim();
@@ -1229,24 +1400,12 @@ test "stop waits for its own descriptor also after a bus error on another channe
     bench.model.never = .channel_complete;
     bench.model.end(failing, .bus_error);
     try testing.expectEqual(.bus_error, bench.controller.poll(failing));
+    bench.model.schedule(2, .{ .fetch = .{ .channel = channel, .beats_left = 3 } });
+    try testing.expectError(error.Timeout, bench.controller.stop(channel));
+    try testing.expect(bench.model.held != null);
     bench.model.never = null;
-    bench.model.loses_next = false;
-    bench.model.active = channel;
-    try testing.expectError(error.Timeout, bench.controller.stop(channel));
-    bench.model.active = null;
     try bench.controller.stop(channel);
-}
-
-test "stop waits until the DMAC has written its descriptor back" {
-    var bench: Bench = .{};
-    bench.init();
-    const channel = try bench.claim();
-    try bench.controller.start(channel, transfer(5, null));
-    // The model's reset asserts that the channel is not the active one.
-    bench.model.active = channel;
-    try testing.expectError(error.Timeout, bench.controller.stop(channel));
-    bench.model.active = null;
-    try bench.controller.stop(channel);
+    try testing.expectEqual(null, bench.model.held);
 }
 
 fn stream(half_length: usize, halves: *Halves) dmac.Stream {
@@ -1732,7 +1891,7 @@ test "a wait of the handler that does not end leaves the ring stuck until a stop
 }
 
 test "the stop of a ring tries the other channel if one does not stop" {
-    for ([_]dmac.Wait{ .channel_disabled, .channel_written_back, .channel_reset }) |event| {
+    for ([_]dmac.Wait{ .channel_disabled, .channel_reset }) |event| {
         for (0..2) |refusing| {
             for (0..2) |ends| {
                 var bench: Bench = .{};
@@ -1773,7 +1932,7 @@ test "both rings start and stop in each order beside channels" {
         // The lowest channel.
         var channel = try bench.claim();
         while (bench.claim()) |lower| channel = lower else |_| {}
-        try testing.expectEqual(rules.ring_channel_count, channel);
+        try testing.expectEqual(rules.own_channel + 1, channel);
         var results: Results = .{};
         for (0..10) |i| {
             try bench.controller.start(channel, transfer(5, results.callback()));
@@ -1796,5 +1955,98 @@ test "both rings start and stop in each order beside channels" {
             try bench.expect_off(@intCast(stopped));
             if (stopped == first) try bench.run_halves(&halves[1 - first], 3);
         }
+    }
+}
+
+/// The DMAC reads the descriptor of the moving channel before one of the accesses of the ring's stop. Returns false
+/// when the stop was over before that.
+fn stop_ring_with_fetch(ends: usize, beats_left: u16, hangs: bool, after: usize, held: *usize) !bool {
+    var bench: Bench = .{};
+    bench.init();
+    const ring = try bench.controller.claim_ring();
+    var halves: Halves = .{ .controller = &bench.controller };
+    try bench.controller.start_ring(ring, stream(8, &halves));
+    try bench.run_halves(&halves, ends);
+    const moving: u4 = @intCast(ends % 2);
+    bench.model.schedule(after, .{ .fetch = .{ .channel = moving, .beats_left = beats_left } });
+    if (hangs) {
+        bench.model.never = .channel_complete;
+        const before = bench.model.accesses;
+        bench.controller.stop_ring(ring) catch |err| {
+            try testing.expectEqual(error.Timeout, err);
+            try testing.expect(bench.model.accesses - before < 1_100);
+            try bench.expect_phase(ring, .stuck);
+            for (bench.model.channels[0..2]) |channel| try testing.expect(!channel.enabled);
+        };
+        bench.model.never = null;
+    }
+    const written = bench.model.write_back.?[moving];
+    try bench.controller.stop_ring(ring);
+    const inside = bench.model.event_at == null;
+    bench.model.event_at = null;
+    if (!std.meta.eql(written, bench.model.write_back.?[moving])) held.* += 1;
+    try testing.expectEqual(null, bench.model.held);
+    try bench.expect_off(ring);
+    try testing.expectEqual(ends, halves.calls);
+
+    const channel = try bench.claim();
+    const settled = bench.model.write_back.?[0..2].*;
+    halves = .{ .controller = &bench.controller };
+    try bench.controller.start_ring(ring, stream(5, &halves));
+    try bench.controller.start(channel, transfer(4, null));
+    try bench.expect_copy(channel);
+    try testing.expectEqual(settled, bench.model.write_back.?[0..2].*);
+    try testing.expectEqual(0, bench.model.stale_starts);
+    try bench.run_halves(&halves, 3);
+    return inside;
+}
+
+test "the stop of a ring that meets the fetch of the descriptor ends, in each half and at each beat" {
+    for ([_]bool{ false, true }) |hangs| {
+        for (0..2) |ends| {
+            for (1..9) |beats_left| {
+                var held: usize = 0;
+                var after: usize = 0;
+                while (try stop_ring_with_fetch(ends, @intCast(beats_left), hangs, after, &held)) after += 1;
+                try testing.expect(held > 0);
+            }
+        }
+    }
+}
+
+test "a ring that pauses stops the channel that has just begun, also in the fetch of its descriptor" {
+    for ([_]bool{ false, true }) |with_error| {
+        var held: usize = 0;
+        for (0..60) |after| {
+            for (0..20) |gap| {
+                var bench: Bench = .{};
+                bench.init();
+                const failing = try bench.claim();
+                const ring = try bench.controller.claim_ring();
+                var halves: Halves = .{ .controller = &bench.controller };
+                try bench.controller.start_ring(ring, stream(5, &halves));
+                try bench.controller.start(failing, transfer(5, null));
+                const cs = bench.model.enter_critical_section();
+                bench.model.end_half(ring, .complete);
+                // The other half ends while the handler arms this one, and its event starts it.
+                bench.model.schedule(after, .{ .half = ring });
+                bench.model.then = .{ .gap = gap, .event = .{ .fetch = .{ .channel = 0, .beats_left = 3 } } };
+                if (with_error) bench.model.end(failing, .bus_error);
+                cs.leave();
+                while (bench.model.event_at != null) bench.model.access();
+                bench.model.service();
+                try testing.expectEqual(0, bench.model.stale_starts);
+                if (bench.model.write_back.?[0].count == 3) held += 1;
+                try testing.expectEqual(@intFromBool(with_error), halves.bus_errors);
+                if (!with_error) try bench.run_halves(&halves, 3);
+                try bench.controller.stop_ring(ring);
+                try bench.controller.stop(failing);
+                try testing.expectEqual(null, bench.model.held);
+                halves = .{ .controller = &bench.controller };
+                try bench.controller.start_ring(ring, stream(5, &halves));
+                try bench.run_halves(&halves, 3);
+            }
+        }
+        if (!with_error) try testing.expect(held > 0);
     }
 }

@@ -451,7 +451,7 @@ the `connect` to the other generator after it and 7 for the last `disconnect`.
 | 0x04 | Version, currently 3 |
 | 0x08–0x0C | Pass and fail bitmasks |
 | 0x10 | Nominal CPU frequency in Hz |
-| 0x14–0x1C | Channels whose copy failed, for beats of 1, 2 and 4 bytes. Bits 4–11 are the runs with `poll` on channels 4 to 11, bits 20–27 those with the interrupt |
+| 0x14–0x1C | Channels whose copy failed, for beats of 1, 2 and 4 bytes. Bits 5–11 are the runs with `poll` on channels 5 to 11, bits 21–27 those with the interrupt |
 | 0x20–0x2C | Outcome codes, below: stop before the first beat, between triggers, in a block, then a bus error and a copy on the same channel |
 | 0x30 | Beats moved when the transfer in the block test was stopped |
 | 0x34 | Result of the access to an address without memory: 0 none, 1 done, 2 bus error |
@@ -461,8 +461,8 @@ the `connect` to the other generator after it and 7 for the last `disconnect`.
 | 0x4C–0x54 | Outcome codes: a bus error and a copy on another channel, a bus error during a transfer on another channel, and a transfer that ends before the error is handled |
 | 0x58–0x6C | What went wrong with rings in checks 8 to 13, one mask for each, below. 0xFFFFFFFF if the check did not run |
 | 0x70 | Halves of rings that ran without a pause |
-| 0x74–0x78 | Transfers on ordinary channels beside rings: ended, and stopped |
-| 0x7C | Rings stopped at a random time |
+| 0x74–0x78 | Transfers on ordinary channels: ended beside rings, and stopped beside them and in check 10 |
+| 0x7C | Rings stopped by check 10 |
 | 0x80 | Late interrupts |
 | 0x84–0x88 | Pauses after them, and those that lost no trigger |
 | 0x8C–0x98 | Late interrupts by the time from the end of the other half to the return of `on_half`: 16 bytes for the 512 CPU cycles before that end, 32 cycles each, the earliest first. 255 stands for more |
@@ -475,17 +475,17 @@ the `connect` to the other generator after it and 7 for the last `disconnect`.
 
 | Bit | Check |
 | --- | --- |
-| 0 | Eight channels and two rings, then `NoChannel` |
+| 0 | Seven channels and two rings, then `NoChannel` |
 | 1 | Copies with every channel and beat size |
 | 2 | Stop before the first beat |
 | 3 | Stop between two triggers |
 | 4 | Stop in the middle of a block |
 | 5 | An address without memory gives `bus_error`, and no other transfer is lost without a report |
 | 6 | A request that is already active starts the transfer |
-| 7 | A software trigger is served within 64 CPU cycles, less those of the measurement |
+| 7 | A software trigger is served within 42 CPU cycles, less those of the measurement |
 | 8 | Each value of a ring from memory arrives in its place |
 | 9 | Both rings make one beat for each trigger, without a pause |
-| 10 | A ring stops at any time, with the beats of all triggers before, and starts again with its first beat |
+| 10 | A ring stops at any time, with the beats of all triggers before, and starts again with its first beat. A ring and a channel also stop while the controller reads their descriptor right after the last beat of another channel |
 | 11 | After a late interrupt a ring goes on, and reports a pause exactly for the half that began late |
 | 12 | Both rings start and stop in each order |
 | 13 | A bus error on a ring or beside it is reported at most once, and the ring works after it |
@@ -499,7 +499,8 @@ Bits of the masks for rings: 0 `start` failed, 1 no half ended in time, 2 halves
 not count up, 4 triggers and beats differ in number between two halves without a report of a pause, 5 wrong first
 beat, 6 wrong beats at the stop, 7 a pause reported for the wrong half, 8 a pause not reported, 9 a bus error where
 none belongs or none where one does, 10 memory changed after the stop, 11 a transfer on an ordinary channel went
-wrong, 12 the late interrupts did not cover the whole time around the end of the other half.
+wrong, 12 the late interrupts did not cover the whole time around the end of the other half, 13 the controller still
+names a stopped channel as the active one.
 
 ### SPI record
 
