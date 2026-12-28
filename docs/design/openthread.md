@@ -426,9 +426,11 @@ them. The image enables its SHA provider with
 against the software stream. The Nordic examples' `crypto-size` build step prints linked
 flash and RAM sizes and the retained private ECP symbols. The ESP OpenThread image binds the
 streaming SHA adapter over `hal.sha` with both policies `retry_software`, and a whole multiply
-over `hal.ecc` for `public` requests only (`generator` true), bound by the nRF image's
-qualification-record rule keyed on the chip and optimize mode. A record entry carries no secret
-cost, and an image whose key has no entry binds nothing; the ESP KAT image binds both modes to measure them, and the record holds the ReleaseSmall
+over `hal.ecc` (`generator` true), bound by the nRF image's qualification-record rule keyed on
+the chip and optimize mode: `public` requests on the plain engine call, and `secret` requests on
+the blinded path only where the entry also carries a secret cost, which its key's secret
+qualification gives ([ESP ECC blinding](esp-ecc-blinding.md#evidence)). An image whose key has
+no entry binds nothing; the ESP KAT image binds both modes to measure them, and the record holds the ReleaseSmall
 entries of its runs on an ESP32-H2-Zero (v1.2) and a XIAO ESP32-C6 (v0.1)
 ([ESP crypto](esp-openthread.md#9-crypto-on-the-accelerators)).
 The RP2350 adapter is planned with its OpenThread image. Board timing and coexistence qualification require the hardware runs below.

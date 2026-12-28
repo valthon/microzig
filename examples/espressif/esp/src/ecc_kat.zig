@@ -79,7 +79,7 @@ fn counted_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *co
     }
     const start = now_us();
     const failure = switch (way) {
-        .deployed => adapter.deployed_run(out, scalar, point, secrecy),
+        .deployed => adapter.deployed_run(out, scalar, point, secrecy, adapter.no_rng),
         .main => main_run(out, scalar, point, secrecy),
     };
     const elapsed = now_us() - start;
@@ -119,7 +119,7 @@ fn main_timed(out: *provider.Affine, scalar: *const provider.Scalar, point: *con
 /// The retry pass's wrapper: the deployed path on the accelerator, then a fault in place of the
 /// product of the chosen public request.
 fn faulting_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, _: provider.Rng) ?provider.Failure {
-    const failure = adapter.deployed_run(out, scalar, point, secrecy);
+    const failure = adapter.deployed_run(out, scalar, point, secrecy, adapter.no_rng);
     if (secrecy == .secret) return failure;
     defer public_index += 1;
     if (failure != null or public_index != fail_public_index) return failure;
@@ -261,14 +261,14 @@ fn adapter_checks(comptime R: type) void {
     // The CDH shared secret.
     defer std.crypto.secureZero(u8, std.mem.asBytes(&out));
     const peer: provider.Affine = .{ .x = cdh_qx, .y = cdh_qy };
-    R.check("adapter_secret_declined", failed_with(adapter.deployed_run(&out, &cdh_secret, &peer, .secret), .unavailable));
-    const done = adapter.deployed_run(&out, &cdh_secret, &peer, .public);
+    R.check("adapter_secret_declined", failed_with(adapter.deployed_run(&out, &cdh_secret, &peer, .secret, adapter.no_rng), .unavailable));
+    const done = adapter.deployed_run(&out, &cdh_secret, &peer, .public, adapter.no_rng);
     R.check("adapter_public_cdh", done == null and std.mem.eql(u8, &out.x, &cdh_shared));
     const zero: provider.Scalar = @splat(0);
-    R.check("adapter_scalar_zero_invalid_input", failed_with(adapter.deployed_run(&out, &zero, &peer, .public), .invalid_input));
+    R.check("adapter_scalar_zero_invalid_input", failed_with(adapter.deployed_run(&out, &zero, &peer, .public, adapter.no_rng), .invalid_input));
     var off_curve = peer;
     off_curve.y[31] ^= 1;
-    R.check("adapter_off_curve_hardware_fault", failed_with(adapter.deployed_run(&out, &cdh_secret, &off_curve, .public), .hardware_fault));
+    R.check("adapter_off_curve_hardware_fault", failed_with(adapter.deployed_run(&out, &cdh_secret, &off_curve, .public, adapter.no_rng), .hardware_fault));
 }
 
 fn ecc_cdh(comptime R: type, group: *c.mbedtls_ecp_group) bool {

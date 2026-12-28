@@ -113,11 +113,15 @@ to a new file or to an existing one).
   wipe); release zeroes them as on the H2, and `q_residue_words` counts what a release left there.
 - `port/espressif/esp/src/hal/radio/ble/smp_hardware.zig` (existing), planned: `key_pair` and `dh`
   call `multiply_blinded`; the debug-key comparison becomes a constant-time comparison.
-- `examples/espressif/esp/src/ecc_multiply.zig:Whole` (existing), planned: `run` takes the secrecy
-  and an RNG; `secret` goes to the engine's blinded call; `Outcome` gains `rng_failed`.
-- `examples/espressif/esp/src/ecc_provider.zig` (existing), planned: `run`, `deployed_run` and
-  `kat_run` take the `provider.Rng`; the adapter's RNG context keeps the C status (RNG contract).
-- `examples/espressif/esp/src/ecc_binding.zig:Entry` (existing), planned: gains `secret_max_us`.
+- `examples/espressif/esp/src/ecc_multiply.zig:Whole`, done: `run_blinded` beside `run`, the
+  engine's blinded call with the request's RNG; `BlindedOutcome.rng_failed` carries the status; the
+  tally counts the blinded path's outcomes, `rng_failed` among them.
+- `examples/espressif/esp/src/ecc_provider.zig`, done: `run`, `deployed_run` and `kat_run` take
+  the `provider.Rng`; the adapter's RNG context keeps the C status (RNG contract); `deployed_run`
+  sends a `secret` request to `blinded_run` where the binding holds a secret cost and the image is
+  not the KAT image (`serves_secret`).
+- `examples/espressif/esp/src/ecc_binding.zig:Entry`, done: gains `secret_max_us`, refused at zero
+  and under Debug.
 - `examples/espressif/esp/src/ecc_kat.zig`, `ecc_kat_rules.zig` (existing), planned: the gates, the
   feasibility mode and the secret qualification (Evidence).
 
@@ -496,20 +500,20 @@ policy, not a fallback for an unqualified or failing RNG. SMP has no software pa
 ### Consumer trace
 
 DRIVER_DESIGN.md §7 for the changed contracts (`multiply_blinded`, `p256_ct.Blinded`, `Whole.run`,
-the bridge's curve checks, `dispatch_muladd`). "Before" is the tree this design started from; the
-bridge's rows are done, the others planned:
+the bridge's curve checks, `dispatch_muladd`). "Before" is the tree this design started from; every
+row is done but `selftest_ecc.zig`'s, which is planned, and the EFR32MG24 row, which is prospective:
 
 | Consumer | Before | With this design | Errors and lifetime |
 | --- | --- | --- | --- |
 | `ecp_provider.c` `mbedtls_ecp_mul_restartable` | secret, caller RNG, ESP answer `unavailable` | blinded result on a qualified key | RNG status reaches Mbed TLS unchanged; output written only on `done` |
 | `ecp_provider.c` `dispatch_muladd` | secret terms never asked | secret term with scalar above one taken, image RNG | image RNG failure returns `MBEDTLS_ERR_ECP_RANDOM_FAILED` |
 | `ecp_provider.c` `read_point` | `microzig_ecp_on_curve` on std `Fe` | on `p256-ct` (`ecp_checks.valid_affine`), done | same verdicts |
-| `ecp_bridge.zig` `microzig_ecp_multiply`, `microzig_ecp_has_multiply` | std curve check; mode query | `p256-ct` check (`ecp_checks.valid_affine`), done; `has_multiply(0)` bound once a secret entry exists, planned | — |
+| `ecp_bridge.zig` `microzig_ecp_multiply`, `microzig_ecp_has_multiply` | std curve check; mode query | `p256-ct` check (`ecp_checks.valid_affine`), done; `has_multiply(0)` bound once a secret entry exists, done | — |
 | `ecp_bridge.zig` `microzig_steps_double`, `_add`, `_normalize` | std curve check | `ecp_checks.valid_jacobian`, `valid_normalized` on `p256-ct`, done | same verdicts |
 | `provider.zig` `Multiply` | `secret_max_us` null on ESP | from the record | meaning as ESP's `public_max_us` |
-| `ecc_provider.zig` `run`, `deployed_run`, `kat_run`, `blinded_run` | `Rng` discarded; secret declined | `Rng` passed to `kat_run`; `blinded_run` serves a secret request on the blinded path with the request's `Rng`, wrapped with its status, done; `deployed_run` still declines secret requests until a key qualifies | `rng_failed(status)` |
+| `ecc_provider.zig` `run`, `deployed_run`, `kat_run`, `blinded_run` | `Rng` discarded; secret declined | `Rng` passed to `kat_run`; `blinded_run` serves a secret request on the blinded path with the request's `Rng`, wrapped with its status, done; `deployed_run` serves secret requests on the blinded path where the key's entry holds a secret cost and the image is not the KAT image, done | `rng_failed(status)` |
 | `ecc_multiply.zig` `Whole.run`, `outcome_of` | `!public` → `unavailable` | `Whole.run_blinded` beside `run`: the bound revision checked before any draw, then the engine's blinded call; `BlindedOutcome.rng_failed` carries the status; both switches exhaustive; `run`'s `Outcome`, which the tally counts, unchanged, done | `Busy` only before acceptance |
-| `ecc_binding.zig` `Entry`, `bind`, `record_error` | `{ chip, optimize, revision, public_max_us }`, one entry per key | adds `secret_max_us`; `record_error` refuses a zero secret cost and a secret cost under `.Debug` | one entry per key, one revision per entry, as today |
+| `ecc_binding.zig` `Entry`, `bind`, `record_error` | `{ chip, optimize, revision, public_max_us }`, one entry per key | adds `secret_max_us`; `record_error` refuses a zero secret cost and a secret cost under `.Debug`, done | one entry per key, one revision per entry, as today |
 | `ecc_kat.zig` | `adapter_secret_declined`; `secret qualifies=false reason=no_blinding` | becomes `adapter_secret_served` on a bound revision and `adapter_secret_declined_other_revision` otherwise; gates and feasibility mode in `ecc_feasibility.zig`, done for the C6; secret qualification | Evidence |
 | `selftest_ecc.zig` | known answers through `multiply` | adds `multiply_blinded` with a fixed test RNG and a failing RNG | — |
 | BLE SMP `smp_hardware.zig` | `ecc.multiply`, unblinded, `std.mem.eql` | `multiply_blinded` with `random`; constant-time debug-key test | all errors `CryptoFailed` |
@@ -1082,8 +1086,11 @@ evidence follows.
   not a leaf, an indirect, unnamed or recursive call; engine calls made under an out-of-line
   `Blinded.run`, with its frame and any function between it and the engine counted; a caller
   reaching no engine call).
-  Planned: `ecc_binding.zig`: secret cost refused under `.Debug` and at zero. `modules/openthread`
-  host tests: secret muladd routing (one term above one, both, neither) and the image RNG's failure.
+  `ecc_binding.zig`: a secret cost binds both modes on its key, and is refused under `.Debug` and
+  at zero. `modules/openthread`'s `test/ecp_routes.c`: secret muladd routing (one term above one,
+  both, neither, a term by the generator object not taken) and the image RNG's failure, which
+  returns `MBEDTLS_ERR_ECP_RANDOM_FAILED` with no step and the output unchanged; the EC-JPAKE
+  exchange's secret counts with its proof checks and key derivation taken.
 
 ## Open questions
 

@@ -3,7 +3,8 @@
 //! `secret` request is declined before the engine is touched and runs in Mbed TLS software. So is
 //! any request on a chip revision other than the one the binding's cost was measured on.
 //! `run_blinded` is the secret path of docs/design/esp-ecc-blinding.md, the blinded engine call
-//! with the request's RNG; no deployed binding routes to it until a key qualifies. Free of the
+//! with the request's RNG, which a deployed image routes `secret` requests to once its key's
+//! record entry holds a secret cost (`ecc_provider.zig`). Free of the
 //! HAL, so the host tests below run it against a fake engine; `ecc_provider.zig` binds it to
 //! `hal.ecc`.
 const std = @import("std");
@@ -136,13 +137,20 @@ pub const Tally = struct {
     public: Counts = .{},
     secret: Counts = .{},
 
-    /// One count per `Outcome`, under its name.
-    pub const Counts = struct { done: u32 = 0, unavailable: u32 = 0, invalid_input: u32 = 0, hardware_fault: u32 = 0 };
+    /// One count per `BlindedOutcome`, under its name; `rng_failed` only on the blinded path.
+    pub const Counts = struct { done: u32 = 0, unavailable: u32 = 0, invalid_input: u32 = 0, hardware_fault: u32 = 0, rng_failed: u32 = 0 };
 
     pub fn record(self: *Tally, public: bool, outcome: Outcome) void {
         const counts = if (public) &self.public else &self.secret;
         switch (outcome) {
             inline else => |tag| @field(counts, @tagName(tag)) +%= 1,
+        }
+    }
+
+    /// A `secret` request's outcome on the blinded path.
+    pub fn record_blinded(self: *Tally, outcome: BlindedOutcome) void {
+        switch (outcome) {
+            inline else => |_, tag| @field(self.secret, @tagName(tag)) +%= 1,
         }
     }
 
@@ -156,15 +164,15 @@ pub const Tally = struct {
         return buffer[0 .. public.len + secret.len];
     }
 
-    const line_format = "P-256 whole {s}: done={d} unavailable={d} invalid_input={d} hardware_fault={d}\r\n";
+    const line_format = "P-256 whole {s}: done={d} unavailable={d} invalid_input={d} hardware_fault={d} rng_failed={d}\r\n";
 
     fn report_line_max(comptime mode: []const u8) usize {
         const max = std.math.maxInt(u32);
-        return std.fmt.count(line_format, .{ mode, max, max, max, max });
+        return std.fmt.count(line_format, .{ mode, max, max, max, max, max });
     }
 
     fn line(buffer: []u8, comptime mode: []const u8, counts: Counts) []const u8 {
-        return std.fmt.bufPrint(buffer, line_format, .{ mode, counts.done, counts.unavailable, counts.invalid_input, counts.hardware_fault }) catch unreachable;
+        return std.fmt.bufPrint(buffer, line_format, .{ mode, counts.done, counts.unavailable, counts.invalid_input, counts.hardware_fault, counts.rng_failed }) catch unreachable;
     }
 };
 
@@ -305,18 +313,24 @@ test "the tally counts each outcome under its request's mode" {
     tally.secret.unavailable = std.math.maxInt(u32);
     tally.record(false, .unavailable);
     try testing.expectEqual(0, tally.secret.unavailable);
+    tally.record_blinded(.done);
+    tally.record_blinded(.{ .rng_failed = -1 });
+    tally.record_blinded(.{ .rng_failed = ecp_random_failed });
+    tally.record_blinded(.hardware_fault);
+    try testing.expectEqual(Tally.Counts{ .done = 1, .hardware_fault = 1, .rng_failed = 2 }, tally.secret);
+    try testing.expectEqual(Tally.Counts{ .done = 2, .invalid_input = 1, .hardware_fault = 1 }, tally.public);
 }
 
 test "the tally's report gives one line per mode and fits its buffer at every count's maximum" {
     var buffer: [Tally.report_max]u8 = undefined;
     var tally: Tally = .{ .public = .{ .done = 3, .hardware_fault = 1 }, .secret = .{ .unavailable = 7 } };
     try testing.expectEqualStrings(
-        "P-256 whole public: done=3 unavailable=0 invalid_input=0 hardware_fault=1\r\n" ++
-            "P-256 whole secret: done=0 unavailable=7 invalid_input=0 hardware_fault=0\r\n",
+        "P-256 whole public: done=3 unavailable=0 invalid_input=0 hardware_fault=1 rng_failed=0\r\n" ++
+            "P-256 whole secret: done=0 unavailable=7 invalid_input=0 hardware_fault=0 rng_failed=0\r\n",
         tally.report(&buffer),
     );
     const max = std.math.maxInt(u32);
-    const full: Tally.Counts = .{ .done = max, .unavailable = max, .invalid_input = max, .hardware_fault = max };
+    const full: Tally.Counts = .{ .done = max, .unavailable = max, .invalid_input = max, .hardware_fault = max, .rng_failed = max };
     tally = .{ .public = full, .secret = full };
     try testing.expectEqual(Tally.report_max, tally.report(&buffer).len);
 }

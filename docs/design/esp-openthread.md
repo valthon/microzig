@@ -694,7 +694,7 @@ reimplemented in `examples/espressif/esp/src/ecc_binding.zig` with an ESP key:
 
 | Image | Binding | Record entry |
 | --- | --- | --- |
-| `openthread_cli_ftd`, `openthread_cli_mtd`, `bench_openthread_wifi`, `thread_ble_commissioning` | The entry for the image's chip (C6 or H2) and optimize mode binds `public_max_us`; no entry binds nothing, and the module is built without whole dispatch. The adapter reads the chip revision at run time and declines a request on any revision but the entry's, so software takes it | `{ chip, optimize, revision, public_max_us }`: what one run of the KAT image measured under exactly that key, on the chip revision of that run, which its `build_key` line printed, naming the board in a comment. `public_max_us` is the largest hold of a `public` request with its software retry. An entry has no secret cost, so no record can bind `secret` requests. At most one entry per key and no zero cost, checked when `build.zig` runs. |
+| `openthread_cli_ftd`, `openthread_cli_mtd`, `bench_openthread_wifi`, `thread_ble_commissioning` | The entry for the image's chip (C6 or H2) and optimize mode binds `public_max_us`; no entry binds nothing, and the module is built without whole dispatch. The adapter reads the chip revision at run time and declines a request on any revision but the entry's, so software takes it | `{ chip, optimize, revision, public_max_us }`: what one run of the KAT image measured under exactly that key, on the chip revision of that run, which its `build_key` line printed, naming the board in a comment. `public_max_us` is the largest hold of a `public` request with its software retry. An entry may also hold `secret_max_us`, the same for a `secret` request on the blinded path, once its key passed the secret qualification ([ESP ECC blinding](esp-ecc-blinding.md#evidence)); it then binds `secret` too. At most one entry per key, no zero cost and no secret cost under Debug, checked when `build.zig` runs. |
 | `openthread_ecc_kat` | Both modes at a cost no admission accepts, whatever the record holds | None |
 
 In a CLI image whose key has no entry in the record (`esp_whole_multiply_record` in
@@ -719,7 +719,8 @@ can only mean what the table says:
 
 | Request or HAL result | Provider answer | Why |
 | --- | --- | --- |
-| `secret` request | `unavailable`, the accelerator untouched | No blinding (Secret scalars and RNG, below); Mbed TLS software takes it |
+| `secret` request, no secret cost bound | `unavailable`, the accelerator untouched | Mbed TLS software takes it (Secret scalars and RNG, below) |
+| `secret` request, secret cost bound | the blinded path's outcome, `hal.ecc.multiply_blinded` with the request's RNG | [ESP ECC blinding](esp-ecc-blinding.md); an RNG failure is `rng_failed` with its status, never software |
 | Product | `done`; the bridge checks it is on the curve | |
 | `error.Busy` | `unavailable` | Another caller owns the accelerator; nothing was written |
 | `error.Timeout` | `hardware_fault` | Retried in software under `retry_software` |
@@ -807,13 +808,14 @@ H2 revision ≥1.2 offers `ECC_MULT_SECURITY_MODE` (H2 TRM v1.2 §20.4.3; ESP-ID
 `components/esp_hal_security/esp32h2/include/hal/ecc_ll.h`), and `hal.ecc.multiply_constant_latency`
 declines on earlier revisions. On v0.0 and v0.1 point multiplication does not run in constant
 time (ESP32-H2 Series SoC Errata, ECC-11400, "Timing Attack-Related Security Vulnerability"). Both
-concern secret scalars, which the adapter declines; its `public` requests use plain
-`hal.ecc.multiply` on every revision.
+concern secret scalars, which the adapter sends only to the blinded path, and only on a key whose
+record entry holds a secret cost; its `public` requests use plain `hal.ecc.multiply` on every
+revision.
 C6 has no equivalent mode (C6 TRM v1.2 §20.9 Register 20.5). A constant-latency mode alone does not satisfy the
 blinding contract. Enabling secret hardware later requires both RNG/blinding integration and
 side-channel review; do not infer eligibility from a function name. BLE's existing HAL/SMP API
-is outside this migration. The blinded secret path proposed for both chips, and the qualification
-that would bind it, is designed in [ESP32-C6/H2 ECC blinded secret multiplication](esp-ecc-blinding.md).
+is outside this migration. The blinded secret path for both chips, and the qualification that
+binds it, is designed in [ESP32-C6/H2 ECC blinded secret multiplication](esp-ecc-blinding.md).
 
 The provider is image-wide because Mbed TLS entry points lack a Node identity. Multiple nodes
 and host tests share its immutable capabilities/policy, with independent hash contexts; host

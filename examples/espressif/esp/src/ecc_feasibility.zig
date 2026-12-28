@@ -469,7 +469,7 @@ var control_delay: u32 = 0;
 fn counted_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, rng: provider.Rng) ?provider.Failure {
     if (secrecy == .public) {
         seen.public_requests += 1;
-        return adapter.deployed_run(out, scalar, point, secrecy);
+        return adapter.deployed_run(out, scalar, point, secrecy, adapter.no_rng);
     }
     seen.secret_requests += 1;
     const start = cycles.read();
@@ -484,7 +484,7 @@ fn counted_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *co
 fn timed_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, rng: provider.Rng) ?provider.Failure {
     if (secrecy == .public) {
         seen.public_requests += 1;
-        return adapter.deployed_run(out, scalar, point, secrecy);
+        return adapter.deployed_run(out, scalar, point, secrecy, adapter.no_rng);
     }
     seen.secret_requests += 1;
     const failure = adapter.blinded_run(out, scalar, point, rng);

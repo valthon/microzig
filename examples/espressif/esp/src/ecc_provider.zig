@@ -1,8 +1,9 @@
 //! The OpenThread image's whole P-256 multiplication on `hal.ecc` (docs/design/esp-openthread.md
-//! §9): `public` requests only, at the cost the image's binding gives (`ecc_binding.zig`), on the
-//! chip revision that cost was measured on. `blinded_run` is the blinded secret path
-//! (docs/design/esp-ecc-blinding.md), which only the KAT image's feasibility mode enters until a
-//! key qualifies.
+//! §9), at the costs the image's binding gives (`ecc_binding.zig`), on the chip revision those
+//! costs were measured on: `public` requests on the plain engine call, and `secret` requests on
+//! the blinded path (`blinded_run`, docs/design/esp-ecc-blinding.md) once the key's record entry
+//! holds a secret cost. The KAT image's own path declines `secret` requests; its feasibility and
+//! qualification modes enter `blinded_run` through their wrappers.
 const microzig = @import("microzig");
 const provider = @import("openthread").crypto_provider;
 const options = @import("thread_crypto_options");
@@ -56,17 +57,29 @@ const Engine = struct {
     pub const revision = chip_revision;
 };
 
-/// The deployed path draws no randomness, so it does not take the request's RNG; the KAT's
-/// wrapper does, for the blinded path.
 fn run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, rng: provider.Rng) ?provider.Failure {
     if (comptime options.kat) if (kat_run) |wrapper| return wrapper(out, scalar, point, secrecy, rng);
-    return deployed_run(out, scalar, point, secrecy);
+    return deployed_run(out, scalar, point, secrecy, rng);
 }
+
+/// Whether the deployed path serves `secret` requests: the binding holds a secret cost, which
+/// only a record entry gives, and this is not the KAT image, whose binding holds a test cost for
+/// its wrappers and whose own path stays the public one it qualifies.
+pub const serves_secret = !options.kat and options.secret_max_us != null;
+
+/// An RNG for a caller that makes `public` requests only; a `secret` request given it fails
+/// closed with `MBEDTLS_ERR_ECP_RANDOM_FAILED`.
+pub const no_rng: provider.Rng = .{ .call = null, .context = null };
 
 /// A request through `hal.ecc.multiply_blinded`, blinded with `rng`, the request's RNG; any
 /// request on a revision the binding was not measured on is declined before anything is drawn.
 /// An RNG failure keeps the RNG's status (`ecc_multiply.zig`, `blinded_outcome_of`).
 pub fn blinded_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, rng: provider.Rng) ?provider.Failure {
+    return failure_of(blinded(out, scalar, point, rng));
+}
+
+/// `blinded_run`'s outcome, which the deployed path also tallies.
+fn blinded(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, rng: provider.Rng) whole.BlindedOutcome {
     const secure_zero = @import("std").crypto.secureZero;
     // The point of a secret request may be secret too (EC-JPAKE): every copy is wiped.
     var input: Engine.Point = .{ .x = point.x, .y = point.y };
@@ -76,11 +89,13 @@ pub fn blinded_run(out: *provider.Affine, scalar: *const provider.Scalar, point:
     defer secure_zero(u8, &product.x);
     defer secure_zero(u8, &product.y);
     const outcome = whole.Whole(Engine, options.revision).run_blinded(&product, scalar, &input, rng);
+    if (outcome == .done) out.* = .{ .x = product.x, .y = product.y };
+    return outcome;
+}
+
+fn failure_of(outcome: whole.BlindedOutcome) ?provider.Failure {
     return switch (outcome) {
-        .done => {
-            out.* = .{ .x = product.x, .y = product.y };
-            return null;
-        },
+        .done => null,
         .unavailable => .unavailable,
         .invalid_input => .invalid_input,
         .hardware_fault => .hardware_fault,
@@ -88,9 +103,15 @@ pub fn blinded_run(out: *provider.Affine, scalar: *const provider.Scalar, point:
     };
 }
 
-/// `run` past the KAT's test: a `secret` request, or any request on a revision the binding was
-/// not measured on, is declined without touching the accelerator.
-pub fn deployed_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy) ?provider.Failure {
+/// `run` past the KAT's test. A `secret` request goes to `blinded_run` with its RNG where the
+/// image `serves_secret`, and is declined without touching the accelerator otherwise; any request
+/// on a revision the binding was not measured on is declined before anything is drawn.
+pub fn deployed_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *const provider.Affine, secrecy: provider.Secrecy, rng: provider.Rng) ?provider.Failure {
+    if (comptime serves_secret) if (secrecy == .secret) {
+        const outcome = blinded(out, scalar, point, rng);
+        tally.record_blinded(outcome);
+        return failure_of(outcome);
+    };
     var product: Engine.Point = undefined;
     const outcome = whole.Whole(Engine, options.revision).run(&product, scalar, &.{ .x = point.x, .y = point.y }, secrecy == .public);
     tally.record(secrecy == .public, outcome);
