@@ -81,6 +81,11 @@ pub const DeviceCapabilities = struct {
     default_product: ?Options.IdStringPair = null,
     /// Ports that enable this must supply the signal_resume vtable entry.
     supports_remote_wakeup: bool = false,
+
+    /// Only high speed has bulk packets above 64 bytes (USB 2.0, 5.8.3).
+    fn supports_high_speed(self: DeviceCapabilities) bool {
+        return self.max_packet_size > 64;
+    }
 };
 
 /// Wraps a Descriptor type. Returned by the `create` method of the Descriptor.
@@ -1018,7 +1023,12 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             log.debug("Request for {any} descriptor {}", .{ desc_type, desc_idx });
             return switch (desc_type) {
                 .device => asBytes(&device_descriptor),
-                .device_qualifier => asBytes(comptime &device_descriptor.qualifier()),
+                // It describes the other speed. A device that has only full speed refuses the request
+                // (USB 2.0, 9.6.2).
+                .device_qualifier => if (comptime options.device_capabilities.supports_high_speed())
+                    asBytes(comptime &device_descriptor.qualifier())
+                else
+                    nak,
                 .configuration => asBytes(&config_descriptor),
                 .string => if (options.runtime_serial != null and desc_idx == device_descriptor.serial_s)
                     options.runtime_serial.?().data
@@ -1329,6 +1339,21 @@ test "the controller configures the echo example driver" {
         try std.testing.expectEqualSlices(u8, &packet, dev.last_written_data[0..dev.last_written_len]);
         try std.testing.expectEqual(2, dev.listened);
         try std.testing.expectEqual(max_packet_size, dev.last_listened_len);
+    }
+}
+
+test "only a high-speed device has a device qualifier descriptor" {
+    inline for (.{ .{ 64, null }, .{ 512, &[_]u8{ 10, 6, 0x00, 0x02, 0, 0, 0, 64, 1, 0 } } }) |case| {
+        const max_packet_size, const reply: ?[]const u8 = case;
+        const options = comptime blk: {
+            var opts = test_options();
+            opts.device_capabilities.max_packet_size = max_packet_size;
+            break :blk opts;
+        };
+        const Controller = DeviceController(options, &.{test_configuration(.{ .echo = drivers.EchoExample{} })});
+        var dev: TestDevice = .{ .packet_size = max_packet_size };
+        var ctl: Controller = .init;
+        try expect_setup_reply(&ctl, &dev, test_get_descriptor(0x0600, 10), reply);
     }
 }
 
