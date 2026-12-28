@@ -29,6 +29,7 @@ const Chip = struct {
     program_us: u64 = 600,
     erase_us: u64 = 45_000,
 
+    asleep: bool = false,
     selected: bool = false,
     ignored: bool = false,
     sent: [4 + 2 * SPI_NOR.page_size]u8 = undefined,
@@ -40,6 +41,7 @@ const Chip = struct {
     misuse: ?[]const u8 = null,
     /// Fails the transfer with this number, counted from 1.
     failing_transfer: usize = 0,
+    failing_after_transfer: usize = 0,
     transfers: usize = 0,
     connections: usize = 0,
     /// Holds the caller up once, after a status that says busy.
@@ -66,7 +68,7 @@ const Chip = struct {
     fn connect(ctx: *anyopaque) DatagramDevice.ConnectError!void {
         const chip: *Chip = @ptrCast(@alignCast(ctx));
         if (chip.selected) return error.DeviceBusy;
-        if (chip.clock.time < chip.selectable_from) chip.misuse = "selected too early after power-up";
+        if (chip.clock.time < chip.selectable_from) chip.misuse = "selected before ready";
         chip.selected = true;
         chip.connections += 1;
         chip.clock.time += 50;
@@ -82,10 +84,16 @@ const Chip = struct {
         const sent = chip.sent[0..chip.sent_length];
         if (sent.len == 0 or chip.absent != null) return;
         if (chip.ignored) {
-            if (sent[0] != 0x05) chip.misuse = "a command to a busy chip";
+            if (sent[0] != 0x05 and sent[0] != 0xab) chip.misuse = "a command to a busy chip";
             return;
         }
+        if (chip.asleep and sent[0] != 0xab) chip.misuse = "command while asleep";
         switch (sent[0]) {
+            0xab, 0xb9 => {
+                if (sent.len != 1 or chip.read_length != 0) chip.misuse = "extra power command clocks";
+                chip.asleep = sent[0] == 0xb9;
+                chip.selectable_from = chip.clock.time + @as(u64, if (chip.asleep) 3 else 8);
+            },
             0x06 => if (chip.clock.time >= chip.ignores_writes_until) {
                 chip.write_enabled = true;
             },
@@ -125,6 +133,7 @@ const Chip = struct {
             chip.sent_length += chunk.len;
             chip.clock.time += chunk.len;
         }
+        if (chip.transfers == chip.failing_after_transfer) return error.IoError;
     }
 
     fn writev_then_readv(ctx: *anyopaque, out: []const []const u8, in: []const []u8) (DatagramDevice.WriteError || DatagramDevice.ReadError)!void {
@@ -377,4 +386,43 @@ test "a bus error at any transfer is returned and deselects the chip" {
         try std.testing.expectEqualStrings("text", chip.data[0..4]);
         try chip.check();
     }
+}
+
+test "power commands wait for idle and leave CS high through entry and release" {
+    var chip: Chip = .{ .asleep = true };
+    const flash = try chip.driver();
+    chip.busy_until = chip.clock.time + 500;
+    try flash.deep_power_down();
+    try expect(chip.asleep and chip.clock.time >= chip.selectable_from);
+    try flash.wake();
+    try expect(!chip.asleep and chip.clock.time >= chip.selectable_from);
+    var byte: [1]u8 = undefined;
+    try flash.read(0, &byte);
+    try expect_equal(0xff, byte[0]);
+    chip.busy_until = std.math.maxInt(u64);
+    try expect_error(error.Timeout, flash.deep_power_down());
+    try expect(!chip.asleep);
+    try chip.check();
+}
+
+test "power command bus failures propagate and release CS" {
+    var chip: Chip = .{};
+    const flash = try chip.driver();
+    chip.failing_transfer = chip.transfers + 2;
+    try expect_error(error.IoError, flash.deep_power_down());
+    try chip.check();
+    try flash.deep_power_down();
+    chip.failing_transfer = chip.transfers + 1;
+    try expect_error(error.IoError, flash.wake());
+    try chip.check();
+    try flash.wake();
+    try chip.check();
+    // The chip has the command, and only its report is lost.
+    chip.failing_after_transfer = chip.transfers + 2;
+    try expect_error(error.IoError, flash.deep_power_down());
+    try expect(chip.asleep and chip.clock.time >= chip.selectable_from);
+    chip.failing_after_transfer = chip.transfers + 1;
+    try expect_error(error.IoError, flash.wake());
+    try expect(!chip.asleep and chip.clock.time >= chip.selectable_from);
+    try chip.check();
 }

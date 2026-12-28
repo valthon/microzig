@@ -2,8 +2,8 @@
 
 Covers: port/silabs/efr32/, examples/silabs/efr32/
 
-Status: phases 1 to 4, the driver of phase 5, phase 6 and the Bluetooth driver of phase 7 are implemented. All but
-phase 6 pass their self-tests on a board. The rest describes the intended design.
+Status: phases 1 to 4, the driver of phase 5, phase 6 and the Bluetooth driver of phase 7 are implemented, and so is
+phase 8. All but phase 6 pass their self-tests on a board. The rest describes the intended design.
 
 Sources: "DS" is the EFR32MG24 data sheet Rev 1.2, "RM" the EFR32xG24 reference manual Rev 1.1, "ER"
 the EFR32MG24 errata Rev 0.9, "SCH" Seeed's XIAO MG24 schematic v1.1, and "SDK" Silicon Labs'
@@ -36,7 +36,7 @@ is tried right after the first boot, before any peripheral work depends on it.
 | 5. IEEE 802.15.4 | the driver behind `IEEE802154_Radio`, enhanced MAC included | the shared radio self-tests, then Thread and the radio co-processor examples |
 | 6. [Low power](efr32mg24-low-power.md) | EM1, EM2 and EM4, wake sources, deep sleep with the radio as a second step | timed wake, pin wake, retained memory, and a debugger that still attaches |
 | 7. Bluetooth LE | [the vendor link layer](efr32-ble.md) under the shared [Bluetooth host](ble-host.md), then both radios at once | the Bluetooth self-test; Thread and Bluetooth together |
-| 8. Board extras | the on-board flash and battery voltage | each part's self-test |
+| 8. [Board extras](efr32mg24-peripherals.md#xiao-mg24-flash-and-battery) | the on-board flash and battery voltage | each part's self-test |
 
 Zigbee follows phase 5 when the [stack choice](zigbee.md) covers chips other than Espressif's: the
 stack in use today ships only as Espressif libraries.
@@ -78,7 +78,7 @@ stack in use today ships only as Espressif libraries.
 | D13 to D18 | PB2, PB3, PB0, PB1, PA0, PD2 |
 | User LED | PA7, lit when low |
 | Debug | PA1 SWCLK, PA2 SWDIO, wired to the USB chip |
-| On-board flash | PA6 CS, PB1 data out, PB0 data in, PA0 clock: shared with D15 to D17 |
+| On-board flash | PA6 CS, PB1 MISO (chip DO), PB0 MOSI (chip DI), PA0 clock: shared with D15 to D17 |
 | Antenna switch | PB5 powers it. PB4 low selects the on-board antenna, high the U.FL connector |
 | Battery | PD3 enables the divider, PD4 reads half the voltage |
 | Crystals | 39 MHz (10 pF) and 32.768 kHz (12.5 pF) |

@@ -273,9 +273,74 @@ level. In the test-only PRS capture path stop the producer before draining
 and fail on overcapture. Take modulo counter-width deltas within one wrap.
 Use single-edge capture to avoid TIMER_E302. (RM §§19.3.5–7, ER §2.10.)
 
+## XIAO MG24 flash and battery
+
+SCH sheets 6 and 7 and the PCB pads agree on U8 (P25Q32SH-UXH-IR).
+EUSART0 routes SCLK to PA0, TX to PB0 (DI), RX to PB1 (DO), all on
+ports A/B (DS Table 6.7). PA6 is GPIO CS with R22 pulling up to 3V3.
+Keep CS high, SCLK and DI low and DO disabled when unclaimed.
+
+| Phase and entry | Foreground owner and completion |
+| --- | --- |
+| Open | Claim EUSART0, LDMA 0/1 and the four pads. Keep Host, Device and Adapter stationary. Use mode 0 and the TIMER1 clock from `hal.drivers.clock_device()`. After the power-up delay SPI_NOR sends ABh in case U8 slept through reset. A busy erase ignores it. Poll BUSY before reading JEDEC identity and deriving size. |
+| Awake | Use the shared byte and sector operations. Before B9h poll BUSY with the same one-second limit as erase. A timeout prevents sleep. |
+| Asleep | Send only ABh, without ID clocks. Each power command ends on rising CS. Keep CS high for 20 µs even on transfer error, then retry wake on uncertainty. Puya P25Q32SH v2.0 AC characteristics give tDP 3 µs and tRES1 8 µs. |
+| Battery | Claim PD3 and IADC0 with PD4 and its even analog bus. With the ADC open, raise PD3, wait 10 ms, sample once against ground with a 200 µs deadline, lower PD3 on success or error. No ISR accesses either device. |
+
+### Flash timing
+
+[Puya P25Q32SH v2.0](https://www.puyasemi.com/download_path/%E6%95%B0%E6%8D%AE%E6%89%8B%E5%86%8C/Flash%20%E8%8A%AF%E7%89%87/P25Q32SH_Datasheet_V2.0.pdf),
+Table 5-3-1 limits READ (03h) to 50 MHz. Mode 0 launches on falling
+edges and samples on rising edges (RM §21.3.3.2). Budget 7 ns from
+SCLK low to valid DO (tCLQV at 30 pF) plus 6 ns MISO setup at VSCALE2
+(DS Table 4.44). The low phase must exceed 13 ns. At the default
+78 MHz EM01GRPCCLK plus 40 ppm a tick is 12.82 ns. Divide by two
+misses setup. Divide by three would need a guarantee of equal half
+cycles that the RM does not give. Budget one tick for the shorter
+phase of an odd divider.
+
+Use a 20 MHz ceiling. `spi_logic.divider` rounds 78.00312 / 20 up to
+four (SDIV = 3), giving 19.5 MHz nominal and 25.64 ns per half cycle.
+MISO setup has 12.64 ns to spare. DO can change at the next falling
+edge (tCLQX ≥0), so hold is ≥25.64 ns against −21 ns required.
+SCLK-to-MOSI is −3 to +8 ns, leaving 17.64 ns setup and 22.64 ns
+hold against DI's 2 and 3 ns. Both phases exceed 3.5 ns. At VSCALE1
+(Table 4.45) budget 10 ns MISO setup, −13 ns hold and −6 to +13 ns
+for MOSI. The 39 MHz crystal plan divides by two with the same SCK.
+
+Set normal slew to 6 on A and B in the application as it affects whole
+ports (RM §24.3.3). The DS characterizes consecutive pins on one DBUS
+at 15 pF. U8 uses DBUSAB but the pins are not consecutive. Check timing
+on the board with D15–D17 unloaded. CS setup and hold relative to SCLK
+rising are 5 ns each. No extra whole microsecond is needed. After GPIO
+assertion the host checks the deadline before it can write TXDATA, and
+it waits for TXC after the last falling edge before GPIO release. Even
+one CPU cycle takes 12.82 ns. Reset and configuration between selections
+also cover the 20 ns read and 30 ns write-to-status deselect intervals.
+
+`board_selftest` sets the LDMA ceiling to the same 20 MHz. A 4096-byte
+read with four command/address bytes takes 17 stages of up to 256 bytes,
+at least 1.68 ms on the wire at 19.5 MHz. Report the divider-derived
+SCK and 4096 × 10⁶ / elapsed µs in B/s for the complete post-wake read,
+including the status poll and staging. Compare outside the interval.
+Leave U8 awake for raw SFDP reads after a processor reset.
+
+### Battery voltage
+
+SCH sheet 4 routes VBAT through U6 (TPS22916CYFPR) to equal 10 kΩ
+R17/R18, with no filter capacitor. TI TPS22916 Rev F, Switching
+Characteristics for TPS22916C, gives typical turn-on of 1.7 ms at
+3.6 V and 3 ms at 1.8 V. Allow 10 ms including margin (no specified
+maximum). The divider's 5 kΩ times 0.9 pF sampling capacitance is
+4.5 ns typical. DS Table 4.32 gives full scale VREF/gain. With VBGR
+1.21 V and gain 0.5 the range is 0–2.42 V. A 4.2 V cell or the
+SGM40567-4.2 charger gives 2.1 V, at most 2.121 V with 1% resistors.
+Even 4.4 V gives only 2.222 V. Round code × 4840 / 4096 to mV.
+USB can energize BAT without a cell, so voltage alone cannot prove presence.
+
 ## IADC
 
-IADC0 uses NORMAL, gain 1, OSR 2, 12-bit right-aligned output, internal
+IADC0 uses NORMAL, gain 1 (0.5 for the battery), OSR 2, 12-bit right-aligned output, internal
 1.2 V reference and DEVINFO scale/offset as in SDK `em_iadc.c:IADC_init`.
 Configure CFG0, SCALE0, SCHED0 and CTRL while disabled. GPIO inputs use a
 comptime-claimed pin and the appropriate port/parity ABUS field. Keep the
