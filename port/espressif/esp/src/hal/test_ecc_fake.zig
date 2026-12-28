@@ -67,8 +67,10 @@ var memory_powered = false;
 var int_raw = false;
 var verification = false;
 
+/// Both chips have K, PX, PY and the Q windows (`hal/ecc.zig`, `operand_banks`).
 fn banks(comptime chip: Chip) usize {
-    return if (chip == .h2) 6 else 3;
+    _ = chip;
+    return 6;
 }
 
 fn all_zero(comptime chip: Chip) bool {
@@ -131,7 +133,8 @@ fn start(work_mode: u2) void {
                 const a = product.affineCoordinates();
                 store(1, a.x.toBytes(.big));
                 store(2, a.y.toBytes(.big));
-                // H2 mode 3 leaves the Jacobian result in QX, QY, QZ.
+                // Mode 3 leaves Jacobian data in QX, QY, QZ: the H2's result (H2 TRM v1.2
+                // §20.4.2.3), and on the C6 nonzero words that are not the product (bench #17).
                 store(3, a.x.toBytes(.big));
                 store(4, a.y.toBytes(.big));
                 store(5, @as([31]u8, @splat(0)) ++ .{1});

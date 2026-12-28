@@ -21,9 +21,11 @@ const CPU = microzig.chip.peripherals.ECC_CPU;
 const PCR = microzig.chip.peripherals.PCR;
 const word_suffixes = .{ "0", "1", "2", "3", "4", "5", "6", "7" };
 /// Every operand window the engine has. H2 mode 3 also writes the Jacobian result to QX, QY and
-/// QZ (H2 TRM v1.2 §20.4.2.3, Table 20.3-1); the C6 TRM lists no Q windows (C6 TRM v1.2
-/// Table 20.3-1).
-const operand_banks = if (chip == .esp32_h2) .{ "K", "PX", "PY", "QX", "QY", "QZ" } else .{ "K", "PX", "PY" };
+/// QZ (H2 TRM v1.2 §20.4.2.3, Table 20.3-1). The C6 TRM v1.2 lists no Q windows (Table 20.3-1
+/// ends at PY), but the C6 has them at the H2's offsets: measured on XIAO ESP32-C6, bench #17,
+/// mode 3 writes them and neither reset nor memory power-down clears them (`esp32_c6.zon`).
+const operand_banks = .{ "K", "PX", "PY", "QX", "QY", "QZ" };
+const q_banks = .{ "QX", "QY", "QZ" };
 pub const Error = error{ Timeout, InvalidPoint, InvalidScalar, Busy };
 pub const Curve = enum(u1) {
     p192 = 0,
@@ -246,6 +248,27 @@ fn zero_operands() void {
     }
 }
 
+/// How many of the 24 words of `QX`, `QY` and `QZ` are not zero when an owner powers the engine
+/// up as every request does (`power_up`, reset pulse included), before it writes anything: what
+/// the previous request's release left there for the next owner. The engine is then released as
+/// every request releases it. The count is the evidence for the release rule (the feasibility
+/// image's Q-window wipe check, docs/design/esp-ecc-blinding.md, Evidence, F); the words
+/// themselves never leave the driver.
+pub fn q_residue_words() error{Busy}!u32 {
+    try owner.acquire();
+    defer owner.release();
+    power_up();
+    defer {
+        zero_operands();
+        power_down();
+    }
+    var nonzero: u32 = 0;
+    inline for (q_banks) |bank| {
+        inline for (word_suffixes) |suffix| nonzero += @intFromBool(@field(CPU, bank ++ suffix).read().VALUE != 0);
+    }
+    return nonzero;
+}
+
 /// One P-256 verify-then-multiply (mode 3, C6 and H2 TRM v1.2 §20.4.2.3) on an owned, powered
 /// engine. A null point keeps PX and PY, where the previous call left its result.
 fn run_mode3(point: ?*const [64]u8, k: *const [32]u8) error{Timeout}!bool {
@@ -403,6 +426,32 @@ test "release zeroes every operand window before reset and power-down" {
     try testing.expect(fake.model.zero_at_power_down);
     try testing.expect(!fake.model.wrote_unpowered);
     try testing.expect(fake.model.powered_down);
+}
+
+test "every release leaves the Q windows zero for the next owner" {
+    fake.reset();
+    // The fake's memory holds 0xa5a5_a5a5 at power-on, as an earlier request might have left it.
+    try testing.expectEqual(24, try q_residue_words());
+    try testing.expectEqual(0, try q_residue_words());
+
+    fake.reset();
+    const point = encode(Std.basePoint);
+    _ = try multiply(.p256, test_scalar, .{ .x = point[0..32].*, .y = point[32..64].* });
+    try testing.expectEqual(0, try q_residue_words());
+
+    fake.reset();
+    var random: CounterRng = .{};
+    var out: [64]u8 = undefined;
+    try multiply_blinded(&test_scalar, &point, random.rng(), &out);
+    try testing.expectEqual(0, try q_residue_words());
+    try testing.expect(fake.model.powered_down);
+    try testing.expect(!owner.is_owned());
+
+    fake.reset();
+    try owner.acquire();
+    defer owner.release();
+    try testing.expectError(error.Busy, q_residue_words());
+    try testing.expectEqual(0, fake.model.register_writes);
 }
 
 test "after a Timeout the reset pulse comes before the zeroing" {

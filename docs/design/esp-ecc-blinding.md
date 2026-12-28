@@ -1,6 +1,6 @@
 # ESP32-C6/H2 ECC: blinded secret scalar multiplication (design)
 
-Covers: modules/p256-ct/, modules/openthread/src/ecp_bridge.zig, modules/openthread/src/ecp_checks.zig, modules/openthread/test/g1_bridge.zig, modules/openthread/src/ecp_provider.c, port/espressif/esp/src/hal/ecc.zig, port/espressif/esp/patches/esp32_h2.zon, port/espressif/esp/src/hal/radio/ble/smp_hardware.zig, examples/espressif/esp/src/ecc_multiply.zig, examples/espressif/esp/src/ecc_provider.zig, examples/espressif/esp/src/ecc_binding.zig, examples/espressif/esp/src/ecc_kat.zig, examples/espressif/esp/src/ecc_kat_rules.zig
+Covers: modules/p256-ct/, modules/openthread/src/ecp_bridge.zig, modules/openthread/src/ecp_checks.zig, modules/openthread/test/g1_bridge.zig, modules/openthread/src/ecp_provider.c, port/espressif/esp/src/hal/ecc.zig, port/espressif/esp/patches/esp32_h2.zon, port/espressif/esp/patches/esp32_c6.zon, port/espressif/esp/src/hal/radio/ble/smp_hardware.zig, examples/espressif/esp/src/ecc_multiply.zig, examples/espressif/esp/src/ecc_provider.zig, examples/espressif/esp/src/ecc_binding.zig, examples/espressif/esp/src/ecc_kat.zig, examples/espressif/esp/src/ecc_kat_rules.zig
 
 ## Purpose
 
@@ -102,6 +102,9 @@ to a new file or to an existing one).
   `verify` and `multiply_constant_latency` keep their behaviour for public callers.
 - `port/espressif/esp/patches/esp32_h2.zon`, done: `ECC_CPU` has `QX0`–`QZ7` (H2 TRM
   v1.2 §20.3.3 Table 20.3-1, offsets 0x160–0x1BF), so release can zero them.
+- `port/espressif/esp/patches/esp32_c6.zon`, done: the same 24 words at the same offsets, which
+  the C6 TRM v1.2 does not list (Table 20.3-1 ends at `PY`) but the C6 has (Evidence, F, Q-window
+  wipe); release zeroes them as on the H2, and `q_residue_words` counts what a release left there.
 - `port/espressif/esp/src/hal/radio/ble/smp_hardware.zig` (existing), planned: `key_pair` and `dh`
   call `multiply_blinded`; the debug-key comparison becomes a constant-time comparison.
 - `examples/espressif/esp/src/ecc_multiply.zig:Whole` (existing), planned: `run` takes the secrecy
@@ -134,7 +137,7 @@ to a new file or to an existing one).
   Acceptance is the first operand write after the owner is acquired.
 - The intermediate point `Q = r·P` never leaves the engine: call B multiplies the `PX`, `PY`
   contents that call A left.
-- Operand memory (`K`, `PX`, `PY`, and on the H2 `QX`, `QY`, `QZ`) is zeroed while powered and
+- Operand memory (`K`, `PX`, `PY`, `QX`, `QY`, `QZ`, on both chips) is zeroed while powered and
   clocked, before reset and power-down, on every path that wrote it (Release).
 - A secret request on a chip, revision or optimize mode without a qualified secret entry never
   reaches the accelerator: the record holds no secret entry and the request runs in software as
@@ -474,6 +477,7 @@ policy, not a fallback for an unqualified or failing RNG. SMP has no software pa
 | Inputs affine; Jacobian modes complete `Z = 1` | C6 and H2 TRM v1.2 §20.4.2.4 | no projective blinding | — |
 | Mode 3 verifies, then multiplies; outputs in `PX`, `PY` | C6 TRM v1.2 §20.4.2.3; H2 TRM v1.2 §20.4.2.3 | both calls mode 3; call B reuses `PX`, `PY` | `blinded.zig`: call B writes `K` only |
 | H2 mode 3 also writes `Jx`, `Jy`, `Jz` to `QX`, `QY`, `QZ` | H2 TRM v1.2 §20.4.2.3, Table 20.3-1 | Release zeroes the Q windows (patch) | `ecc.zig` test with the fake microzig: every window zero after release, before reset |
+| C6 mode 3 writes the same 24 words, which neither reset nor memory power-down clears | not in the C6 TRM v1.2 (Table 20.3-1 ends at `PY`); measured on XIAO ESP32-C6, bench #17 (Evidence, F) | Release zeroes them as on the H2 (patch) | the same `ecc.zig` tests on the C6 model; on the board, the Q-window wipe check |
 | Jacobian modes leave `Qz` in `K` on the C6 | C6 TRM v1.2 §20.4.2.4 | `K` zeroed on release | same test, C6 windows |
 | `SECURITY_MODE = 1`: constant latency, modes 0, 3, 4, 7 | H2 TRM v1.2 §20.4.3, `ECC_MULT_SECURITY_MODE` | H2 ≥ 1.2, per decision 2 | `require_h2_security_mode` test (existing) |
 | ESP-IDF sets the security mode from revision 1.2 | ESP-IDF v6.1.1 `esp32h2/include/hal/ecc_ll.h` (`>= 102`) | `require_h2_security_mode` (existing) | same |
@@ -826,8 +830,6 @@ implementation's evidence follows.
 
 - B1 fallback: if G1 or G2 cannot be met for some optimize mode, that mode binds no secret entry;
   whether to ship such a mode at all is David's.
-- The H2 Q-window patch: whether mode 3 also writes the Q windows on the C6 is undocumented (its
-  Table 20.3-1 lists none); the C6 zeroes what it has.
 - H2 revisions before 1.2 and a second revision of one key: the record serves one revision per
   (chip, optimize); serving more needs the key to include the revision and `Whole` to serve a set.
 - OpenThread's DTLS RNG discards DRBG errors (`CryptoSecurePrng`); the draw's checks catch a DRBG
