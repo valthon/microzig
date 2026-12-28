@@ -21,7 +21,8 @@ pub fn build(b: *std.Build) void {
     const p4_revision = b.option(enum { v1, v3 }, "p4_revision", "ESP32-P4 silicon family (default v3)") orelse .v3;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
     const app_partition_size = b.option(u32, "app_partition_size", "App slot size in bytes for ESP image-boot images, from a custom partition table (default: the ESP-IDF single-app factory slot)");
-    if (app_partition_size == 0) std.process.fatal("-Dapp_partition_size must be nonzero", .{});
+    if (app_partition_size) |size| if (size == 0 or size % 0x1000 != 0)
+        std.process.fatal("-Dapp_partition_size must be a nonzero multiple of the 4 KiB flash sector", .{});
     const coex_elf = b.step("coex-elf", "Install selected IEEE 802.15.4 coexistence ELFs for inspection");
     const nvs_test_table_offset = b.option(u32, "nvs-test-table-offset", "active bootloader partition-table offset for the H2 destructive NVS self-test");
     const flash_test_table_offset = b.option(u32, "flash-test-table-offset", "active bootloader partition-table offset for the destructive flash self-test");
@@ -1625,7 +1626,7 @@ pub fn build(b: *std.Build) void {
     };
 
     const flash_table_writes = b.addWriteFiles();
-    const flash_table_bytes = partition_table_with("mz_flash_test", 0x1000);
+    const flash_table_bytes = partition_table_with("mz_flash_test", 0x1000, 0x100000);
     const flash_table_file = flash_table_writes.add("selftest_flash_partitions.bin", &flash_table_bytes);
     const partition_table = b.createModule(.{
         .root_source_file = mz_dep.path("port/espressif/esp/src/hal/partition_table.zig"),
@@ -2343,6 +2344,7 @@ pub fn build(b: *std.Build) void {
     }
     add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size, antenna);
     add_openthread_examples(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker);
+    add_openthread_wifi_bench(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, wifi_ssid, wifi_password, wifi_auth);
 }
 
 /// OpenThread's command line as a Full and a Minimal Thread Device. The radio driver offers the
@@ -2356,7 +2358,7 @@ fn add_openthread_examples(
     ram_placement_checker: *std.Build.Step.Compile,
 ) void {
     const optimize: std.builtin.OptimizeMode = .small;
-    const table = b.addWriteFiles().add("openthread_cli_partitions.bin", &partition_table_with("openthread", 0x5000));
+    const table = b.addWriteFiles().add("openthread_cli_partitions.bin", &partition_table_with("openthread", 0x5000, 0x100000));
     for ([_]enum { ftd, mtd }{ .ftd, .mtd }) |role| {
         const name = b.fmt("openthread_cli_{t}", .{role});
         if (selected) |pattern| if (std.mem.indexOf(u8, name, pattern) == null) continue;
@@ -2401,6 +2403,90 @@ fn add_openthread_examples(
             install_image(mb, fw, app_partition_size);
             mb.install_firmware(fw, .{ .format = .elf });
         }
+    }
+}
+
+/// OpenThread beside a Wi-Fi station on the ESP32-C6, to measure what the shared radio costs.
+fn add_openthread_wifi_bench(
+    b: *std.Build,
+    mb: *MicroBuild,
+    selected: ?[]const u8,
+    app_partition_size: ?u32,
+    antenna: Antenna,
+    ram_placement_checker: *std.Build.Step.Compile,
+    wifi_ssid: []const u8,
+    wifi_password: []const u8,
+    wifi_auth: []const u8,
+) void {
+    const optimize: std.builtin.OptimizeMode = .small;
+    const name = "bench_openthread_wifi";
+    if (selected) |pattern| if (std.mem.indexOf(u8, name, pattern) == null) return;
+    // Beyond the ESP-IDF single-app slot.
+    const app_size = app_partition_size orelse 0x1c0000;
+    const settings_size = 0x5000;
+    // The images' headers state a 4 MiB flash.
+    const max_app_size = 0x400000 - 0x10000 - settings_size;
+    if (app_size > max_app_size)
+        std.process.fatal("-Dapp_partition_size leaves no room for the settings of " ++ name ++ ": 0x{x} at most", .{@as(u32, max_app_size)});
+    const table = b.addWriteFiles().add("bench_openthread_wifi_partitions.bin", &partition_table_with("openthread", settings_size, app_size));
+    b.getInstallStep().dependOn(&b.addInstallFile(table, "firmware/bench_openthread_wifi_partitions.bin").step);
+    for ([_]TargetEnum{ .esp32_c6, .xiao_esp32_c6 }) |target_enum| {
+        const desc = target_enum.get_target_desc(mb);
+        const fw = mb.add_firmware(.{
+            .name = b.fmt("{s}_{s}", .{ desc.prefix, name }),
+            .target = mb.ports.esp.with_portable_ieee802154_coex(desc.target),
+            .optimize = optimize,
+            .root_source_file = b.path("src/bench_openthread_wifi.zig"),
+        });
+        const target = fw.exe.root_module.resolved_target.?;
+        const openthread = b.dependencyLazy("openthread", .{
+            .target = target,
+            .optimize = optimize,
+            .role = .ftd,
+            .commissioner = true,
+            .cli = true,
+            .sha256_block = true,
+            .p256_multiply = true,
+            .platform_printf = true,
+            .image = b.fmt("{s}_{s}", .{ desc.prefix, name }),
+        }) catch return;
+        fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
+        fw.add_app_import("openthread_console", b.createModule(.{
+            .root_source_file = b.dependency("example_support", .{}).path("openthread_console.zig"),
+            .imports = &.{.{ .name = "lines", .module = b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("lines.zig"),
+            }) }},
+        }), .{});
+        const lwip = b.dependency("lwip", .{
+            .target = target,
+            .optimize = optimize,
+            .include_dir = b.path("src/lwip/include"),
+            .c_macros = &[_][]const u8{"LWIP_RAW=1"},
+        }).module("lwip");
+        lwip.linkLibrary(b.dependency("foundation_libc", .{
+            .target = target,
+            .optimize = optimize,
+            .single_threaded = true,
+            // The radio archives bring their own.
+            .printf = false,
+        }).artifact("foundation"));
+        fw.exe.root_module.addImport("lwip", lwip);
+        const options = b.addOptions();
+        options.addOption([]const u8, "ssid", wifi_ssid);
+        options.addOption([]const u8, "password", wifi_password);
+        options.addOption([]const u8, "auth", wifi_auth);
+        fw.exe.root_module.addOptions("wifi_options", options);
+        fw.exe.root_module.unwind_tables = .none;
+        if (target_enum == .xiao_esp32_c6) add_antenna_option(b, fw, antenna);
+        // The check of the Wi-Fi pair self-tests, whose class of image this is.
+        fw.exe.root_module.strip = false;
+        fw.exe.link_emit_relocs = true;
+        const check = b.addRunArtifact(ram_placement_checker);
+        check.addFileArg(fw.exe.getEmittedBin());
+        check.addArgs(&.{ "--wifi-table", "--radio-fatal" });
+        b.getInstallStep().dependOn(&check.step);
+        install_image(mb, fw, app_size);
+        mb.install_firmware(fw, .{ .format = .elf });
     }
 }
 
@@ -2476,13 +2562,14 @@ const BoardExample = struct {
     antenna_option: bool = false,
 };
 
-// ESP-IDF v6.1.1 partitions_singleapp.csv with one more data partition after the app.
-fn partition_table_with(comptime name: []const u8, size: u32) [0xc00]u8 {
+/// The single-app table of ESP-IDF (v6.1.1 partitions_singleapp.csv), with `app_size` bytes for the
+/// application and a data partition after it.
+fn partition_table_with(comptime name: []const u8, size: u32, app_size: u32) [0xc00]u8 {
     const entries = .{
         .{ "nvs", 1, 2, 0x9000, 0x6000 },
         .{ "phy_init", 1, 1, 0xf000, 0x1000 },
-        .{ "factory", 0, 0, 0x10000, 0x100000 },
-        .{ name, 1, 0x40, 0x110000, size },
+        .{ "factory", 0, 0, 0x10000, app_size },
+        .{ name, 1, 0x40, 0x10000 + app_size, size },
     };
     // Entry and MD5 formats from v6.1.1 gen_esp32part.py.
     var out: [0xc00]u8 = @splat(0xff);

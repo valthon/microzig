@@ -11,9 +11,9 @@ an FTD (router, leader, parent of sleepy children) or an MTD (end device, sleepy
 package later builds the RCP role ([#51](https://github.com/valthon/microzig/issues/51)), so the
 files that role needs depend on nothing else in the package.
 
-It is not a border router, and it does not go through lwIP: OpenThread carries its own IPv6, UDP,
-CoAP, DNS and SRP. nRF52840 comes first, then ESP32-H2. Nothing in the package names a chip.
-
+A node does not go through lwIP: OpenThread carries its own IPv6, UDP, CoAP, DNS and SRP.
+[Thread border router](thread-border-router.md) joins the package to lwIP and a second network.
+nRF52840 comes first, then ESP32-H2. Nothing in the package names a chip.
 
 The radio-only `rcp` role shares the adapter and alarms. Its host owns the Thread stack and
 settings, and the radio adapter remembers spent counters across Spinel resets. See
