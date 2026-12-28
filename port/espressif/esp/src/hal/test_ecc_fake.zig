@@ -26,6 +26,8 @@ pub const ecc_test = struct {
         starts: u32 = 0,
         /// K as written before each START, big-endian.
         start_scalars: [4][32]u8 = undefined,
+        /// MULT_CONF's SECURITY_MODE at each START.
+        start_security_modes: [4]u1 = @splat(0),
         /// PX and PY word writes between the previous START (or reset of the model) and each START.
         point_writes_before_start: [4]u32 = @splat(0),
         point_writes: u32 = 0,
@@ -116,10 +118,11 @@ fn memory_power_changed(comptime chip: Chip, powered: bool) void {
     update_power();
 }
 
-fn start(work_mode: u2) void {
+fn start(work_mode: u2, security_mode: u1) void {
     const index = state.starts;
     state.starts += 1;
     state.start_scalars[index] = bytes_of(0);
+    state.start_security_modes[index] = security_mode;
     state.point_writes_before_start[index] = state.point_writes;
     state.point_writes = 0;
     if (state.hang_on_start == index) {
@@ -284,7 +287,7 @@ const MultConf = struct {
 };
 
 fn mult_conf_written(_: MultConf, new: MultConf) void {
-    if (new.START == 1 and !in_reset and clock_on) start(new.WORK_MODE);
+    if (new.START == 1 and !in_reset and clock_on) start(new.WORK_MODE, new.SECURITY_MODE);
 }
 
 const MultConfRegister = struct {

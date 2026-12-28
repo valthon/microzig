@@ -100,6 +100,9 @@ to a new file or to an existing one).
   `run_mode3`; `read`; `end`: `zero_operands`, `power_down`, release) under one hold, then, on
   every return, a scrub of the stack below its frame (`scrub_engine_stack`, Ownership). `multiply`,
   `verify` and `multiply_constant_latency` keep their behaviour for public callers.
+  `multiply_blinded_security_mode`, H2 only, is the same request with `SECURITY_MODE = 1` in both
+  calls, refused with `UnsupportedRevision` before 1.2; only the H2 qualification image calls it
+  (decision 2).
 - `port/espressif/esp/patches/esp32_h2.zon`, done: `ECC_CPU` has `QX0`–`QZ7` (H2 TRM
   v1.2 §20.3.3 Table 20.3-1, offsets 0x160–0x1BF), so release can zero them.
 - `port/espressif/esp/patches/esp32_c6.zon`, done: the same 24 words at the same offsets, which

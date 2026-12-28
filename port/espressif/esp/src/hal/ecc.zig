@@ -7,6 +7,8 @@
 //! `multiply`, `verify` and `multiply_constant_latency` make no constant-time or fault
 //! resistance claim. `multiply_blinded` is the secret-scalar entry
 //! (docs/design/esp-ecc-blinding.md): the engine never receives the scalar.
+//! `multiply_blinded_security_mode` is the same request with the H2's security mode set in both
+//! calls, for the KAT image's measurement of that configuration only.
 const std = @import("std");
 const microzig = @import("microzig");
 const p256_ct = @import("p256_ct");
@@ -99,8 +101,25 @@ pub const Rng = p256_ct.Rng;
 /// success. Once the request has ended, on every return, the stack below this frame is scrubbed
 /// (`scrub_engine_stack`).
 pub fn multiply_blinded(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) BlindedError!void {
-    var engine: BlindedEngine = .{};
-    const result = p256_ct.Blinded(BlindedEngine).run(&engine, scalar, point, rng, out);
+    var engine: BlindedEngine(false) = .{};
+    const result = p256_ct.Blinded(BlindedEngine(false)).run(&engine, scalar, point, rng, out);
+    scrub_engine_stack();
+    return result;
+}
+
+/// `multiply_blinded` with `SECURITY_MODE` set in both calls: "the execution latency is constant
+/// for a given operation" in point multiplication modes 0, 3, 4 and 7 (H2 TRM v1.2 §20.4.3,
+/// Register 20.5 `ECC_MULT_SECURITY_MODE`). The H2 has the mode from wafer revision 1.2 on
+/// (ESP-IDF v6.1.1 esp32h2/include/hal/ecc_ll.h, `ecc_ll_enable_constant_time_point_mul`, which
+/// sets it at revision 102 and later); an earlier H2 returns `UnsupportedRevision` before
+/// anything is drawn or written. The C6 has no such mode (C6 TRM v1.2 §20.9 Register 20.5,
+/// reserved). No image binds it: the KAT image measures it against `multiply_blinded`
+/// (docs/design/esp-ecc-blinding.md, decision 2).
+pub fn multiply_blinded_security_mode(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) (BlindedError || error{UnsupportedRevision})!void {
+    if (comptime chip != .esp32_h2) @compileError("the ECC security mode is the ESP32-H2's (H2 TRM v1.2 §20.4.3)");
+    try require_h2_security_mode();
+    var engine: BlindedEngine(true) = .{};
+    const result = p256_ct.Blinded(BlindedEngine(true)).run(&engine, scalar, point, rng, out);
     scrub_engine_stack();
     return result;
 }
@@ -130,37 +149,42 @@ noinline fn scrub_engine_stack() void {
     for (0..engine_scrub_bytes) |i| v[i] = 0;
 }
 
-/// The engine contract of `p256_ct.Blinded`, one hold for both calls.
-const BlindedEngine = struct {
-    /// A call timed out: the engine may still be calculating, so release stops it first.
-    timed_out: bool = false,
+/// The engine contract of `p256_ct.Blinded`, one hold for both calls; `secure` sets the H2's
+/// security mode in each.
+fn BlindedEngine(comptime secure: bool) type {
+    return struct {
+        /// A call timed out: the engine may still be calculating, so release stops it first.
+        timed_out: bool = false,
 
-    pub fn begin(_: *BlindedEngine) error{Busy}!void {
-        try owner.acquire();
-        power_up();
-    }
+        const Self = @This();
 
-    pub fn multiply(self: *BlindedEngine, k: *const [32]u8, point: ?*const [64]u8) error{ InvalidPoint, Timeout }!void {
-        const valid = run_mode3(point, k) catch |err| {
-            self.timed_out = true;
-            return err;
-        };
-        if (!valid) return error.InvalidPoint;
-    }
+        pub fn begin(_: *Self) error{Busy}!void {
+            try owner.acquire();
+            power_up();
+        }
 
-    pub fn read(_: *BlindedEngine, out: *[64]u8) void {
-        read_operand(.p256, "PX", out[0..32]);
-        read_operand(.p256, "PY", out[32..64]);
-    }
+        pub fn multiply(self: *Self, k: *const [32]u8, point: ?*const [64]u8) error{ InvalidPoint, Timeout }!void {
+            const valid = run_mode3(point, k, secure) catch |err| {
+                self.timed_out = true;
+                return err;
+            };
+            if (!valid) return error.InvalidPoint;
+        }
 
-    pub fn end(self: *BlindedEngine) void {
-        // Neither TRM documents operand writes while a calculation runs; the reset pulse stops it.
-        if (self.timed_out) pulse_reset();
-        zero_operands();
-        power_down();
-        owner.release();
-    }
-};
+        pub fn read(_: *Self, out: *[64]u8) void {
+            read_operand(.p256, "PX", out[0..32]);
+            read_operand(.p256, "PY", out[32..64]);
+        }
+
+        pub fn end(self: *Self) void {
+            // Neither TRM documents operand writes while a calculation runs; the reset pulse stops it.
+            if (self.timed_out) pulse_reset();
+            zero_operands();
+            power_down();
+            owner.release();
+        }
+    };
+}
 
 inline fn multiply_mode(comptime curve: Curve, scalar: [curve.byte_length()]u8, point: Point(curve), comptime secure: bool) Error!Point(curve) {
     const n = order(curve);
@@ -280,8 +304,8 @@ pub fn q_residue_words() error{Busy}!u32 {
 
 /// One P-256 verify-then-multiply (mode 3, C6 and H2 TRM v1.2 §20.4.2.3) on an owned, powered
 /// engine. A null point keeps PX and PY, where the previous call left its result.
-fn run_mode3(point: ?*const [64]u8, k: *const [32]u8) error{Timeout}!bool {
-    return run(.p256, 3, point, k, false);
+fn run_mode3(point: ?*const [64]u8, k: *const [32]u8, comptime secure: bool) error{Timeout}!bool {
+    return run(.p256, 3, point, k, secure);
 }
 
 /// Writes the operands, starts `work_mode` and polls for completion; true when the hardware's
@@ -505,6 +529,43 @@ test "a failed verification in either call is InvalidPoint and still releases" {
         try testing.expect(fake.model.powered_down);
         try testing.expect(!owner.is_owned());
     }
+}
+
+test "multiply_blinded sets no security mode; the security-mode variant sets it in both calls" {
+    const point = encode(Std.basePoint);
+    const expected = encode(try Std.basePoint.mul(test_scalar, .big));
+    fake.reset();
+    var random: CounterRng = .{};
+    var out: [64]u8 = undefined;
+    try multiply_blinded(&test_scalar, &point, random.rng(), &out);
+    try testing.expectEqualSlices(u8, &expected, &out);
+    try testing.expectEqual(2, fake.model.starts);
+    try testing.expectEqualSlices(u1, &.{ 0, 0 }, fake.model.start_security_modes[0..2]);
+    if (comptime chip != .esp32_h2) return;
+
+    const revision_register = microzig.chip.peripherals.EFUSE.RD_MAC_SYS_3;
+    revision_register.set(1, 2);
+    fake.reset();
+    scrub_hook.reset();
+    try multiply_blinded_security_mode(&test_scalar, &point, random.rng(), &out);
+    try expect_scrubbed_after_release();
+    try testing.expectEqualSlices(u8, &expected, &out);
+    try testing.expectEqual(2, fake.model.starts);
+    try testing.expectEqualSlices(u1, &.{ 1, 1 }, fake.model.start_security_modes[0..2]);
+    for (fake.model.start_scalars[0..2]) |k| try testing.expect(!std.mem.eql(u8, &k, &test_scalar));
+    try testing.expectEqual(0, fake.model.point_writes_before_start[1]);
+    try testing.expect(fake.model.zero_at_reset);
+    try testing.expect(fake.model.zero_at_power_down);
+    try testing.expect(!owner.is_owned());
+
+    // Before revision 1.2 nothing is drawn and the engine is untouched.
+    revision_register.set(1, 1);
+    fake.reset();
+    var watched: CounterRng = .{};
+    try testing.expectError(error.UnsupportedRevision, multiply_blinded_security_mode(&test_scalar, &point, watched.rng(), &out));
+    try testing.expectEqual(0x11, watched.next);
+    try testing.expectEqual(0, fake.model.register_writes);
+    revision_register.set(0, 0);
 }
 
 test "an RNG failure and an owned engine leave the engine untouched" {
