@@ -332,7 +332,8 @@ pub const Evidence = struct {
 pub const Settings = struct {
     filter: wire.Filter = .{},
     idle: bool = true,
-    power: i8 = 0,
+    /// The chip's maximum, as in ESP-IDF v6.1.1 esp_ieee802154_pib.c:ieee802154_pib_init.
+    power: i8 = 20,
     threshold: i8 = -75,
     match_enabled: bool = false,
     short: [16]?u16 = @splat(null),
