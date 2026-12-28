@@ -53,9 +53,12 @@ pub fn sleep_ms(time_ms: u32) void {
     sleep_us(@as(u64, time_ms) * 1000);
 }
 
+/// Sleeps for at least `time_us` microseconds.
 pub fn sleep_us(time_us: u64) void {
     @import("primary_guard.zig").require_primary();
-    const end_time = deadline_from(get_time_since_boot(), .from_us(time_us));
+    if (time_us == 0) return;
+    // One tick more, because the sleep may start at the end of a tick.
+    const end_time = deadline_from(get_time_since_boot(), .from_us(time_us +| 1));
     while (!end_time.is_reached_by(get_time_since_boot())) {}
 }
 
@@ -77,9 +80,9 @@ test "ESP time sleep_ms keeps the full millisecond product" {
     defer timeline.reset();
     const ms = std.math.maxInt(u32);
     const delay_ticks = @as(u52, ms) * 1000 * systimer.ticks_per_us();
-    // Every read advances half the requested delay. Shortening the delay
+    // Every read advances half the requested delay and a little more. Shortening the delay
     // to a u32 product would let the first poll return.
-    timeline.set_samples(0, delay_ticks / 4);
+    timeline.set_samples(0, delay_ticks / 4 + systimer.ticks_per_us());
     sleep_ms(ms);
     try std.testing.expectEqual(6, timeline.requests());
 }
@@ -94,4 +97,23 @@ test "ESP relative deadlines preserve finite timeouts near the extended clock li
         try std.testing.expect(!deadline.is_reached_by(since));
     }
     try std.testing.expect(!deadline_from(since, null).can_be_reached());
+}
+
+test "ESP time sleep_us never ends early, wherever in a microsecond it starts" {
+    if (!@hasDecl(microzig, "radio_test")) return error.SkipZigTest;
+    const timeline = systimer.TestTimeline;
+    defer timeline.reset();
+    const per_us = systimer.ticks_per_us();
+    for ([_]u52{ 1, 10, 100 }) |us| {
+        for (0..per_us) |phase| {
+            timeline.reset();
+            const start: u52 = @intCast(100 * per_us + phase);
+            timeline.seed_ticks(start);
+            sleep_us(us);
+            // One counter tick passes with every reading.
+            const elapsed = timeline.requests() - 1;
+            try std.testing.expect(elapsed >= us * per_us);
+            try std.testing.expect(elapsed <= (us + 2) * per_us);
+        }
+    }
 }

@@ -191,11 +191,15 @@ inline fn rtc_counter() u24 {
 }
 
 pub fn sleep_ms(time_ms: u32) void {
-    sleep_us(if (ble_enabled) @as(u64, time_ms) * 1000 else time_ms * 1000);
+    sleep_us(time.Duration.from_ms(time_ms).to_us());
 }
 
+/// Sleeps for at least `time_us` microseconds.
 pub fn sleep_us(time_us: u64) void {
-    const end_time = time.make_timeout_us(get_time_since_boot(), time_us);
+    if (time_us == 0) return;
+    // One tick of 30.5 us more, because the sleep may start at the end of a tick, and the rounding
+    // of the clock to microseconds.
+    const end_time = time.make_timeout_us(get_time_since_boot(), time_us +| 32);
     while (!end_time.is_reached_by(get_time_since_boot())) {}
 }
 

@@ -422,6 +422,18 @@ pub fn build(b: *std.Build) void {
     add_radio_tests(b, test_step, optimize, spinel_step);
     add_output_tests(b, test_step, optimize, chips, serial_drivers);
 
+    const time_tests = b.addTest(.{
+        .name = "time",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/time_test.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "drivers", .module = serial_drivers }},
+        }),
+    });
+    time_tests.root_module.addImport("microzig", time_tests.root_module);
+    test_step.dependOn(&b.addRunArtifact(time_tests).step);
+
     if (b.pkg_hash.len == 0) {
         // Zig configures package graphs before selecting steps. Resolve
         // OpenThread in a child build only when the host test step runs.
