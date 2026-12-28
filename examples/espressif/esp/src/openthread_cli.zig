@@ -22,6 +22,7 @@ const cli = console.CommandLine(openthread, Board);
 const MainStack = @import("stack_usage.zig").Main;
 const crypto_options = @import("thread_crypto_options");
 const ecc_provider = @import("ecc_provider.zig");
+const ecc_binding = @import("ecc_binding.zig");
 const ecc_kat = @import("ecc_kat.zig");
 const ecc_feasibility = @import("ecc_feasibility.zig");
 const ecc_feasibility_rules = @import("ecc_feasibility_rules.zig");
@@ -53,8 +54,9 @@ pub const microzig_options: microzig.Options = .{
 /// SHA-256 on the SHA accelerator, block by block, with the chaining state in RAM between blocks.
 /// A call in which the accelerator does not finish a block is repeated in software from the state
 /// before that call. P-256 `public` requests go to the ECC accelerator once the image's binding
-/// holds a measured cost (`ecc_provider.zig`); `secret` requests run in Mbed TLS software, and so
-/// does a `public` one the accelerator refuses or faults on.
+/// holds a measured cost (`ecc_provider.zig`); `secret` requests run on `hal.ecc`'s secret path
+/// by the image's policy, at the cost `ecc_provider.start` sets. A request the accelerator refuses
+/// or faults on runs in Mbed TLS software.
 pub const openthread_crypto: crypto.Provider = .{
     .Sha256 = crypto.BlockSha256(sha256_block),
     .p256 = .{ .multiply = ecc_provider.multiply },
@@ -130,8 +132,15 @@ const Board = struct {
         cli.out.print("P-256 provider: faults={d} retries={d}\r\nSHA-256 provider: faults={d} retries={d}\r\n", .{
             p256.faults, p256.retries, sha256.faults, sha256.retries,
         });
-        cli.out.print("P-256 binding: public_max_us={?d} secret_max_us={?d} revision={?d} chip_revision={d}\r\nDone\r\n> ", .{
-            crypto_options.public_max_us, crypto_options.secret_max_us, crypto_options.revision, ecc_provider.chip_revision(),
+        var cost: [10]u8 = undefined;
+        const secret_cost: []const u8 = if (!crypto_options.secret)
+            "null"
+        else if (ecc_provider.secret_max_us == ecc_binding.test_cost)
+            "unmeasured"
+        else
+            std.fmt.bufPrint(&cost, "{d}", .{ecc_provider.secret_max_us}) catch unreachable;
+        cli.out.print("P-256 binding: public_max_us={?d} secret_max_us={s} secret_qualified={} revision={?d} chip_revision={d}\r\nDone\r\n> ", .{
+            crypto_options.public_max_us, secret_cost, ecc_provider.secret_qualified, crypto_options.revision, ecc_provider.chip_revision(),
         });
     }
 
@@ -150,6 +159,8 @@ pub fn main() !void {
 
     heap = try .init_with_heap(main_stack_len);
     try radio.init(heap.allocator());
+    // Before `node.init` initialises the OpenThread instance, so before its first request.
+    ecc_provider.start();
     try node.init(.{
         .radio = radio.ieee802154_radio(),
         .clock = hal.drivers.clock_device(),

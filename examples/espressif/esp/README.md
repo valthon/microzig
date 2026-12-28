@@ -74,8 +74,9 @@ On an ESP32-H2 v1.2 and an ESP32-C6 v0.1, the `openthread_cli_ftd`, `openthread_
 `thread_ble_commissioning` images, and `bench_openthread_wifi` on the ESP32-C6, run each `public`
 P-256 multiplication, such as an ECDSA verification's, on the accelerator, bound from the entries
 that runs of this image on an ESP32-H2-Zero and a XIAO ESP32-C6 put in `esp_whole_multiply_record`
-([`build.zig`](build.zig)). On another chip revision, and for every secret operation, they use Mbed
-TLS software.
+([`build.zig`](build.zig)). On another chip revision they use Mbed TLS software for those. Secret
+operations, such as an ECDH multiplication, run on the accelerator's secret path by the image's
+policy ([design](../../../docs/design/esp-ecc-blinding.md)), and the start line names the policy.
 
 ## Thread commissioning over Bluetooth LE
 
@@ -89,7 +90,10 @@ zig build -Dexample=thread_ble_commissioning
 ```
 
 It is always built as ReleaseSmall. The settings partition is the one described under
-[Thread node](#thread-node), and the build writes `thread_ble_commissioning_partitions.bin` with it.
+[Thread node](#thread-node), and the build writes `thread_ble_commissioning_partitions.bin` with it
+for the ESP32-C6 images. The ESP32-H2 image does not fit ESP-IDF's single-app slot: its table,
+`esp32_h2_thread_ble_commissioning_partitions.bin`, gives the application 0x1c0000 bytes, so its
+settings partition is at 0x1d0000 (`esptool --chip esp32h2 erase-region 0x1d0000 0x5000`).
 OpenThread's command line is on USB Serial/JTAG as it is there, `memory` and `crypto` included. `factoryreset`
 forgets the network. The node does not offer CSL, because the ESP32-H2's radio cannot promise
 to listen at a set time beside Bluetooth LE; a sleepy end device attaches to it and polls instead.

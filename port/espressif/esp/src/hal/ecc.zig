@@ -251,6 +251,7 @@ const secret_state = struct {
     var default: ?SecretPolicy = null;
     var force_const_time_noted = false;
     var revision_logged = false;
+    var revision_logged_openthread = false;
 };
 
 fn burned_text(forced: bool) []const u8 {
@@ -312,16 +313,42 @@ noinline fn note_force_const_time(value: SecretPolicy) void {
     });
 }
 
+/// `result`, after the revision line where it is `UnsupportedRevision`. It runs in the request's
+/// own frame, after the scrubbed entry has returned.
 fn logged_revision(comptime value: SecretPolicy, result: SecretError!void) SecretError!void {
     result catch |err| {
-        if (err == error.UnsupportedRevision and first_time(&secret_state.revision_logged)) {
-            const revision = efuse.revision();
-            log.err("secret P-256 policy {t} needs ESP32-H2 v1.2 or later; this chip is v{d}.{d}: the BLE SMP and the controller hooks fail (CryptoFailed), OpenThread runs blinded", .{
-                value, revision.major, revision.minor,
-            });
-        }
+        if (err == error.UnsupportedRevision) log_unsupported_revision(value, .multiply_secret);
         return err;
     };
+}
+
+/// The consumer that found `value` cannot run on this board, which the revision line names.
+pub const RevisionConsumer = enum {
+    /// `multiply_secret`, whose callers are the BLE SMP and the controller hooks: each request
+    /// returns `UnsupportedRevision`, which they fail with `CryptoFailed`.
+    multiply_secret,
+    /// The OpenThread provider, which reads the revision at start and never calls the value.
+    openthread,
+};
+
+/// Logs once per boot and consumer, at error, that `value` needs ESP32-H2 v1.2 or later and what
+/// that consumer does instead: `multiply_secret` on its first `UnsupportedRevision`, or the
+/// OpenThread provider at its start. Never inlined, as `resolved_default`.
+pub noinline fn log_unsupported_revision(value: SecretPolicy, consumer: RevisionConsumer) void {
+    if (comptime chip != .esp32_h2) return;
+    const flag = switch (consumer) {
+        .multiply_secret => &secret_state.revision_logged,
+        .openthread => &secret_state.revision_logged_openthread,
+    };
+    if (!first_time(flag)) return;
+    const revision = efuse.revision();
+    const outcome = switch (consumer) {
+        .multiply_secret => "secret requests fail (UnsupportedRevision): the BLE SMP and the controller hooks fail (CryptoFailed)",
+        .openthread => "OpenThread runs blinded",
+    };
+    log.err("secret P-256 policy {t} needs ESP32-H2 v1.2 or later; this chip is v{d}.{d}: {s}", .{
+        value, revision.major, revision.minor, outcome,
+    });
 }
 
 /// The `none` path: out = scalar·point in one plain engine call (`SECURITY_MODE = 0`), the engine
@@ -878,6 +905,7 @@ fn reset_secret_state() void {
     secret_state.default = null;
     secret_state.force_const_time_noted = false;
     secret_state.revision_logged = false;
+    secret_state.revision_logged_openthread = false;
     captured.reset();
 }
 
@@ -1062,12 +1090,13 @@ test "every once-per-boot line of the secret path is written with interrupts unm
     try secret_run(null, &test_scalar, &random, &out);
     try expect_unmasked(2);
 
-    // The revision line.
+    // The revision lines of both consumers.
     reset_secret_state();
     set_h2_board(1, 1, false);
     random = .{};
     try testing.expectError(error.UnsupportedRevision, secret_run(.secure_only, &test_scalar, &random, &out));
-    try expect_unmasked(1);
+    log_unsupported_revision(.secure_only, .openthread);
+    try expect_unmasked(2);
 }
 
 test "an explicit security-mode policy on an H2 before 1.2 fails before any write, logged once" {
@@ -1087,8 +1116,27 @@ test "an explicit security-mode policy on an H2 before 1.2 fails before any writ
         }
         try testing.expectEqual(1, captured.count);
         try testing.expectEqual(1, captured.matching(.err, "secret P-256 policy " ++ @tagName(value) ++
-            " needs ESP32-H2 v1.2 or later; this chip is v1.1: the BLE SMP and the controller hooks fail (CryptoFailed), OpenThread runs blinded"));
+            " needs ESP32-H2 v1.2 or later; this chip is v1.1: secret requests fail (UnsupportedRevision): the BLE SMP and the controller hooks fail (CryptoFailed)"));
+        try testing.expect(!can_run(value));
     }
+}
+
+test "the revision line names the consumer that logs it, once per boot each" {
+    if (comptime chip != .esp32_h2) return error.SkipZigTest;
+    defer set_h2_board(0, 0, false);
+    reset_secret_state();
+    set_h2_board(1, 1, false);
+    log_unsupported_revision(.secure_only, .openthread);
+    log_unsupported_revision(.secure_only, .openthread);
+    try testing.expectEqual(1, captured.count);
+    try testing.expectEqual(1, captured.matching(.err, "secret P-256 policy secure_only needs ESP32-H2 v1.2 or later; this chip is v1.1: OpenThread runs blinded"));
+    // An image with both consumers logs what each does.
+    var out: [64]u8 = undefined;
+    var random: CounterRng = .{};
+    try testing.expectError(error.UnsupportedRevision, secret_run(.secure_only, &test_scalar, &random, &out));
+    try testing.expectEqual(2, captured.count);
+    try testing.expectEqual(1, captured.matching(.err, "this chip is v1.1: secret requests fail (UnsupportedRevision)"));
+    try testing.expectEqual(0, captured.matching(.err, "fail (CryptoFailed), OpenThread"));
 }
 
 test "a burned ECC_FORCE_CONST_TIME is logged once, with the value the policy runs as" {

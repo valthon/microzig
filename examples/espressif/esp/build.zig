@@ -10,7 +10,7 @@ const ecc_binding = @import("src/ecc_binding.zig");
 /// (docs/design/esp-openthread.md §9): at most one entry per build key, each the `public` cost
 /// one run of the `openthread_ecc_kat` image measured under exactly that key and the chip revision
 /// it names, naming the board in a comment. Only the image binding reads it; an image whose key
-/// has no entry binds nothing from it.
+/// has no entry binds no `public` requests.
 const esp_whole_multiply_record = [_]ecc_binding.Entry{
     // One entry for each qualifying run, after a comment that names its board.
     // ESP32-H2-Zero, ESP32-H2 v1.2: the `public` mode qualifies.
@@ -18,6 +18,12 @@ const esp_whole_multiply_record = [_]ecc_binding.Entry{
     // XIAO ESP32-C6, ESP32-C6 v0.1: the `public` mode qualifies.
     .{ .chip = .esp32_c6, .optimize = .small, .revision = 1, .public_max_us = 320_783 },
 };
+
+/// The secret qualification record (`src/ecc_secret_record.zig`, which states its rules).
+const esp_secret_record = @import("src/ecc_secret_record.zig").entries;
+
+/// The policies a secret entry can name (`ecc_binding.record_error` refuses `none`).
+const recorded_policies = [_]ecc_binding.Policy{ .blinded, .blinded_secure, .secure_only };
 
 const MicroBuild = microzig.MicroBuild(.{
     .esp = true,
@@ -210,6 +216,7 @@ pub fn build(b: *std.Build) void {
         "src/usj_hold_loss.zig",
         "src/ecc_multiply.zig",
         "src/ecc_binding.zig",
+        "src/ecc_secret_record.zig",
         "src/ecc_kat_rules.zig",
         "src/ecc_feasibility_rules.zig",
         "src/sha_kat_rules.zig",
@@ -2490,7 +2497,7 @@ fn add_openthread_examples(
 ) void {
     const optimize: std.builtin.OptimizeMode = .small;
     const table = b.addWriteFiles().add("openthread_cli_partitions.bin", &partition_table_with("openthread", 0x5000, 0x100000));
-    ecc_binding.check_record(&esp_whole_multiply_record);
+    ecc_binding.check_record(&esp_whole_multiply_record, &esp_secret_record);
     const Role = enum { ftd, mtd };
     const OpenThreadExample = struct {
         name: []const u8,
@@ -2591,23 +2598,32 @@ fn add_thread_crypto_options(
     optimize: std.builtin.OptimizeMode,
     crypto: ThreadCrypto,
 ) ecc_binding.Binding {
-    const binding = if (crypto.kat) ecc_binding.kat_binding else ecc_binding.bind(&esp_whole_multiply_record, .{
+    const key: ecc_binding.Key = .{
         .chip = switch (target_enum.chip()) {
             .esp32_c6 => .esp32_c6,
             .esp32_h2 => .esp32_h2,
             else => unreachable,
         },
         .optimize = optimize,
-    });
+    };
+    const binding = if (crypto.kat) ecc_binding.kat_binding else ecc_binding.bind(&esp_whole_multiply_record, key);
     const options = b.addOptions();
     options.addOption(bool, "kat", crypto.kat);
     options.addOption(bool, "feasibility", crypto.feasibility);
     options.addOption(bool, "feasibility_f2", crypto.feasibility_f2);
     options.addOption(bool, "feasibility_qualify", crypto.feasibility_qualify);
     options.addOption([]const u8, "ecc_configs", crypto.ecc_configs);
-    options.addOption(?u32, "secret_max_us", binding.secret_max_us);
+    options.addOption(bool, "secret", binding.secret);
     options.addOption(?u32, "public_max_us", binding.public_max_us);
     options.addOption(?u16, "revision", binding.revision);
+    // The key's candidate secret entries, one per policy, which the provider selects from
+    // at start; the KAT image selects none.
+    for (recorded_policies) |policy| {
+        const entry = if (crypto.kat) null else ecc_binding.candidate(&esp_secret_record, key, policy);
+        options.addOption(?u32, b.fmt("secret_{t}_max_us", .{policy}), if (entry) |e| e.secret_max_us else null);
+        options.addOption(u16, b.fmt("secret_{t}_revision", .{policy}), if (entry) |e| e.revision else 0);
+        options.addOption(bool, b.fmt("secret_{t}_force_const_time", .{policy}), if (entry) |e| e.force_const_time else false);
+    }
     fw.exe.root_module.addOptions("thread_crypto_options", options);
     return binding;
 }
@@ -2712,8 +2728,19 @@ fn add_thread_ble_commissioning(
     const name = "thread_ble_commissioning";
     if (selected) |pattern| if (std.mem.indexOf(u8, name, pattern) == null) return;
     const optimize: std.builtin.OptimizeMode = .small;
-    const table = b.addWriteFiles().add(name ++ "_partitions.bin", &partition_table_with("openthread", 0x5000, 0x100000));
+    const settings_size = 0x5000;
+    // The C6 images fit the ESP-IDF single-app slot.
+    const table = b.addWriteFiles().add(name ++ "_partitions.bin", &partition_table_with("openthread", settings_size, 0x100000));
     b.getInstallStep().dependOn(&b.addInstallFile(table, "firmware/" ++ name ++ "_partitions.bin").step);
+    // The H2's does not: its own table, with the slot of bench_openthread_wifi.
+    const h2_app_size = app_partition_size orelse 0x1c0000;
+    // The H2 images' headers state a 2 MiB flash.
+    const h2_max_app_size = 0x200000 - 0x10000 - settings_size;
+    if (h2_app_size > h2_max_app_size)
+        std.process.fatal("-Dapp_partition_size leaves no room for the settings of the ESP32-H2's " ++ name ++ ": 0x{x} at most", .{@as(u32, h2_max_app_size)});
+    const h2_table_name = "esp32_h2_" ++ name ++ "_partitions.bin";
+    const h2_table = b.addWriteFiles().add(h2_table_name, &partition_table_with("openthread", settings_size, h2_app_size));
+    b.getInstallStep().dependOn(&b.addInstallFile(h2_table, "firmware/" ++ h2_table_name).step);
     for ([_]TargetEnum{ .esp32_h2, .esp32_c6, .xiao_esp32_c6 }) |target_enum| {
         const desc = target_enum.get_target_desc(mb);
         const fw = mb.add_firmware(.{
@@ -2748,7 +2775,7 @@ fn add_thread_ble_commissioning(
         add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), "_interrupt29_handler_c", interrupt_stack_size);
         // The task has 8 KiB. The security provider and the HCI transport are called through pointers.
         add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), name ++ ".serve_ble", 7 * 1024);
-        install_image(mb, fw, app_partition_size);
+        install_image(mb, fw, if (target_enum == .esp32_h2) h2_app_size else app_partition_size);
         mb.install_firmware(fw, .{ .format = .elf });
     }
 }

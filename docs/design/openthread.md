@@ -162,7 +162,7 @@ upstream Mbed TLS on the caller's output.
 | Member | Arguments and result | Obligation |
 | --- | --- | --- |
 | `Sha256` (associated context type) | `init`, `starts`, `update(bytes)`, `finish(out[32])`, `clone_into(dst)`, `free` | Starts at the SHA-256 IV; owns count, partial block and any lease. No allocation. Clone is an independent continuation, not a copied lease. Free is idempotent and wipes state. The adapter implements the complete Mbed TLS SHA API, including one-shot calls; SHA-224 is rejected since this image does not enable it. |
-| `p256.multiply` (optional) | `run(scalar, affine, secrecy, rng) -> Affine`; `generator: bool`, true unless the descriptor says otherwise | Scalar 1 ≤ k < n, finite valid point. `secrecy` is `secret` or `public`; secret service requires constant-time control flow and blinding, and treats the point as secret like the scalar: EC-JPAKE multiplies by a point derived from its shared secret (Mbed TLS `ecjpake.c:749-750`). The RNG is the exact Mbed TLS callback/context, with its errors preserved; for a secret muladd term, which carries no caller RNG, it is the image RNG. `generator` false leaves terms by the group's generator to steps/software. The dispatcher recognises such a term by the address the caller passed (`point == &group->G`), never by comparing coordinates, and the provider gets no callback that sees a point before `run`, so no route decision reads a value that may be secret. Absence, an unbound mode or a term not taken routes to steps/software before hardware starts. |
+| `p256.multiply` (optional) | `run(scalar, affine, secrecy, rng) -> Affine`; `generator: bool`, true unless the descriptor says otherwise | Scalar 1 ≤ k < n, finite valid point. `secrecy` is `secret` or `public`; secret service requires constant-time control flow and blinding, or the documented constant-latency engine of the exception below, and treats the point as secret like the scalar: EC-JPAKE multiplies by a point derived from its shared secret (Mbed TLS `ecjpake.c:749-750`). The RNG is the exact Mbed TLS callback/context, with its errors preserved; for a secret muladd term, which carries no caller RNG, it is the image RNG. `generator` false leaves terms by the group's generator to steps/software. The dispatcher recognises such a term by the address the caller passed (`point == &group->G`), never by comparing coordinates, and the provider gets no callback that sees a point before `run`, so no route decision reads a value that may be secret. Absence, an unbound mode or a term not taken routes to steps/software before hardware starts. |
 | `p256.steps` (optional complete set) | `double_jac(out, in)`, `add_mixed(out, jac, affine)`, `normalize_jac(inout)` | Same meanings as the existing CC310 steps. Double accepts infinity; mixed add handles equal/opposite operands. Glue handles input infinity by copying, rejects mixed Q.Z other than 0/1, and canonicalizes result infinity to Mbed TLS (1,1,0). Normalize requires nonzero Z. `normalize_jac_many` validates the entire table before calling normalize per entry. |
 | `fault_policy` | `{ sha256, p256 }`, each `fail` or `retry_software`; both default `fail` | Immutable per image, selected by the image author, not by a node or an untrusted request. Applies to all methods of that operation family. No caller-by-caller weakening during DTLS or signing. |
 
@@ -175,10 +175,13 @@ through an operation in software. The descriptor supplies an image `fatal` callb
 failure; hardware bindings must provide it even if no Node is active. Software-only defaults do
 not need hardware cleanup. There is no module-global error slot for RNG failures.
 
-The descriptor also declares which whole-multiply secrecy modes meet the contract and measured
-maximum foreground costs for those modes. These are admission facts, not runtime promises that
-interrupts cannot delay a call. A provider cannot declare secret support solely because its HAL
-function is named constant latency. An absent SHA accelerator uses the module software `Sha256`;
+The descriptor also declares which whole-multiply secrecy modes meet the contract and, for each
+of those modes, either its measured maximum foreground cost or, where no qualification has
+measured one, a cost no admission limit accepts; a provider may set the cost once at start,
+before the first request, from facts of the board. These are admission facts, not runtime
+promises that interrupts cannot delay a call. A provider cannot declare secret support from a
+HAL function's name: only blinding with the passed RNG, or a vendor document of constant-latency
+point multiplication under the exception below, grounds it. An absent SHA accelerator uses the module software `Sha256`;
 an absent P-256 capability uses upstream software. No nullable required hash callback.
 
 Acceptance is the first hardware mutation after a successful engine claim. Buffering input in
@@ -239,25 +242,38 @@ of policy. In `fail` mode an error poisons that hash through finish; only free/s
 it. Free/starts first end any lease. Mbed TLS owns protocol-level retry or handshake failure.
 
 Secret scalar multiplication must retain constant-time software control flow, memory access
-and register selection, and Mbed TLS's blinding guarantee. For RNG-bearing scalar calls, step
+and register selection, and Mbed TLS's blinding guarantee, which for the requests of the
+exception below the vendor's latency claim replaces. For RNG-bearing scalar calls, step
 providers receive randomized projective points from Mbed TLS, without `f_rng` inside a bracket. Whole providers must use the
 passed RNG for an established blinding implementation of their own; ignoring it is ineligible
-for secret service, even on a constant-latency engine. The former ESP whole hook dropped this
-RNG, so an ESP binding routes secret requests to software until it implements that contract.
+for secret service, even on a constant-latency engine. One exception: a whole provider may serve
+secret requests without the passed RNG on an engine whose vendor documents constant-latency point
+multiplication for the mode it uses, on the chip and revision the request runs on. A record entry
+for that policy is made only once its qualification has passed F1 on the path, with the plain
+engine's F1 detecting, the Q-window wipe on the path, and every part that path needs, the point
+class included. Without such an entry the provider serves the request at the cost it declares for
+a mode no qualification has measured and logs that the mode has no record. A provider that
+ignores the RNG on any other engine stays ineligible. On that path the RNG is passed and never
+called, and the RNG rules apply to the blinded values only. The former ESP whole hook dropped this
+RNG; the ESP binding now serves secret requests on `hal.ecc`'s secret path by the image's secret
+policy ([ESP ECC blinding](esp-ecc-blinding.md), Secret policy).
 C6's mode is variable latency; H2 revision ≥1.2 has a security mode (C6 TRM v1.2 §20.9 Register 20.5; H2 TRM
 v1.2 §20.4.3). Those are hardware features, not a proof of the provider's side-channel safety.
 The ESP contract is the blinded multiplication of
-[esp-ecc-blinding.md](esp-ecc-blinding.md); no ESP secret entry is recorded before it passes its
-gates and qualification; this changes acceleration, not results. Software that handles secret
+[esp-ecc-blinding.md](esp-ecc-blinding.md), and on the H2 from 1.2 the security mode alone
+(`secure_only`) under the exception; a secret entry is recorded only once its policy passes its
+gates and qualification, and a policy without one is served at the cost no admission accepts,
+logged as `no record`. Software that handles secret
 values around a provider (scalar arithmetic, range and curve checks, including the bridge's
 `valid_jacobian`) must be branch-free and free of memory accesses indexed by data in the object
 code of every target and optimize mode the image binds, must scrub the stack below a check of a
 secret once it has run (`p256-ct`'s `on_curve_scrubbed` and `equal32_scrubbed`), and must not be inlined into a caller
 built at another mode, shown by a disassembly gate built from its callers; source-level masks are
 not enough on RV32, where the compiler turns selects into branches. A whole provider that passes
-the request's point to its engine unmasked qualifies for secret service only on a key whose
-whole-call point class passes, first and second order
-([ESP ECC blinding](esp-ecc-blinding.md#secret-point)). CC310 does not pass the point unmasked: it
+the request's point to its engine unmasked gets a record entry for secret service only on a key
+whose whole-call point class passes, first and second order
+([ESP ECC blinding](esp-ecc-blinding.md#secret-point)); without one an ESP key is served at the
+no-entry cost and logged as `no record`. CC310 does not pass the point unmasked: it
 starts from a projective point behind its randomizing bracket ([CC310](nrf-cc310.md)).
 
 The image RNG is OpenThread's crypto generator, `otPlatCryptoRandomGet`: a CTR_DRBG seeded by
@@ -351,7 +367,7 @@ the buffers. HAL contention between independent clients remains a normal Busy re
 | Timing quantity | Requirement / source | Consequence |
 | --- | --- | --- |
 | CC310 power bracket | Bounded opcode waits; hook target 1 ms except whole inversion, whose measured cost is included in the outer call ([CC310 Timing model and budget](nrf-cc310.md#timing-model)). nRF52840 PS v1.11, CRYPTOCELL Usage/Power gating/Interrupt handling governs entry/exit; it gives no operation latency guarantee. | Keep current point brackets, with no entropy callback or foreground service inside them. |
-| Whole multiplication and muladd | One synchronous foreground hold, including validation, RNG/reseed, all point calls, the software term and addition of a muladd, conversion, cleanup and any software retry. Measure on each supported chip/revision and optimize mode. | A short hardware poll or CC310 bracket does not bound this enclosing hold. A measurement enables only the build it was taken in: a build whose inputs (optimize mode and whatever else the timing depends on) were not measured binds no whole multiplication and admits nothing on that measurement ([CC310 Binding](nrf-cc310.md#whole-multiplication-for-openthread)). |
+| Whole multiplication and muladd | One synchronous foreground hold, including validation, RNG/reseed, all point calls, the software term and addition of a muladd, conversion, cleanup and any software retry. Measure on each supported chip/revision and optimize mode. | A short hardware poll or CC310 bracket does not bound this enclosing hold. A measurement enables only the build it was taken in: a build whose inputs (optimize mode and whatever else the timing depends on) were not measured admits nothing on that measurement. The CC310 binds no whole multiplication there ([CC310 Binding](nrf-cc310.md#whole-multiplication-for-openthread)); an ESP build binds secret service all the same, at the cost no admission accepts ([ESP ECC blinding](esp-ecc-blinding.md), Cost without an entry). |
 | BLE coexistence | Below 200 ms for any admitted foreground hold: project limit from `mpsl.h` "a few hundred ms" ([CC310 Timing budget](nrf-cc310.md#timing-and-size-budget)). | In the CC310 coexistence image, the completed EC-JPAKE join windows reached 1 926 727 µs on the commissioner and 2 857 421 µs on the joiner. The first SRP registration with a reseed also exceeded the hold threshold. The BLE and Thread image shares one gate across a join, the whole period its commissioner is enabled, and the whole period its SRP client has a host name ([CC310 BLE admission](nrf-cc310.md#whole-multiplication-for-openthread)). |
 | BLE SMP work | Existing 1 ms slices and gate thresholds ([CC310 BLE P-256](nrf-cc310.md#ble-p-256-on-the-pka)). | SMP retains its sliced job; this synchronous provider does not replace that API. |
 | Long hash update | Cost grows with supplied bytes. RP2350 CPU path: at least 64 cycles feeding + 57 digest cycles per block, RP2350 Datasheet §12.13.2. | Measure whole DTLS/HMAC calls and input bounds, not only compression. The OpenThread adapter uses no asynchronous DMA borrow. |
@@ -372,8 +388,8 @@ and SRP updates with BLE connected so the foreground holds can be measured.
 | --- | --- | --- |
 | ESP32-C6 SHA | Streaming `Sha256` adapter over `hal.sha` compression, RAM state between blocks; SHA state restore: C6 TRM v1.2 §23.4.2.1, interleaved hashing | Delete root compression slot, keep block HAL; test clone/interleaved contexts, every padding boundary, HMAC RFC 4231 and HKDF RFC 5869, transactional retry on each failing block; the KAT image ran them on a XIAO ESP32-C6. |
 | ESP32-H2 SHA | Same adapter; H2 TRM v1.2 §23.4.2.1 | Same tests on H2, which the KAT image ran on an ESP32-H2-Zero; explicit SHA retry policy. HMAC's eFuse-only keys (both TRMs ch.21, functional description) do not serve dynamic DTLS keys, so keep Mbed TLS HMAC over SHA. |
-| ESP32-C6 ECC | Optional whole public multiply over `hal.ecc`, bound from the qualification record; software addition for muladd. C6 TRM v1.2 §20.4.2 lists operations without standalone add | Keep hardware verify/multiply; the adapter declines `secret` requests and no record entry can bind them. Host tests cover every HAL error's answer and the binding rule; the KAT image tests the ECDSA verify route, software secret ECDSA/keygen/EC-JPAKE and the `public` qualification, which ran on a XIAO ESP32-C6 (v0.1). |
-| ESP32-H2 ECC | Same whole capability; H2 can add (§20.4.2.5) but this adapter does not need another slot; revision security mode §20.4.3 | Public only, as above, through `hal.ecc.multiply` on every revision. The security mode (§20.4.3) and the timing erratum of revisions v0.0 and v0.1 (ESP32-H2 Series SoC Errata, ECC-11400) concern secret scalars, which the adapter declines. A record entry names the chip revision it was measured on, and a request on another revision runs in software. Enabling secret hardware later requires RNG/blinding review and evidence. Both ESP images explicitly choose P-256 retry. The KAT image ran on an ESP32-H2-Zero (v1.2), and the record binds that revision. |
+| ESP32-C6 ECC | Optional whole public multiply over `hal.ecc`, bound from the qualification record; software addition for muladd. C6 TRM v1.2 §20.4.2 lists operations without standalone add | Keep hardware verify/multiply; `secret` requests run on `hal.ecc`'s secret path by the image's policy (`blinded` by default; `none` runs `blinded`), at a secret entry's cost or the no-entry cost. Host tests cover every HAL error's answer, the binding rule and the secret entry's selection; the KAT image tests the ECDSA verify route, software secret ECDSA/keygen/EC-JPAKE and the `public` qualification, which ran on a XIAO ESP32-C6 (v0.1). |
+| ESP32-H2 ECC | Same whole capability; H2 can add (§20.4.2.5) but this adapter does not need another slot; revision security mode §20.4.3 | `public` requests through `hal.ecc.multiply` on every revision. `secret` requests by the image's policy: the default is `secure_only` from revision 1.2 (the security mode, §20.4.3, under the exception) and `blinded` below it, where the timing erratum of revisions v0.0 and v0.1 (ESP32-H2 Series SoC Errata, ECC-11400) applies; an explicit `secure_only` or `blinded_secure` runs `blinded` before 1.2. A public entry names the chip revision it was measured on, and a `public` request on another revision runs in software; a secret entry whose revision or eFuse state is not the board's counts as none, and the request runs at the no-entry cost, logged as `no record`. Both ESP images explicitly choose P-256 retry. The KAT image ran on an ESP32-H2-Zero (v1.2), and the record binds that revision. |
 | RP2350 SHA-256 | Streaming CPU adapter over lease-bearing `Context`, with independent software clone; SUM read-only, RP2350 Datasheet §12.13.5 | Replace the deferred private OT hash proposal with this provider. Busy at initial claim selects software. Default fail on engine fault, not std-shaped panic. Test DTLS transcript cloned while HMAC/DRBG hash another message, original/clone lifetime, lease generations, failed cleanup, no state load. No RP2350 OT image exists yet: integration is planned, not hardware evidence. |
 | nRF52840 CC310 | `steps`, streaming SHA over `hash.block`, and `multiply` over the BLE job's units in the modes the image binds (the bench-qualified ones; both in the known-answer image), with `generator` false ([CC310 whole multiplication](nrf-cc310.md#whole-multiplication-for-openthread)). PS v1.11 CRYPTOCELL, PKA engine, HASH engine and Direct memory access (DMA); register sequencing sources are in [CC310 Spec rules](nrf-cc310.md#spec-rules) | Move bindings out of Node into image descriptor. The whole multiply is bound only with the steps, and the module feature and the descriptor come from one per-image binding; an image with no mode bound, which includes every build whose optimize mode or TRNG mode has no qualification entry, takes the routes of the steps image, with staged output and RNG status unchanged; its bytes are not promised. SHA only enabled after comparison shows gain. Both policies fail: injected hardware faults reach Mbed TLS with zero software retries. Preserve power-off, aliasing, complete-point and trace tests, RNG outside bracket, join admission tests; cover the commissioner's enabled period and the SRP client's named period with the shared admission gate. |
 | Software-only image | Module software hash and ECP; no port imports | Descriptor can be omitted. Same known answers, no HAL symbols, no ALT hook-family options. Software is a complete implementation, not an error callback. |
@@ -428,12 +444,14 @@ them. The image enables its SHA provider with
 against the software stream. The Nordic examples' `crypto-size` build step prints linked
 flash and RAM sizes and the retained private ECP symbols. The ESP OpenThread image binds the
 streaming SHA adapter over `hal.sha` with both policies `retry_software`, and a whole multiply
-over `hal.ecc` (`generator` true), bound by the nRF image's qualification-record rule keyed on
-the chip and optimize mode: `public` requests on the plain engine call, and `secret` requests on
-the blinded path only where the entry also carries a secret cost, which its key's secret
-qualification gives ([ESP ECC blinding](esp-ecc-blinding.md#evidence)). An image whose key has
-no entry binds nothing; the ESP KAT image binds both modes to measure them, and the record holds the ReleaseSmall
-entries of its runs on an ESP32-H2-Zero (v1.2) and a XIAO ESP32-C6 (v0.1)
+over `hal.ecc` (`generator` true): `public` requests on the plain engine call, bound by the
+nRF image's qualification-record rule keyed on the chip and optimize mode, and `secret` requests
+on `hal.ecc`'s secret path by the image's policy on every key but Debug, at the cost of the
+policy's secret entry for the board, which its secret qualification gives
+([ESP ECC blinding](esp-ecc-blinding.md#evidence)), or at the no-entry cost without one. An image
+whose key has no public entry binds no `public` requests; the ESP KAT image binds both modes to
+measure them, and the public record holds the ReleaseSmall entries of its runs on an
+ESP32-H2-Zero (v1.2) and a XIAO ESP32-C6 (v0.1)
 ([ESP crypto](esp-openthread.md#9-crypto-on-the-accelerators)).
 The RP2350 adapter is planned with its OpenThread image. Board timing and coexistence qualification require the hardware runs below.
 

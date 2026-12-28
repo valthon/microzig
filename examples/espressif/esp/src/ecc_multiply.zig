@@ -1,10 +1,11 @@
 //! The ECC accelerator's whole P-256 multiplication as OpenThread's provider takes it
 //! (docs/design/esp-openthread.md §9). `run` serves `public` requests on the plain engine call; a
 //! `secret` request is declined before the engine is touched and runs in Mbed TLS software. So is
-//! any request on a chip revision other than the one the binding's cost was measured on.
-//! `run_blinded` is the secret path of docs/design/esp-ecc-blinding.md, the blinded engine call
-//! with the request's RNG, which a deployed image routes `secret` requests to once its key's
-//! record entry holds a secret cost (`ecc_provider.zig`). Free of the
+//! a `public` request on a chip revision other than the one the binding's cost was measured on.
+//! `run_blinded` is the secret path of docs/design/esp-ecc-blinding.md, the engine's secret call
+//! with the request's RNG, to which a deployed image routes every `secret` request; it compares
+//! no revision, since the provider compares the secret entry's with the board's once at start
+//! (`ecc_provider.zig`, docs/design/esp-ecc-blinding.md, Record and lookup). Free of the
 //! HAL, so the host tests below run it against a fake engine; `ecc_provider.zig` binds it to
 //! `hal.ecc`.
 const std = @import("std");
@@ -38,8 +39,8 @@ pub fn outcome_of(err: anytype) Outcome {
 
 /// `engine` has `Point`, a struct of big-endian `x` and `y`,
 /// `fn multiply([32]u8, Point) Error!Point` and `fn revision() u16`, the chip revision as
-/// ESP-IDF numbers it. `bound_revision` is the binding's: the one revision served, or null for
-/// every revision.
+/// ESP-IDF numbers it. `bound_revision` is the binding's: the one revision `run` serves, or null
+/// for every revision.
 pub fn Whole(comptime engine: type, comptime bound_revision: ?u16) type {
     return struct {
         /// Writes the product to `out` only when the outcome is `done`.
@@ -50,12 +51,11 @@ pub fn Whole(comptime engine: type, comptime bound_revision: ?u16) type {
             return .done;
         }
 
-        /// `out` = `scalar`·`point` through the engine's blinded call, `engine.multiply_blinded`
-        /// (`hal.ecc`), drawing its blinding from `rng`, the request's C RNG (`call`, `context`,
-        /// as Mbed TLS's `f_rng`). On a revision other than the bound one nothing is drawn and
-        /// the engine is not touched. Writes `out` only on `done`; wipes its copies.
+        /// `out` = `scalar`·`point` through the engine's secret call, `engine.multiply_blinded`
+        /// (`hal.ecc` by the path the provider chose at start), drawing any blinding from `rng`,
+        /// the request's C RNG (`call`, `context`, as Mbed TLS's `f_rng`), on every revision.
+        /// Writes `out` only on `done`; wipes its copies.
         pub fn run_blinded(out: *engine.Point, scalar: *const [32]u8, point: *const engine.Point, rng: anytype) BlindedOutcome {
-            if (bound_revision) |bound| if (engine.revision() != bound) return .unavailable;
             var status: RngStatus(@TypeOf(rng)) = .{ .rng = rng };
             var coordinates: [64]u8 = point.x ++ point.y;
             defer std.crypto.secureZero(u8, &coordinates);
@@ -94,8 +94,9 @@ pub const BlindedOutcome = union(enum) {
 /// - `Busy`: another caller owns the accelerator, after the draw and before anything was
 ///   written. Software takes the request, as for a mode the image does not bind.
 /// - `Timeout`, `InvalidPoint`: a fault of the accelerator, as for `outcome_of`.
-/// - `UnsupportedRevision`: the H2 security-mode variant on a revision before 1.2, before
-///   anything was drawn; only the qualification image calls it. Software takes the request.
+/// - `UnsupportedRevision`: the H2 security-mode values on a revision before 1.2, before
+///   anything was drawn; only the qualification image meets it, since a deployed provider runs
+///   `blinded` on such a revision (`ecc_provider.start`). Software takes the request.
 pub fn blinded_outcome_of(err: anytype, status: c_int) BlindedOutcome {
     return switch (err) {
         error.InvalidScalar => .invalid_input,
@@ -385,15 +386,14 @@ test "every blinded engine error has its answer and leaves the output alone" {
     }
 }
 
-test "a blinded request on a revision other than the bound one never draws" {
+test "a blinded request runs on every revision: the provider compares the revision at start" {
     Fake.calls = 0;
     Fake.blinded_answer = product.x ++ product.y;
     defer Fake.chip_revision = 102;
     Fake.chip_revision = 101;
     var random: TestRng = .{};
     var out = untouched;
-    try testing.expectEqual(BlindedOutcome.unavailable, Whole(Fake, 102).run_blinded(&out, &test_scalar, &input, random.c()));
-    try testing.expectEqual(0, random.draws);
-    try testing.expectEqual(0, Fake.calls);
-    try testing.expectEqual(untouched, out);
+    try testing.expectEqual(BlindedOutcome.done, Whole(Fake, 102).run_blinded(&out, &test_scalar, &input, random.c()));
+    try testing.expectEqual(1, Fake.calls);
+    try testing.expectEqual(product, out);
 }

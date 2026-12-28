@@ -18,6 +18,7 @@ const crypto_provider = openthread.crypto_provider;
 const cli = @import("openthread_console").CommandLine(openthread, Board);
 const crypto_options = @import("thread_crypto_options");
 const ecc_provider = @import("ecc_provider.zig");
+const ecc_binding = @import("ecc_binding.zig");
 const ble_time = @import("ble_time.zig");
 const protocol = @import("thread_commissioning_protocol.zig");
 const stack_usage = @import("stack_usage.zig");
@@ -63,8 +64,8 @@ pub const microzig_options: microzig.Options = .{
 };
 /// The crypto of `openthread_cli.zig`: SHA-256 on the SHA accelerator, with a block the
 /// accelerator does not finish repeated in software, and P-256 on the ECC accelerator by the
-/// image's binding (`ecc_provider.zig`), with Mbed TLS software for what that path does not serve.
-/// The multiplication runs above the Bluetooth host (`multiply_p256`).
+/// image's binding and secret policy (`ecc_provider.zig`), with Mbed TLS software for what that
+/// path refuses or faults on. The multiplication runs above the Bluetooth host (`multiply_p256`).
 pub const openthread_crypto: crypto_provider.Provider = .{
     .Sha256 = crypto_provider.BlockSha256(sha256_block),
     .p256 = .{ .multiply = multiply_p256 },
@@ -194,8 +195,15 @@ const Board = struct {
         cli.out.print("P-256 provider: faults={d} retries={d}\r\nSHA-256 provider: faults={d} retries={d}\r\n", .{
             p256.faults, p256.retries, sha256.faults, sha256.retries,
         });
-        cli.out.print("P-256 binding: public_max_us={?d} secret_max_us={?d} revision={?d} chip_revision={d}\r\nDone\r\n> ", .{
-            crypto_options.public_max_us, crypto_options.secret_max_us, crypto_options.revision, ecc_provider.chip_revision(),
+        var cost: [10]u8 = undefined;
+        const secret_cost: []const u8 = if (!crypto_options.secret)
+            "null"
+        else if (ecc_provider.secret_max_us == ecc_binding.test_cost)
+            "unmeasured"
+        else
+            std.fmt.bufPrint(&cost, "{d}", .{ecc_provider.secret_max_us}) catch unreachable;
+        cli.out.print("P-256 binding: public_max_us={?d} secret_max_us={s} secret_qualified={} revision={?d} chip_revision={d}\r\nDone\r\n> ", .{
+            crypto_options.public_max_us, secret_cost, ecc_provider.secret_qualified, crypto_options.revision, ecc_provider.chip_revision(),
         });
     }
 
@@ -220,6 +228,8 @@ fn run() !noreturn {
     const allocator = heap.heap.allocator();
     try controller.start(allocator);
     try ieee802154.init(allocator);
+    // Before `node.init` initialises the OpenThread instance, so before its first request.
+    ecc_provider.start();
     try node.init(.{
         .radio = ieee802154.ieee802154_radio(),
         .clock = hal.drivers.clock_device(),
