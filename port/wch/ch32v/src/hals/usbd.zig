@@ -61,7 +61,15 @@ pub const Config = struct {
     prefer_high_speed: bool = false,
     /// Unused for USBD (buffers live in PMA), kept for API compat.
     buffer_bytes: comptime_int = 0,
+    /// Whether `ep_retire` retires a CDC session in place where it can, instead of
+    /// stopping the function at every call. Defaults to `in_place_retirement`.
+    retire_in_place: bool = in_place_retirement,
 };
+
+/// Whether USBD's in-place session retirement is selected by default. Hardware tests
+/// H21 and H22 pass on this controller ("WCH retirement without a fence" in
+/// docs/design/usb-device.md).
+pub const in_place_retirement = true;
 
 // --- Hardware peripheral access ---
 
@@ -1040,8 +1048,8 @@ fn polled(
         /// pull-up is enabled.
         /// An exit of the placement check: it runs with the device not yet attached.
         noinline fn start(self: *Self) void {
-            // USBD cannot retire a bulk endpoint in place: an armed IN or OUT can still
-            // complete while its response is rewritten.
+            // USBD cannot withdraw an armed bulk IN, so `ep_retire` can end a session by
+            // controlled detach.
             self.interface = .{ .vtable = &vtable, .retire_by_detach = true };
             self.endpoints = @splat(@splat(.{}));
             self.control = .{};
@@ -1976,6 +1984,14 @@ fn polled(
             if (st_out.rx_armed)
                 @panic("ep_listen called while OUT endpoint already armed");
 
+            self.arm_out(ep_num, len);
+        }
+
+        /// Arms one listen of `len` on an unarmed data OUT endpoint at its current
+        /// DTOG_RX, dropping the length of a packet reported and not read.
+        fn arm_out(self: *Self, ep_num: types.Endpoint.Num, len: types.PacketLength) void {
+            const ep_i: u4 = epn(ep_num);
+            const st_out = self.st(ep_num, .out);
             const limit: u16 = @intCast(@min(@as(usize, st_out.max_size), @as(usize, @intCast(len))));
             st_out.rx_limit = limit;
             st_out.rx_armed = true;
@@ -2205,11 +2221,56 @@ fn polled(
             self.interface.revoke(.detached);
         }
 
-        /// Controlled detach: stops the whole function at the first retirement.
-        fn ep_retire(itf: *usb.DeviceInterface, _: types.Endpoint, _: ?types.PacketLength) usb.DeviceInterface.RetireError!void {
+        /// Retires a CDC session's bulk endpoint ("WCH retirement without a fence" in
+        /// docs/design/usb-device.md). Without `cfg.retire_in_place` it stops the whole
+        /// function at the first call. With it, an IN with output in flight stops the
+        /// function, since nothing withdraws an armed packet; every other call writes only
+        /// an endpoint at the NAK firmware or the SIE set, and returns success. An ISTR
+        /// RESET latched at entry, or after the OUT call's last write, returns
+        /// `Unavailable` with nothing more written.
+        fn ep_retire(itf: *usb.DeviceInterface, ep: types.Endpoint, replacement: ?types.PacketLength) usb.DeviceInterface.RetireError!void {
             const self: *Self = @fieldParentPtr("interface", itf);
-            if (self.detached == null) self.stop();
-            return error.Detached;
+            if (self.detached != null) return error.Detached;
+            if (!cfg.retire_in_place) {
+                self.stop();
+                return error.Detached;
+            }
+            if (bus_reset_latched()) return error.Unavailable;
+            switch (ep.dir) {
+                // `tx_busy` is set from the arm until the completion is served: the
+                // packet is armed, or taken with its CTR_TX still latched.
+                .in => if (self.st(ep.num, .in).tx_busy) {
+                    self.stop();
+                    return error.Detached;
+                },
+                .out => {
+                    const ep_i: u4 = epn(ep.num);
+                    if (!self.st(ep.num, .out).rx_armed) {
+                        // A reported packet at the NAK `handle_out` settled: drop it and
+                        // listen again.
+                        self.arm_out(ep.num, replacement.?);
+                    } else {
+                        // The SIE set STAT_RX NAK with CTR_RX at an accepted packet
+                        // (RM v2.5 §21.2.2), and the gate service may have moved CTR_RX
+                        // into the pending set: both are read together.
+                        const accepted = blk: {
+                            const cs = Masked.enter();
+                            defer cs.leave();
+                            break :blk Epr.read(ep_i) & Epr.ctr_rx != 0 or pending_has(.rx, ep_i);
+                        };
+                        // Nothing accepted: the listen is kept.
+                        if (!accepted) return;
+                        // Scrub it. DTOG_RX keeps the toggle the SIE advanced.
+                        Epr.clear_ctr_rx(ep_i);
+                        Epr.arm(ep_i, .rx, null);
+                    }
+                    if (bus_reset_latched()) return error.Unavailable;
+                },
+            }
+        }
+
+        fn bus_reset_latched() bool {
+            return istr_is_reset(USB_PERIPH.ISTR.read());
         }
 
         /// Holds the function in forced reset with every interrupt masked, clears the
@@ -2452,6 +2513,8 @@ var test_usb: struct {
     /// HAL reads and writes of the EPRs alone.
     epr_reads: usize = 0,
     epr_writes: usize = 0,
+    /// HAL writes of the data endpoints' EPRs, the gate service's excluded.
+    data_epr_writes: usize = 0,
     /// Delivered just before the matching EPR write whose STAT toggle bits are not
     /// zero: the point between a helper's read and its write.
     before_stat_write: ?TestStatHook = null,
@@ -2710,6 +2773,7 @@ var test_usb: struct {
     fn epr_write(self: *@This(), ep: u4, value: u16) void {
         self.accesses += 1;
         self.epr_writes += 1;
+        if (ep != 0 and !self.servicing) self.data_epr_writes += 1;
         // The service's only EPR0 CTR_RX clear is a move, which the hook also places.
         if (ep == 0 and value & Epr.ctr_rx == 0) {
             if (self.before_rx_clear) |event| {
@@ -3634,13 +3698,13 @@ test "USBD fits two CDC functions and an interrupt IN in the packet memory" {
 }
 
 /// One SETUP through `poll`, with nothing after it.
-fn pd_setup_only(dev: anytype, probe: *usb_detach.testing.Probe, packet: types.SetupPacket) void {
+fn pd_setup_only(dev: anytype, probe: anytype, packet: types.SetupPacket) void {
     test_usb.deliver(.{ .setup = @bitCast(packet) });
     dev.poll(false, probe);
 }
 
 /// One SETUP through `poll`, and its status IN if the request was answered.
-fn pd_setup(dev: anytype, probe: *usb_detach.testing.Probe, packet: types.SetupPacket) void {
+fn pd_setup(dev: anytype, probe: anytype, packet: types.SetupPacket) void {
     pd_setup_only(dev, probe, packet);
     if (test_usb.stat(.tx) != .valid) return;
     test_usb.deliver(.in_done);
@@ -3648,7 +3712,7 @@ fn pd_setup(dev: anytype, probe: *usb_detach.testing.Probe, packet: types.SetupP
 }
 
 /// A bus reset and SET_CONFIGURATION(1) through `poll`.
-fn pd_enumerate(dev: anytype, probe: *usb_detach.testing.Probe) void {
+fn pd_enumerate(dev: anytype, probe: anytype) void {
     test_usb.flags |= ISTR_RST;
     dev.poll(false, probe);
     pd_setup(dev, probe, usb_detach.testing.set_configuration(1));
@@ -6268,7 +6332,9 @@ const TestBenchVendor = struct {
     }
 };
 
-const TestBenchDevice = PolledConfigured(.{}, .{}, .{
+/// The bench image's device. Its replays start from a close that re-enumerates, so every
+/// close stops the function, as a close with output in flight does.
+const TestBenchDevice = PolledConfigured(.{}, .{ .retire_in_place = false }, .{
     .bcd_usb = .v2_00,
     .device_triple = .{ .class = .Miscellaneous, .subclass = 2, .protocol = 1 },
     .vendor = .{ .id = 0x1209, .str = "MicroZig" },
@@ -7580,4 +7646,372 @@ test "USBD drops a lost-SETUP record with the latches a bus reset or a stop clea
         try std.testing.expectEqualSlices([8]u8, &.{test_set_address}, ctl.requests[setups..ctl.setups]);
         try std.testing.expectEqual(detaches, test_usb.detaches);
     }
+}
+
+// ---- In-place session retirement ("WCH retirement without a fence") ----
+
+/// The default configuration, which selects in-place retirement on USBD.
+const InPlaceDevice = Polled(.{}, .{});
+
+test "USBD selects in-place retirement by default" {
+    try std.testing.expect(in_place_retirement);
+}
+
+/// The CDC session opened by a rise from Initial, which calls no hook, on an
+/// enumerated in-place device.
+fn pd_open_in_place(dev: *InPlaceDevice, probe: anytype) !void {
+    pd_enumerate(dev, probe);
+    pd_setup(dev, probe, usb_detach.testing.line_state(true));
+    try std.testing.expectEqual(usb_detach.testing.Phase.open, probe.serial().?.session().phase);
+}
+
+/// The function is running with the pull-up on.
+fn pd_expect_attached(dev: anytype) !void {
+    try std.testing.expectEqual(0, test_usb.CNTR.read().FRES);
+    try std.testing.expect(test_usb.attached);
+    try std.testing.expectEqual(0, test_usb.detaches);
+    try std.testing.expect(dev.detached == null);
+    try std.testing.expect(dev.interface.live());
+}
+
+/// The function is held in forced reset with every interrupt masked and the pull-up removed.
+fn pd_expect_stopped(dev: anytype) !void {
+    try std.testing.expectEqual(TestCntr{ .FRES = 1 }, test_usb.CNTR.read());
+    try std.testing.expect(!test_usb.attached);
+    try std.testing.expectEqual(1, test_usb.detaches);
+    try std.testing.expect(dev.detached != null);
+    try std.testing.expectEqual(usb.DeviceInterface.Lifetime.detached, dev.interface.lifetime);
+}
+
+/// SET_LINE_CODING at `bit_rate` through `poll`: SETUP, data packet and status IN.
+fn pd_set_bit_rate(dev: anytype, probe: anytype, bit_rate: u32) !void {
+    pd_setup_only(dev, probe, @bitCast(test_set_line_coding));
+    var coding = test_line_coding;
+    std.mem.writeInt(u32, coding[0..4], bit_rate, .little);
+    test_usb.deliver(.{ .out_done = &coding });
+    dev.poll(false, probe);
+    try std.testing.expectEqual(Stat.valid, test_usb.stat(.tx));
+    test_usb.deliver(.in_done);
+    dev.poll(false, probe);
+    try std.testing.expectEqual(bit_rate, probe.serial().?.line_coding.bit_rate.native());
+}
+
+test "USBD in place: an idle DTR fall writes no endpoint and keeps the bus" {
+    const t = usb_detach.testing;
+    var dev = pma_test_device(InPlaceDevice);
+    var probe: t.Probe = .{};
+    try pd_open_in_place(&dev, &probe);
+    const serial = probe.serial().?;
+    const out_ep = probe.bulk().out;
+    const in_ep = probe.bulk().in;
+    const open = serial.session().generation;
+    try std.testing.expect(dev.st(@fromBackingInt(out_ep), .out).rx_armed);
+    const out_before = test_usb.epr[out_ep];
+    const in_before = test_usb.epr[in_ep];
+
+    test_usb.data_epr_writes = 0;
+    pd_setup(&dev, &probe, t.line_state(false));
+    try std.testing.expectEqual(0, test_usb.data_epr_writes);
+    try std.testing.expectEqual(out_before, test_usb.epr[out_ep]);
+    try std.testing.expectEqual(in_before, test_usb.epr[in_ep]);
+    try pd_expect_attached(&dev);
+    try std.testing.expectEqual(t.Phase.closed, serial.session().phase);
+    try std.testing.expect(serial.session().generation != open);
+    try std.testing.expect(serial.session().tx_idle);
+}
+
+test "USBD in place: a DTR fall with a data or ZLP IN armed, or taken and unserved, detaches" {
+    const t = usb_detach.testing;
+    const Case = enum { data, zlp, taken };
+    for ([_]Case{ .data, .zlp, .taken }) |case| {
+        var dev = pma_test_device(InPlaceDevice);
+        var probe: t.Probe = .{};
+        try pd_open_in_place(&dev, &probe);
+        const serial = probe.serial().?;
+        const in_ep = probe.bulk().in;
+        switch (case) {
+            .data, .taken => {
+                try std.testing.expectEqual(3, serial.write("old"));
+                try std.testing.expect(serial.flush());
+            },
+            .zlp => {
+                // A full packet the host took: its completion arms the terminating ZLP.
+                try std.testing.expectEqual(64, serial.write(&@as([64]u8, @splat('x'))));
+                try pd_in_done(in_ep);
+                dev.poll(false, &probe);
+                try std.testing.expectEqual(0, Btable.get_tx_count(in_ep));
+            },
+        }
+        try std.testing.expectEqual(Stat.valid, pd_stat(in_ep, .tx));
+        // The host takes the packet, and its CTR_TX is co-latched with the SETUP: the poll
+        // serves EP0 first.
+        if (case == .taken) try pd_in_done(in_ep);
+        try std.testing.expect(dev.st(@fromBackingInt(in_ep), .in).tx_busy);
+
+        usb_detach.test_now_us = 1000;
+        const buffers = probe.buffers;
+        pd_setup_only(&dev, &probe, t.line_state(false));
+        try pd_expect_stopped(&dev);
+        try std.testing.expect(probe.serial() == null);
+
+        // The old packet's completion is never served: the forced reset disabled the
+        // endpoint, and the fresh init rebuilds it.
+        dev.poll(false, &probe);
+        usb_detach.test_now_us = 1000 + usb_detach.pma_hold_us + 1;
+        dev.poll(false, &probe);
+        try std.testing.expectEqual(buffers, probe.buffers);
+        try std.testing.expect(test_usb.attached);
+        try std.testing.expect(dev.interface.live());
+    }
+}
+
+test "USBD in place: a DTR fall with a reported data or ZLP OUT unread rearms it at the same toggle" {
+    const t = usb_detach.testing;
+    for ([_][]const u8{ "old out", "" }) |old| {
+        var dev = pma_test_device(InPlaceDevice);
+        var probe: t.Probe = .{};
+        try pd_open_in_place(&dev, &probe);
+        const serial = probe.serial().?;
+        const out_ep = probe.bulk().out;
+        try pd_out(out_ep, old);
+        dev.poll(false, &probe);
+        try std.testing.expectEqual(Stat.nak, pd_stat(out_ep, .rx));
+        try std.testing.expect(!dev.st(@fromBackingInt(out_ep), .out).rx_armed);
+        const toggle = test_usb.epr[out_ep] & Epr.dtog_rx;
+
+        test_usb.data_epr_writes = 0;
+        pd_setup(&dev, &probe, t.line_state(false));
+        try pd_expect_attached(&dev);
+        try std.testing.expectEqual(t.Phase.closed, serial.session().phase);
+        // One listen, at the toggle the reported packet left.
+        try std.testing.expectEqual(1, test_usb.data_epr_writes);
+        try std.testing.expectEqual(Stat.valid, pd_stat(out_ep, .rx));
+        try std.testing.expectEqual(toggle, test_usb.epr[out_ep] & Epr.dtog_rx);
+        try std.testing.expect(dev.st(@fromBackingInt(out_ep), .out).rx_armed);
+        try std.testing.expectEqual(0, dev.st(@fromBackingInt(out_ep), .out).rx_last_len);
+
+        // A later OUT in Closed is drained, and the endpoint listens again.
+        const buffers = probe.buffers;
+        try pd_out(out_ep, "late");
+        dev.poll(false, &probe);
+        try std.testing.expectEqual(buffers + 1, probe.buffers);
+        try std.testing.expectEqual(Stat.valid, pd_stat(out_ep, .rx));
+
+        // The next session reads only its own data.
+        pd_setup(&dev, &probe, t.line_state(true));
+        try pd_expect_attached(&dev);
+        try pd_out(out_ep, "new");
+        dev.poll(false, &probe);
+        var rx: [64]u8 = undefined;
+        var n = serial.read(&rx);
+        n += serial.read(rx[n..]);
+        try std.testing.expectEqualStrings("new", rx[0..n]);
+    }
+}
+
+test "USBD in place: an old OUT latched at a rise from Closed is scrubbed, and the next is delivered once" {
+    const t = usb_detach.testing;
+    for ([_]bool{ false, true }) |moved| {
+        var dev = pma_test_device(InPlaceDevice);
+        var probe: t.Probe = .{};
+        try pd_open_in_place(&dev, &probe);
+        const serial = probe.serial().?;
+        const out_ep = probe.bulk().out;
+        pd_setup(&dev, &probe, t.line_state(false));
+        try std.testing.expectEqual(Stat.valid, pd_stat(out_ep, .rx));
+        const toggle = test_usb.epr[out_ep] & Epr.dtog_rx;
+
+        // The old OUT's CTR_RX is latched when the rise's SETUP is served, in the EPR or
+        // moved by the gate service into the pending set.
+        try pd_out(out_ep, "old");
+        const advanced = test_usb.epr[out_ep] & Epr.dtog_rx;
+        try std.testing.expect(advanced != toggle);
+        if (moved) {
+            test_usb.epr[out_ep] &= ~Epr.ctr_rx;
+            pending_add(.rx, out_ep);
+        }
+        const buffers = probe.buffers;
+        test_usb.data_epr_writes = 0;
+        pd_setup(&dev, &probe, t.line_state(true));
+        try pd_expect_attached(&dev);
+        try std.testing.expectEqual(t.Phase.open, serial.session().phase);
+        // The CTR_RX clear and the arm.
+        try std.testing.expectEqual(2, test_usb.data_epr_writes);
+        try std.testing.expectEqual(0, test_usb.epr[out_ep] & Epr.ctr_rx);
+        try std.testing.expect(!pending_has(.rx, out_ep));
+        try std.testing.expectEqual(Stat.valid, pd_stat(out_ep, .rx));
+        try std.testing.expectEqual(advanced, test_usb.epr[out_ep] & Epr.dtog_rx);
+        try std.testing.expectEqual(buffers, probe.buffers);
+        try std.testing.expectEqual(0, serial.available());
+
+        try pd_out(out_ep, "new");
+        dev.poll(false, &probe);
+        try std.testing.expectEqual(buffers + 1, probe.buffers);
+        var rx: [64]u8 = undefined;
+        var n = serial.read(&rx);
+        n += serial.read(rx[n..]);
+        try std.testing.expectEqualStrings("new", rx[0..n]);
+        try std.testing.expectEqual(0, serial.read(&rx));
+    }
+}
+
+/// The read of ISTR, counted from the fall's SETUP callback, after which a bus reset
+/// latches.
+var pd_reset_read: u32 = 0;
+
+fn pd_arm_reset_read() void {
+    test_usb.on_istr_read = .{ .nth = pd_reset_read, .action = pd_latch_reset };
+}
+
+test "USBD in place: a bus reset at either retirement returns Unavailable and writes nothing after it" {
+    const t = usb_detach.testing;
+    const Case = struct {
+        /// The reported OUT the fall finds unread, which makes the OUT call arm.
+        reported_out: bool,
+        /// Reads of ISTR from the SETUP callback, the latch following the last: core's
+        /// currentness check, then the OUT call's entry read, the read after its arm
+        /// when it arms, and the IN call's.
+        nth: u32,
+        writes: u32,
+    };
+    for ([_]Case{
+        .{ .reported_out = false, .nth = 1, .writes = 0 }, // OUT entry
+        .{ .reported_out = true, .nth = 2, .writes = 1 }, // after the OUT arm
+        .{ .reported_out = false, .nth = 2, .writes = 0 }, // IN entry
+    }) |case| {
+        var dev = pma_test_device(InPlaceDevice);
+        var probe: t.Probe = .{};
+        try pd_open_in_place(&dev, &probe);
+        const serial = probe.serial().?;
+        const in_ep = probe.bulk().in;
+        if (case.reported_out) {
+            try pd_out(probe.bulk().out, "old");
+            dev.poll(false, &probe);
+        }
+        const in_before = test_usb.epr[in_ep];
+
+        pd_reset_read = case.nth;
+        probe.before_setup = pd_arm_reset_read;
+        test_usb.data_epr_writes = 0;
+        pd_setup_only(&dev, &probe, t.line_state(false));
+        probe.before_setup = null;
+        try std.testing.expect(test_usb.on_istr_read == null);
+        try std.testing.expectEqual(usb.DeviceInterface.Lifetime.unavailable, dev.interface.lifetime);
+        try std.testing.expectEqual(t.Phase.fault, serial.session().phase);
+        try std.testing.expectEqual(case.writes, test_usb.data_epr_writes);
+        try std.testing.expectEqual(in_before, test_usb.epr[in_ep]);
+        try std.testing.expect(dev.detached == null);
+
+        // The next poll's reset branch retires the runtime.
+        const resets = probe.resets;
+        dev.poll(false, &probe);
+        try std.testing.expectEqual(resets + 1, probe.resets);
+        try std.testing.expect(probe.serial() == null);
+        try pd_expect_attached(&dev);
+    }
+
+    // The OUT call reads the latch after its arm and after its scrub, not only the IN
+    // call after it.
+    for ([_]bool{ false, true }) |scrub| {
+        var dev = pma_test_device(InPlaceDevice);
+        var probe: t.Probe = .{};
+        try pd_open_in_place(&dev, &probe);
+        const out_ep = probe.bulk().out;
+        try pd_out(out_ep, "old");
+        if (!scrub) dev.poll(false, &probe);
+        test_usb.on_istr_read = .{ .nth = 1, .action = pd_latch_reset };
+        try std.testing.expectError(error.Unavailable, dev.interface.ep_retire(.out(@fromBackingInt(out_ep)), 64));
+        try std.testing.expectEqual(Stat.valid, pd_stat(out_ep, .rx));
+        try std.testing.expectEqual(0, test_usb.epr[out_ep] & Epr.ctr_rx);
+    }
+}
+
+test "USBD in place: a rise from Closed after writes while Closed does not detach" {
+    const t = usb_detach.testing;
+    var dev = pma_test_device(InPlaceDevice);
+    var probe: t.Probe = .{};
+    try pd_open_in_place(&dev, &probe);
+    const serial = probe.serial().?;
+    const in_ep = probe.bulk().in;
+    pd_setup(&dev, &probe, t.line_state(false));
+    try std.testing.expectEqual(7, serial.write("dropped"));
+    try std.testing.expect(serial.flush());
+    try std.testing.expect(!dev.st(@fromBackingInt(in_ep), .in).tx_busy);
+
+    pd_setup(&dev, &probe, t.line_state(true));
+    try pd_expect_attached(&dev);
+    try std.testing.expectEqual(t.Phase.open, serial.session().phase);
+    try std.testing.expectEqual(5, serial.write("fresh"));
+    try std.testing.expect(serial.flush());
+    try std.testing.expectEqual(5, Btable.get_tx_count(in_ep));
+    var tx: [5]u8 = undefined;
+    Pma.read_bytes(test_usb.pma[Btable.tx_addr_offset(in_ep) / 2], &tx, tx.len);
+    try std.testing.expectEqualStrings("fresh", &tx);
+}
+
+test "USBD without the in-place selection detaches at the first retirement of an idle fall" {
+    const t = usb_detach.testing;
+    const Device = Polled(.{}, .{ .retire_in_place = false });
+    var dev = pma_test_device(Device);
+    var probe: t.Probe = .{};
+    pd_enumerate(&dev, &probe);
+    pd_setup(&dev, &probe, t.line_state(true));
+    try std.testing.expect(dev.st(@fromBackingInt(probe.bulk().out), .out).rx_armed);
+
+    // Stopped before any endpoint write: the forced reset alone disables the endpoints.
+    test_usb.data_epr_writes = 0;
+    pd_setup_only(&dev, &probe, t.line_state(false));
+    try pd_expect_stopped(&dev);
+    try std.testing.expectEqual(0, test_usb.data_epr_writes);
+}
+
+test "USBD in place: a fall of one CDC function leaves the other's armed IN untouched" {
+    const t = usb_detach.testing;
+    var dev = pma_test_device(InPlaceDevice);
+    var probe: t.TwoProbe = .{};
+    pd_enumerate(&dev, &probe);
+    const a = t.bulk_of(probe.function("serial").?);
+    const b = t.bulk_of(probe.function("second").?);
+    pd_setup(&dev, &probe, t.line_state_at(a.interface, true));
+    pd_setup(&dev, &probe, t.line_state_at(b.interface, true));
+    const second = probe.function("second").?;
+    try std.testing.expectEqual(3, second.write("B's"));
+    try std.testing.expect(second.flush());
+    const b_in = test_usb.epr[b.in];
+    try std.testing.expectEqual(Stat.valid, stat_of(b_in, .tx));
+
+    test_usb.data_epr_writes = 0;
+    pd_setup(&dev, &probe, t.line_state_at(a.interface, false));
+    try pd_expect_attached(&dev);
+    try std.testing.expectEqual(0, test_usb.data_epr_writes);
+    try std.testing.expectEqual(t.Phase.closed, probe.function("serial").?.session().phase);
+    try std.testing.expectEqual(t.Phase.open, second.session().phase);
+    try std.testing.expectEqual(b_in, test_usb.epr[b.in]);
+    try std.testing.expectEqual(3, Btable.get_tx_count(b.in));
+    try std.testing.expect(dev.st(@fromBackingInt(b.in), .in).tx_busy);
+}
+
+test "USBD in place: a touch closed in place and a close with output in flight are both counted" {
+    const t = usb_detach.testing;
+    var dev = pma_test_device(InPlaceDevice);
+    var probe: t.Probe = .{};
+    try pd_open_in_place(&dev, &probe);
+    try pd_set_bit_rate(&dev, &probe, usb.drivers.CDC.touch_bit_rate);
+
+    pd_setup(&dev, &probe, t.line_state(false));
+    try pd_expect_attached(&dev);
+    const serial = probe.serial().?;
+    try std.testing.expectEqual(usb.drivers.CDC.Closes{ .count = 1, .touches = 1 }, serial.closes());
+
+    pd_setup(&dev, &probe, t.line_state(true));
+    try std.testing.expectEqual(3, serial.write("out"));
+    try std.testing.expect(serial.flush());
+    usb_detach.test_now_us = 1000;
+    pd_setup_only(&dev, &probe, t.line_state(false));
+    try pd_expect_stopped(&dev);
+
+    usb_detach.test_now_us = 1000 + usb_detach.pma_hold_us + 1;
+    dev.poll(false, &probe);
+    pd_enumerate(&dev, &probe);
+    try std.testing.expectEqual(usb.drivers.CDC.Closes{ .count = 2, .touches = 2 }, probe.serial().?.closes());
 }

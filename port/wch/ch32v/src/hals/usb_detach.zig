@@ -1,10 +1,13 @@
 //! The bus hold of a controlled detach, shared by the USBD, USBFS and USBHS HALs.
 //!
-//! None of these controllers can retire a bulk endpoint in place, so `ep_retire` stops
-//! the whole function, removes the pull-up and returns `error.Detached` ("CDC ACM
-//! terminal sessions" in docs/design/usb-device.md). The pull-up then stays off for at
-//! least the host-visible disconnect interval (USB 2.0 §7.1.7.3, Table 7-13, TDDIS)
-//! before foreground poll runs a fresh init.
+//! None of these controllers can withdraw an armed bulk IN packet in place. `ep_retire`
+//! stops the whole function, removes the pull-up and returns `error.Detached` at a DTR
+//! fall with the CDC function's bulk IN in flight, at the USBHS OUT tripwire at either
+//! edge, and at every fall while the controller's in-place path is not selected; every
+//! other edge retires in place ("WCH retirement without a fence" in
+//! docs/design/usb-device.md). After a stop the pull-up stays off for at least the
+//! host-visible disconnect interval (USB 2.0 §7.1.7.3, Table 7-13, TDDIS) before
+//! foreground poll runs a fresh init.
 //!
 //! The hold is measured on HAL time (`hal.time.get_time_since_boot`), the SysTick or
 //! TIM2 time base that startup selects and starts (docs/design/ch32v-startup.md). Startup
