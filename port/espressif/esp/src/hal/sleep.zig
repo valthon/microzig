@@ -39,6 +39,7 @@ const RTC = microzig.chip.peripherals.RTC_CNTL;
 const SYSTEM = microzig.chip.peripherals.SYSTEM;
 const GPIO = microzig.chip.peripherals.GPIO;
 const sleep_gpio = @import("sleep_c3_gpio.zig");
+const rsa_owner = &@import("rsa/owner.zig").owner;
 pub const usb_serial_jtag = @import("usb_serial_jtag.zig");
 const USB = microzig.chip.peripherals.USB_DEVICE;
 
@@ -129,6 +130,8 @@ pub const Error = error{
     UsbSerialJtagActive,
     Rejected,
     Timeout,
+    /// Another task is in `hal.rsa`.
+    Busy,
 };
 
 /// Latch the free-running 48-bit RTC timer (§9.3.3, registers 9.4–9.6).
@@ -180,6 +183,8 @@ pub fn enter_light_sleep_with_diagnostics(config: Config, diagnostic_output: any
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
 
+    // Sleep stops the engine's clock, and RSA calculates with interrupts enabled.
+    if (rsa_owner.is_owned()) return error.Busy;
     const usb_state = try usb_serial_jtag.Disconnect.admit_sleep(config.usb_policy);
 
     const sysclk = SYSTEM.SYSCLK_CONF.read();

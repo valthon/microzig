@@ -121,7 +121,27 @@ NVS:
 
 The mask covers the whole transaction, so an interrupt that arrives during a sector erase waits
 until the transaction ends. In the worst case that is the flash chip's erase time plus the unlock
-and the completion wait ([#197](https://github.com/valthon/microzig/issues/197)).
+and the completion wait.
+
+Software cannot serve a radio during a sector erase: its interrupts wait, and code in flash cannot
+run. Only what the radio hardware does alone goes on. This is a limit of the design. The gap is the
+whole masked transaction in the table above, with the H2's waits before and after the erase. A link
+that does not survive one such gap does not survive an erase, however the application spaces them.
+For a link that does, the application leaves time between erases, for example a few connection
+intervals. `hal.flash` erases one sector per call and does not pause, because it also runs without
+an RTOS.
+
+One NVS call can erase several pages, which the application cannot space: `Storage.init` when it
+repairs a partition, and a write when only the reserve page is left. `Storage.open` writes when it
+creates a namespace, but only one entry, so it erases at most one page. A larger partition makes
+these erases of a write rarer, not impossible.
+An application that must not lose a link calls `Storage.init`, creates namespaces and writes to NVS
+while the link is down.
+
+ESP-IDF v6.1.1 keeps the interrupts enabled whose handlers are registered as safe without the cache
+(`ESP_INTR_FLAG_IRAM`), and by default yields between erase commands after 20 ms of erasing
+(`spi_flash/Kconfig`: `SPI_FLASH_ERASE_YIELD_DURATION_MS`). Zephyr has the same setting for its ESP
+flash driver.
 
 ### Order of NVS flash operations
 
@@ -206,9 +226,6 @@ Wi-Fi and PHY calibration do not use NVS.
 
 ## Open questions
 
-- Program and erase hold interrupts masked while a radio runs
-  ([#197](https://github.com/valthon/microzig/issues/197)). By default ESP-IDF disables only
-  the interrupts whose handlers are in flash, and yields between erase commands.
 - The rule for a blob's final chunk is tested only on a state that this store wrote. ESP-IDF's own
   image of that state, `nvs_testdata/idf_state_tail_chunk.bin`, is not loaded by any host test.
 - The simulated half-done erase blanks the start of the sector, marker included. A torn erase that

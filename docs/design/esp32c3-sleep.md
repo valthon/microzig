@@ -177,7 +177,9 @@ Keep the existing `Error` tags. Check in this order:
    or empty GPIO selection, overlap, both GPIO fields set, settle outside the stated
    range, or missing board ownership of a selected GPIO0/1. Return `NoWakeSource`
    when neither source is specified.
-2. Mask interrupts. Return `UnsupportedClock` unless RTC_SLOW_CLK uses RC_SLOW and
+2. Mask interrupts. Return `Busy` while another task is in `hal.rsa`, whose engine would lose
+   its clock ([ESP RSA accelerator](esp-rsa.md)).
+   Return `UnsupportedClock` unless RTC_SLOW_CLK uses RC_SLOW and
    the active CPU uses a valid XTAL divider or the C3 HAL 80/160 MHz PLL configuration
    from `hal/clocks/esp32_c3.zig`. HAL XTAL configs require whole MHz for the
    ROM delay rate. The rollback host test uses 1 MHz (XTAL / 40), the slowest HAL

@@ -20,6 +20,7 @@ const shared = @import("shared-registers");
 const sleep = @import("sleep_c3_api.zig");
 const usb = @import("sleep.zig").usb_serial_jtag;
 const plan = @import("sleep_c3_plan.zig");
+const rsa_owner = &@import("rsa/owner.zig").owner;
 const host_test = @import("builtin").is_test;
 const rom = if (host_test) microzig.testing_rom else @import("rom.zig");
 const pins = @import("gpio/esp32_c3.zig");
@@ -845,6 +846,11 @@ fn enter_impl(config: sleep.Config, bench: anytype) sleep.Error!noreturn {
     };
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    // Sleep stops the engine's clock, and RSA calculates with interrupts enabled.
+    if (rsa_owner.is_owned()) {
+        capture_snapshot(config.diagnostics, .admission);
+        return error.Busy;
+    }
     const usb_state = admit(gpio, config.usb_policy) catch |err| {
         capture_snapshot(config.diagnostics, .admission);
         return err;
@@ -1523,6 +1529,19 @@ test "C3 clock config rejects fractional MHz" {
     try expect.expectEqual(@as(u32, 1_000_000), (try Config.init_from_cpu_clock_source(.{ .xtal_clk = 40 })).cpu_clk_freq);
 }
 
+fn no_access() bool {
+    return microzig.len == 0;
+}
+
+test "C3 clock change during an RSA operation panics before any write" {
+    const runner = @import("root");
+    if (comptime !@hasDecl(runner, "expect_panic")) return error.SkipZigTest;
+    microzig.reset();
+    try rsa_owner.acquire();
+    runner.expect_panic("ESP32-C3 clock change during an RSA operation", no_access);
+    @import("clocks/esp32_c3.zig").Config.default.apply();
+}
+
 test "C3 enters and rolls back with the 1 MHz XTAL clock config" {
     const expect = @import("std").testing;
     const crystal = comptime @import("clocks/esp32_c3.zig").Config.init_comptime(1_000_000);
@@ -2141,7 +2160,12 @@ test "C3 public light and deep sleep classify every error by its USB effects" {
                             if (deep) continue; // A stalled deep-sleep FSM parks until reset.
                             break :stage .request;
                         },
+                        error.Busy => stage: {
+                            try rsa_owner.acquire();
+                            break :stage .admission;
+                        },
                     };
+                    defer rsa_owner.release();
                     const terminal_unowned = stage == .admission or (!deep and stage == .preparation);
                     if (terminal_unowned) {
                         microzig.seed(&rtc.INT_RAW_RTC, 3);

@@ -1,5 +1,6 @@
 const std = @import("std");
 const microzig = @import("microzig");
+const rsa_owner = &@import("../rsa/owner.zig").owner;
 const peripherals = microzig.chip.peripherals;
 const PCR = peripherals.PCR;
 const PMU = peripherals.PMU;
@@ -113,8 +114,8 @@ pub const Config = struct {
         };
     }
 
-    /// Applies this clock config. Panics on a PLL calibration timeout,
-    /// leaving CPU and AHB on undivided XTAL.
+    /// Applies this clock config. Panics while another task is in `hal.rsa`,
+    /// and on a PLL calibration timeout, leaving CPU and AHB on undivided XTAL.
     pub fn apply(config: Config) void {
         const valid = init_from_cpu_clock_source(config.cpu_clk_source) catch |err| @panic(@errorName(err));
         if (config.cpu_clk_freq != valid.cpu_clk_freq or config.apb_clk_freq != valid.apb_clk_freq)
@@ -122,6 +123,9 @@ pub const Config = struct {
 
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+
+        // The clock of the RSA engine follows the source of the CPU clock.
+        if (rsa_owner.is_owned()) @panic("ESP32-C6 clock change during an RSA operation");
 
         switch (config.cpu_clk_source) {
             .pll_clk => |pll_clk| {

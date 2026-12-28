@@ -103,6 +103,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     const test_step = b.step("test", "Run ESP example tests");
+    const rsa_tests = b.step("test-rsa", "Test the RSA driver on the registers of each chip");
     test_step.dependOn(&b.addRunArtifact(api_tests).step);
     test_step.dependOn(&b.addRunArtifact(zigbee_fault_log_tests).step);
     const standalone_identity = b.step("test-standalone-154-identity", "Verify standalone 802.15.4 image identity against a chosen base");
@@ -570,7 +571,16 @@ pub fn build(b: *std.Build) void {
     }));
     const c3_host_run = b.addRunArtifact(b.addTest(.{ .root_module = c3_host_module }));
     test_step.dependOn(&c3_host_run.step);
-    b.step("test-c3-sleep", "Run C3 sleep against a recording register backend").dependOn(&c3_host_run.step);
+    const panic_runner: std.Build.Step.Compile.TestRunner = .{
+        .path = mz_dep.path("port/espressif/esp/src/hal/test_panic_runner.zig"),
+        .mode = .simple,
+    };
+    const c3_clock_panic = b.addRunArtifact(b.addTest(.{ .root_module = c3_host_module, .test_runner = panic_runner }));
+    c3_clock_panic.addArg("C3 clock change during an RSA operation panics before any write");
+    test_step.dependOn(&c3_clock_panic.step);
+    const c3_sleep_tests = b.step("test-c3-sleep", "Run C3 sleep against a recording register backend");
+    c3_sleep_tests.dependOn(&c3_host_run.step);
+    c3_sleep_tests.dependOn(&c3_clock_panic.step);
 
     const c3_bench_api = b.createModule(.{
         .root_source_file = mz_dep.path("port/espressif/esp/src/hal/sleep_c3_api.zig"),
@@ -2050,6 +2060,42 @@ pub fn build(b: *std.Build) void {
                 b.getInstallStep().dependOn(&b.addRunArtifact(host_tests).step);
             }
 
+            if (std.mem.eql(u8, example.name, "selftest_rsa")) {
+                if (switch (target_enum) {
+                    .esp32_c3 => "ESP32-C3",
+                    .esp32_c6 => "ESP32-C6",
+                    .esp32_h2 => "ESP32-H2",
+                    else => null,
+                }) |chip_name| {
+                    const generated_chip = fw.exe.root_module.import_table.get("microzig").?.import_table.get("chip").?;
+                    const host_tests = b.addTest(.{
+                        .name = b.fmt("rsa-{s}", .{chip_name}),
+                        .root_module = b.createModule(.{
+                            .root_source_file = b.path("tools/rsa_test.zig"),
+                            .target = b.graph.host,
+                        }),
+                    });
+                    const host = host_tests.root_module;
+                    const host_options = b.addOptions();
+                    host_options.addOption([]const u8, "chip_name", chip_name);
+                    host.addOptions("options", host_options);
+                    host.addImport("chip", b.createModule(.{
+                        .root_source_file = generated_chip.root_source_file,
+                        .imports = &.{.{ .name = "microzig", .module = host }},
+                    }));
+                    host.addImport("rsa", b.createModule(.{
+                        .root_source_file = mz_dep.path("port/espressif/esp/src/hal/rsa.zig"),
+                        .imports = &.{
+                            .{ .name = "microzig", .module = host },
+                            .{ .name = "shared-registers", .module = c3_host_module.import_table.get("shared-registers").? },
+                        },
+                    }));
+                    const run_tests = b.addRunArtifact(host_tests);
+                    rsa_tests.dependOn(&run_tests.step);
+                    test_step.dependOn(&run_tests.step);
+                }
+            }
+
             if (std.mem.eql(u8, example.name, "selftest_sleep_c6_regs") and target_enum == .esp32_c6) {
                 const generated_chip = fw.exe.root_module.import_table.get("microzig").?.import_table.get("chip").?;
                 const c6_tests = b.step("test-sleep-c6", "Test C6 sleep clocks and compare PMU plans to IDF profiles");
@@ -2077,6 +2123,12 @@ pub fn build(b: *std.Build) void {
                     c6_tests.dependOn(&run_tests.step);
                     b.getInstallStep().dependOn(&run_tests.step);
                     test_step.dependOn(&run_tests.step);
+                    if (variant == .standalone) {
+                        const clock_panic = b.addRunArtifact(b.addTest(.{ .root_module = host_tests.root_module, .test_runner = panic_runner }));
+                        clock_panic.addArg("C6 clock change during an RSA operation panics before any write");
+                        c6_tests.dependOn(&clock_panic.step);
+                        test_step.dependOn(&clock_panic.step);
+                    }
                 }
                 const check_vectors = b.addSystemCommand(&.{ "python3", "tools/sleep_c6_idf_reference.py", "--check" });
                 b.step("check-sleep-c6-idf", "Regenerate and compare C6 vectors using ESP-IDF v5.5.1").dependOn(&check_vectors.step);

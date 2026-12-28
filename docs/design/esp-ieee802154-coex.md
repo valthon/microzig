@@ -597,8 +597,7 @@ duration:
 | Public temperature read during the 10 ms TSENS settle | Would hold the PHY mutex across the settle | Settle runs with the mutex released and the CPU yielded |
 | USB Serial/JTAG `reconnect` and `Disconnect` | Masked up to `bus_reset_timeout` (1 s by default) | Refused with `RadioActive` while a radio is live |
 | Flash program and sector erase | Masked, cache suspended, one ROM call | None: delays the restore by its duration |
-| `rsa.zig:mod_exp`, `multiply` | Masked for the whole operation, up to about 753 ms for a 3072-bit exponentiation (C6 TRM v1.2 Table 22.3-1, as cited in `rsa.zig`) | None |
-| Any application task above the lifecycle task's priority, and interrupt load | Busy, not masked | None possible: no gate can refuse a computation |
+| Any application task above the lifecycle task's priority, and interrupt load. A 3072-bit RSA exponentiation in such a task takes about 753 ms on the C6 and 1.8 s on the H2, and longer with the random divider against power analysis ([ESP RSA accelerator](esp-rsa.md)) | Busy, not masked | None possible: no gate can refuse a computation |
 
 The last row is why per-caller gates cannot close the class, and why the
 budget is a qualification limit instead of a fatal deadline.
@@ -684,12 +683,12 @@ table covers lateness before the backstop. Past the backstop the chip stops:
 
 **Alternatives.**
 
-| Option | Change | Cost | RSA, SHA, AES, ADC init, task log, higher-priority tasks |
+| Option | Change | Cost | Long masked work, higher-priority tasks |
 | --- | --- | --- | --- |
 | (a) Overrun is recorded, not fatal (this design) | After the park is verified, the owner finishes reset, restore and rearm however late, up to a backstop. Aborting and retrying the reset gains nothing: after the pulse, restore is mandatory and a retry meets the same delay. Reporting an error to the lifecycle caller gives it nothing to act on. Before the pulse, proceeding is better than refusing: a refusal unparks and retries, which costs a second interruption | The interruption bound is a measured qualification limit, not an enforced invariant | Each delays the restore by its own duration and stops the chip only past the backstop. Nothing to add per caller |
 | (b) Owner-runnable time | Charge the budget only for time the owner could run, or extend it by masked time | Needs timestamps at every critical-section entry and exit, a core primitive shared by every port (core is port-agnostic), or scheduler preemption accounting. ROM and blob code that masks internally is invisible to it. Each SYSTIMER read has a real cost (table 5's K row budgets one) | Covers masked sections that use the primitive. Still panics on preemption by higher-priority tasks unless the scheduler accounts for it too |
 | (c) One rule and one gate for long masked work | Any masked section above a budget yields or checks a single reset-window gate | `enter_critical_section` is infallible and runs in interrupts and in the reset owner itself, so it cannot wait or refuse. The gate becomes a HAL helper that each long operation adopts, which is per-caller again | Covers the HAL operations that adopt it. Cannot cover application code that masks through core, or higher-priority tasks |
-| (d) Document application constraints | State that no code may mask or keep the lifecycle task off the CPU for longer than the remaining budget during a radio lifecycle transition | Unenforceable. The HAL itself violates it (RSA, SHA, AES, ADC init). The failure is a field panic | Each remains a panic |
+| (d) Document application constraints | State that no code may mask or keep the lifecycle task off the CPU for longer than the remaining budget during a radio lifecycle transition | Unenforceable. The HAL itself violates it (flash erase). The failure is a field panic | Each remains a panic |
 
 Prior art. ESP-IDF v6.1.1 avoids long masking while radios run instead of
 gating it. Its MPI and AES drivers wait on an interrupt by default
@@ -708,22 +707,25 @@ one place from the whole owner set, so no owner can close it for another.
 That is the shape (a) gives the budget: one rule at the checks and waits,
 not one check per delaying caller.
 
-Long masked HAL operations remain a separate gap: they delay every radio
-interrupt, not only the reset owner. IDF's answer for that gap is in the
-prior art above.
+A long masked HAL operation delays every radio interrupt, not only the reset
+owner. The flash operations are the ones that remain
+([ESP flash and NVS](esp-flash-nvs.md)).
 
 **The backstop.** `park_backstop_us` starts at the same instant as the
 budget: at verified live settlement, or at the cold rebind. Its bounds:
 
-- From below, the longest delay the owner can legitimately meet: masked HAL
-  work (RSA up to about 753 ms, above), a flash sector erase (the flash
-  part's own erase time), higher-priority application work, and a zero-hold
-  USB `reconnect` from a task above the lifecycle task. That reconnect busies
-  the CPU for up to 3 ms of SOF sampling, the 10 ms detach hold and its
+- From below, the longest delay the owner can legitimately meet: a flash sector
+  erase (the flash part's own erase time), higher-priority application work,
+  and a zero-hold USB `reconnect` from a task above the lifecycle task. That
+  reconnect busies the CPU for up to 3 ms of SOF sampling, the 10 ms detach hold and its
   `bus_reset_timeout` (1 s by default), about 1.013 s at the defaults
   (`usb_serial_jtag.zig:Disconnect`, `ReattachOptions`). Delays stack within
-  one park: an RSA exponentiation then a sector erase both land on the same
-  park. A total delay longer than the backstop stops the chip.
+  one park: a reconnect then a sector erase both land on the same
+  park. A total delay longer than the backstop stops the chip. One 3072-bit
+  exponentiation can be longer by itself: about 1.8 s on the H2, and up to
+  four times 753 ms on the C6 with the random divider against power analysis.
+  An application runs such an operation at a priority below the lifecycle
+  task ([ESP RSA accelerator](esp-rsa.md)).
 - From above, client timeouts that wait through the park. Notifications stay
   deferred through the overrun, and the lifecycle call returns only after
   restore. For example, an RCP host waits at most `kMaxWaitTime` (2000 ms)
@@ -738,10 +740,9 @@ release bound inside a park included, and the backstop must sit below every
 client timeout that a park can hold.
 
 The value is 1.5 s from the budget's start. That leaves about 487 ms above a
-default zero-hold reconnect, enough for the reconnect and a stacked erase or
-most of one RSA exponentiation but not both a reconnect and a full 3072-bit
-exponentiation, and 500 ms below the RCP host's 2000 ms, which also covers
-the spinel request's time before the park starts.
+default zero-hold reconnect, enough for the reconnect and a stacked erase,
+and 500 ms below the RCP host's 2000 ms, which also covers the spinel
+request's time before the park starts.
 
 **Where lateness is recorded.** `ieee802154_coex.zig` keeps, in every
 portable coexistence image, the largest lateness of the current transaction

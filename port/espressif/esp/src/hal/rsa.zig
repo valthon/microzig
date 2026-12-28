@@ -3,16 +3,40 @@
 //! ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/mpi_ll.h.
 //! Raw large-integer arithmetic, not RSA padding or a signature protocol.
 //! All limbs are least significant first. Thread context only; no concurrent DS.
-//! Interrupts remain masked for each synchronous operation (up to ~753 ms for
-//! 3072-bit exponentiation on C6, TRM Table 22.3-1). Validation is not constant-time.
+//! A 3072-bit exponentiation takes up to 753 ms on the C3 and the C6 (C6 TRM Table 22.3-1),
+//! and about 1.8 s on the H2 at 96 MHz, 5.5 s on its crystal. The random divider against
+//! power analysis (C6, H2) can make that up to four times as long. The calling task
+//! waits in a loop with interrupts enabled: tasks of higher priority run, tasks of lower
+//! priority do not. A second caller gets error.Busy. While a call runs, sleep returns
+//! error.Busy, and a change of the engine's clock with `clocks.Config.apply` panics.
+//! Design: docs/design/esp-rsa.md. Validation is not constant-time.
 const std = @import("std");
 const microzig = @import("microzig");
 const system = @import("system.zig");
 const compatibility = @import("compatibility.zig");
+comptime {
+    switch (compatibility.chip) {
+        .esp32_c3, .esp32_c6, .esp32_h2 => {},
+        else => @compileError("hal.rsa is not ported to " ++ @tagName(compatibility.chip)),
+    }
+}
 const PCR = microzig.chip.peripherals.PCR;
+const owner = &@import("rsa/owner.zig").owner;
 const RSA = microzig.chip.peripherals.RSA;
 const CPU = microzig.chip.peripherals.RSA_CPU;
-pub const Error = error{ InvalidLength, InvalidModulus, NonCanonical, Timeout };
+pub const Error = error{ InvalidLength, InvalidModulus, NonCanonical, Timeout, Busy };
+
+/// Reads of the status register before a wait gives up. They are counts and not times, so a wait
+/// cannot expire early when other code runs in between. docs/design/esp-rsa.md derives them.
+const host_test = @import("builtin").is_test;
+pub const clean_limit = if (host_test) 100 else 1_000_000;
+pub const idle_limit = if (host_test) 100 else 200_000_000;
+
+/// The reads that found the engine busy in the last call that used it. The driver counts them only
+/// for an application whose root file has `pub var rsa_waits: hal.rsa.Waits`.
+pub const Waits = struct { clean: u32 = 0, idle: u32 = 0 };
+const root = @import("root");
+const count_waits = @hasDecl(root, "rsa_waits");
 
 // H2 TRM v1.2 Table 22.4-1: each bank contains 96 consecutive 32-bit
 // words. The H2 patch supplies each bank's first Mmio word for the typed view.
@@ -62,8 +86,8 @@ fn modular(comptime operation: enum { exponentiate, multiply }, x: []const u32, 
     for (modulus[1..]) |word| high |= word;
     if (modulus[0] & 1 == 0 or (high == 0 and modulus[0] <= 1)) return error.InvalidModulus;
     if (!less_than(x, modulus) or !less_than(rr, modulus) or (operation == .multiply and !less_than(y, modulus))) return error.NonCanonical;
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
+    try owner.acquire();
+    defer owner.release();
     defer finish();
     try begin();
     RSA.MODE.write(.{ .MODE = @intCast(n - 1) });
@@ -90,8 +114,8 @@ fn modular(comptime operation: enum { exponentiate, multiply }, x: []const u32, 
 pub fn multiply(x: []const u32, y: []const u32, output: []u32) Error!void {
     const n = x.len;
     if (n == 0 or n > 48 or y.len != n or output.len != n * 2) return error.InvalidLength;
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
+    try owner.acquire();
+    defer owner.release();
     defer finish();
     try begin();
     RSA.MODE.write(.{ .MODE = @intCast(n * 2 - 1) });
@@ -106,56 +130,63 @@ pub fn multiply(x: []const u32, y: []const u32, output: []u32) Error!void {
     for (output, 0..) |*word, i| word.* = z_mem[i].read().VALUE;
 }
 
+const power_control = if (compatibility.chip == .esp32_c3) &microzig.chip.peripherals.SYSTEM.RSA_PD_CTRL else &PCR.RSA_PD_CTRL;
+
+/// Assumes nothing about the state in which startup or an earlier call left the engine.
 fn begin() Error!void {
-    if (compatibility.chip == .esp32_h2) {
-        // ESP-IDF v6.1.1 components/esp_security/src/esp_crypto_periph_clk.c:
-        // Enable the bus clock and power operand SRAM before pulsing reset.
+    if (compatibility.chip == .esp32_c3) {
+        system.clocks_enable_set(.{ .crypto_rsa = true });
+    } else {
         PCR.RSA_CONF.modify_one("RSA_CLK_EN", 1);
-        PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0, .RSA_MEM_FORCE_PD = 0 });
-        // ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/mpi_ll.h:
-        // Release DS and ECDSA resets after pulsing the MPI reset.
+    }
+    // RSA_MEM_FORCE_PD overrides the other two bits.
+    power_control.modify(.{ .RSA_MEM_PD = 0, .RSA_MEM_FORCE_PD = 0 });
+    // ESP-IDF v6.1.1 components/esp_hal_security/<chip>/include/hal/mpi_ll.h,
+    // mpi_ll_reset_register: the reset of DS, and on the H2 that of ECDSA, holds RSA too.
+    if (compatibility.chip == .esp32_c3) {
+        system.peripheral_reset(.{ .crypto_rsa = true });
+        system.peripheral_reset_clear(.{ .crypto_ds = true });
+    } else {
         PCR.RSA_CONF.modify_one("RSA_RST_EN", 1);
         PCR.RSA_CONF.modify_one("RSA_RST_EN", 0);
+        // Other drivers and the 802.15.4 interrupt write these registers too.
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
         PCR.DS_CONF.modify_one("DS_RST_EN", 0);
-        PCR.ECDSA_CONF.modify_one("ECDSA_RST_EN", 0);
-    } else {
-        system.enable_clocks_and_release_reset(.{ .crypto_rsa = true });
-        system.peripheral_reset_clear(.{ .crypto_ds = true });
-        system.peripheral_reset(.{ .crypto_rsa = true });
-        if (compatibility.chip == .esp32_c3)
-            microzig.chip.peripherals.SYSTEM.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0 })
-        else
-            PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0, .RSA_MEM_FORCE_PD = 0 });
+        if (compatibility.chip == .esp32_h2) PCR.ECDSA_CONF.modify_one("ECDSA_RST_EN", 0);
     }
+    // Register writes are posted: the reset ends before the first access to the engine.
+    microzig.cpu.fence();
     RSA.INT_ENA.write(.{ .INT_ENA = 0 });
-    for (0..1_000_000) |_| {
+    if (count_waits) root.rsa_waits = .{};
+    for (0..clean_limit) |_| {
         if (RSA.QUERY_CLEAN.read().QUERY_CLEAN == 1) return;
+        if (count_waits) root.rsa_waits.clean += 1;
     }
     return error.Timeout;
 }
 
+/// Call after the write of a start bit.
 fn wait_idle() Error!void {
-    for (0..100_000_000) |_| {
+    // Until the start bit arrives, the engine reads as idle.
+    microzig.cpu.fence();
+    for (0..idle_limit) |_| {
         if (RSA.QUERY_IDLE.read().QUERY_IDLE == 1) return;
+        if (count_waits) root.rsa_waits.idle += 1;
     }
     return error.Timeout;
 }
 
+/// Stops the engine, also after a timeout, and lets its operand memory power down.
 fn finish() void {
-    // Stop a timed-out engine and power down operand SRAM. On next power-up,
-    // QUERY_CLEAN must complete before any new operands are loaded.
-    if (compatibility.chip == .esp32_h2)
-        PCR.RSA_CONF.modify_one("RSA_RST_EN", 1)
+    if (compatibility.chip == .esp32_c3)
+        system.peripheral_reset_set(.{ .crypto_rsa = true })
     else
-        system.peripheral_reset_set(.{ .crypto_rsa = true });
-    switch (compatibility.chip) {
-        .esp32_s31 => @compileError("hal.rsa is not ported to ESP32-S31"),
-        .esp32_p4 => @compileError("hal.rsa is not ported to ESP32-P4"),
-        .esp32_c3 => microzig.chip.peripherals.SYSTEM.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 1 }),
-        .esp32_c6, .esp32_h2 => PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 1, .RSA_MEM_FORCE_PU = 0 }),
-    }
-    if (compatibility.chip == .esp32_h2)
-        PCR.RSA_CONF.modify_one("RSA_CLK_EN", 0)
+        PCR.RSA_CONF.modify_one("RSA_RST_EN", 1);
+    // RSA_MEM_FORCE_PU, which the C6 and the H2 set at reset, overrides RSA_MEM_PD.
+    power_control.modify(.{ .RSA_MEM_PD = 1, .RSA_MEM_FORCE_PU = 0 });
+    if (compatibility.chip == .esp32_c3)
+        system.clocks_enable_clear(.{ .crypto_rsa = true })
     else
-        system.clocks_enable_clear(.{ .crypto_rsa = true });
+        PCR.RSA_CONF.modify_one("RSA_CLK_EN", 0);
 }

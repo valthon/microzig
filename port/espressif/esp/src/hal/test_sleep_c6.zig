@@ -11,3 +11,4 @@ pub const Periods = @import("clocks/sleep_c6.zig").Periods;
 pub const usb = @import("usb_serial_jtag.zig");
 pub const set_radio_calibrating = @import("analog/esp32_c6.zig").set_radio_calibrating;
 pub const CompanionMemory = @import("lp_companion_abi.zig").Layout;
+pub const rsa_owner = &@import("rsa/owner.zig").owner;
