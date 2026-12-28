@@ -38,6 +38,12 @@ pub const Adc1 = struct {
     calibration: ?[4]efuse.ADC_Calibration,
 
     pub fn init() Adc1 {
+        configure();
+        rom.delay_us(100);
+        return .{ .calibration = efuse.read_adc1_calibration() };
+    }
+
+    fn configure() void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         system.enable_clocks_and_release_reset(.{ .apb_saradc = true });
@@ -61,8 +67,6 @@ pub const Adc1 = struct {
         rom.regi2c_write_mask(0x69, 0, 2, 2, 0, 2); // SAMPLE_CYCLE
         rom.regi2c_write_mask(0x69, 0, 2, 6, 4, 1); // SAR1_DREF
         rom.regi2c_write_mask(0x69, 0, 7, 5, 5, 0); // SAR1_ENCAL_GND
-        rom.delay_us(100);
-        return .{ .calibration = efuse.read_adc1_calibration() };
     }
 
     pub fn read(self: *const Adc1, channel: Channel, config: Config) error{Timeout}!Sample {

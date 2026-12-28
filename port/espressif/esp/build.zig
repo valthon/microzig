@@ -1588,6 +1588,24 @@ pub fn build(b: *std.Build) void {
         sar_tests.addImport("microzig", sar_host);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sar_tests })).step);
 
+        const adc_options = b.addOptions();
+        adc_options.addOption([]const u8, "chip_name", chip_name);
+        const adc_host = b.createModule(.{ .root_source_file = b.path("src/hal/adc_host.zig") });
+        adc_host.addOptions("options", adc_options);
+        adc_host.addImport("drivers", b.createModule(.{ .root_source_file = b.path("../../../drivers/src/root.zig") }));
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            .name = b.fmt("adc-init-{s}", .{chip_name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/adc_init_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "microzig", .module = adc_host },
+                    .{ .name = "shared-registers", .module = b.createModule(.{ .root_source_file = b.path("src/shared_registers.zig") }) },
+                },
+            }),
+        })).step);
+
         const panic_tests = b.addTest(.{
             .root_module = sar_tests,
             .test_runner = .{ .path = b.path("src/hal/test_panic_runner.zig"), .mode = .simple },

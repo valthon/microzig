@@ -1518,11 +1518,18 @@ pub fn sar_entropy_active() bool {
     return sar_state.started != null or sar_state.cleanup_pending;
 }
 
-/// Adc1 has no deinit and retains its configuration for this boot.
-/// Called with interrupts masked at the end of successful ADC init.
-pub fn reserve_sar_for_adc() void {
+/// Adc1 has no deinit and retains its configuration for this boot. Called with interrupts masked
+/// before ADC init. False if the ADC already had the SAR.
+pub fn reserve_sar_for_adc() bool {
     comptime require_sar_option();
-    sar_state.adc_reserved = true;
+    defer sar_state.adc_reserved = true;
+    return !sar_state.adc_reserved;
+}
+
+/// After an ADC init that reserved the SAR and failed.
+pub fn release_sar_from_adc() void {
+    comptime require_sar_option();
+    sar_state.adc_reserved = false;
 }
 
 pub fn hold_rf(user: RfUser) void {

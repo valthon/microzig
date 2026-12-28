@@ -56,6 +56,7 @@ pub const sar_test = struct {
     pub var fail_at: ?usize = null;
     pub var failure: Error = error.VerificationFailed;
     pub var fail_timestamp = false;
+    pub var fail_adc = false;
     var writes: usize = 0;
     var events: [32]Event = undefined;
     var count: usize = 0;
@@ -66,6 +67,7 @@ pub const sar_test = struct {
         fail_at = null;
         failure = error.VerificationFailed;
         fail_timestamp = false;
+        fail_adc = false;
     }
 
     pub fn log() []const Event {
@@ -79,7 +81,8 @@ pub const sar_test = struct {
 
     pub fn enable() void {}
 
-    pub fn init_adc(comptime Adc: type) Adc {
+    pub fn init_adc(comptime Adc: type) error{Timeout}!Adc {
+        if (fail_adc) return error.Timeout;
         return .{ .calibration = null, .offset_codes = @splat(1600) };
     }
 

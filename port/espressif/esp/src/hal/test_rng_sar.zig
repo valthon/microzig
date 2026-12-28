@@ -80,6 +80,15 @@ test "SAR rollback guards RF after a failed calibration write cannot drain" {
     try testing.expect(!rng.sar_entropy_active());
 }
 
+test "a failed ADC initialization leaves the SAR to the entropy source" {
+    fake.reset();
+    fake.fail_adc = true;
+    try testing.expectError(error.Timeout, @import("adc/entropy_guard.zig").Adc1.init());
+    try testing.expect(rng.sar_entropy(true));
+    try testing.expectError(error.Busy, @import("adc/entropy_guard.zig").Adc1.init());
+    try testing.expect(!rng.sar_entropy(false));
+}
+
 test "ADC initialization succeeds after later SAR writes confirm the bus drained" {
     // Adc1 reserves the SAR for the rest of the boot. Use a separate process.
     if (comptime !@hasDecl(@import("root"), "expect_panic")) return error.SkipZigTest;
