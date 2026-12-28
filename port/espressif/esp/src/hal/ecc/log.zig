@@ -27,7 +27,7 @@ pub const captured = if (builtin.is_test) struct {
     /// test root's `microzig`): a line is written after its critical section has been left, so 0.
     pub const Line = struct { level: std.log.Level, text: []const u8, depth: u32 };
 
-    var buffers: [16][320]u8 = undefined;
+    var buffers: [16][512]u8 = undefined;
     var lines: [16]Line = undefined;
     pub var count: usize = 0;
 

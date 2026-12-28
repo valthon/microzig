@@ -1,5 +1,6 @@
 //! ESP32-C6 and ESP32-H2 AES and P-256 adapter. The private key reaches the ECC engine only
-//! through `smp_p256.zig`, on the blinded path (docs/design/esp-ecc-blinding.md, BLE SMP adapter);
+//! through `smp_p256.zig`, on `hal.ecc.multiply_secret` by the image's secret policy
+//! (docs/design/esp-ecc-blinding.md, BLE SMP adapter and Secret policy);
 //! the peer's public key is checked with `hal.ecc.verify` first. Scalars/points are big endian in
 //! hal.ecc; SMP encoding is handled separately.
 const std = @import("std");
@@ -89,7 +90,7 @@ fn key_pair() SMP_Crypto.Error!SMP_Crypto.KeyPair {
     try p256.key_pair(&private, &public);
     return .{ .public = .{ .x = public[0..32].*, .y = public[32..64].* }, .private = private };
 }
-/// The peer's key is public; `hal.ecc.verify` is the check `multiply_blinded` requires.
+/// The peer's key is public; `hal.ecc.verify` is the check `multiply_secret` requires.
 fn verify_peer(peer: *const SMP_Crypto.Point) SMP_Crypto.Error!void {
     const valid = ecc.verify(.p256, .{ .x = peer.x, .y = peer.y }) catch return error.CryptoFailed;
     if (!valid) return error.CryptoFailed;

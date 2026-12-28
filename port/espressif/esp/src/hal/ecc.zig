@@ -208,9 +208,33 @@ pub fn image_policy() SecretPolicy {
     return secret_options.secret_policy orelse resolved_default();
 }
 
+/// The chip's wafer revision, as a consumer's start line names it (`v<major>.<minor>`): EFUSE_BLK1
+/// WAFER_VERSION_MAJOR and WAFER_VERSION_MINOR, ESP-IDF v6.1.1
+/// components/efuse/esp32c6/esp_efuse_table.csv (minor at bit 114, 4 bits; major at bit 118,
+/// 2 bits) and components/efuse/esp32h2/esp_efuse_table.csv (`efuse_h2.revision`).
+pub const Revision = struct { major: u8, minor: u8 };
+
+pub fn chip_revision() Revision {
+    if (comptime chip == .esp32_h2) {
+        const fields = efuse.revision();
+        return .{ .major = fields.major, .minor = fields.minor };
+    }
+    const c6_efuse = @import("efuse.zig");
+    return .{
+        .major = c6_efuse.read(.{ .block = 1, .bit_offset = 118, .bit_length = 2 }),
+        .minor = c6_efuse.read(.{ .block = 1, .bit_offset = 114, .bit_length = 4 }),
+    };
+}
+
 /// Whether `EFUSE_ECC_FORCE_CONST_TIME` is burned, which only the ESP32-H2 has (`efuse_h2.zig`).
 pub fn force_const_time() bool {
     return if (comptime chip == .esp32_h2) efuse.ecc_force_const_time() else false;
+}
+
+/// The value a request of policy `value` runs as on this board: `value`, or its security-mode
+/// counterpart where `EFUSE_ECC_FORCE_CONST_TIME` is burned (`policy.runs_as`).
+pub fn runs_as(value: SecretPolicy) SecretPolicy {
+    return policy.runs_as(value, force_const_time());
 }
 
 /// The warning a consumer that runs `none` logs at start, in text true of the chip
@@ -843,6 +867,12 @@ test "an RNG failure and an owned engine leave the engine untouched" {
 
 const captured = if (@import("builtin").is_test) @import("ecc/log.zig").captured else struct {};
 
+/// For the host tests of `hal.ecc`'s secret consumers.
+pub const test_support = if (@import("builtin").is_test) struct {
+    pub const reset = reset_secret_state;
+    pub const board = set_board;
+} else struct {};
+
 /// Forgets the default's choice and the once-per-boot lines, as a reboot would.
 fn reset_secret_state() void {
     secret_state.default = null;
@@ -855,6 +885,13 @@ fn reset_secret_state() void {
 fn set_h2_board(major: u2, minor: u3, burned: bool) void {
     microzig.chip.peripherals.EFUSE.RD_MAC_SYS_3.set(major, minor);
     microzig.chip.peripherals.EFUSE_REPEAT_DATA0.RD_REPEAT_DATA0.set(burned);
+}
+
+/// Sets the board the fake eFuse reports on either chip; the C6 has no `ECC_FORCE_CONST_TIME`.
+fn set_board(major: u2, minor: u3, burned: bool) void {
+    if (comptime chip == .esp32_h2) return set_h2_board(major, minor, burned);
+    std.debug.assert(!burned);
+    microzig.chip.peripherals.EFUSE.RD_MAC_SPI_SYS_3.set(major, minor);
 }
 
 /// One request through the policy `explicit` (null: the default) on the fake engine, with an RNG

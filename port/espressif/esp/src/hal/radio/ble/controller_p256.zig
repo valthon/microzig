@@ -3,8 +3,9 @@
 //! DHKey commands. The Zig host's SMP never sends either: it runs P-256 through the
 //! `SecurityProvider`. An image installs the HAL's hooks, `smp_hardware.zig:controller_key` and
 //! `controller_dh`, only when it sets `hal.radio.ble_controller_p256`, and `Declined` otherwise.
-//! The HAL's hooks are `Hooks`, the SMP's blinded P-256 (`smp_p256.zig`;
-//! docs/design/esp-ecc-blinding.md, BLE SMP adapter).
+//! The HAL's hooks are `Hooks`, the SMP's P-256 on `hal.ecc.multiply_secret` (`smp_p256.zig`;
+//! docs/design/esp-ecc-blinding.md, BLE SMP adapter and Secret policy): they run the image's
+//! secret policy, and every failure, `UnsupportedRevision` included, is `sm_key_err`.
 const std = @import("std");
 const builtin = @import("builtin");
 const microzig = @import("microzig");
@@ -143,6 +144,8 @@ const test_hooks = Hooks(TestSource.fill, TestSource.available);
 fn reset_all() void {
     fake.reset();
     TestSource.reset();
+    ecc.test_support.reset();
+    ecc.test_support.board(0, 0, false);
 }
 
 fn little(big: *const [32]u8) [32]u8 {
@@ -221,4 +224,20 @@ test "the opt-in hooks return -1 while unavailable and sm_key_err on a failure, 
         try testing.expect(std.mem.allEqual(u8, &out, 0xcc));
         try testing.expect(!owner.is_owned());
     }
+}
+
+test "the opt-in hooks run the image's policy: the H2 default from 1.2 gives the engine the key" {
+    reset_all();
+    ecc.test_support.board(1, 2, false);
+    defer ecc.test_support.board(0, 0, false);
+    var public: [64]u8 = undefined;
+    var private: [32]u8 = undefined;
+    try testing.expectEqual(0, test_hooks.key(&public, &private));
+    const secret = little(&private);
+    const expected = (try Std.basePoint.mul(secret, .big)).affineCoordinates();
+    try testing.expectEqualSlices(u8, &little(&expected.x.toBytes(.big)), public[0..32]);
+    if (comptime @import("../../compatibility.zig").chip == .esp32_h2) {
+        try testing.expectEqual(1, fake.model.starts);
+        try testing.expectEqualSlices(u8, &secret, &fake.model.start_scalars[0]);
+    } else try expect_blinded(&secret, 2);
 }
