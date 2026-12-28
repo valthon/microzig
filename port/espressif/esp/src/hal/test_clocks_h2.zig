@@ -4,6 +4,7 @@ const microzig = @import("microzig");
 const log = microzig.clock_test;
 const PCR = microzig.chip.peripherals.PCR;
 const ecc_owner = @import("ecc/owner.zig");
+const rsa_owner = &@import("rsa/owner.zig").owner;
 
 var rom_cpu_ticks_per_us: u32 = 0;
 
@@ -43,12 +44,14 @@ test "a CPU clock change that keeps the crypto clock does not touch its selector
         .{ .from = 64_000_000, .to = 48_000_000 },
         .{ .from = 32_000_000, .to = 8_000_000 },
     };
-    // ECC calculates with interrupts enabled, so a change can meet it.
+    // ECC and RSA calculate with interrupts enabled, so a change can meet them.
     for (cases) |case| {
         log.clear_log();
         (try clocks.Config.init(case.from)).apply();
         try ecc_owner.acquire();
         defer ecc_owner.release();
+        try rsa_owner.acquire();
+        defer rsa_owner.release();
         log.clear_log();
         (try clocks.Config.init(case.to)).apply();
         try std.testing.expectEqual(0, crypto_writes());
@@ -76,6 +79,16 @@ test "a change of the crypto clock during an ECC calculation panics before any w
     try ecc_owner.acquire();
     log.clear_log();
     runner.expect_panic("ESP32-H2 crypto clock change during an ECC calculation", no_clock_written);
+    (try clocks.Config.init(32_000_000)).apply();
+}
+
+test "a change of the crypto clock during an RSA operation panics before any write" {
+    const runner = @import("root");
+    if (comptime !@hasDecl(runner, "expect_panic")) return error.SkipZigTest;
+    clocks.Config.default.apply();
+    try rsa_owner.acquire();
+    log.clear_log();
+    runner.expect_panic("ESP32-H2 crypto clock change during an RSA operation", no_clock_written);
     (try clocks.Config.init(32_000_000)).apply();
 }
 

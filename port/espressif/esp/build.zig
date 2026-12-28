@@ -1642,12 +1642,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/hal/test_clocks_h2_microzig.zig"),
     }));
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = h2_clock_tests })).step);
-    const run_h2_clock_panic = b.addRunArtifact(b.addTest(.{
+    const h2_clock_panics = b.addTest(.{
         .root_module = h2_clock_tests,
         .test_runner = .{ .path = b.path("src/hal/test_panic_runner.zig"), .mode = .simple },
-    }));
-    run_h2_clock_panic.addArg("a change of the crypto clock during an ECC calculation panics before any write");
-    test_step.dependOn(&run_h2_clock_panic.step);
+    });
+    for ([_][]const u8{ "an ECC calculation", "an RSA operation" }) |engine| {
+        const run = b.addRunArtifact(h2_clock_panics);
+        run.addArg(b.fmt("a change of the crypto clock during {s} panics before any write", .{engine}));
+        test_step.dependOn(&run.step);
+    }
 
     const gdma_tests = b.addTest(.{
         .root_module = b.createModule(.{

@@ -519,6 +519,9 @@ pub const Alarm = enum(u2) {
         period,
     };
 
+    /// To start periodic alarms, call `set_period`, `set_mode(.target)` and then
+    /// `set_mode(.period)`, also when the mode is `.period` already (ESP32-H2 TRM v1.2 §12.5.3).
+    /// On the H2, an alarm started a second time without this change stops after one interrupt.
     pub fn set_mode(self: Alarm, mode: Mode) void {
         @import("primary_guard.zig").require_primary();
         const conf = self.target_conf_reg();

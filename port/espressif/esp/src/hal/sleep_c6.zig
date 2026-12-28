@@ -22,6 +22,7 @@ const pmu_analog = @import("pmu_analog_c6.zig");
 const wdt = @import("wdt.zig");
 const companion = @import("lp_companion_config.zig");
 const companion_hp = @import("lp_companion_hp.zig");
+const rsa_owner = &@import("rsa/owner.zig").owner;
 
 // First-sleep initialization is serialized by the enclosing critical section.
 // No application or LP firmware may subsequently reconfigure these PMU tables.
@@ -133,6 +134,8 @@ const LegacyError = error{
     UnexpectedWake,
     WatchdogActive,
     CalibrationBusy,
+    /// Another task is in `hal.rsa`.
+    Busy,
 };
 pub const Error = if (companion.enabled) LegacyError || @import("lp_companion_hp.zig").Error else LegacyError;
 
@@ -333,6 +336,8 @@ fn enter(config: Config, deep: bool) Error!WakeCause {
     if (config.diagnostics) |d| d.* = .{};
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    // Sleep stops the engine's clock, and RSA calculates with interrupts enabled.
+    if (rsa_owner.is_owned()) return error.Busy;
     const admission = try admit(config, deep);
     const companion_periods = if (companion.enabled) try companion_hp.begin_sleep() else {};
     defer if (companion.enabled) companion_hp.finish_sleep();

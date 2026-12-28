@@ -1,7 +1,7 @@
 //! Synchronous ESP32-H2 light and deep sleep (H2 TRM v1.2 §§11.4–11.6).
 //! Foreground owns clocks, flash, sources and pads until return or reset.
 //! Quiesce peripherals, radio and console before entering. BLE images cannot enter sleep.
-//! Entry during an ECC calculation of another task returns error.Busy.
+//! Entry during an ECC or RSA calculation of another task returns error.Busy.
 const microzig = @import("microzig");
 const p = microzig.chip.peripherals;
 const gpio_regs = @import("gpio/esp32_c6.zig");
@@ -14,6 +14,7 @@ const analog = @import("pmu_analog_h2.zig");
 const rom = if (@hasDecl(microzig, "testing_rom")) microzig.testing_rom else @import("rom.zig").functions;
 const usb = @import("usb_serial_jtag.zig");
 const Guard = @import("wdt.zig").H2_SleepGuard;
+const rsa_owner = &@import("rsa/owner.zig").owner;
 
 // ESP32-H2 TRM v1.2 Table 11.4-1 and IDF v6.1.1 pmu_bit_defs.h.
 const ext1_bit: u31 = 1 << 1;
@@ -214,8 +215,8 @@ fn enter(config: Config, deep: bool) Error!WakeCause {
         @compileError("ESP32-H2 light and deep sleep are unavailable in a BLE image");
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    // Sleep stops the crypto clock, and ECC calculates with interrupts enabled.
-    if (@import("ecc/owner.zig").is_owned()) return error.Busy;
+    // Sleep stops the crypto clock, and ECC and RSA calculate with interrupts enabled.
+    if (@import("ecc/owner.zig").is_owned() or rsa_owner.is_owned()) return error.Busy;
     try lp.check_boot();
     try clock.check_profile();
     if (config.timer_ticks == null and config.gpio == null and config.ext1 == null and config.digital_gpio == null)
@@ -888,6 +889,19 @@ test "H2 late pad wake latches are retired before USB recovery" {
         try microzig.expect_usb_recovery(true);
         if (digital) try expect.expectEqual(@as(u32, 1 << 9), p.GPIO.STATUS.read().INTERRUPT);
     }
+}
+
+test "H2 sleep is refused during an RSA operation" {
+    const expect = @import("std").testing;
+    microzig.setup_sleep_fixture();
+    usb.test_record_sleep(false);
+    lp.startup();
+    try rsa_owner.acquire();
+    defer rsa_owner.release();
+    const config: Config = .{ .usb_policy = .detach_and_wait_for_host, .timer_ticks = 20 };
+    try expect.expectError(error.Busy, enter_light_sleep(config));
+    try expect.expectError(error.Busy, enter_deep_sleep(config));
+    try microzig.expect_usb_untouched();
 }
 
 test "H2 refuses busy timer ownership before sampling USB" {

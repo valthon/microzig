@@ -821,6 +821,10 @@ test "C6 standalone public sleep classifies every error by its USB effects" {
                             p.TIMG0.RTCCALICFG2.modify(.{ .RTC_CALI_TIMEOUT = 1 });
                             break :stage .preparation;
                         },
+                        error.Busy => stage: {
+                            try c6.rsa_owner.acquire();
+                            break :stage .admission;
+                        },
                         error.Rejected => .request,
                         error.UnexpectedWake => stage: {
                             if (!deep) continue; // Light sleep returns the wake cause.
@@ -831,6 +835,7 @@ test "C6 standalone public sleep classifies every error by its USB effects" {
                         },
                     };
                     defer c6.set_radio_calibrating(false);
+                    defer c6.rsa_owner.release();
 
                     config_value.diagnostics = &diag;
                     if (stage != .request) seed_unowned_pmu();
@@ -944,6 +949,32 @@ fn enter_companion(config_value: c6.sleep.CompanionConfig) c6.sleep.Error!noretu
         c6.sleep.enter_companion_bench_deep_sleep(config_value)
     else
         c6.sleep.enter_deep_sleep(config_value);
+}
+
+test "C6 companion deep sleep is refused during an RSA operation" {
+    if (comptime !profile.companion) return error.SkipZigTest;
+    setup_public_sleep();
+    c6.usb.test_record_sleep_without_host();
+    c6.companion.test_sleep_context(.awake);
+    try c6.rsa_owner.acquire();
+    defer c6.rsa_owner.release();
+    const before = pmu_snapshot();
+    try std.testing.expectError(error.Busy, enter_companion(.{ .timer_ticks = 20, .usb_policy = if (profile.bench) .refuse else .detach_and_wait_for_host }));
+    try std.testing.expectEqualDeep(before, pmu_snapshot());
+    try std.testing.expectEqual(0, usb_writes);
+}
+
+fn no_clock_write() bool {
+    return clock_writes_len == 0 and rom_mhz == 81;
+}
+
+test "C6 clock change during an RSA operation panics before any write" {
+    const runner = @import("root");
+    if (comptime !@hasDecl(runner, "expect_panic")) return error.SkipZigTest;
+    _ = seed_clock(1, 1, 0);
+    try c6.rsa_owner.acquire();
+    runner.expect_panic("ESP32-C6 clock change during an RSA operation", no_clock_write);
+    c6.clocks.Config.default.apply();
 }
 
 test "C6 public companion and bench deep sleep classify every error by its USB effects" {

@@ -134,11 +134,11 @@ RSA_DS, HMAC, ECDSA_DS and XTS_AES, which decrypts flash (TRM Table 7.2-4, Regis
 | Wake or reject, after the CPU and bus clocks are restored | the saved source | BBPLL is calibrated |
 | The PLL restore or the bus update after it fails | stays on XTAL | The path ends in a reset |
 
-The source changes only while the engines are idle. RSA masks interrupts for a whole operation. AES
-and SHA mask them for one block and set the engine up again for the next, so a change between two
-blocks is safe. Neither writer can meet a running block or operation. ECC calculates with interrupts enabled and holds an
-ownership flag (`ecc/owner.zig`). Both writers read it in the critical section that switches the
-clocks, before their first write. `Config.apply` panics, as it does for clocks that the BLE
+The source changes only while the engines are idle. AES and SHA mask interrupts for one block and set
+the engine up again for the next, so a change between two blocks is safe, and neither writer can meet
+a running block. ECC and RSA calculate with interrupts enabled, and each holds an ownership flag
+(`ecc/owner.zig`, `rsa/owner.zig`). Both writers read the flags in the critical section that switches
+the clocks, before their first write. `Config.apply` panics, as it does for clocks that the BLE
 controller pins: it has no error result, and waiting for a preempted task of lower priority would
 never end. Sleep returns `Busy`.
 

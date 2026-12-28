@@ -1,4 +1,6 @@
-//! No wiring. Known modular powers and products with distinct words at maximum width.
+//! No wiring. Known modular powers and products with distinct words at maximum width, the time and
+//! the status reads of the longest operation, and interrupts that run meanwhile. The CPU runs at its
+//! highest clock, where the driver reads most often.
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
@@ -8,6 +10,54 @@ pub const panic = microzig.panic;
 pub const std_options = selftest.std_options;
 comptime {
     _ = microzig.export_startup();
+}
+pub const microzig_options: microzig.Options = .{
+    .interrupts = .{ .interrupt10 = .{ .c = tick } },
+};
+/// The driver counts its reads of the busy engine here.
+pub var rsa_waits: hal.rsa.Waits = .{};
+
+const irq = microzig.cpu.interrupt;
+const alarm = hal.systimer.alarm(0);
+const tick_period_us = 100;
+var ticks: u32 = 0;
+var last_tick: u32 = 0;
+var longest_gap: u32 = 0;
+
+/// Low word of the time in microseconds.
+fn now_us() u32 {
+    return @truncate(hal.time.get_time_since_boot().to_us());
+}
+
+fn tick(_: *microzig.cpu.TrapFrame) linksection(".ram_text") callconv(.c) void {
+    alarm.clear_interrupt();
+    const now = now_us();
+    if (ticks != 0) longest_gap = @max(longest_gap, now -% last_tick);
+    last_tick = now;
+    ticks += 1;
+}
+
+fn start_ticks() void {
+    alarm.set_unit(hal.systimer.unit(0));
+    alarm.set_period(@intCast(tick_period_us * hal.systimer.ticks_per_us()));
+    // ESP32-H2 TRM v1.2 §12.5.3: load the period, then clear and set the mode. Without the
+    // clear, a second start can end after one interrupt.
+    alarm.set_mode(.target);
+    alarm.set_mode(.period);
+    irq.map(alarm.interrupt_source(), .interrupt10);
+    irq.set_priority(.interrupt10, .highest);
+    irq.set_type(.interrupt10, .level);
+    irq.enable(.interrupt10);
+    alarm.clear_interrupt();
+    alarm.set_interrupt_enabled(true);
+    alarm.set_enabled(true);
+}
+
+fn stop_ticks() void {
+    alarm.set_enabled(false);
+    alarm.set_interrupt_enabled(false);
+    irq.disable(.interrupt10);
+    alarm.clear_interrupt();
 }
 fn limbs(comptime n: usize, comptime value: @Int(.unsigned, n * 32)) [n]u32 {
     var words: [n]u32 = undefined;
@@ -85,7 +135,35 @@ fn check_max_modular(comptime exponentiate: bool) !bool {
     return std.mem.eql(u32, &expected, &actual);
 }
 pub fn main() void {
+    fastest_clock.apply();
     Report.run(collect);
+}
+
+const is_c3 = std.mem.eql(u8, microzig.config.chip_name, "ESP32-C3");
+const is_h2 = std.mem.eql(u8, microzig.config.chip_name, "ESP32-H2");
+const fastest_clock: hal.clocks.Config = .init_comptime(if (is_h2) 96_000_000 else 160_000_000);
+
+/// Runs the longest operation while a timer interrupts it.
+fn check_longest(report: *Report, comptime name: []const u8) std.Io.Writer.Error!void {
+    @as(*volatile u32, &ticks).* = 0;
+    longest_gap = 0;
+    start_ticks();
+    // The timer must run before the operation, or its interrupts prove nothing.
+    hal.time.sleep_us(10 * tick_period_us);
+    const timer_runs = @as(*volatile u32, &ticks).* >= 8;
+    const start = now_us();
+    const correct = check_max_modular(true) catch false;
+    const took_us = now_us() -% start;
+    stop_ticks();
+    const waits = rsa_waits;
+    const gap = @as(*volatile u32, &longest_gap).*;
+    const count = @as(*volatile u32, &ticks).*;
+    try report.output.print("MEASURE rsa mod_exp_3072_{s} took_us={d} idle_reads={d} clean_reads={d} ticks={d} longest_gap_us={d}\r\n", .{ name, took_us, waits.idle, waits.clean, count, gap });
+    try report.record("timer_{s}", .{name}, timer_runs);
+    try report.record("mod_exp_3072_{s}", .{name}, correct);
+    // The first read after the start bit found the engine busy, and both limits leave a wide margin.
+    try report.record("waits_{s}", .{name}, waits.idle > 0 and waits.idle < hal.rsa.idle_limit / 4 and waits.clean < hal.rsa.clean_limit / 4);
+    try report.record("interrupts_{s}", .{name}, count > took_us / tick_period_us / 2 and gap < 10 * tick_period_us);
 }
 
 fn collect(report: *Report) std.Io.Writer.Error!void {
@@ -101,5 +179,13 @@ fn collect(report: *Report) std.Io.Writer.Error!void {
     }
     try report.record("multiply_1536", .{}, check_max_multiply() catch false);
     try report.record("mod_mul_3072", .{}, check_max_modular(false) catch false);
-    try report.record("mod_exp_3072", .{}, check_max_modular(true) catch false);
+    if (is_c3) return check_longest(report, "plain");
+    // The random divider against power analysis makes the engine slower.
+    const divider = &microzig.chip.peripherals.HP_SYS.SEC_DPA_CONF;
+    const saved = divider.read();
+    defer divider.write(saved);
+    inline for (.{ 0, 3 }) |level| {
+        divider.modify(.{ .SEC_DPA_LEVEL = level, .SEC_DPA_CFG_SEL = 1 });
+        try check_longest(report, std.fmt.comptimePrint("divider_{d}", .{level}));
+    }
 }

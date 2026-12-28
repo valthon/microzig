@@ -4,6 +4,7 @@ const PCR = microzig.chip.peripherals.PCR;
 const clocks = @import("../clocks.zig");
 const rom = @import("../rom.zig");
 const ecc_owner = @import("../ecc/owner.zig");
+const rsa_owner = &@import("../rsa/owner.zig").owner;
 
 pub const Error = clocks.Error;
 pub const sleep = clocks.sleep;
@@ -141,10 +142,10 @@ pub const Config = struct {
     }
 
     /// Switches the CPU, bus and crypto clocks. Panics on an invalid
-    /// configuration, and while the BLE controller pins the clocks. ECC
-    /// calculates with interrupts enabled, so a change between a crystal and a
+    /// configuration, and while the BLE controller pins the clocks. ECC and RSA
+    /// calculate with interrupts enabled, so a change between a crystal and a
     /// PLL CPU clock, which also changes the crypto clock, panics while another
-    /// task is in `hal.ecc`: serialize the two. A change that keeps the crypto
+    /// task is in `hal.ecc` or `hal.rsa`: serialize them. A change that keeps the crypto
     /// clock is safe during a calculation. Crypto engines that the application
     /// drives itself must be idle.
     pub fn apply(config: Config) void {
@@ -159,6 +160,7 @@ pub const Config = struct {
         const crypto = crypto_clock_for(config.cpu_clk_source);
         const crypto_changes = PCR.SEC_CONF.read().SEC_CLK_SEL != crypto;
         if (crypto_changes and ecc_owner.is_owned()) @panic("ESP32-H2 crypto clock change during an ECC calculation");
+        if (crypto_changes and rsa_owner.is_owned()) @panic("ESP32-H2 crypto clock change during an RSA operation");
 
         // The image bootloader brings up BBPLL for PLL_F64M_CLK. All
         // PLL sources share BBPLL, which we leave on for flash, so both the
