@@ -13,7 +13,7 @@ carries a Wio-E5-HF module (STM32WLE5JC, 256 KB flash, 64 KB RAM).
 
 The HAL covers clocks, time, pins, serial ports, I²C and the watchdog. Only the parts with 256 KB of
 flash have it: for the smaller ones the register data describes the wrong RAM. The dual-core STM32WL5x is
-a different chip with its own clock tree and is not covered. The radio is not part of the HAL.
+a different chip with its own clock tree and is not covered. The radio has [its own document](sx126x-lora.md).
 
 ## Code map
 
@@ -75,7 +75,7 @@ a different chip with its own clock tree and is not covered. The radio is not pa
 | RS-485 | PA2 TX, PA3 RX: USART2, enable PB4 |
 | Header UART | PC1 TX, PC0 RX: LPUART1 |
 | SPI | PB9 NSS, PB13 SCK, PB14 MISO, PA10 MOSI: SPI2 |
-| Antenna switch | PA4 and PA5, for the radio phase |
+| Antenna switch | PA4 receives, PA5 transmits |
 | Debug | PA13 SWDIO, PA14 SWCLK, on header J13 |
 
 ## Flashing and recovery

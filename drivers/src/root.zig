@@ -110,6 +110,8 @@ pub const wireless = struct {
 
     pub const nrf24l01 = @import("wireless/nrf24l01.zig");
     pub const NRF24L01 = nrf24l01.NRF24L01;
+
+    pub const sx126x = @import("wireless/sx126x.zig");
 };
 
 pub const time = struct {
@@ -333,6 +335,7 @@ test {
     _ = base.I2C_Device;
 
     _ = wireless.nrf24l01;
+    _ = wireless.sx126x;
     _ = @import("wireless/cyw43/sdpcm.zig");
     _ = @import("wireless/cyw43/wifi.zig");
     _ = @import("wireless/cyw43439/wifi.zig");

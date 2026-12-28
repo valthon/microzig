@@ -3,6 +3,7 @@
 
 const microzig = @import("microzig");
 const hal = microzig.hal;
+const sx126x = microzig.drivers.wireless.sx126x;
 
 comptime {
     // An ELF note that names the board. It takes no flash. The host tool of the serial loader refuses
@@ -83,3 +84,40 @@ pub fn init_i2c() hal.i2c.ConfigError!hal.i2c.I2C_Device {
     device.apply();
     return device;
 }
+
+/// The LoRa radio: `var radio: board.Radio = .{ .connection = .{} };`. Fit an antenna before it transmits.
+pub const Radio = sx126x.SX126x(hal.subghz.Connection(RadioParts));
+
+const RadioParts = struct {
+    pub const options: sx126x.Options = .{
+        .tcxo_voltage = .v1_7,
+        .tcxo_startup = .from_ms(5),
+        .regulator = .step_down,
+        // From EU868 to US915 and AU915, which Seeed lists for the board.
+        .lowest_hz = 863_000_000,
+        .highest_hz = 928_000_000,
+    };
+
+    /// The module's antenna switch. Both low is off.
+    const switch_config: hal.pins.GlobalConfiguration = .{ .GPIOA = .{
+        .PIN4 = .{ .name = "receive", .mode = output },
+        .PIN5 = .{ .name = "transmit", .mode = output },
+    } };
+    /// Set by `init_antenna`, which every driver calls first.
+    var switch_pins: hal.pins.Pins(switch_config) = undefined;
+
+    pub fn init_antenna() void {
+        switch_pins = switch_config.apply();
+        set_antenna(.off);
+    }
+
+    pub fn set_antenna(antenna: sx126x.Antenna) void {
+        switch_pins.receive.low();
+        switch_pins.transmit.low();
+        switch (antenna) {
+            .off => {},
+            .receive => switch_pins.receive.high(),
+            .transmit => switch_pins.transmit.high(),
+        }
+    }
+};
