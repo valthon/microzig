@@ -1,6 +1,6 @@
 # ESP32-C6/H2 ECC: blinded secret scalar multiplication (design)
 
-Covers: modules/p256-ct/, modules/openthread/src/ecp_bridge.zig, modules/openthread/src/ecp_checks.zig, modules/openthread/test/g1_bridge.zig, modules/openthread/src/ecp_provider.c, port/espressif/esp/src/hal/ecc.zig, port/espressif/esp/patches/esp32_h2.zon, port/espressif/esp/src/hal/radio/ble/smp_hardware.zig, examples/espressif/esp/src/ecc_multiply.zig, examples/espressif/esp/src/ecc_provider.zig, examples/espressif/esp/src/ecc_binding.zig, examples/espressif/esp/src/ecc_kat.zig, examples/espressif/esp/src/ecc_kat_rules.zig, examples/espressif/esp/scripts/check_engine_scrub.py, port/espressif/esp/patches/esp32_c6.zon, examples/espressif/esp/src/ecc_feasibility.zig, examples/espressif/esp/src/ecc_feasibility_rules.zig, examples/espressif/esp/scripts/ecc_feasibility_power.py
+Covers: modules/p256-ct/, modules/openthread/src/ecp_bridge.zig, modules/openthread/src/ecp_checks.zig, modules/openthread/test/g1_bridge.zig, modules/openthread/src/ecp_provider.c, port/espressif/esp/src/hal/ecc.zig, port/espressif/esp/patches/esp32_h2.zon, port/espressif/esp/patches/esp32_c6.zon, port/espressif/esp/src/hal/radio/ble/smp_hardware.zig, port/espressif/esp/src/hal/radio/ble/smp_p256.zig, port/espressif/esp/src/hal/radio/ble/controller_p256.zig, port/espressif/esp/src/hal/test_ecc.zig, examples/espressif/esp/src/ecc_multiply.zig, examples/espressif/esp/src/ecc_provider.zig, examples/espressif/esp/src/ecc_binding.zig, examples/espressif/esp/src/ecc_kat.zig, examples/espressif/esp/src/ecc_kat_rules.zig, examples/espressif/esp/src/ecc_feasibility.zig, examples/espressif/esp/src/ecc_feasibility_rules.zig, examples/espressif/esp/scripts/ecc_feasibility_power.py, examples/espressif/esp/scripts/check_engine_scrub.py
 
 ## Purpose
 
@@ -9,9 +9,11 @@ without letting the accelerator's timing follow the scalar: each secret request 
 accelerator calls whose scalars are fresh random values independent of the secret. The consumers
 are OpenThread's Mbed TLS (key generation, ECDSA signing, ECDH, every EC-JPAKE multiplication and
 the secret muladd terms, [OpenThread §5](openthread.md#5-one-hardware-crypto-provider)) and the ESP
-BLE SMP adapter (`key_pair`, `dh`). A build binds the blinded path for one chip, chip revision and
-optimize mode only after the gates and the on-board qualification of that key pass; a key that
-does not pass binds no secret service, and the decision goes to David with the measured numbers.
+BLE SMP adapter (`key_pair`, `dh`). For OpenThread, which has a software path, a build binds the
+blinded path for one chip, chip revision and optimize mode only after the gates and the on-board
+qualification of that key pass; a key that does not pass binds no secret service, and the decision
+goes to David with the measured numbers. The BLE SMP has no software path and gave the engine its
+private key before this design: it runs on the blinded path on every build (BLE SMP adapter).
 
 The software around the engine is part of the claim: the scalar arithmetic, the range checks and
 the curve checks of secret values run in one constant-time P-256 primitive whose object code has no
@@ -81,8 +83,8 @@ to a new file or to an existing one).
   - `gate/` and `build.zig`: Gate G1 (`g1.py`, `analyze.py`, the positive controls) and
     `add_g1`, which adds G1 over a package's own callers to that package's tests (Evidence).
 
-  Imported today by `modules/openthread` (the bridge's curve checks); planned: the ESP port (HAL
-  and BLE SMP); prospective: the EFR32MG24 port. Always as its own module at ReleaseFast
+  Imported today by `modules/openthread` (the bridge's curve checks) and the ESP port (HAL and
+  BLE SMP); prospective: the EFR32MG24 port. Always as its own module at ReleaseFast
   (Constant-time primitive). It is a module, not `drivers/`, because it is arithmetic with no
   device; ports already depend on modules (`riscv32-common`, `rtt`).
 - `modules/openthread/src/ecp_checks.zig`, done: the bridge's curve checks on `p256-ct` in place
@@ -111,8 +113,21 @@ to a new file or to an existing one).
 - `port/espressif/esp/patches/esp32_c6.zon`, done: the same 24 words at the same offsets, which
   the C6 TRM v1.2 does not list (Table 20.3-1 ends at `PY`) but the C6 has (Evidence, F, Q-window
   wipe); release zeroes them as on the H2, and `q_residue_words` counts what a release left there.
-- `port/espressif/esp/src/hal/radio/ble/smp_hardware.zig` (existing), planned: `key_pair` and `dh`
-  call `multiply_blinded`; the debug-key comparison becomes a constant-time comparison.
+- `port/espressif/esp/src/hal/radio/ble/smp_p256.zig`, done: the SMP's P-256 operations over
+  a `random` the adapter supplies, `key_pair(private, public)` and `shared_x(private, peer, out)`,
+  each through `multiply_blinded` with a constant-time debug-key comparison and result check (BLE
+  SMP adapter). It imports only `hal.ecc` and `p256-ct`, so the HAL's register-model tests cover it.
+- `port/espressif/esp/src/hal/radio/ble/smp_hardware.zig` (existing), done: `key_pair` and `dh`
+  call `smp_p256` with `random` and take the private key by pointer; `controller_key` and
+  `controller_dh` are `controller_p256.Hooks` over the same `random` and `can_use_keys`.
+- `port/espressif/esp/src/hal/radio/ble/controller_p256.zig` (existing), done: the controller's
+  P-256 hooks. `Hooks(random, available)` runs `smp_p256` at the little-endian ABI of IDF v6.1.1
+  `bt.c` and checks the peer key with `hal.ecc.verify` before the derivation, as `Provider.start`
+  does; an image installs it only with `hal.radio.ble_controller_p256`, and `Declined` otherwise
+  (BLE SMP adapter). Besides the option it imports only `hal.ecc` and `smp_p256.zig`, so the
+  register-model tests cover `Hooks`.
+- `port/espressif/esp/src/hal/test_ecc.zig`, done: the root of the HAL's register-model tests,
+  `ecc.zig`, `smp_p256.zig` and `controller_p256.zig` (a root at `src/hal` can import them all).
 - `examples/espressif/esp/src/ecc_multiply.zig:Whole`, done: `run_blinded` beside `run`, the
   engine's blinded call with the request's RNG; `BlindedOutcome.rng_failed` carries the status; the
   tally counts the blinded path's outcomes, `rng_failed` among them. `UnsupportedRevision`, which
@@ -156,9 +171,11 @@ to a new file or to an existing one).
   contents that call A left.
 - Operand memory (`K`, `PX`, `PY`, `QX`, `QY`, `QZ`, on both chips) is zeroed while powered and
   clocked, before reset and power-down, on every path that wrote it (Release).
-- A secret request on a chip, revision or optimize mode without a qualified secret entry never
-  reaches the accelerator: the record holds no secret entry and the request runs in software as
-  today, by capability selection before acceptance.
+- An OpenThread secret request on a chip, revision or optimize mode without a qualified secret
+  entry never reaches the accelerator: the record holds no secret entry and the request runs in
+  software as today, by capability selection before acceptance.
+- A BLE SMP request reaches the accelerator only through `multiply_blinded`, on every build: the
+  private key never passes through `hal.ecc.multiply` (BLE SMP adapter).
 
 ## Design tables
 
@@ -212,7 +229,7 @@ point of every secret request as secret, and the dispatcher classifies without r
 | When unmasked `P` is accepted | Only on a key whose whole-call qualification passes the point class: a fixed `P` against a fresh valid `P` per call, a fresh uniformly random scalar on both sides, F2's interleaved pairs (`f2_pairs`, the count F2's control needs, in place of the CC310's 256), first-order Welch \|t\| < 4.5 and second-order (dudect's centred squares) \|t\| < 4.5 (Evidence) |
 | A key that fails it | Binds no secret entry: the key does not qualify for secret points (EC-JPAKE), and since the dispatcher cannot tell a secret point from a public one, there is no scalar-only service to fall back to silently. The numbers go to David |
 | Masking the point | Designed only after such a failure: an affine re-randomisation such as `r·(P + T) − r·T` with a random point `T`, which needs a constant-time point addition in `p256-ct` and a third accelerator call |
-| Checks on `P` | `p256-ct` only: the dispatcher's curve check through the bridge's `ecp_checks.valid_affine`, the SMP's peer check; never `hal.ecc`'s `canonical` or another variable-time check |
+| Checks on `P` | `p256-ct` only: the dispatcher's curve check through the bridge's `ecp_checks.valid_affine`; never `hal.ecc`'s `canonical` or another variable-time check. The SMP's peer key is not a secret point: it arrives over the air, and `hal.ecc.verify` checks it (BLE SMP adapter) |
 
 ### Constant-time primitive (`p256-ct`)
 
@@ -343,7 +360,7 @@ become `unavailable`, and is not retried in software.
 | RNG callback returns nonzero status `c` | `error.RngFailed`; the adapter's RNG context holds `c` | `Failure.rng_failed(c)`, bridge status 3, `mbedtls_ecp_mul` returns `c` (the dispatcher maps `MICROZIG_ECP_RNG` to `rng_error`, never to software) | `CryptoFailed` |
 | Four rejected draws (includes a silent no-fill) | `error.RngFailed`, context status 0 | `rng_failed(MBEDTLS_ERR_ECP_RANDOM_FAILED)`, the status Mbed TLS uses for the same case (`ecp.c:1715-1717`) | `CryptoFailed` |
 | Image RNG failure (secret muladd) | as the callback case, `c = MBEDTLS_ERR_ECP_RANDOM_FAILED` | `mbedtls_ecp_muladd` returns it; EC-JPAKE and the DTLS handshake fail | — |
-| TRNG word timeout in SMP `random` | `error.RngFailed` | — | `CryptoFailed`; `controller_key`/`controller_dh` return `sm_key_err` |
+| TRNG word timeout in SMP `random` | `error.RngFailed` | — | `CryptoFailed`; the controller's opt-in hooks return `sm_key_err` |
 
 The HAL's RNG type is `Rng = struct { context: *anyopaque, fill: *const fn (*anyopaque, []u8)
 error{RngFailed}!void }`. The HAL knows no Mbed TLS status: `ecc_provider.zig` wraps the
@@ -377,6 +394,70 @@ For secret terms the dispatcher decides "scalar above one" from `check_term`'s c
 magnitude bytes, never with `mbedtls_mpi_cmp_int` (which scans limbs); the verdict it branches on is
 the one upstream's `mbedtls_ecp_mul_shortcuts` also branches on. The software addition of the two
 products stays Mbed TLS's, as §5 says of the legacy muladd path: no new constant-time claim for it.
+
+### BLE SMP adapter
+
+Decision 3. Two entries reach the adapter: the BLE host's `Provider` (`SMP_Crypto` `key_pair` and
+`dh` jobs through `start` and `step`) and, in an image that sets `hal.radio.ble_controller_p256`,
+the controller's P-256 hooks `controller_p256.Hooks` `key` and `dh` (the ext-funcs `ecc_key` and
+`ecc_dh`, at the little-endian ABI of IDF v6.1.1 `bt.c`). Both run `smp_p256.zig`'s operations
+with the adapter's `random` (RNG contract), so an image links the blinded core only when it
+pairs through the `Provider` or sets the option.
+
+The controller calls its hooks only to answer an external host's HCI LE Read Local P-256 Public
+Key and LE Generate DHKey (Bluetooth Core v6.2 Vol 4 Part E §7.8.36, §7.8.37). The Zig host never
+sends them: its SMP runs P-256 through the `Provider`. No image in this tree bridges HCI to
+another host, so none sets the option. Without it the image installs `controller_p256.Declined`:
+both hooks return `-1`, IDF's result when ECC is unavailable, without reading their arguments,
+and log one `esp_ble` warning that names the option. The C6 and H2 controllers (`ble_ll_hci.c`
+in the pinned libble_app.a) answer a `-1` with an HCI Command Status of Unknown HCI Command
+(0x01), the status Vol 4 Part E §4.5.1 requires for a command the controller does not support.
+With or without the option, both controllers leave the bits of all three commands (P-256 key,
+DHKey v1 and v2) clear in the Supported_Commands they report (§7.4.2, §6.27), so a host that
+reads that list first does not send them. An image that serves such a host sets
+`.radio = .{ .ble_controller_p256 = true, ... }`; the port README says so where it documents the
+controller.
+
+| Step | `key_pair` | `dh` |
+| --- | --- | --- |
+| Peer key | — | Public, received over the air: `hal.ecc.verify` (the canonical check, then the engine's verification), unchanged, in `Provider.start` and in the hook's `dh` before the derivation. `multiply_blinded` requires a checked point; it is not a secret check, so it is not `p256-ct`'s. A key the check refuses is `CryptoFailed` in the `Provider`; the hook returns Invalid HCI Command Parameters (0x12, Core v6.2 Vol 1 Part F §2.18), which the controllers report as the command's status with every DH_Key octet 0xFF, as Vol 4 Part E §7.7.65.9 requires for an invalid remote key |
+| Private key | Drawn by `random` into the caller's buffer, at most 16 draws: a draw equal to the debug key (`equal32_scrubbed`, verdict branched on) or refused by `multiply_blinded` with `InvalidScalar` (0 or not below `n`, its `scalar_check`) is drawn again; a sixteenth refusal is `CryptoFailed` | The caller's, by pointer; `multiply_blinded`'s `scalar_check` is its range check, and `InvalidScalar` is `CryptoFailed` |
+| Multiply | `multiply_blinded(private, G, rng, product)` | `multiply_blinded(private, peer, rng, product)` |
+| Blinding draw | `random` as a `hal.ecc.Rng`, any failure `RngFailed` | same |
+| Result check | `p256_ct.on_curve_scrubbed(x, y, 1)`, verdict branched on; a miss is `CryptoFailed` (a fault) | same: the product is the shared secret |
+| Output | the product as the public key; the private key stays in the caller's buffer | the product's `x` |
+| Wipe | `product` on every return; the private key on every failure; the stack below the debug-key comparison and the result check, scrubbed by `p256-ct` after each | `product` on every return; the adapter's copies of the private key and of the shared `x` once handed on; the stack below the result check, scrubbed after it |
+
+Errors: every `multiply_blinded` error, a fault in `hal.ecc.verify` and a failed result check are
+`CryptoFailed`, which the opt-in hooks return as `sm_key_err` (IDF's `BLE_SM_KEY_ERR`, which the
+controllers answer as they answer `-1`); they return `-1` when key material is unavailable
+(`can_use_keys`), as before. There is no software path and no binding: the SMP runs blinded on
+every chip, revision and optimize mode, since the path it replaces gave the engine the private key
+itself. The BLE SMP qualification (Evidence) measures that path; it does not gate it.
+
+The blinded request writes `p256-ct`'s `scrub_bytes` (1536) and `engine_scrub_bytes` (512) of
+stack below its frame in the tasks that run SMP: the controller task, for the opt-in hooks, and the
+task that drives the host's `Provider`. `Declined` runs no request. The scheduler has no stack
+overflow detection, so a task that drives the host sizes its stack by the deepest chain: on the C6
+and the H2 alike, `Provider.step`, which runs the key pair and the derivation, and everything it
+calls use at most 2032 bytes below the frame that calls the provider's `step_fn`, where
+`hal.ecc.multiply` used at most 1616 on the C6 and 1408 on the H2; `Provider.start` uses at most
+464. The deepest chain is `Provider.step`, `smp_p256`'s `multiply` and `blinded.scrub_stack`, whose
+frame is the `scrub_bytes` scrub. The host's own frames down to that call come on top, and so does
+interrupt entry, which the walk does not see: an interrupt taken while the task runs pushes its
+entry frame onto the task's stack before the handler moves to the interrupt stack, 64 bytes for the
+trap entry (`esp_riscv.zig`, `trap_common`) or 128 for the scheduler's preemption entry
+(`hal.rtos.interrupt_handler`), so the task keeps at least 128 bytes beyond the chain. The port's
+build-time checker, `port/espressif/esp/tools/check_stack_depth.zig`, keeps a 256-byte reserve for
+the same reason. That checker also leaves calls through pointers and into ROM to its reserve, and
+`Provider.step` makes both (`Rng.fill`, ROM `memset` and `memcpy`), so these figures come from a
+second walk, `scripts/stack_depth.py`, which follows a pointer call into the targets it is given and
+reads the ROM ELFs. Measured with it on the ReleaseSmall `selftest_ble_smp` listings and each chip's
+ROM ELF (esp-rom-elfs 20260528, for ROM `memset` and `memcpy`), before and after this adapter: the
+sum of each function's stack adjustments along the deepest static call chain, `Rng.fill` followed
+into the adapter's `random`, `hal.rtos.sleep`'s context switch counted as its own frame, and the
+panic handler not followed. It is an upper bound of that chain, not a run-time measurement, and it
+covers the `Provider`; no image in this tree builds the opt-in hooks.
 
 ### Pre-existing defect: std field arithmetic on secret points
 
@@ -421,7 +502,7 @@ Other ESP code that touches secrets through std P-256 or variable-time code, fou
 
 | Phase | Who acts | Holds | Ends when |
 | --- | --- | --- | --- |
-| Validate | dispatcher (`check_term`); SMP: `p256-ct` range and curve masks | nothing | term accepted or rejected on a combined verdict |
+| Validate | dispatcher (`check_term`); SMP: `hal.ecc.verify` on the public peer key (`dh`) | nothing | term accepted or rejected on a combined verdict; the SMP's private key is range-checked by `scalar_check` before Draw |
 | Draw | `p256_ct.Blinded` inside `multiply_blinded`, task | RNG buffer | `r` accepted, or `RngFailed` |
 | Prepare | same, the `p256-ct` core | `k`, `r`, `r⁻¹`, `s` limbs | `s` computed; Montgomery forms of `k`, `r` and `r⁻¹` wiped; stack scrubbed |
 | Acquire | `owner.acquire` | owner flag | owned, or `Busy` (nothing written) |
@@ -473,6 +554,7 @@ policy, not a fallback for an unqualified or failing RNG. SMP has no software pa
 | --- | --- | --- |
 | OpenThread `run` via `mbedtls_ecp_mul` or secret muladd (task) | runs | runs |
 | BLE SMP `key_pair`, `dh` (task; refuses in an ISR, `can_use_keys`) | runs; another request's Draw does not block it | `Busy` while another request holds the engine: `CryptoFailed` |
+| BLE controller `ecc_key`, `ecc_dh` without `hal.radio.ble_controller_p256` (`Declined`) | — | — : returns `-1` |
 | `hal.ecc.multiply`, `verify` (public callers, self-tests) | — | `Busy` while held |
 | H2 crypto clock change | — | panics while owned |
 | Interrupts | unaffected | unaffected: the HAL polls with interrupts enabled |
@@ -502,6 +584,8 @@ policy, not a fallback for an unqualified or failing RNG. SMP has no software pa
 | H2 v0.0, v0.1 multiplication not constant time | ESP32-H2 Errata v1.4 §3.12, ECC-11400 | early H2 revisions unbound | `ecc_binding.zig` revision tests (existing) |
 | No ECC erratum for the C6 | ESP32-C6 Errata v1.3 | none; latency measured | — |
 | H2 clock and reset sequence | H2 TRM v1.2 §20.5; ESP-IDF v6.1.1 `esp_crypto_periph_clk.c`, `ecc_ll.h` | `power_up`, `power_down`, once per request | existing H2 clock tests |
+| An unsupported HCI command gets Unknown HCI Command (0x01) in Command Complete or Command Status | Bluetooth Core v6.2 Vol 4 Part E §4.5.1 | `Declined` returns `-1`, which the C6 and H2 controllers answer with Command Status 0x01 (`ble_ll_hci.c`, pinned libble_app.a) | BLE host test: the default ext-funcs table returns `-1` and leaves the buffers alone |
+| An invalid remote public key gives a DH_Key of all 0xFF | Vol 4 Part E §7.7.65.9 | `Hooks.dh` returns 0x12 for a key `hal.ecc.verify` refuses; the controllers then fill DH_Key with 0xFF (`ble_ll_hci.c`) | `controller_p256.zig` on the register models: an off-curve key returns 0x12, output untouched |
 | Performance counter: one counter, event mask in `mpcer`, enable in `mpcmr`, value in `mpccr`; several events selected count as one | C6 TRM v1.2 §1.5.2 Registers 1.22–1.24; H2 TRM v1.2 §1.5.2 Registers 1.22–1.24 | Gates G2, G3 select one event per pass | — (on-chip) |
 
 ### Consumer trace
@@ -523,7 +607,7 @@ row is done but `selftest_ecc.zig`'s, which is planned, and the EFR32MG24 row, w
 | `ecc_binding.zig` `Entry`, `bind`, `record_error` | `{ chip, optimize, revision, public_max_us }`, one entry per key | adds `secret_max_us`; `record_error` refuses a zero secret cost and a secret cost under `.Debug`, done | one entry per key, one revision per entry, as today |
 | `ecc_kat.zig` | `adapter_secret_declined`; `secret qualifies=false reason=no_blinding` | keeps `adapter_secret_declined`: the KAT image's own path stays the public one it qualifies, and its binding holds a test cost; the line reads `reason=qualify_image`. The gates, the feasibility modes and the secret qualification are `ecc_feasibility.zig`'s, done | Evidence |
 | `selftest_ecc.zig` | known answers through `multiply` | adds `multiply_blinded` with a fixed test RNG and a failing RNG | — |
-| BLE SMP `smp_hardware.zig` | `ecc.multiply`, unblinded, `std.mem.eql` | `multiply_blinded` with `random`; constant-time debug-key test | all errors `CryptoFailed` |
+| BLE SMP `smp_hardware.zig`, `controller_p256.zig` | `ecc.multiply`, unblinded, `std.mem.eql`; the controller's hooks in every BLE image, their peer checked only inside `ecc.multiply` | `smp_p256.zig` over `multiply_blinded` with `random`; constant-time debug-key test and result check; the peer key checked by `hal.ecc.verify` on both entries; the hooks only with `hal.radio.ble_controller_p256`, `Declined` otherwise, done | all errors `CryptoFailed`; the opt-in hooks return `sm_key_err`, 0x12 for a peer key off the curve, or `-1` without key material; `Declined` returns `-1` |
 | H2 clocks | panics on change while owned | unchanged rule | — |
 | `hal.ecc` `multiply_blinded` | — | `p256_ct.Blinded` over the ESP engine adapter | engine errors after `begin` are faults and still run `end` |
 | EFR32MG24 Secure Engine provider (prospective, Thread on the XIAO MG24) | not designed | `p256_ct.Blinded` over its own engine adapter; the core for its checks; G1 on Cortex-M33; its own qualification per key, the point class included | the engine contract above; its design names where `Q` lives and its on-chip counters |
@@ -582,7 +666,7 @@ the plan the rest of the implementation's evidence follows.
   optimize mode made of the core's callers, each calling the entry point it calls in the tree,
   which imports `p256-ct` as its own module at ReleaseFast, as images build it. Two roots exist:
   `p256-ct`'s `gate/callers.zig` (`Blinded` over an engine adapter whose registers are extern
-  functions, and the peer and debug-key checks the SMP adapter will make) and
+  functions, and the curve and debug-key checks the SMP adapter makes) and
   `modules/openthread`'s `test/g1_bridge.zig` over the bridge's checks in `src/ecp_checks.zig`.
   The HAL's `multiply_blinded` and the SMP's checks join through their own packages' roots when
   they exist (planned). Targets: the
@@ -1216,7 +1300,23 @@ the plan the rest of the implementation's evidence follows.
   the scrub check on made-up listings (a passing chain, a chain too deep, a scrub of another size or
   not a leaf, an indirect, unnamed or recursive call; engine calls made under an out-of-line
   `Blinded.run`, with its frame and any function between it and the engine counted; a caller
-  reaching no engine call).
+  reaching no engine call). `scripts/test_stack_depth.py`: the stack-depth walk on made-up listings
+  (frames summed over every adjustment, an `auipc` + `jalr` pair resolved only when adjacent and
+  only to a function's start, an indirect call followed only into the named targets, an excluded
+  function, a load of sp refused unless it is a named context switch, a recursion).
+  `smp_p256.zig` on the same register models, through `test_ecc.zig`: `key_pair` and
+  `shared_x` agree with std's P-256, each from two engine calls neither given the private key; a
+  debug-key draw and a draw not below `n` are drawn again, and a run of refused draws fails without
+  a register write; an RNG failure at the private draw or at the blinding draw, and `Busy`, write
+  no register, wipe the private key and leave the output untouched; a verification failure in
+  either call releases the engine; a private key of zero or above `n` is refused before any draw;
+  a product off the curve (the model's `corrupt_on_start`) fails the result check with the output
+  untouched; `multiply`'s product is zero after every return. `controller_p256.zig`'s `Hooks` on
+  the same models: `key` returns private·G and `dh` the shared `x`, both little-endian, from engine
+  calls none of which is given the private key (`dh` after one verification); a peer key off the
+  curve returns 0x12 with the output untouched; while unavailable both return `-1`, and on an RNG
+  failure `sm_key_err`, writing nothing. The BLE host test: the default ext-funcs table's
+  `ecc_key` and `ecc_dh` return `-1` and leave their buffers alone.
   `ecc_binding.zig`: a secret cost binds both modes on its key, and is refused under `.Debug` and
   at zero. `modules/openthread`'s `test/ecp_routes.c`: secret muladd routing (one term above one,
   both, neither, a term by the generator object not taken) and the image RNG's failure, which

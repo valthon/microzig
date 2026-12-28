@@ -680,7 +680,6 @@ pub fn Core(comptime Chip: type) type {
 
         pub fn test_callback_errors() !void {
             if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
-            try security_hardware.test_failures();
             try controller_p256.test_declined(ext_funcs);
             const Fake = struct {
                 fn interrupt(_: ?*anyopaque) callconv(.c) void {}

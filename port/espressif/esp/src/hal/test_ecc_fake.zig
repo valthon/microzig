@@ -22,6 +22,9 @@ pub const ecc_test = struct {
         hang_on_start: ?u32 = null,
         /// Index of the START whose verification fails, or null.
         reject_on_start: ?u32 = null,
+        /// Index of the START whose verification passes but whose product it stores with the low
+        /// bit of y flipped, a result off the curve, or null.
+        corrupt_on_start: ?u32 = null,
 
         starts: u32 = 0,
         /// K as written before each START, big-endian.
@@ -134,8 +137,10 @@ fn start(work_mode: u2, security_mode: u1) void {
         if (work_mode == 3) {
             if (point.mulPublic(bytes_of(0), .big)) |product| {
                 const a = product.affineCoordinates();
+                var y = a.y.toBytes(.big);
+                if (state.corrupt_on_start == index) y[31] ^= 1;
                 store(1, a.x.toBytes(.big));
-                store(2, a.y.toBytes(.big));
+                store(2, y);
                 // Mode 3 leaves Jacobian data in QX, QY, QZ: the H2's result (H2 TRM v1.2
                 // §20.4.2.3), and on the C6 nonzero words that are not the product (bench #17).
                 store(3, a.x.toBytes(.big));

@@ -1,8 +1,9 @@
 //! Gate G1's root for p256-ct's own callers, built at the image's optimize mode beside p256-ct at
 //! ReleaseFast, as images build it. `g1_multiply_blinded` is the driver as a provider binds it,
 //! over an engine adapter whose registers are extern functions here. The other exports call each
-//! remaining entry point the way the BLE SMP adapter's checks will, so that every core function
-//! is in the gated object; the OpenThread bridge's checks are gated from their own source by
+//! remaining entry point with the arguments the ESP BLE SMP adapter's checks pass (an affine
+//! point with z = 1, a comparison with a constant), so that every core function is in the gated
+//! object; the OpenThread bridge's checks are gated from their own source by
 //! `modules/openthread`'s tests.
 const p256_ct = @import("p256_ct");
 

@@ -220,7 +220,7 @@ The hook return values on both chips follow these IDF v6.1.1 sources.
 | Interrupt allocation and free | `bt/controller/{esp32c6,esp32h2}/bt.c` `esp_intr_alloc_wrapper` and `esp_intr_free_wrapper` forward `esp_hw_support/intr_alloc.c` errors. A rejected source or bad free handle returns `ESP_ERR_INVALID_ARG`, an unclaimed controller returns `ESP_ERR_INVALID_STATE` on allocation, and a full vector table returns `ESP_ERR_NOT_FOUND`. Free clears the output handle. |
 | Blob allocation, assertion, random, task delete and modem reset | Both `bt.c` files' `ext_funcs_ro` use `bt_osi_mem_malloc_internal` (null on failure), the fatal `osi_assert_wrapper`, `osi_random_wrapper` (a word), and void free, delete and reset hooks. |
 | Task create | Both `bt.c` `task_create_wrapper` functions forward `xTaskCreatePinnedToCore`. FreeRTOS `projdefs.h` defines allocation failure as -1. The pinned controller enable path checks that value. All Zig rejections return it. |
-| ECC | Both `bt.c` `esp_ecc_gen_*` wrappers return -1 when the operation is unavailable. `ble_sm_alg_gen_*` return `BLE_SM_KEY_ERR` (0x17) when the operation fails. |
+| ECC | Both `bt.c` `esp_ecc_gen_*` wrappers return -1 when the operation is unavailable. `ble_sm_alg_gen_*` return `BLE_SM_KEY_ERR` (0x17) when the operation fails. MicroZig's opt-in `ecc_dh` also returns Invalid HCI Command Parameters (0x12) for a peer key off the curve, the status Bluetooth Core v6.2 Vol 4 Part E §7.7.65.9 gives an invalid remote key. |
 | Coexistence | Both `bt.c` `s_osi_coex_funcs_ro` tables expose void status-bit hooks and null optional sleep and priority hooks. |
 | HCI delivery | `bt/porting/transport/src/hci_transport.c` EVT and ACL controller TX and `hci_driver_standard.c` signal an unavailable receiver with -1. MicroZig also uses it when an event or ACL cannot be delivered and retains the sticky overflow flag. It accepts packets during controller startup as described above. |
 | NPL events and queues | `npl_os_freertos.c` `npl_freertos_event_init` and `npl_freertos_eventq_init` assert on allocation failure. `npl_freertos_eventq_get` returns null on empty or timeout. Other event and queue hooks return void, a Boolean state or an argument pointer. |
@@ -400,8 +400,9 @@ Spec rules:
   without it the hooks return -1 and perform none. Random bytes and private scalars come from
   the fallible `rng.ble_random_u32` on H2 and `rng.c6_ble_random_u32` on C6. A timing failure
   propagates as `CryptoFailed`. Key operations refuse (`CryptoFailed`, or -1 at the ABI) until
-  `keys_enabled`. With the option, a hook whose key operation fails returns 0x17
-  (`BLE_SM_KEY_ERR`). While the controller is
+  `keys_enabled`. With the option, `ecc_dh` answers a peer key off the curve with 0x12
+  (Invalid HCI Command Parameters) before any operation on the private key, and a hook whose
+  key operation fails returns 0x17 (`BLE_SM_KEY_ERR`). While the controller is
   enabled, the RF subsystem feeds its ADC noise into the RNG (IDF v6.1.1
   `docs/en/api-reference/system/random.rst`; on ESP32-H2 the RF subsystem is "Bluetooth or
   802.15.4 Thread/Zigbee").

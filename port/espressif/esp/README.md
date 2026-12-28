@@ -3432,8 +3432,12 @@ loss also drops queued SMP PDUs other than Pairing Failed.
 
 The caller owns a `ble.SecurityProvider` (where `ble` is `hal.radio.bluetooth`)
 and passes its `interface()` to `Host.configure_security`.
-`smp_hardware.zig` uses `hal.ecc` P-256 verify-and-multiply on C6
-for fresh public keys and ECDH, with hardware point validation and bounded waits.
+`smp_hardware.zig` runs fresh public keys and ECDH on the C6 and H2 ECC engine
+on the blinded path, `hal.ecc.multiply_blinded` through `smp_p256.zig`: the
+engine never receives the private key itself
+([ESP ECC blinding](../../../docs/design/esp-ecc-blinding.md), BLE SMP adapter).
+The peer's public key is checked with `hal.ecc.verify` first, and every engine
+wait is bounded.
 `hal.ecc` holds an ownership flag, not a critical section, during the
 calculation: controller interrupts stay enabled through each P-256 multiply,
 and a concurrent ECC caller receives `error.Busy` (pairing then fails with

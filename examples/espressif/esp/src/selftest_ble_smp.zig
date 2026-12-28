@@ -3,7 +3,24 @@
 //! Start both boards within 3 s. USB capture must follow the software reset.
 //! With -Dsmp_method other than just_works an operator (or
 //! tools/bench/ble_smp_user.py) answers each board's `io` prompt on its
-//! USB Serial/JTAG console.
+//! USB Serial/JTAG console. Every console line ends with CR, LF or CR LF.
+//!
+//! Stopping: the line `abort` on the console stops the run
+//! (`STOPPED reason=abort`); with just_works the console is read every 100 ms,
+//! with another method only while an `io` prompt is open. Each boot has a 40 s
+//! limit (`STOPPED reason=time_limit`). After `DONE` the image rests: no further
+//! step, no reset, `DONE` and `READY stopped=<none|abort|time_limit|failure>`
+//! every second, and the console is read every 100 ms whatever the method, so
+//! an `abort` then gets `READY` at once. On one board the reset between the two
+//! boots and a stop exclude each other: a stop before the reset is claimed
+//! leaves phase 0 in NVS and the image rests; once it is claimed, an `abort` is
+//! logged as ignored and the limit is not taken, and the image resets into
+//! phase 1, unless its checkpoint write fails: then it reports that step's
+//! failure and rests (`READY stopped=failure`). The two boards claim apart, the
+//! central after it writes `reset_now` and the peripheral when it reads it, so
+//! a stop on the central between that write and its claim, or on the peripheral
+//! before it reads the write once the central has claimed, leaves that board
+//! resting in phase 0 while the other resets into phase 1 without its peer.
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
@@ -56,6 +73,16 @@ var phase: u8 = 0;
 var step: []const u8 = "init";
 var finished: bool = false;
 var failed: bool = false;
+/// Why the run ended early, for the resting state's `READY` line.
+const Stop = enum { none, abort, time_limit, failure };
+var stopped: Stop = .none;
+/// The reset into phase 1 is claimed (`checkpoint_and_reset`): no stop is
+/// taken after it.
+var resetting: bool = false;
+/// Guards step, phase, passed, finished, failed, stopped and resetting, and
+/// every console read, so the console has one reader: `user_io` while the run
+/// is live (`read_answer`), the monitor once it has ended, which first takes
+/// over the bytes `user_io` left unread (`Console.hand_off`).
 var mutex: hal.rtos.Mutex = .{};
 const AttRecord = struct {
     count: u32 = 0,
@@ -129,15 +156,30 @@ fn user_io(_: ?*anyopaque, request: smp.IO_Request) smp.IO_Answer {
         },
         .cancel => {
             std.log.info("SELFTEST ble_smp io cancel", .{});
-            console.cancel(hal.usb_serial_jtag.read);
+            cancel_console();
             return .accept;
         },
         .compare => |value| if (console.prompt()) std.log.info("SELFTEST ble_smp io compare={d:0>6}", .{value}),
         .input => if (console.prompt()) std.log.info("SELFTEST ble_smp io input", .{}),
     }
+    return read_answer(request);
+}
+/// `user_io`'s read of the console while the run is live: `.reject` once it
+/// has ended, when the monitor reads the console instead. Holds mutex from the
+/// read to the last line, so the monitor never takes over a half-read console.
+/// Caller does not hold mutex.
+fn read_answer(request: smp.IO_Request) smp.IO_Answer {
+    mutex.lock();
+    defer mutex.unlock();
+    if (finished) return .reject;
     console.refill(hal.usb_serial_jtag.read);
     while (console.line()) |line| {
         const reply = connection_policy.parse_reply(line);
+        if (reply == .abort) {
+            stop_locked(.abort);
+            console.answered();
+            return .reject;
+        }
         const answer: ?smp.IO_Answer = switch (request) {
             .compare => switch (reply) {
                 .yes => .accept,
@@ -180,7 +222,34 @@ fn advert(_: ?*anyopaque, ad: *const ble.host.Advertisement) void {
     identity = selected;
     peer = ad.*;
 }
+/// A withdrawn request's console drain, while the run is live; once it has
+/// ended the monitor reads the console instead. Caller does not hold mutex.
+fn cancel_console() void {
+    mutex.lock();
+    defer mutex.unlock();
+    if (!finished) console.cancel(hal.usb_serial_jtag.read);
+}
+/// Ends the run early: the next `pump` returns `error.Stopped`, and the
+/// monitor rests. Caller holds mutex. After a claimed reset the stop is not
+/// taken.
+fn stop_locked(reason: Stop) void {
+    if (finished) return;
+    if (resetting) {
+        std.log.warn("SELFTEST ble_smp {t} ignored: resetting into phase 1", .{reason});
+        return;
+    }
+    std.log.err("SELFTEST ble_smp STOPPED reason={t} phase={d} step={s}", .{ reason, phase, step });
+    finished = true;
+    failed = true;
+    stopped = reason;
+}
+fn is_finished() bool {
+    mutex.lock();
+    defer mutex.unlock();
+    return finished;
+}
 fn pump() !void {
+    if (is_finished()) return error.Stopped;
     host.poll(13) catch |err| switch (err) {
         error.Timeout => {},
         else => return err,
@@ -190,17 +259,38 @@ fn monitor() void {
     // Each of the two boots has a 40 s budget, including discovery. Report a
     // failure even if the host is stuck in a controller/ATT procedure.
     const deadline = ble_time.deadline_after_ms(40_000);
-    while (true) {
-        hal.rtos.sleep(.from_ms_at_least(1000));
+    var reader: connection_policy.AbortReader = .{};
+    var handed = false;
+    var tick: u32 = 0;
+    while (true) : (tick +%= 1) {
+        hal.rtos.sleep(.from_ms_at_least(100));
         mutex.lock();
-        if (!finished and ble_time.now_us() >= deadline) {
+        defer mutex.unlock();
+        // Until the run ends, an authenticated method's io prompts own the
+        // console (`read_answer`); then the monitor takes over what they left.
+        const handed_abort = finished and !handed and console.hand_off(&reader);
+        if (finished) handed = true;
+        const aborted = ((!authenticated or finished) and read_abort(&reader)) or handed_abort;
+        if (aborted) stop_locked(.abort);
+        if (!finished and !resetting and ble_time.now_us() >= deadline) {
             diagnostics();
             std.log.err("SELFTEST ble_smp deadline: FAIL phase={d}", .{phase});
-            finished = true;
-            failed = true;
+            stop_locked(.time_limit);
         }
-        if (finished) std.log.info("SELFTEST ble_smp DONE pass={d} fail={d}", .{ passed, @intFromBool(failed) });
-        mutex.unlock();
+        if (finished and (aborted or tick % 10 == 0)) {
+            std.log.info("SELFTEST ble_smp DONE pass={d} fail={d}", .{ passed, @intFromBool(failed) });
+            std.log.info("SELFTEST ble_smp READY stopped={t}", .{stopped});
+        }
+    }
+}
+/// Reads what the console holds; true when it ended an abort line.
+fn read_abort(reader: *connection_policy.AbortReader) bool {
+    var bytes: [16]u8 = undefined;
+    var aborted = false;
+    while (true) {
+        const len = hal.usb_serial_jtag.read(&bytes);
+        for (bytes[0..len]) |byte| aborted = reader.feed(byte) or aborted;
+        if (len < bytes.len) return aborted;
     }
 }
 pub fn main() !void {
@@ -216,12 +306,16 @@ pub fn main() !void {
     var heap: microzig.Allocator = try .init_with_heap(if (is_h2) 48 * 1024 else 160 * 1024);
     run(heap.allocator()) catch |err| {
         mutex.lock();
-        diagnostics();
-        std.log.err("SELFTEST ble_smp {s}: FAIL {t} hci={d} att={d}", .{ step, err, host.last_hci_status, host.last_att_error });
-        finished = true;
-        failed = true;
+        // A stop or the deadline has already ended the run and reported it.
+        if (!finished) {
+            diagnostics();
+            std.log.err("SELFTEST ble_smp {s}: FAIL {t} hci={d} att={d}", .{ step, err, host.last_hci_status, host.last_att_error });
+            finished = true;
+            failed = true;
+            stopped = .failure;
+            std.log.info("SELFTEST ble_smp DONE pass={d} fail=1", .{passed});
+        }
         mutex.unlock();
-        std.log.info("SELFTEST ble_smp DONE pass={d} fail=1", .{passed});
     };
     while (true) hal.rtos.sleep(.from_ms_at_least(1000));
 }
@@ -450,11 +544,11 @@ fn central_run() !void {
         try verify_bond();
         try host.write(Value, "prepare_reset", false);
         try wait_value("reset_ready");
+        // The peer resets on this write whatever this board does next; a stop
+        // that lands after it still keeps this board from resetting.
         try alive();
-        try control.set(u32, "passed", passed);
-        try control.set(u8, "phase", 1);
         try host.write(Value, "reset_now", false);
-        reset();
+        try checkpoint_and_reset();
     }
     set_step("reboot_bond_loaded");
     try require(host.security.?.bonded);
@@ -547,10 +641,7 @@ fn peripheral_run() !void {
             set_value("reset_ready");
             set_step("wait_reset_now");
         } else if (phase == 0 and std.mem.eql(u8, value, "reset_now")) {
-            try alive();
-            try control.set(u32, "passed", passed);
-            try control.set(u8, "phase", 1);
-            reset();
+            try checkpoint_and_reset();
         } else if (phase == 1 and std.mem.eql(u8, value, "remove_bond")) {
             try host.remove_bond(host.security.?.peer);
             try require(try adapter.interface().load(host.security.?.peer, provider.interface()) == null);
@@ -585,7 +676,19 @@ fn finish() !void {
     std.log.info("SELFTEST ble_smp DONE pass={d} fail=0", .{passed});
 }
 extern fn esp_rom_software_reset_system() callconv(.c) noreturn;
-fn reset() noreturn {
+/// Claims the reset into phase 1, writes its NVS checkpoint and resets. A stop
+/// or the time limit taken first wins: `error.Deadline`, nothing written, and
+/// the image rests. Once the reset is claimed neither is taken (`stop_locked`,
+/// `monitor`); a failed checkpoint write is reported as a step failure.
+fn checkpoint_and_reset() !noreturn {
+    {
+        mutex.lock();
+        defer mutex.unlock();
+        if (finished) return error.Deadline;
+        resetting = true;
+    }
+    try control.set(u32, "passed", passed);
+    try control.set(u8, "phase", 1);
     // The C6 and H2 ROM aliases are in their respective rom_functions.ld.
     // Software reset reloads the image after the NVS checkpoint.
     hal.rtos.sleep(.from_ms_at_least(200));

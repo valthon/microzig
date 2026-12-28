@@ -1663,12 +1663,13 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // The ECC driver on each chip's register model; p256-ct at ReleaseFast, as images import it.
+    // The ECC driver and the BLE SMP's P-256 operations on each chip's register model; p256-ct at
+    // ReleaseFast, as images import it.
     const ecc_p256_ct = b.dependency("p256_ct", .{ .target = target, .optimize = .fast }).module("p256_ct");
     for ([_][]const u8{ "src/hal/test_ecc_h2_microzig.zig", "src/hal/test_ecc_c6_microzig.zig" }) |fake| {
         const ecc_tests = b.addTest(.{
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/hal/ecc.zig"),
+                .root_source_file = b.path("src/hal/test_ecc.zig"),
                 .target = target,
                 .optimize = optimize,
             }),

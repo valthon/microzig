@@ -153,9 +153,11 @@ pub fn capability(method: Method, central: bool) Capability {
     };
 }
 
-/// A line the operator typed on USB Serial/JTAG: `yes`, `no` or six digits.
-pub const Reply = union(enum) { yes, no, passkey: u32, invalid };
+/// A line the operator typed on USB Serial/JTAG, ended by CR, LF or CR LF: `yes`, `no`, six
+/// digits, or `abort`, which stops the run.
+pub const Reply = union(enum) { yes, no, passkey: u32, abort, invalid };
 pub fn parse_reply(line: []const u8) Reply {
+    if (std.mem.eql(u8, line, "abort")) return .abort;
     if (std.mem.eql(u8, line, "yes")) return .yes;
     if (std.mem.eql(u8, line, "no")) return .no;
     if (line.len != 6) return .invalid;
@@ -166,15 +168,19 @@ pub fn parse_reply(line: []const u8) Reply {
     }
     return .{ .passkey = value };
 }
-/// Collects console bytes into lines. CR is dropped; an overlong line is
-/// discarded up to its newline.
+/// Collects console bytes into lines ended by CR, LF or CR LF; the LF of a CR LF pair, also one
+/// split across reads, ends no second line. An overlong line is discarded up to its ending.
 pub const LineReader = struct {
     bytes: [8]u8 = undefined,
     len: u8 = 0,
     overflow: bool = false,
+    /// The last byte was a CR, which ended a line.
+    after_cr: bool = false,
     pub fn feed(self: *LineReader, byte: u8) ?[]const u8 {
-        if (byte == '\r') return null;
-        if (byte == '\n') {
+        const after_cr = self.after_cr;
+        self.after_cr = byte == '\r';
+        if (byte == '\n' and after_cr) return null;
+        if (byte == '\r' or byte == '\n') {
             const len = self.len;
             const overflow = self.overflow;
             self.len = 0;
@@ -190,6 +196,59 @@ pub const LineReader = struct {
         return null;
     }
 };
+/// Watches the console for the abort line: `abort` alone, ended by CR or LF. Any other line, an
+/// overlong one or a single key is ignored, and so is the empty line a CR LF ending leaves.
+pub const AbortReader = struct {
+    bytes: [5]u8 = undefined,
+    len: u8 = 0,
+    overflow: bool = false,
+    /// True when `byte` ends an abort line.
+    pub fn feed(self: *AbortReader, byte: u8) bool {
+        if (byte == '\r' or byte == '\n') {
+            const abort = !self.overflow and std.mem.eql(u8, self.bytes[0..self.len], "abort");
+            self.len = 0;
+            self.overflow = false;
+            return abort;
+        }
+        if (self.len == self.bytes.len) {
+            self.overflow = true;
+        } else {
+            self.bytes[self.len] = byte;
+            self.len += 1;
+        }
+        return false;
+    }
+};
+
+test "the abort line is `abort` alone, ended by CR or LF, across reads" {
+    const Case = struct { input: []const u8, aborts: u32 };
+    for ([_]Case{
+        .{ .input = "abort\r", .aborts = 1 },
+        .{ .input = "abort\n", .aborts = 1 },
+        .{ .input = "abort\r\n", .aborts = 1 },
+        .{ .input = "\r\nabort\r", .aborts = 1 },
+        .{ .input = "a", .aborts = 0 },
+        .{ .input = "abort", .aborts = 0 },
+        .{ .input = "xabort\r", .aborts = 0 },
+        .{ .input = "abort now\r", .aborts = 0 },
+        .{ .input = "abortabort\r", .aborts = 0 },
+        .{ .input = "aborted\rabort\r", .aborts = 1 },
+        .{ .input = "yes\nabort\nabort\n", .aborts = 2 },
+    }) |case| {
+        var reader: AbortReader = .{};
+        var aborts: u32 = 0;
+        for (case.input) |byte| aborts += @intFromBool(reader.feed(byte));
+        try std.testing.expectEqual(case.aborts, aborts);
+    }
+    // One line split over two reads.
+    var reader: AbortReader = .{};
+    for ("ab") |byte| try std.testing.expect(!reader.feed(byte));
+    try std.testing.expect(!reader.feed('o'));
+    try std.testing.expect(!reader.feed('r'));
+    try std.testing.expect(!reader.feed('t'));
+    try std.testing.expect(reader.feed('\r'));
+}
+
 /// The operator's console for one SMP IO request at a time, read without
 /// blocking. Bytes read past an answered line stay buffered for the next
 /// request; a withdrawn request discards the bytes already received for it.
@@ -233,7 +292,137 @@ pub const Console = struct {
         var scratch: [8]u8 = undefined;
         for (0..8) |_| if (read(&scratch) == 0) break;
     }
+    /// The run ended with a request open: give the partial line and the
+    /// buffered bytes to `abort`, the reader that takes the console over, and
+    /// forget them. True when they end an abort line.
+    pub fn hand_off(self: *Console, abort: *AbortReader) bool {
+        if (self.reader.overflow) {
+            abort.overflow = true;
+        } else for (self.reader.bytes[0..self.reader.len]) |byte| {
+            _ = abort.feed(byte); // a partial line holds no line ending
+        }
+        var aborted = false;
+        for (self.inbox[self.head..self.len]) |byte| aborted = abort.feed(byte) or aborted;
+        self.reader = .{};
+        self.head = self.len;
+        return aborted;
+    }
 };
+
+test "console hands its unread bytes and partial line to the abort reader" {
+    const Fifo = struct {
+        var bytes: []const u8 = "";
+        fn read(out: []u8) usize {
+            const count = @min(out.len, bytes.len);
+            @memcpy(out[0..count], bytes[0..count]);
+            bytes = bytes[count..];
+            return count;
+        }
+    };
+    // An abort split across the hand-off: its start was read for the prompt.
+    var console: Console = .{};
+    Fifo.bytes = "no\nab";
+    console.refill(Fifo.read);
+    try std.testing.expectEqualStrings("no", console.line().?);
+    try std.testing.expectEqual(@as(?[]const u8, null), console.line());
+    var reader: AbortReader = .{};
+    try std.testing.expect(!console.hand_off(&reader));
+    for ("ort") |byte| try std.testing.expect(!reader.feed(byte));
+    try std.testing.expect(reader.feed('\n'));
+    // A whole abort line buffered but not yet split into lines.
+    console = .{};
+    Fifo.bytes = "abort\n";
+    console.refill(Fifo.read);
+    reader = .{};
+    try std.testing.expect(console.hand_off(&reader));
+    try std.testing.expectEqual(@as(?[]const u8, null), console.line());
+    // An overlong partial line is not the start of an abort line.
+    console = .{};
+    Fifo.bytes = "12345678";
+    console.refill(Fifo.read);
+    try std.testing.expectEqual(@as(?[]const u8, null), console.line());
+    Fifo.bytes = "x";
+    console.refill(Fifo.read);
+    try std.testing.expectEqual(@as(?[]const u8, null), console.line());
+    reader = .{};
+    try std.testing.expect(!console.hand_off(&reader));
+    for ("abort") |byte| try std.testing.expect(!reader.feed(byte));
+    try std.testing.expect(!reader.feed('\n'));
+    for ("abort") |byte| try std.testing.expect(!reader.feed(byte));
+    try std.testing.expect(reader.feed('\r'));
+}
+
+const TestFifo = struct {
+    var bytes: []const u8 = "";
+    fn read(out: []u8) usize {
+        const count = @min(out.len, bytes.len);
+        @memcpy(out[0..count], bytes[0..count]);
+        bytes = bytes[count..];
+        return count;
+    }
+    /// The console's next line, reading as `read_answer` does until the bytes run out.
+    fn next(console: *Console) ?[]const u8 {
+        while (true) {
+            console.refill(read);
+            if (console.line()) |complete| return complete;
+            if (bytes.len == 0) return null;
+        }
+    }
+};
+
+test "a prompt's answer or abort ends on CR, LF or CR LF, with no empty line after it" {
+    inline for (.{ "\r", "\n", "\r\n" }) |ending| {
+        inline for (.{ "yes", "no", "123456", "abort" }) |answer| {
+            var console: Console = .{};
+            TestFifo.bytes = answer ++ ending ++ "no" ++ ending;
+            try std.testing.expectEqualStrings(answer, TestFifo.next(&console) orelse "(none)");
+            try std.testing.expect(parse_reply(answer) != .invalid);
+            try std.testing.expectEqualStrings("no", TestFifo.next(&console) orelse "(none)");
+            try std.testing.expectEqual(@as(?[]const u8, null), TestFifo.next(&console));
+        }
+    }
+}
+
+test "a CR-ended line at a prompt is not carried into the abort line" {
+    // A CR-only answer, then an abort split across the hand-off.
+    var console: Console = .{};
+    TestFifo.bytes = "no\rab";
+    try std.testing.expectEqualStrings("no", TestFifo.next(&console) orelse "(none)");
+    try std.testing.expectEqual(@as(?[]const u8, null), TestFifo.next(&console));
+    var reader: AbortReader = .{};
+    try std.testing.expect(!console.hand_off(&reader));
+    for ("ort") |byte| try std.testing.expect(!reader.feed(byte));
+    try std.testing.expect(reader.feed('\r'));
+    // An ignored CR-only line, then the run ends: the first abort after it counts.
+    console = .{};
+    TestFifo.bytes = "123\r";
+    try std.testing.expectEqualStrings("123", TestFifo.next(&console) orelse "(none)");
+    reader = .{};
+    try std.testing.expect(!console.hand_off(&reader));
+    for ("abort") |byte| try std.testing.expect(!reader.feed(byte));
+    try std.testing.expect(reader.feed('\r'));
+    // A CR-only abort buffered but not yet split into lines.
+    console = .{};
+    TestFifo.bytes = "abort\r";
+    console.refill(TestFifo.read);
+    reader = .{};
+    try std.testing.expect(console.hand_off(&reader));
+}
+
+test "a CR LF pair split across two reads ends one line" {
+    var console: Console = .{};
+    TestFifo.bytes = "yes\r";
+    try std.testing.expectEqualStrings("yes", TestFifo.next(&console) orelse "(none)");
+    console.answered();
+    TestFifo.bytes = "\nno\n";
+    try std.testing.expectEqualStrings("no", TestFifo.next(&console) orelse "(none)");
+    try std.testing.expectEqual(@as(?[]const u8, null), TestFifo.next(&console));
+    // An overlong line ended by CR LF is discarded once.
+    TestFifo.bytes = "0123456789\r";
+    try std.testing.expectEqualStrings("", TestFifo.next(&console) orelse "(none)");
+    TestFifo.bytes = "\n";
+    try std.testing.expectEqual(@as(?[]const u8, null), TestFifo.next(&console));
+}
 
 test "console keeps bytes after an answer and drops those of a withdrawn request" {
     const Fifo = struct {
@@ -277,6 +466,8 @@ test "method capabilities, operator replies and console lines" {
     try std.testing.expectEqual(Capability.display_yes_no, capability(.numeric_comparison, false));
     try std.testing.expectEqual(Reply.yes, parse_reply("yes"));
     try std.testing.expectEqual(Reply.no, parse_reply("no"));
+    try std.testing.expectEqual(Reply.abort, parse_reply("abort"));
+    try std.testing.expectEqual(Reply.invalid, parse_reply("abort!"));
     try std.testing.expectEqual(Reply{ .passkey = 42 }, parse_reply("000042"));
     try std.testing.expectEqual(Reply.invalid, parse_reply("42"));
     try std.testing.expectEqual(Reply.invalid, parse_reply("12a456"));
