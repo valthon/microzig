@@ -597,7 +597,11 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/usb_tests.zig"),
             .target = b.graph.host,
-            .imports = &.{.{ .name = "microzig", .module = usb_test_microzig }},
+            .imports = &.{
+                .{ .name = "microzig", .module = usb_test_microzig },
+                // USBFS selects its retirement by chip; the host tests model a CH32V307.
+                .{ .name = "variant", .module = variant_module(b, .v307, 256 * kib) },
+            },
         }),
     });
     const run_usb_tests = b.addRunArtifact(usb_tests);
