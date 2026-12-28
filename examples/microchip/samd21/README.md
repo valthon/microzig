@@ -27,6 +27,7 @@
 | `audio_self_test` checks the speaker output's driver with the amplifier off | yes | no |
 | `sound_level` shows on the ten NeoPixels how loud it is at the microphone | yes | no |
 | `microphone_self_test` checks the microphone's driver, and that the microphone hears the speaker | yes | no |
+| `usb_cdc` is a USB serial port that sends back what it receives | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -52,6 +53,9 @@ away from the board while the example starts and measures that.
 In `touch`, each of the first seven NeoPixels stands for a pad, A1 first. Do not touch the pads while the board starts.
 While button A is held, they show how far the highest pad reads above its lowest reading so far: the first LED comes
 on at 32, and each next one at twice as much. The full scale is 16,368.
+
+`usb_cdc` returns to the bootloader when the host opens its port at 1200 baud and closes it, as the Arduino IDE does
+before an upload.
 
 An image can open the drive itself with `microzig.board.reset_to_bootloader()`.
 

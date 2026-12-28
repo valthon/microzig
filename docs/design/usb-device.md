@@ -5400,6 +5400,7 @@ Paths below are relative to `examples/` except where noted.
 | `nordic/nrf5x/src/selftest/fallback_hang.zig` | Harness `init` only | No application CDC data | No CDC change |
 | Nordic OpenThread RCP `nordic/nrf5x/src/openthread_rcp.zig` and `modules/openthread/src/rcp.zig` | Spinel frame and send offset across polls, partial receive framing | Old frame remainder and partial receive state when either identity changes | The transport reads DTR from `session()`, reports `session().generation` as its terminal identity beside the configuration generation, and reports a slice sent only while the snapshot is eligible and transmit-idle. The RCP's handling of a terminal change is table 3 of [openthread-rcp.md](openthread-rcp.md). A same-session pseudo-reset (Spinel RESET) still calls `discard_rx()` |
 | Core `TestDevice`, RP2xxx/Nordic HAL CDC fixtures and WCH example fake | Direct Runtime test state | State from a retired test generation | Exercise the new transitions alongside initial stream behavior |
+| `microchip/samd21/src/usb_cdc.zig` | Echo input that waits for the writer | That input | Compare the configuration and session generation before each echo. A new count of `closes().touches` returns to the bootloader through `Device.leave` |
 | STM32F103 `src/usb_cdc.zig` | Separate `usb_internals` stack | Outside the shared session contract | No CDC change |
 
 **OpenThread CLI attribution.** The OpenThread CLI attributes replies; it cannot cancel

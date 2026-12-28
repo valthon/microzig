@@ -66,13 +66,19 @@ pub fn build(b: *std.Build) void {
         }) });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
-    for ([_][]const u8{ "bootloader_request", "change_log", "color_wheel", "commands", "fifo_order", "handover", "light_steps", "loudness", "menu", "pad_reading", "probe", "probe_log", "reset_cause", "stream_stats", "terminal", "tone_detector", "tones", "touch_stats" }) |name| {
+    for ([_][]const u8{ "change_log", "color_wheel", "commands", "fifo_order", "handover", "light_steps", "loudness", "menu", "pad_reading", "probe", "probe_log", "reset_cause", "stream_stats", "terminal", "tone_detector", "tones", "touch_stats" }) |name| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/circuit_playground_bluefruit/{s}.zig", .{name})),
             .target = b.graph.host,
         }) });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+
+    const bootloader_request_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.dependency("example_support", .{}).path("bootloader_request.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(bootloader_request_tests).step);
 
     // Keep the interface and its shared IMU types inside one test module root.
     const imu_test_sources = b.addWriteFiles();
@@ -342,6 +348,9 @@ pub fn build(b: *std.Build) void {
         });
         fw.exe.root_module.addImport("cdc_console", cdc_console);
         if (example.target == circuit_playground_bluefruit) {
+            fw.exe.root_module.addImport("bootloader_request", b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("bootloader_request.zig"),
+            }));
             fw.exe.root_module.addImport("circuit_playground", b.createModule(.{
                 .root_source_file = b.path("src/circuit_playground_bluefruit/support.zig"),
                 .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},

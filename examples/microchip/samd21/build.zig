@@ -59,6 +59,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-audio_self_test", .file = "src/audio_self_test.zig", .self_test = true, .needs_48_mhz = true },
         .{ .target = board, .name = "circuit_playground_express-sound_level", .file = "src/sound_level.zig" },
         .{ .target = board, .name = "circuit_playground_express-microphone_self_test", .file = "src/microphone_self_test.zig", .self_test = true, .needs_48_mhz = true },
+        .{ .target = board, .name = "circuit_playground_express-usb_cdc", .file = "src/usb_cdc.zig", .uses_bootloader_request = true },
     };
 
     for (available_examples) |example| {
@@ -80,6 +81,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(example.file),
         });
 
+        if (example.uses_bootloader_request) fw.exe.root_module.addImport("bootloader_request", b.createModule(.{
+            .root_source_file = b.dependency("example_support", .{}).path("bootloader_request.zig"),
+        }));
         if (example.self_test) fw.exe.root_module.addOptions("self_test_options", self_test_options);
 
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
@@ -116,4 +120,5 @@ const Example = struct {
     /// Of a self-test.
     ram_end: usize = trace_address,
     needs_48_mhz: bool = false,
+    uses_bootloader_request: bool = false,
 };

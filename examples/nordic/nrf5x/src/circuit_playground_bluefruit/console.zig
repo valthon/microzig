@@ -3,7 +3,7 @@ const microzig = @import("microzig");
 const cdc = @import("cdc_console");
 const nrf = microzig.hal;
 const usb = microzig.core.usb;
-const bootloader_request = @import("bootloader_request.zig");
+const bootloader_request = @import("bootloader_request");
 const Terminal = @import("terminal.zig").Terminal;
 
 pub const Console = struct {

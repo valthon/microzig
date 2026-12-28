@@ -450,6 +450,7 @@ These examples show the devices at work on the board:
 | `touch` | seven touch keys, by the portable `TouchPad` |
 | `sound_level` | the microphone's level on the NeoPixels |
 | `tune` | a tune on the speaker |
+| `usb_cdc` | a USB serial port that sends back what it receives |
 
 ### The SPI flash
 
