@@ -44,6 +44,9 @@ pub const PeripheralMask = if (is_h2) packed struct {
 
         // NOTE: MSPI drives the flash the code is executing from.
         .mspi = true,
+
+        // Its PCR bits outlive a core reset, and the second-stage bootloader needs the block.
+        .modem_apb = true,
     };
 
     pub const all_but_keep_enabled: PeripheralMask = all.subtract(keep_enabled.inverse());
@@ -272,6 +275,10 @@ inline fn init_impl(comptime preserve_etm: bool) void {
     if (comptime !companion.enabled)
         peripherals.LP_TEE.M0_MODE_CTRL.modify(.{ .M0_MODE = 0 });
 
+    reset_peripherals(preserve_etm);
+}
+
+inline fn reset_peripherals(comptime preserve_etm: bool) void {
     if (preserve_etm) {
         var mask: PeripheralMask = .all_but_keep_enabled;
         mask.etm = false;
@@ -280,6 +287,36 @@ inline fn init_impl(comptime preserve_etm: bool) void {
     } else {
         clocks_enable_clear(.all_but_keep_enabled);
         peripheral_reset_set(.all_but_keep_enabled);
+    }
+
+    // Put the modem registers back to their defaults but leave them reachable, as ESP-IDF does
+    // (v6.1.1 esp_system/port/soc/esp32c6/system_internal.c). A core reset, such as the one a
+    // USB host requests, keeps PCR_MODEM_APB_CONF. If it finds the block gated or held in reset,
+    // the bootloader cannot turn on the analog I2C clock and aborts in regi2c_enable_block().
+    clocks_enable_set(.{ .modem_apb = true });
+    peripheral_reset(.{ .modem_apb = true });
+}
+
+test "startup leaves the modem registers reset to defaults and reachable" {
+    // Defaults, the block gated and held in reset, and each of the two alone.
+    for ([_]u2{ 0b01, 0b10, 0b00, 0b11 }) |leftover| {
+        PCR.MODEM_APB_CONF.start(leftover);
+        reset_peripherals(false);
+        try std.testing.expectEqual(0b01, PCR.MODEM_APB_CONF.value());
+        try std.testing.expect(PCR.MODEM_APB_CONF.was_reset_with_clock());
+    }
+}
+
+test "startup gates and resets every peripheral outside keep_enabled" {
+    inline for (mappings) |mapping| {
+        if (@hasField(PeripheralMask, mapping.field)) @field(PCR, mapping.register).start(0b01);
+    }
+    reset_peripherals(false);
+    inline for (mappings) |mapping| {
+        if (@hasField(PeripheralMask, mapping.field)) {
+            const kept = @field(PeripheralMask.keep_enabled, mapping.field);
+            try std.testing.expectEqual(if (kept) 0b01 else 0b10, @field(PCR, mapping.register).value());
+        }
     }
 }
 

@@ -84,7 +84,7 @@ noinline fn restart_from_ram() linksection(".ram_text") noreturn {
     const uart1 = pcr.UART1_CONF.read();
     if (uart1.UART1_CLK_EN != 0 and uart1.UART1_RST_EN == 0) esp_rom_output_tx_wait_idle(1);
 
-    // Restore APB access first because MicroZig startup gates and resets
+    // Restore APB access first, in case the application gated or reset
     // it. IDF modem_{syscon,lpcon}_ll_reset_all() pulses these reset bits.
     pcr.MODEM_APB_CONF.modify(.{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
     p.MODEM_SYSCON.MODEM_RST_CONF.write_raw(0xffffffff);
@@ -171,7 +171,7 @@ pub noinline fn reset_companion_bench(trigger: u32) linksection(".ram_text") nor
     const uart1 = pcr.UART1_CONF.read();
     if (uart1.UART1_CLK_EN != 0 and uart1.UART1_RST_EN == 0) esp_rom_output_tx_wait_idle(1);
 
-    // Restore APB access first because MicroZig startup gates and resets
+    // Restore APB access first, in case the application gated or reset
     // it. IDF modem_{syscon,lpcon}_ll_reset_all() pulses these reset bits.
     pcr.MODEM_APB_CONF.modify(.{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
     p.MODEM_SYSCON.MODEM_RST_CONF.write_raw(0xffffffff);
