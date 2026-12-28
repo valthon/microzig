@@ -5,6 +5,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const dma_common = @import("dma_common.zig");
 const enums = @import("./enums.zig");
+const vector_table = @import("vector_table.zig");
 pub const Instances = enums.DMA_Type;
 
 const hal = microzig.hal;
@@ -71,12 +72,7 @@ pub fn DMA(comptime dma_ctrl: Instances, comptime ch: ChannelNumber) type {
         }
 
         pub fn enable_interrupt() void {
-            if (microzig.cpu.using_ram_vector_table) {
-                @field(microzig.cpu.ram_vector_table, interrupt_name) = .{ .c = DMA_Handler };
-            } else {
-                const vector_table: *microzig.cpu.VectorTable = @ptrFromInt(0x0);
-                std.debug.assert(@field(vector_table, interrupt_name).* == @intFromPtr(&DMA_Handler));
-            }
+            vector_table.set_handler(interrupt_name, DMA_Handler);
             microzig.interrupt.enable(@as(microzig.cpu.Interrupt, @fromBackingInt(interrupt_index)));
         }
 
@@ -95,4 +91,11 @@ pub fn DMA(comptime dma_ctrl: Instances, comptime ch: ChannelNumber) type {
             return &channel.?;
         }
     };
+}
+
+test "the handler is looked for in the table that VTOR points at" {
+    var table: microzig.chip.VectorTable = undefined;
+    table.DMA1_Channel1 = .{ .c = DMA(.DMA1, .Channel1).DMA_Handler };
+    microzig.cpu.peripherals.scb.VTOR = @intFromPtr(&table);
+    DMA(.DMA1, .Channel1).enable_interrupt();
 }
