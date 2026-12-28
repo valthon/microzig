@@ -379,12 +379,19 @@ pub fn generate_vector_table() VectorTable {
 
             tmp[idx - vector_table_offset] = blk: {
                 if (maybe_handler) |handler| {
-                    if (!microzig.options.overwrite_hal_interrupts and maybe_default != null)
-                        @compileError(std.fmt.comptimePrint(
+                    // A HAL with a rule of its own for this vector decides; otherwise any HAL
+                    // default needs `overwrite_hal_interrupts`.
+                    const verdict: HandlerVerdict = get_hal_handler_rule(n) orelse
+                        if (maybe_default != null and !microzig.options.overwrite_hal_interrupts) .needs_overwrite else .accept;
+                    switch (verdict) {
+                        .accept => {},
+                        .needs_overwrite => @compileError(std.fmt.comptimePrint(
                             \\Interrupt {s} is used internally by the HAL; overriding it may cause malfunction.
                             \\If you are sure of what you are doing, set "overwrite_hal_interrupts" to true in: "microzig_options".
                             \\
-                        , .{n}));
+                        , .{n})),
+                        .needs_from_application => @compileError(microzig.hal.usbd_vector_message),
+                    }
                     break :blk handler;
                 } else break :blk maybe_default orelse unhandled;
             };
@@ -392,6 +399,20 @@ pub fn generate_vector_table() VectorTable {
     }
 
     return tmp;
+}
+
+const HandlerVerdict = enum { accept, needs_overwrite, needs_from_application };
+
+/// The HAL's own rule for an application handler on `handler_name`, if it has one (the
+/// vectors USBD shares with CAN1 on CH32V20x and CH32V30x).
+fn get_hal_handler_rule(comptime handler_name: []const u8) ?HandlerVerdict {
+    if (microzig.config.has_hal) {
+        if (@hasDecl(microzig.hal, "application_handler_rule")) {
+            const rule = microzig.hal.application_handler_rule(handler_name) orelse return null;
+            return @field(HandlerVerdict, @tagName(rule));
+        }
+    }
+    return null;
 }
 
 fn get_hal_default_handler(comptime handler_name: []const u8) ?InterruptHandler {

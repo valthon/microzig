@@ -34,6 +34,11 @@ extern var microzig_data_end: u8;
 const store_size = workload.store_sectors * Flash.erase_size;
 const scratch = 4 * 1024 * 1024 - store_size - Flash.erase_size;
 
+/// The terminal of the workload, report copy or command `Board.log` writes for. Its first line
+/// written with a CDC runtime takes the terminal current then; once that terminal is gone, the
+/// rest of the invocation is dropped rather than continued on another.
+var log_owner: union(enum) { pending, pinned: cdc_write.Identity } = .pending;
+
 fn now_us() u64 {
     return hal.time.get_time_since_boot().to_us();
 }
@@ -45,7 +50,12 @@ const Board = struct {
     pub fn log(comptime fmt: []const u8, args: anytype) void {
         var buffer: [256]u8 = undefined;
         const bytes = std.fmt.bufPrint(&buffer, fmt ++ "\r\n", args) catch "KV reset log line too long\r\n";
-        cdc_write.write(&usb_device, &usb_controller, bytes, now_us, now_us() + 100_000);
+        const owner = switch (log_owner) {
+            .pending => cdc_write.identity(&usb_controller) orelse return,
+            .pinned => |owner| owner,
+        };
+        log_owner = .{ .pinned = owner };
+        _ = cdc_write.write(&usb_device, &usb_controller, owner, bytes, now_us, now_us() + 100_000);
     }
     pub const region_count = 1;
 
@@ -119,21 +129,28 @@ pub fn main() void {
     const watchdog_reason: u32 = @bitCast(microzig.chip.peripherals.WATCHDOG.REASON.read());
     const raw_reset = (@as(u64, watchdog_reason) << 32) | @as(u32, @bitCast(reset));
     var journal: ?Flash = null;
+    log_owner = .pending;
     const report = run(boot, raw_reset, &journal) catch |err| workload.setup_failed(boot, raw_reset, err);
 
     var input: [64]u8 = undefined;
     var line: [5]u8 = undefined;
     var len: usize = 0;
+    var input_owner: ?cdc_write.Identity = null;
     while (true) {
+        // Each copy of the report starts whole, on the terminal current when it starts.
+        log_owner = .pending;
         report.report(Board.log);
         const start = hal.time.get_time_since_boot().to_us();
         while (hal.time.get_time_since_boot().to_us() - start < 1_000_000) {
             usb_device.poll(&usb_controller);
-            const drivers = usb_controller.drivers() orelse {
+            const current = cdc_write.identity(&usb_controller);
+            if (!cdc_write.Identity.eql(input_owner, current)) {
+                input_owner = current;
                 len = 0;
-                continue;
-            };
-            const count = drivers.serial.read(&input);
+            }
+            const owner = current orelse continue;
+            log_owner = .{ .pinned = owner };
+            const count = usb_controller.drivers().?.serial.read(&input);
             for (input[0..count]) |byte| {
                 if (byte == '\r' or byte == '\n') {
                     defer len = 0;

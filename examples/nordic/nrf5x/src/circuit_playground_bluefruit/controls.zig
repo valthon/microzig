@@ -51,7 +51,7 @@ pub fn main() void {
     var pending: []const u8 = &.{};
     // Nothing is sent before a terminal has opened the port or a key has arrived.
     var reporting = false;
-    var generation: u32 = 0;
+    var owner: ?Console.Identity = null;
     while (true) {
         console.poll();
         if (sampling_fault()) |err| console.fail("Controls sampling: {s}", .{@errorName(err)});
@@ -59,9 +59,11 @@ pub fn main() void {
             reporting = false;
             continue;
         };
-        const current_generation = console.device.get_configuration_generation();
-        if (generation != current_generation) reporting = false;
-        generation = current_generation;
+        // A new configuration or terminal session, which a DTR edge starts, stops reporting
+        // until the terminal opens again or a key arrives.
+        const current = console.identity();
+        if (!Console.Identity.eql(owner, current)) reporting = false;
+        owner = current;
         if (!reporting) pending = &.{};
         var input: [16]u8 = undefined;
         const key = serial.read(&input) != 0;

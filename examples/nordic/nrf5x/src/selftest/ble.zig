@@ -134,7 +134,8 @@ const report_rtt = microzig.cpu.rtt.RTT(.{
 });
 var report_len: usize = 0;
 var report_offset: usize = 0;
-var report_generation: u32 = 0;
+/// The terminal `report_offset` counts for. Another one starts a fresh copy at byte zero.
+var report_owner: ?console.Identity = null;
 var passed: u8 = 0;
 var failed: u8 = 0;
 /// Nordic does not document whether its interrupt handlers use the FPU.
@@ -193,9 +194,9 @@ fn poll_io() ?*CDC.Runtime {
     fpu_canary.run();
     if (!usb_started) return null;
     console.poll(&usb_device, &usb_controller);
-    const generation = usb_device.get_configuration_generation();
-    if (report_generation != generation) {
-        report_generation = generation;
+    const current = console.identity(&usb_device, &usb_controller);
+    if (!console.Identity.eql(report_owner, current)) {
+        report_owner = current;
         report_offset = 0;
     }
     return console.serial(&usb_device, &usb_controller);
@@ -576,8 +577,8 @@ fn serve_report() noreturn {
     var repeat_at: ?u64 = null;
     while (true) {
         const cdc = poll_io() orelse continue;
-        if (report_generation != lines.configuration_generation) {
-            lines.sync_configuration(report_generation);
+        if (!console.Identity.eql(report_owner, console.Identity.from_key(lines.connection))) {
+            lines.sync(console.Identity.key(report_owner));
             repeat_at = null;
         }
         const now = nrf.time.get_time_since_boot().to_us();
@@ -589,10 +590,12 @@ fn serve_report() noreturn {
         }
         if (repeat_at == null) {
             write_report(cdc);
-            // CDC releases IN ownership after the final packet and any
-            // terminating ZLP complete. flush() only submits queued bytes.
-            if (report_offset == report_len and cdc.tx_end == 0 and
-                cdc.tx_ready.load(.seq_cst) and usb_device.is_connected())
+            // CDC reports transmit idle after the final packet and any terminating
+            // ZLP complete; flush() only submits queued bytes. A closed terminal takes
+            // and drops the report, which is not delivery.
+            const session = cdc.session();
+            if (report_offset == report_len and session.eligible() and session.tx_idle and
+                usb_device.is_connected())
             {
                 board.feed_bootloader_fallback();
                 repeat_at = now + 2_000_000;

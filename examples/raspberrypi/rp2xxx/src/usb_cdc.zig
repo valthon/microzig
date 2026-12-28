@@ -75,30 +75,32 @@ pub fn main() !void {
         usb_device.poll(&usb_controller);
 
         // Send only after the host configures the device.
+        const owner = cdc_write.identity(&usb_controller) orelse continue;
         new = time.get_time_since_boot().to_us();
-        if (new - old > 500_000 and usb_controller.drivers() != null) {
+        if (new - old > 500_000) {
             old = new;
             pins.led.toggle();
             i += 1;
             std.log.info("cdc test: {}", .{i});
-            usb_cdc_write("This is very very long text sent from RP Pico by USB CDC to your device: {}\r\n", .{i});
+            _ = usb_cdc_write(owner, "This is very very long text sent from RP Pico by USB CDC to your device: {}\r\n", .{i});
         }
 
-        // The write can poll, so borrow again before reading.
-        if (usb_controller.drivers()) |drivers| {
-            const message = usb_cdc_read(&drivers.serial);
+        // The write can poll, so borrow again before reading, and only for the same terminal.
+        if (cdc_write.serial_for(&usb_controller, owner)) |serial| {
+            const message = usb_cdc_read(serial);
             if (message.len > 0)
-                usb_cdc_write("Your message to me was: {s}\r\n", .{message});
+                _ = usb_cdc_write(owner, "Your message to me was: {s}\r\n", .{message});
         }
     }
 }
 
 var usb_tx_buff: [1024]u8 = undefined;
 
-/// Transfer data to the host while the current USB configuration remains active.
-pub fn usb_cdc_write(comptime fmt: []const u8, args: anytype) void {
-    const tx = std.mem.print(&usb_tx_buff, fmt, args) catch return;
-    cdc_write.write(&usb_device, &usb_controller, tx, null, 0);
+/// Transfer data to the host while the terminal `owner` stays current. Returns false once it
+/// has not.
+pub fn usb_cdc_write(owner: cdc_write.Identity, comptime fmt: []const u8, args: anytype) bool {
+    const tx = std.mem.print(&usb_tx_buff, fmt, args) catch return true;
+    return cdc_write.write(&usb_device, &usb_controller, owner, tx, null, 0);
 }
 
 var usb_rx_buff: [1024]u8 = undefined;

@@ -17,6 +17,7 @@ const changed_period = 2000;
 
 pub const panic = microzig.panic;
 pub const ch32v_usb_serial = microzig.board.selftest_serial_string;
+pub const ch32v_usbd = usb.ch32v_usbd;
 pub const std_options = microzig.std_options(.{});
 
 pub const microzig_options: microzig.Options = .{ .hal = .{ .timebase = .systick } };
@@ -30,8 +31,8 @@ pub fn main() void {
     usb.usb_dev.init();
     while (true) {
         if (!usb.command_received()) continue;
-        i2c_dma_contention() catch |err| usb.usb_cdc_write("FAIL I2C DMA reservation: {s}\r\n", .{@errorName(err)});
-        run() catch |err| usb.usb_cdc_write("FAIL timer bench: {s}\r\n", .{@errorName(err)});
+        i2c_dma_contention() catch |err| usb.reply("FAIL I2C DMA reservation: {s}\r\n", .{@errorName(err)});
+        run() catch |err| usb.reply("FAIL timer bench: {s}\r\n", .{@errorName(err)});
     }
 }
 
@@ -53,7 +54,7 @@ fn i2c_dma_contention() !void {
         else
             bus.read_dma(config, addr, &data, timeout);
         const refused = if (result) |_| false else |err| err == error.DmaBusy;
-        usb.usb_cdc_write("{s} I2C {s} DMA contention before START\r\n", .{
+        usb.reply("{s} I2C {s} DMA contention before START\r\n", .{
             pass(refused), if (channel == .Ch6) "TX" else "RX",
         });
     }
@@ -68,7 +69,7 @@ fn run() !void {
     try pwm.pwm(.ch1, .{ .compare = original_period / 2 });
     try pwm.set_outputs_enabled(true);
     const moe = tim1_regs.BDTR.read().MOE;
-    usb.usb_cdc_write("{s} TIM1 PWM MOE={} PSC={} ARR={}\r\n", .{
+    usb.reply("{s} TIM1 PWM MOE={} PSC={} ARR={}\r\n", .{
         pass(moe == 1 and tim1_regs.PSC.read().PSC == tick_prescaler and tim1_regs.ATRLR.raw == original_period - 1),
         moe,
         tim1_regs.PSC.read().PSC,
@@ -89,7 +90,7 @@ fn run() !void {
     var single_dma: [2]u16 = undefined;
     const single = try capture.capture_dma(.ch1, .Ch6, &single_dma, timeout);
     report_period("TRC polled", second -% first, original_period);
-    usb.usb_cdc_write("{s} TRC phase reference={} first measurement={}\r\n", .{
+    usb.reply("{s} TRC phase reference={} first measurement={}\r\n", .{
         pass(single.reference == single_dma[0] and single.samples.ptr == single_dma[1..].ptr),
         single.reference,
         single.samples[0],
@@ -106,7 +107,7 @@ fn run() !void {
     const arr = tim1_regs.ATRLR.raw;
     const rpt = tim1_regs.RPTCR.raw;
     const ccr = tim1_regs.CH1CVR.raw;
-    usb.usb_cdc_write("{s} TIM1 burst ARR={} RPTCR={} CH1CVR={}\r\n", .{
+    usb.reply("{s} TIM1 burst ARR={} RPTCR={} CH1CVR={}\r\n", .{
         pass(arr == changed_period - 1 and rpt == repetition and ccr == compare), arr, rpt, ccr,
     });
     // Allow a preload update and a full period before measuring again.
@@ -118,19 +119,19 @@ fn run() !void {
     // This compare fits the new ARR and exceeds the original one.
     const running_pwm = pwm.pwm(.ch2, .{ .compare = changed_period * 3 / 4 });
     const rejected = if (running_pwm) |_| false else |err| err == error.Busy;
-    usb.usb_cdc_write("{s} PWM running reconfiguration rejected={}\r\n", .{ pass(rejected), rejected });
+    usb.reply("{s} PWM running reconfiguration rejected={}\r\n", .{ pass(rejected), rejected });
     pwm.stop();
     try pwm.pwm(.ch2, .{ .compare = changed_period * 3 / 4 });
     pwm.start();
     const second_compare = tim1_regs.CH2CVR.raw;
-    usb.usb_cdc_write("{s} PWM after burst CH2CVR={}\r\n", .{
+    usb.reply("{s} PWM after burst CH2CVR={}\r\n", .{
         pass(second_compare == changed_period * 3 / 4), second_compare,
     });
 
     const expired_burst = pwm.burst_dma(.Ch5, .atrlr, 1, &.{original_period - 1}, .from_us(0));
     const expired = if (expired_burst) |_| false else |err| err == error.Timeout;
     const current_arr = tim1_regs.ATRLR.raw;
-    usb.usb_cdc_write("{s} expired burst timeout={} ARR={}\r\n", .{
+    usb.reply("{s} expired burst timeout={} ARR={}\r\n", .{
         pass(expired and current_arr == changed_period - 1), expired, current_arr,
     });
 
@@ -142,7 +143,7 @@ fn run() !void {
     var busy_probe = [_]u16{ 0xa55a, 0xa55a };
     const capture_busy = capture.capture_dma(.ch1, .Ch6, &busy_probe, timeout);
     const busy_refused = if (capture_busy) |_| false else |err| err == error.Busy;
-    usb.usb_cdc_write("{s} shared CCDS contention preserves capture configuration and staging\r\n", .{
+    usb.reply("{s} shared CCDS contention preserves capture configuration and staging\r\n", .{
         pass(busy_refused and capture_regs.DMAINTENR.raw == request_state and capture_regs.CTLR2.raw == request_source and
             capture_regs.CCER.raw == capture_enable and busy_probe[0] == 0xa55a and busy_probe[1] == 0xa55a),
     });
@@ -153,7 +154,7 @@ fn run() !void {
     const read_refused = if (read_expired) |_| false else |err| err == error.Timeout;
     const capture_expired = capture.capture_dma(.ch1, .Ch6, &probe, .from_us(0));
     const capture_refused = if (capture_expired) |_| false else |err| err == error.Timeout;
-    usb.usb_cdc_write("{s} expired burst read and capture preserve the buffer\r\n", .{
+    usb.reply("{s} expired burst read and capture preserve the buffer\r\n", .{
         pass(read_refused and capture_refused and probe[0] == 0xa55a and probe[1] == 0xa55a),
     });
 
@@ -179,7 +180,7 @@ fn run() !void {
         untouched = untouched and observed[index] == before;
         if (index >= transferred) untouched = untouched and before == sentinel;
     }
-    usb.usb_cdc_write("{s} capture timeout={} staging words={} first word={} guard={x} stable={}\r\n", .{
+    usb.reply("{s} capture timeout={} staging words={} first word={} guard={x} stable={}\r\n", .{
         pass(timed_out and transferred > 1 and transferred < destination.len and untouched),
         timed_out,
         transferred,
@@ -194,7 +195,7 @@ fn run() !void {
 fn report_period(name: []const u8, ticks: u16, expected: u16) void {
     // Consecutive captures on a free-running 1 MHz counter have one tick
     // of quantization (RM §§15.3.1, 15.3.4).
-    usb.usb_cdc_write("{s} {s} period={} ticks expected={} +/-1\r\n", .{
+    usb.reply("{s} {s} period={} ticks expected={} +/-1\r\n", .{
         pass(ticks >= expected - 1 and ticks <= expected + 1), name, ticks, expected,
     });
 }

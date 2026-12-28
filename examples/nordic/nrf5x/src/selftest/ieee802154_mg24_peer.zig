@@ -398,6 +398,8 @@ const Log = struct {
     bytes: [2048]u8 = undefined,
     start: usize = 0,
     len: usize = 0,
+    /// The host has taken part of a line but not its end.
+    partial: bool = false,
 
     fn print(self: *Log, comptime fmt: []const u8, args: anytype) void {
         _ = self.keep(fmt, args);
@@ -419,8 +421,21 @@ const Log = struct {
         const sent = serial.write(self.bytes[self.start..][0..contiguous]);
         self.start = (self.start + sent) % self.bytes.len;
         self.len -= sent;
+        if (sent != 0) self.partial = self.bytes[(self.start + self.bytes.len - 1) % self.bytes.len] != '\n';
         // A refused flush is tried again on the next step.
         _ = serial.flush();
+    }
+
+    /// Drop the rest of a line that another terminal took a part of. The whole lines queued
+    /// at this boundary are left for the next session, but none waits for a terminal: while
+    /// a session is Closed, `CDC.write` takes and drops every byte it is given.
+    fn boundary(self: *Log) void {
+        while (self.partial and self.len != 0) {
+            self.partial = self.bytes[self.start] != '\n';
+            self.start = (self.start + 1) % self.bytes.len;
+            self.len -= 1;
+        }
+        self.partial = false;
     }
 };
 
@@ -452,6 +467,11 @@ const Peer = struct {
         if (air.has_heard()) self.take();
         if (clock.reached(clock.now(), self.status_at)) self.status();
         self.log.send(serial);
+    }
+
+    /// A new configuration or terminal session.
+    pub fn boundary(self: *Peer) void {
+        self.log.boundary();
     }
 
     fn restart() void {

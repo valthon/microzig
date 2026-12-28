@@ -120,7 +120,7 @@ pub fn main() !void {
         .aes = encrypt_block,
         .fatal = fatal,
     });
-    openthread.cli.init(node.instance, cli.out.write);
+    openthread.cli.init(node.instance, cli.out.reply);
 
     while (true) cli.step(&node);
 }

@@ -205,7 +205,7 @@ inline fn errata_199_applies() bool {
 }
 
 /// Disarm a data IN endpoint before its buffer or ownership is reused.
-/// Exact sequence: Nordic nrfx v3.9.0, drivers/src/nrfx_usbd.c, usbd_ep_abort.
+/// Exact sequence: Nordic nrfx v4.7.1, drivers/src/nrfx_usbd.c, usbd_ep_abort.
 /// nRF52840 PS v1.1 does not document these registers. Explicit exception to
 /// AGENTS.md rule 7 approved by David, 2026-11-15: "Use the exact disarm sequence".
 /// Hardware validation pending. Caller serializes this indexed register pair.

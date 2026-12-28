@@ -46,8 +46,8 @@ where the family has the peripheral:
   interrupt-driven receive ring and transmit slots, and the CAN-only vectors (CAN1_RX1 37,
   CAN1_SCE 38, CAN2_TX 79, CAN2_RX0 80, CAN2_RX1 81, CAN2_SCE 82). Shaped like
   `port/espressif/esp/src/hal/twai.zig`.
-- `irq_share.zig`: the handlers for vectors 35 and 36, shared by USBD and CAN1 on V20x and V30x;
-  internal, not exported.
+- `irq_share.zig`: the handlers for vectors 35 and 36, shared by USBD and CAN1 on V20x and V30x,
+  with a service slot for each and the PFIC enable of both lines; internal, not exported.
 - `time.zig`: the selected HAL time base and its deadline constructors.
 - `claim.zig`: `hal.Claim` holds one peripheral instance's claimed flag.
 - `dma_bounds.zig`: `check(address, count, element_size)` validates the DMA1 memory-side range
@@ -1138,21 +1138,48 @@ it.
   configured endpoint capacity (`max_endpoints_count`, which also sizes its BTABLE), runtime allocation bound, and the EPR type selected on the
   first open. Use `PolledConfigured` for compile-time checks of the shared EPR type.
 - **Shared vectors.** IRQ 35 is USB_HP or CAN1_TX, IRQ 36 USB_LP or CAN1_RX0 (RM §9.3 Table 9-2;
-  `qingkev4-rv32imac.zig: USB_HP_CAN1_TX`, `USB_LP_CAN1_RX0`). When CAN is enabled, `irq_share.zig`
-  supplies both as `hal.default_interrupts` entries, so an application handler on them is a compile error as for
-  TIM2 (`cpus/main.zig:generate_vector_table`, `overwrite_hal_interrupts`). Each handler calls
-  the CAN service pointer, which `can.Instance.init` installs and `deinit` clears. Polled
-  USBD registers no service on these vectors. USB-only images retain their
-  application-defined shared handlers because the HAL supplies no CAN vector defaults.
+  `qingkev4-rv32imac.zig: USB_HP_CAN1_TX`, `USB_LP_CAN1_RX0`). On V20x and V30x, `irq_share.zig`
+  supplies both as `hal.default_interrupts` entries in an image that uses USBD or CAN1, and only
+  there. USB firmware declares `pub const ch32v_usbd` as `true` in its root, as CAN firmware
+  declares `ch32v_can`. As `can.zig` checks `ch32v_can` in a `comptime` block in `Instance.init`,
+  `usbd.zig` checks `ch32v_usbd` in one in `try_init`, which `init` calls, so starting USBD
+  without it is a compile error outside a test build. The type functions carry no check because
+  the port's host tests instantiate them under a test runner root, and the check exempts
+  `builtin.is_test` because those tests call `init`. The example roots that declare it, and how
+  a source shared with V30x boards declares it only for USBD images, are listed in
+  [usb-device.md](usb-device.md#merged-stage-gate-installation). An
+  image with neither keeps today's rule: no HAL default on 35 and 36, and an application handler
+  there needs no `overwrite_hal_interrupts`. An image with CAN1 and no USBD keeps the dispatcher it
+  has today, and an application handler on 35 or 36 still needs `overwrite_hal_interrupts`; for it
+  the change is CAN1's side of the rules below (line enable through `irq_share`, source masking,
+  no pending clears on 35 and 36), and `dispatch` finds the USBD slot empty. The
+  rules are those of the USBD EP0 gate
+  ([usb-device.md, merged-stage gate installation](usb-device.md#merged-stage-gate-installation)):
+  `irq_share` holds a service slot for USBD and one for CAN1, owns the PFIC enable of lines 35
+  and 36 (`attach` enables the lines a slot uses, `detach` disables a line no attached slot uses),
+  and `dispatch` calls the USBD service, then CAN1's unless its slot is masked, then the
+  application hook `usbd_interrupt_hook`. An application handler on vector 36 in an image that
+  declares `ch32v_usbd` true is a compile error, with `overwrite_hal_interrupts` (`cpus/main.zig:
+  generate_vector_table`) set or not, unless the HAL option `usbd_vector_from_application`
+  states that the handler calls `irq_share.dispatch()`.
   `CAN1_RX1` (37) and `CAN1_SCE` (38) are CAN-only. `can.zig` supplies them when CAN1 is enabled
   and supplies `CAN2_TX`, `CAN2_RX0`, `CAN2_RX1` and `CAN2_SCE` (79–82, `qingkev4-rv32imacf.zig`)
-  when CAN2 is enabled on V30x D8C. These handlers call the per-controller service pointer. Masking a controller's vectors in the PFIC during the reconcile also
-  masks USB on 35/36, which is harmless while USBD is polled.
-- **USBD interrupt masks.** USB-only images enable `CNTR.RESETM` and `CNTR.CTRM` after USBD
-  initialization, so an application handler can schedule foreground polling. CAN images keep
-  both masks clear because the shared vector dispatcher has no polled USBD service. The
-  coexistence self-test checks enumeration and CDC traffic with the masks clear, since RM
-  §21.3.2 does not specify whether ISTR flags still latch in that configuration.
+  when CAN2 is enabled on V30x D8C. These handlers call the per-controller service pointer.
+  Masking a controller's vectors during the reconcile uses the PFIC for every vector but 35 and
+  36. For those two, CAN1 masks its own source instead: it saves and zeroes CAN1 INTENR and sets
+  its slot masked, and unmasking restores both; each transition runs whole inside the global
+  critical section, so vector 36 never sees it half done. While masked, CAN1's INTENR writes
+  (init's whole-register write, the reconcile's `FMPIEx` clear on a full ring) go to the saved
+  copy only (one accessor; a read-modify-write reads the saved copy), so they take effect at the
+  unmask and the restore does not undo them. CAN1 never disables lines 35 and 36 and never
+  clears their PFIC pending bits, so USBD's gate service keeps running through CAN1's init,
+  `recover`, `sleep`, `wake`, `deinit` and a fault; CAN1 clears its own status flags instead.
+  CAN1's service and its foreground critical sections delay vector 36, and so count toward the
+  USBD gate latency.
+- **USBD interrupt masks.** In every image that uses USBD, with CAN1 or without it, USBD enables
+  `CNTR.CTRM` alone, while no EP0 latch is held, and the gate service clears it at an EP0 latch
+  until the release. `CNTR.RESETM` stays clear and the poll reads ISTR RESET. An application that schedules foreground polling from the
+  USB interrupt does so through `usbd_interrupt_hook`.
 
 ### Design tables: CAN
 
@@ -1165,7 +1192,7 @@ Phases:
 | `active` | on the bus, error active or warning | leaving `init` | counters > 127, bus-off, `sleep`, `deinit` | hardware (error state), foreground (calls) |
 | `passive` | on the bus, passive error flags only | counters > 127 | counters < 128, bus-off | hardware; ISR records it |
 | `bus_off` | off the bus | TEC > 255 | 128 occurrences of 11 recessive bits with ABOM=1 (hardware), or `recover` then the same count | hardware, or foreground via `recover` |
-| `faulted` | unknown, controller vectors masked | failed mode handshake or failed teardown sequence | `deinit` pulses the controller's APB1 reset and releases the claim and clock gates | foreground |
+| `faulted` | unknown, controller vectors masked (CAN1 on 35/36: its INTENR zeroed and its `irq_share` slot left empty) | failed mode handshake or failed teardown sequence | `deinit` pulses the controller's APB1 reset and releases the claim and clock gates | foreground |
 
 Ownership:
 
@@ -1177,7 +1204,8 @@ Ownership:
 | `rx_ring` tail | foreground | foreground | single consumer. Optional detached reads retain the caller's storage until drained or abandoned. |
 | `rx_ring` count | ISR, reconcile, `receive` | both | consumer critical section; producer has exclusive access until it returns |
 | `rx_overrun` count | ISR, reconcile, foreground `receive` | foreground | `receive` samples and clears both FIFO flags and consumes the count in one critical section |
-| `CAN_INTENR.FMPIEx` | ISR (clears it when the ring is full), foreground (`receive` sets it after freeing a slot; `init` writes the whole register before the vectors are enabled) | hardware | read-modify-write with the same foreground critical section as the ring |
+| `CAN_INTENR.FMPIEx` | ISR and reconcile (`drain_fifo` clears it when the ring is full), foreground (`receive` sets it after freeing a slot; `init` writes the whole register before the vectors are enabled) | hardware | the ISR and `receive` write it in the critical section the ring uses, the reconcile and `init` under masked controller vectors; on CAN1 every write goes through its INTENR accessor, so while the 35/36 slot is masked it lands in the saved copy and takes effect at the unmask |
+| CAN1 saved INTENR copy, 35/36 slot-masked flag | foreground (`mask_vectors`, `unmask_vectors`, the INTENR accessor), ISR (the accessor, through `drain_fifo`) | `dispatch`, the accessor, `unmask_vectors` | global critical section: each transition and each accessor write is one step under it |
 | `claimed` | `init` (set), `deinit` (clear) | `init` | critical section |
 | `error_state`, first sampled LEC | ISR, reconcile and foreground `error_counters` | foreground | critical section or masked controller vectors. Preserve the first valid code until `error_counters` consumes it. Later samples are discarded while it is pending. |
 | requested `Config` | foreground | foreground | never reused for current hardware state |
@@ -1282,6 +1310,11 @@ The default ambient is 25 °C, matching the datasheet's V25 characterization poi
 | `selftest_wdg` | IWDG timeout and WWDG late and early feeds each reset the board; the next boot reports `iwdg`/`wwdg` in `reset_cause`; `TooEarly` and `OutOfRange` returned without a reset |
 | `selftest_rtc` | Select `timebase = .systick`. RTC on LSI counts against HAL time within the LSI bounds (DS V2.7 Table 4-14); alarm flag; counter and backup registers survive a software reset, and after it `init` restores the default rate on an RTC that ran on a faster prescaler; `resync` clears `RSF` and sees it set again within its deadline; `SourceLocked` on a different source; `LotDependent` for `.hse` without a divider; `Busy` on a second `init` |
 | `selftest_can` | Start over CDC. Follow the bench protocol for loopback rates and payload cases. Exercise filter rejection, FIFO overrun ordering, sleep, wake, recovery and expired teardown while CDC stays active |
+
+The `selftest_adc` image is linked for 64 KiB of flash. The linker script places all code before
+the read-only data, so what lies past R0WAIT is the tail of that data and the `.data` load image.
+The image does not link the flash driver, so the R0WAIT bound is not asserted for it: code that
+grows past R0WAIT still links, and runs with wait states.
 
 For the flash, watchdog and RTC self-test images, send a byte after opening the CDC
 port to start the test or retrieve the result after a reset. Measure the flash stall using the

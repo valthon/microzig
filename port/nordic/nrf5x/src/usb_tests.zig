@@ -26,8 +26,8 @@ test "CDC IN survives wake timeout and completes after host resume" {
     try @import("hal/usbd.zig").testing.cdc_in_wake_timeout();
 }
 
-test "Nordic VBUS detach preserves the CDC DTR drop count" {
-    try usbd.testing.dtr_across_detach();
+test "Nordic VBUS detach starts the next CDC session afresh" {
+    try usbd.testing.session_across_detach();
 }
 
 test "reselecting the active USB configuration invalidates the previous CDC lifetime" {
@@ -590,7 +590,7 @@ test "Nordic attach drops a SUSPEND left by the previous attachment" {
     try ctl.expect("sb");
     bus_io.power.VBUSDETECT = .VbusPresent;
     dev.poll(&ctl); // Observe disable completion and start the detach hold.
-    microzig.testing_io.rtc_ticks +%= 2;
+    microzig.testing_io.rtc_ticks +%= usbd.testing.detach_hold_ticks;
     dev.poll(&ctl);
     try std.testing.expectEqual(.enabling, dev.power);
     regs.EVENTCAUSE.raw |= ready;
@@ -724,12 +724,14 @@ test "Nordic DMA fault exits reconcile pending host evidence in every packet pat
                 regs.EVENTS_EP0DATADONE.raw = 1;
                 dev.control.direction = .in;
                 dev.control.remaining = 1;
+                dev.ep0_owned = true;
                 ctl.write_on_buffer = .ep0;
             },
             .ep0_out, .ep0_out_callback => {
                 regs.EVENTS_EP0DATADONE.raw = 1;
                 dev.control.remaining = 1;
                 dev.control.deliver = true;
+                dev.ep0_owned = true;
                 if (scenario == .ep0_out_callback) {
                     // The low-power gate sees RESUME before the OUT callback
                     // submits the DMA that faults.

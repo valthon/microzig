@@ -176,10 +176,11 @@ has no such signal: [open question](#open-questions).
 On nRF52840 the transport is the existing CDC class driver. Four things follow from it:
 
 - **Port open is a signal.** The host's open of `/dev/ttyACM*` raises DTR. The class driver
-  records bit 0 of the last `SetControlLineState` request in its `dtr` field (`CDC.zig`). It
-  gains `dtr_drops()`, a wrapping count of requests that took DTR from high to low. The count is never cleared; `Rcp` keeps the last value
-  it acted on, so a drop and a rise that both arrive between two looks are still seen as a drop
-  (table 3). A new configuration recreates the class runtime with DTR low.
+  records bit 0 of the last `SetControlLineState` request, and every DTR edge starts a new
+  terminal session with its own generation (`CDC.zig` `session()`,
+  [CDC ACM terminal sessions](usb-device.md#cdc-acm-terminal-sessions)). `Rcp` keeps the last
+  generation it acted on, so a drop and a rise that both arrive between two looks are still
+  seen as a change (table 3). A new configuration recreates the class runtime with DTR low.
 - **Output waits for the host, input does not.** `ot-nrf528xx` holds output until DTR has been
   high for 10 ms (`usb-cdc-uart.c` `isPortOpened`, `USB_HOST_UART_CONFIG_DELAY_MS`), and passes
   received bytes to OpenThread as they arrive, arming the read at port open (`processReceive`, the
@@ -246,7 +247,7 @@ chip reset can recover from the old partial frame.
 | `otbr-agent` or `ot-daemon` starts | DTR high, then `RESET` (stack) at once | `RESET` goes to OpenThread during the settle time; its reply is held until the settle time ends. `Radio::Init`, `LAST_STATUS` `RESET_POWER_ON`, then capability, version and API queries, then keys and counters |
 | it starts with radio URL `no-reset` | DTR high, no `RESET` | the host waits for an unsolicited reset status (`SpinelDriver::WaitResponse` ends only when the coprocessor is ready, set by a `LAST_STATUS` reset, `spinel_driver.cpp`); on CDC the pseudo reset at the last DTR drop, or at boot, queued one, and it is sent when the settle time ends. On UART the phase is `open` from boot, so the boot status went out before any host listened, and a `no-reset` host started later times out, as with other UART RCPs: `no-reset` on UART assumes the host resets the chip another way |
 | it stops or crashes | DTR low. The kernel source agrees: the host sets `HUPCL` (`hdlc_interface.cpp` `OpenFile`), Linux lowers DTR on last close when `HUPCL` is set (`tty_port.c` `tty_port_shutdown_locked`), and `cdc-acm` sends that as `SET_CONTROL_LINE_STATE` (`cdc-acm.c` `acm_port_dtr_rts`); the hardware run confirms it | pseudo reset (decision 4), radio off, output held, input dropped, counter records kept |
-| it restarts faster than `process` looks | a DTR drop counted, DTR high now | the same pseudo reset, then the settle time (table 3) |
+| it restarts faster than `process` looks | a terminal change seen, DTR high now | the same pseudo reset, then the settle time (table 3) |
 | the host suspends the bus with the port open | nothing the class sees ([usb-device.md](usb-device.md): suspend has no portable class callback) | phase unchanged. On resume Linux resubmits its URBs and does not resend `SET_CONTROL_LINE_STATE` (`cdc-acm.c` `acm_resume`), so a DTR level kept through suspend is the right one. A resume that needs a reset hangs up the tty (`acm_reset_resume`), and the bus reset closes the session (table 3) |
 | chip resets (power, watchdog, fault) | on CDC the device leaves the bus; on UART nothing | on CDC the host's read ends ("RCP device disconnected (EOF)", `hdlc_interface.cpp` `Read`) and it exits. On UART the host sees an unsolicited `RESET_POWER_ON` or a timeout; with the default restoration count of 0 it exits (`DieNow`) (`radio_spinel.cpp` `HandleRcpUnexpectedReset`, `HandleRcpTimeout`). Either way its service manager restarts it |
 | host and RCP from different releases | `PROTOCOL_VERSION`, `RCP_API_VERSION`, `RCP_MIN_HOST_API_VERSION` | the host exits unless the Spinel major and minor match and the API versions overlap (`spinel_driver.cpp`, `radio_spinel.cpp`) |
@@ -354,8 +355,8 @@ In `modules/openthread/`:
 - `include/microzig-openthread-rcp.h` exposes the additional LinkRaw and NCP entry points only
   to the RCP role.
 
-`core/src/core/usb/drivers/CDC.zig` records and counts DTR drops and reports IN endpoint
-idleness. The XIAO example and CDC transport live in `examples/nordic/nrf5x/src/openthread_rcp.zig`.
+`core/src/core/usb/drivers/CDC.zig` reports the terminal session (DTR level, generation and
+IN idleness). The XIAO example and CDC transport live in `examples/nordic/nrf5x/src/openthread_rcp.zig`.
 Its UARTE transport and DMA register fixture live in
 `examples/nordic/nrf5x/src/openthread_rcp_uart.zig`. The graceful sleep hook is in
 `port/nordic/nrf5x/src/hal/radio/ieee802154.zig`.
@@ -379,17 +380,18 @@ The transport contract is local to the module, not a `drivers/src/base/` interfa
 | --- | --- |
 | `poll()` | Service the transport before reading its session and DTR state. |
 | `send(bytes)` | take the slice until `sent` reports it or `abort` releases it. The slice is normally OpenThread's HDLC buffer. The first chunk after reset uses RCP-owned storage for the extra delimiter. |
-| `sent()` | the whole slice has left |
+| `sent()` | the whole slice has left. On CDC only while `session()` is eligible and transmit-idle: bytes a closed session dropped were not sent |
 | `abort()` | forget the slice in flight and discard unread input. No `sent` follows for the slice. Called by pseudo reset and deinitialization. |
 | `receive(buf) usize` | bytes from the host since the last call, never more than `buf` |
-| `dtr()`, `dtr_drops()` | as decision 4; on UART `true` and 0 |
+| `dtr()`, `terminal()` | the DTR level and the terminal session generation (decision 4): on CDC `session().dtr` and `session().generation`; on UART `true` and constant |
 | `session()` | a value that changes when the port's runtime is replaced (bus reset, new configuration): on CDC the controller's `get_configuration_generation()`; on UART constant |
 
 For CDC the transport writes the slice packet by packet through `CDC.write` and `flush` across
-`process` calls. At a DTR drop, bus reset or configuration change, `abort` stops writing the
-rest and drops the CDC read buffer, any reported OUT packet, and the packet still in the
-Nordic USBD endpoint before the new instance can
-decode bytes. UART `abort` discards queued input and restarts RX DMA on pseudo reset.
+`process` calls. At a DTR edge, bus reset or configuration change CDC has already retired the
+session's data ([CDC ACM terminal sessions](usb-device.md#cdc-acm-terminal-sessions)), and
+`abort` stops writing the rest. A pseudo reset without a boundary, such as the host's Spinel
+RESET, also makes `abort` drop the CDC read buffer, any reported OUT packet, and the packet
+still in the Nordic USBD endpoint before the new instance can decode bytes. UART `abort` discards queued input and restarts RX DMA on pseudo reset.
 
 Before admitting staged TX or energy scan, the RCP applies the latest queued Receive so the
 HAL can restore that channel after the temporary operation. This also covers CCA within TX.
@@ -455,8 +457,8 @@ as soon as the `otNcpHdlcReceive` call returns, before further input, radio even
 
 | Field | Written by | Read by | Guard |
 | --- | --- | --- | --- |
-| DTR level, drop count | CDC class, in the USB poll that `process` runs | `process` | none: one context |
-| last drop count and session acted on | `process` | `process` | none |
+| DTR level, terminal generation | CDC class, in the USB poll that `process` runs | `process` | none: one context |
+| last terminal and session acted on | `process` | `process` | none |
 | settle start | `process`, on entering `settling` | `process` | none |
 | HDLC chunk | OpenThread encodes the chunk. The RCP owns storage for the first chunk after initialization or reset so it can prepend a delimiter. | Transport borrows the slice from `send` until `sent` or `abort`. | Phase changes can hold the slice. Pseudo reset and deinitialization call `abort`. |
 | received bytes | transport | `otNcpHdlcReceive` in `process` | copied by the decoder |
@@ -468,15 +470,15 @@ as soon as the `otNcpHdlcReceive` call returns, before further input, radio even
 ### 3. Events × phases
 
 Each `process` pass polls USB first, then reads the events below in this order: session change,
-DTR drop, DTR level, settle time, host bytes (one at a time; a pseudo reset requested by one
+terminal change, DTR level, settle time, host bytes (one at a time; a pseudo reset requested by one
 runs there and ends the pass), radio events, tasklets.
 
 | Event | `closed` | `settling` | `open` | Cleared |
 | --- | --- | --- | --- | --- |
 | session change (bus reset, new configuration; the runtime is recreated with DTR low) | pseudo reset; stay | pseudo reset; to `closed` | pseudo reset; to `closed` | last session value stored before the reset |
-| DTR drop count changed, DTR low now | pseudo reset; stay | pseudo reset; to `closed` | pseudo reset; to `closed` | last count stored before the reset |
-| DTR drop count changed, DTR high now (a low and a high latched between two passes) | pseudo reset; to `settling` | pseudo reset; restart the settle time | pseudo reset; to `settling` | as above |
-| DTR high, no drop | to `settling`, settle time starts | none | none | a level, not latched |
+| terminal changed, DTR low now | none: stay | pseudo reset; to `closed` | pseudo reset; to `closed` | last terminal stored after the reset |
+| terminal changed, DTR high now (a drop and a rise latched between two passes in `settling` or `open`) | none: to `settling` as for DTR high | pseudo reset; restart the settle time | pseudo reset; to `settling` | as above |
+| DTR high, same terminal | to `settling`, settle time starts | none | none | a level, not latched |
 | settle time elapsed | n/a | to `open`; a held chunk goes to `send` | n/a | settle start dropped on leaving `settling` |
 | host bytes | dropped | `otNcpHdlcReceive` | `otNcpHdlcReceive` | consumed by `receive` |
 | HDLC chunk ready (send callback) | held | held | `send` | the chunk, at `otNcpHdlcSendDone` or `abort` |
@@ -491,6 +493,19 @@ runs there and ends the pass), radio events, tasklets.
 Holding output in `closed` keeps the reset status the pseudo reset queued, which a host started
 with `no-reset` needs (decision 5). A held chunk from before a later DTR drop is aborted by that
 drop's pseudo reset, so a host never receives output from an instance older than its own session's.
+A `closed` RCP has already reset for the terminal that ended, or has not spoken since boot, and
+has dropped all input since. A terminal change seen in `closed`, including a whole terminal
+session that opened and closed between two passes, therefore needs no further reset: the next
+host still receives nothing older than its own session, and the queued reset status keeps the
+reason of the reset that produced it. Spinel gives that host nothing more to expect. The host
+that opened and closed unseen cannot receive anything, because its session has ended, and its
+input never reached the RCP. `PROP_LAST_STATUS` is "emitted automatically at NCP startup with a
+value indicating the reset reason", and a host that sends `CMD_RESET` waits for the
+`STATUS_RESET_SOFTWARE` its own reset produces (OpenThread v2026.12.0,
+`src/lib/spinel/spinel.h`, `SPINEL_PROP_LAST_STATUS` and `SPINEL_CMD_RESET`). A host's
+`SpinelDriver` accepts any status from `STATUS_RESET__BEGIN` to `STATUS_RESET__END` as the
+co-processor being ready (`src/lib/spinel/spinel_driver.cpp`, `HandleInitialFrame`), so the
+held status serves the next host whatever its reason.
 
 ### 4. Entry points × phases
 
@@ -704,7 +719,7 @@ there is no figure here because none has been measured.
 The image comparison starts after the shared CDC DTR change. That prerequisite changes images
 using CDC even when they do not include the RCP.
 
-Host unit cases, each over the scripted transport (DTR, drop count and session under test
+Host unit cases, each over the scripted transport (DTR, terminal generation and session under test
 control) and the simulated radio:
 
 1. `RESET` arrives 1 ms after DTR rises: OpenThread gets it, the reply leaves only after 10 ms.
@@ -888,7 +903,7 @@ v6.1.1, Linux v7.4-rc6 (`drivers/usb/class/cdc-acm.c`, `drivers/tty/tty_port.c`)
 
 | Gap | Where | Fix |
 | --- | --- | --- |
-| DTR drops not counted | `CDC.zig` | `dtr_drops()` beside the recorded `dtr` level |
+| No terminal session identity | `CDC.zig` | `session()` generation, advanced at every DTR edge |
 | Counter hold calls `Mle::Store`; the counter-report raise calls `KeyManager` | `radio.zig`, `owner.zig`, `shim.cpp` | the `rcp` role's counter floor (decision 3); `shim.cpp` not compiled |
 | Settings check calls `Settings::NetworkInfo` | `platform.zig`, `shim.cpp` | settings not compiled in the `rcp` role |
 | `otPlatLogOutput` defined twice | `platform.zig`, `ncp_base.cpp` | compiled out in the `rcp` role |

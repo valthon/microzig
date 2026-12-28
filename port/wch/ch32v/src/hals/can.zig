@@ -64,8 +64,9 @@ else
 
 var can2_service: ?irq_share.Service = null;
 
+/// CAN1_RX1 and CAN1_SCE. Vectors 35 and 36 run `irq_share.dispatch`.
 pub fn can1_interrupt() callconv(microzig.cpu.riscv_calling_convention) void {
-    if (irq_share.can1) |service| service();
+    if (irq_share.service(.can1)) |service| service();
 }
 
 pub fn can2_interrupt() callconv(microzig.cpu.riscv_calling_convention) void {
@@ -76,7 +77,6 @@ pub fn Instance(comptime controller: Controller) type {
     if (controller == .can2 and !has_can2) @compileError("This CH32V target has no CAN2");
     const reg = if (controller == .can1) peripherals.CAN1 else peripherals.CAN2;
     const vectors = if (controller == .can1) can1_irqs else can2_irqs;
-    const service = if (controller == .can1) &irq_share.can1 else &can2_service;
     // RM §21.2.2 reserves 128 bytes per controller, and §24.7.19
     // places the second controller at bank 14 on the dual-CAN parts.
     const banks_per_controller = 14;
@@ -121,7 +121,8 @@ pub fn Instance(comptime controller: Controller) type {
             gates.acquire(controller);
             errdefer if (self.phase != .faulted) gates.release(controller);
             mask_vectors();
-            reg.INTENR.write_raw(0);
+            errdefer if (controller == .can1) irq_share.detach(.can1);
+            intenr.write(0);
             const budget_us = std.math.divCeil(u64, @as(u64, config.timing.divisor()) * 331_000_000, pclk) catch unreachable;
             const handshake_timeout: time.Duration = .from_us(@max(1000, budget_us));
             const enter_deadline = hal_time.deadline_after_admitted(handshake_timeout);
@@ -153,9 +154,11 @@ pub fn Instance(comptime controller: Controller) type {
             try self.wait_mode(.active, leave_deadline);
 
             owner = self;
-            service.* = dispatch;
-            inline for (vectors) |vector| irq.clear_pending(vector);
-            reg.INTENR.write(.{
+            if (controller == .can1) irq_share.attach(.can1, dispatch) else can2_service = dispatch;
+            inline for (vectors) |vector| {
+                if (owns_pfic(vector)) irq.clear_pending(vector);
+            }
+            intenr.write(intenr.bits(.{
                 .TMEIE = 1,
                 .FMPIE0 = 1,
                 .FFIE0 = 1,
@@ -170,7 +173,7 @@ pub fn Instance(comptime controller: Controller) type {
                 .ERRIE = 1,
                 .WKUIE = 1,
                 .SLKIE = 1,
-            });
+            }));
             clocks.note_claim();
             unmask_vectors();
         }
@@ -259,7 +262,7 @@ pub fn Instance(comptime controller: Controller) type {
             self.tail = next(self.tail, self.ring.len);
             self.count -= 1;
             if (self.phase == .attached) {
-                reg.INTENR.modify(.{ .FMPIE0 = 1, .FMPIE1 = 1 });
+                intenr.update(intenr.bits(.{ .FMPIE0 = 1, .FMPIE1 = 1 }), 0);
             } else if (self.count == 0) {
                 self.ring = &.{};
             }
@@ -302,7 +305,7 @@ pub fn Instance(comptime controller: Controller) type {
             const wait: Wait = .{ .deadline = deadline };
             if (!self.config.auto_bus_off_recovery and !self.awaiting_bus_recovery) {
                 mask_vectors();
-                defer if (self.phase != .faulted) unmask_vectors();
+                defer self.end_masked();
 
                 try self.wait_tx(true, wait);
                 try self.request_mode(.{ .INRQ = 1 }, wait, .unchanged, 0);
@@ -321,7 +324,7 @@ pub fn Instance(comptime controller: Controller) type {
             if (self.phase == .detached) return;
             if (!hal_time.is_usable()) return error.ClockUnavailable;
             mask_vectors();
-            defer if (self.phase != .faulted) unmask_vectors();
+            defer self.end_masked();
 
             if (reg.STATR.read().SLAK != 0 and reg.CTLR.read().SLEEP != 0) return;
             const wait: Wait = .{ .deadline = deadline };
@@ -340,7 +343,7 @@ pub fn Instance(comptime controller: Controller) type {
             if (!hal_time.is_usable()) return error.ClockUnavailable;
 
             mask_vectors();
-            defer if (self.phase != .faulted) unmask_vectors();
+            defer self.end_masked();
             try self.request_mode(.{ .SLEEP = 0 }, .{ .deadline = deadline }, .unchanged, 0);
             try self.wait_mode(.awake, deadline);
             self.service_events();
@@ -366,6 +369,7 @@ pub fn Instance(comptime controller: Controller) type {
                 return error.ClockUnavailable;
             }
             mask_vectors();
+            errdefer if (controller == .can1 and self.phase == .faulted) irq_share.detach(.can1);
             const wait: Wait = .{ .deadline = deadline };
             self.wait_tx(true, wait) catch |err| {
                 self.phase = .faulted;
@@ -389,10 +393,13 @@ pub fn Instance(comptime controller: Controller) type {
         }
 
         fn detach(self: *Self) void {
+            // The register, not the accessor: a detach that ends masked leaves it 0.
             reg.INTENR.write_raw(0);
             reg.STATR.write_raw(status_flags);
-            inline for (vectors) |vector| irq.clear_pending(vector);
-            service.* = null;
+            inline for (vectors) |vector| {
+                if (owns_pfic(vector)) irq.clear_pending(vector);
+            }
+            if (controller == .can1) irq_share.detach(.can1) else can2_service = null;
             owner = null;
             self.phase = .detached;
             if (self.count == 0) self.ring = &.{};
@@ -535,15 +542,67 @@ pub fn Instance(comptime controller: Controller) type {
             }
         }
 
+        /// PFIC masking for the controller's own vectors; on 35 and 36, which CAN1 shares with
+        /// USBD, CAN1 masks its source instead ("Shared vectors" in
+        /// docs/design/ch32v-peripherals.md).
         fn mask_vectors() void {
-            inline for (vectors) |vector| irq.disable(vector);
+            inline for (vectors) |vector| {
+                if (owns_pfic(vector)) irq.disable(vector);
+            }
+            if (controller == .can1) irq_share.can1_intenr.mask(&reg.INTENR);
             asm volatile ("" ::: .{ .memory = true });
         }
 
         fn unmask_vectors() void {
             asm volatile ("" ::: .{ .memory = true });
-            inline for (vectors) |vector| irq.enable(vector);
+            if (controller == .can1) irq_share.can1_intenr.unmask(&reg.INTENR);
+            inline for (vectors) |vector| {
+                if (owns_pfic(vector)) irq.enable(vector);
+            }
         }
+
+        /// Ends a masked interval. A fault leaves the source masked, INTENR 0 and, for CAN1,
+        /// its `irq_share` slot empty, so line 36 stays USBD's.
+        fn end_masked(self: *const Self) void {
+            if (self.phase != .faulted) {
+                unmask_vectors();
+            } else if (controller == .can1) {
+                irq_share.detach(.can1);
+            }
+        }
+
+        /// Whether the controller writes this vector's PFIC enable and pending bits: every
+        /// vector but the two CAN1 shares with USBD, which `irq_share` owns. Decided at compile
+        /// time, so no name comparison reaches the image.
+        fn owns_pfic(comptime vector: microzig.cpu.Interrupt) bool {
+            return comptime (controller == .can2 or irq_share.can1_own_vector(@tagName(vector)));
+        }
+
+        /// Every INTENR write but the detach's. CAN1's go through `irq_share.can1_intenr`,
+        /// whose saved copy holds them while CAN1 is masked.
+        const intenr = struct {
+            fn bits(comptime fields: anytype) u32 {
+                var value: @TypeOf(reg.INTENR).underlying_type = @bitCast(@as(u32, 0));
+                inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |field| {
+                    @field(value, field) = @field(fields, field);
+                }
+                return @bitCast(value);
+            }
+
+            fn write(raw: u32) void {
+                if (controller == .can1)
+                    irq_share.can1_intenr.write(&reg.INTENR, raw)
+                else
+                    reg.INTENR.write_raw(raw);
+            }
+
+            fn update(set: u32, clear: u32) void {
+                if (controller == .can1)
+                    irq_share.can1_intenr.update(&reg.INTENR, set, clear)
+                else
+                    reg.INTENR.write_raw((reg.INTENR.raw & ~clear) | set);
+            }
+        };
 
         fn dispatch() void {
             // QingKe permits nesting. All four vectors can service both FIFOs.
@@ -590,9 +649,9 @@ pub fn Instance(comptime controller: Controller) type {
                 if (status.raw & 3 == 0) break;
                 if (self.count == self.ring.len) {
                     if (fifo == 0)
-                        reg.INTENR.modify(.{ .FMPIE0 = 0 })
+                        intenr.update(0, intenr.bits(.{ .FMPIE0 = 1 }))
                     else
-                        reg.INTENR.modify(.{ .FMPIE1 = 0 });
+                        intenr.update(0, intenr.bits(.{ .FMPIE1 = 1 }));
                     break;
                 }
                 self.ring[self.head] = Frame.unpack(
@@ -847,4 +906,379 @@ test "TIM2 CAN mode deadline and mailbox sample use an admitted counter under th
     peripherals.TIM2.CNT.write_raw(4);
     try testing.expectError(error.Timeout, wait.before_poll());
     try testing.expect(!microzig.interrupt.globally_enabled());
+}
+
+/// CAN1 beside a USBD stand-in on the shared lines, for the "CAN1 masking leaves the USBD
+/// service running" row of docs/design/usb-device.md: the real `Instance(.can1)` against the
+/// CAN1 register model (`test_microzig.zig:can1_model`) and the `irq_share` PFIC model. Both
+/// critical sections, `irq_share`'s and `ServiceCriticalSection`'s, hold vector 36.
+const masking_test = struct {
+    const testing = std.testing;
+    const model = microzig.can1_model;
+    const can1 = peripherals.CAN1;
+    const Can1 = Instance(.can1);
+    const line36 = @backingInt(irq_share.Line.usb_lp_can1_rx0);
+    const timing: Timing = .{ .brp = 3, .ts1 = 12, .ts2 = 1, .sjw = 0 };
+    const config: Config = .{ .timing = timing, .mode = .silent_loopback };
+    /// Every source init enables (RM §24.7.6).
+    const all_sources: u32 = 0x0003_8F7F;
+    const fmpie0: u32 = 1 << 1;
+
+    const Write = struct { value: u32, masked: bool };
+    const Serve = struct { masked: bool, intenr: u32, fifo0: u2 };
+
+    var cs_depth: u32 = 0;
+    /// USB latches raised and not yet served, and their totals.
+    var usb_pending: u32 = 0;
+    var usb_raised: u32 = 0;
+    var usb_served: u32 = 0;
+    var usb_served_masked: u32 = 0;
+    /// A serve or CTLR write that saw line 36 disabled, or INTENR set while CAN1 was masked.
+    var violations: u32 = 0;
+    /// Raise a USB latch at every CTLR write: each falls inside a masked interval.
+    var latch_on_control = false;
+    /// Frames to deliver to FIFO 0 at the next CTLR writes.
+    var arrivals: []const [4]u32 = &.{};
+    /// Probe `mask_vectors` and `unmask_vectors` from their INTENR writes.
+    var probe_transitions = false;
+    var writes: [32]Write = undefined;
+    var writes_len: usize = 0;
+    var serves: [16]Serve = undefined;
+    var serves_len: usize = 0;
+    /// FIFO 0's count at the end of each dispatch, after CAN1's slot.
+    var after_can1: [16]u2 = undefined;
+    var after_can1_len: usize = 0;
+
+    fn setup() !void {
+        if (!clocks.is_ready()) try clocks.init();
+        peripherals.TIM2.CNT.write_raw(0);
+        peripherals.TIM2.CNT.advance_on_read = 0;
+        model.reset();
+        model.raise_rx0 = raise_line;
+        model.on_control_write = on_control_write;
+        model.on_intenr_write = on_intenr_write;
+        irq_share.testing.reset();
+        irq_share.testing.cs_hooks = .{ .enter = cs_enter, .leave = cs_leave, .depth = cs_level };
+        irq_share.testing.after_dispatch = after_dispatch;
+        irq_share.testing.hook = dispatch_end;
+        microzig.interrupt.on_unmask = irq_share.testing.run_pending;
+        microzig.cpu.interrupt.shared_line_writes = 0;
+        cs_depth = 0;
+        usb_pending = 0;
+        usb_raised = 0;
+        usb_served = 0;
+        usb_served_masked = 0;
+        violations = 0;
+        latch_on_control = false;
+        arrivals = &.{};
+        probe_transitions = false;
+        writes_len = 0;
+        serves_len = 0;
+        after_can1_len = 0;
+        irq_share.attach(.usbd, usbd_service);
+    }
+
+    fn cs_enter() void {
+        cs_depth += 1;
+    }
+
+    fn cs_leave() void {
+        cs_depth -= 1;
+        if (cs_level() == 0) irq_share.testing.run_pending();
+    }
+
+    /// `irq_share`'s sections and the global one both mask vector 36.
+    fn cs_level() u32 {
+        return cs_depth + @intFromBool(!microzig.interrupt.globally_enabled());
+    }
+
+    fn raise_line() void {
+        irq_share.testing.raise(.usb_lp_can1_rx0);
+    }
+
+    /// Both sources on line 36 are level-sensitive.
+    fn after_dispatch() void {
+        if (usb_pending != 0 or model.rx0_asserted()) irq_share.testing.pending[line36] = true;
+    }
+
+    fn usb_latch() void {
+        usb_pending += 1;
+        usb_raised += 1;
+        raise_line();
+    }
+
+    fn check_shared_state() void {
+        if (!irq_share.testing.enabled[line36]) violations += 1;
+        if (irq_share.can1_intenr.masked() and can1.INTENR.raw != 0) violations += 1;
+    }
+
+    fn usbd_service() void {
+        if (usb_pending == 0) return;
+        usb_pending -= 1;
+        usb_served += 1;
+        const masked = irq_share.can1_intenr.masked();
+        if (masked) usb_served_masked += 1;
+        check_shared_state();
+        if (serves_len < serves.len) {
+            serves[serves_len] = .{ .masked = masked, .intenr = can1.INTENR.raw, .fifo0 = model.pending(0) };
+            serves_len += 1;
+        }
+    }
+
+    fn dispatch_end() void {
+        if (after_can1_len < after_can1.len) {
+            after_can1[after_can1_len] = model.pending(0);
+            after_can1_len += 1;
+        }
+    }
+
+    fn on_control_write() void {
+        check_shared_state();
+        if (latch_on_control) usb_latch();
+        if (arrivals.len != 0) {
+            model.receive(0, arrivals[0]);
+            arrivals = arrivals[1..];
+        }
+    }
+
+    fn on_intenr_write(value: u32) void {
+        const masked = irq_share.can1_intenr.masked();
+        if (writes_len < writes.len) {
+            writes[writes_len] = .{ .value = value, .masked = masked };
+            writes_len += 1;
+        }
+        if (!probe_transitions) return;
+        if (value == 0 and !masked) {
+            // `mask_vectors`' write: a CAN1 request held until now becomes takeable, and a
+            // USB latch arrives with it.
+            irq_share.testing.held = false;
+            usb_latch();
+        } else if (masked) {
+            // `unmask_vectors`' restore.
+            usb_latch();
+        }
+    }
+
+    fn deadline() time.Deadline {
+        return hal_time.deadline_in_ms(50);
+    }
+
+    fn frame_words(id: u11) [4]u32 {
+        return .{ @as(u32, id) << 21, 1, id, 0 };
+    }
+
+    /// After a call that ends unmasked or detached: INTENR holds `expected`, CAN1 is not
+    /// masked, line 36 is enabled, a latch raised during the masked interval ran the USBD
+    /// service, and a latch raised now runs it too.
+    fn expect_settled(expected: u32, served_masked_before: u32) !void {
+        try testing.expectEqual(expected, can1.INTENR.raw);
+        try testing.expect(!irq_share.can1_intenr.masked());
+        try testing.expect(irq_share.testing.enabled[line36]);
+        try testing.expect(usb_served_masked > served_masked_before);
+        try testing.expectEqual(usb_raised, usb_served);
+        const served = usb_served;
+        usb_latch();
+        try testing.expectEqual(served + 1, usb_served);
+        try testing.expectEqual(0, violations);
+        try testing.expectEqual(0, microzig.cpu.interrupt.shared_line_writes);
+        try testing.expectEqual(0, irq_share.testing.storms);
+    }
+
+    /// Leaves CAN1 detached whatever a failed test left, so that the next test starts clean.
+    fn teardown(can: *Can1) void {
+        model.ignore_init_request = false;
+        model.ignore_requests = false;
+        peripherals.TIM2.CNT.advance_on_read = 0;
+        irq_share.testing.held = false;
+        can.deinit(deadline()) catch can.deinit(deadline()) catch {};
+    }
+
+    fn expect_attached(attached: bool) !void {
+        try testing.expectEqual(attached, irq_share.attached(.can1));
+    }
+};
+
+test "CAN1 masking through can.zig init, recover, sleep, wake and deinit keeps the USBD service" {
+    const t = masking_test;
+    try t.setup();
+    var can: t.Can1 = .{};
+    defer t.teardown(&can);
+    var ring: [4]Frame = undefined;
+    t.latch_on_control = true;
+
+    var before = t.usb_served_masked;
+    try can.init(t.config, &.{}, &ring);
+    try t.expect_settled(t.all_sources, before);
+    try t.expect_attached(true);
+    // The mask's zero, then the whole-register write, which reaches the register only at the
+    // unmask: while masked it went to the saved copy alone.
+    try std.testing.expectEqualSlices(t.Write, &.{
+        .{ .value = 0, .masked = false },
+        .{ .value = t.all_sources, .masked = true },
+    }, t.writes[0..t.writes_len]);
+
+    t.model.set_bus_off(true);
+    before = t.usb_served_masked;
+    try can.recover(t.deadline());
+    try std.testing.expectEqual(0, peripherals.CAN1.ERRSR.read().BOFF);
+    try t.expect_settled(t.all_sources, before);
+
+    before = t.usb_served_masked;
+    try can.sleep(t.deadline());
+    try std.testing.expectEqual(1, peripherals.CAN1.STATR.read().SLAK);
+    try t.expect_settled(t.all_sources, before);
+
+    before = t.usb_served_masked;
+    try can.wake(t.deadline());
+    try std.testing.expectEqual(0, peripherals.CAN1.STATR.read().SLAK);
+    try t.expect_settled(t.all_sources, before);
+
+    before = t.usb_served_masked;
+    try can.deinit(t.deadline());
+    try t.expect_settled(0, before);
+    try t.expect_attached(false);
+}
+
+test "CAN1 masking through can.zig keeps a full ring's FMPIE0 clear after sleep and recover" {
+    const t = masking_test;
+    try t.setup();
+    var can: t.Can1 = .{};
+    defer t.teardown(&can);
+    var ring: [1]Frame = undefined;
+    try can.init(t.config, &.{}, &ring);
+
+    // The first frame fills the ring through vector 36.
+    t.model.receive(0, t.frame_words(1));
+    try std.testing.expectEqual(0, t.model.pending(0));
+
+    for ([_]enum { sleep, recover }{ .sleep, .recover }, [_]u11{ 2, 3 }) |call, id| {
+        // A frame arrives while CAN1 is masked, and the reconcile finds the ring full.
+        const arrival = [_][4]u32{t.frame_words(id)};
+        t.arrivals = &arrival;
+        t.writes_len = 0;
+        switch (call) {
+            .sleep => try can.sleep(t.deadline()),
+            .recover => {
+                t.model.set_bus_off(true);
+                try can.recover(t.deadline());
+            },
+        }
+        try std.testing.expectEqual(0, t.arrivals.len);
+        try std.testing.expectEqual(1, t.model.pending(0));
+        // The clear reached the register only through the restore, and the restore kept it.
+        try std.testing.expectEqual(0, peripherals.CAN1.INTENR.raw & t.fmpie0);
+        try std.testing.expectEqualSlices(t.Write, &.{
+            .{ .value = 0, .masked = false },
+            .{ .value = t.all_sources & ~t.fmpie0, .masked = true },
+        }, t.writes[0..t.writes_len]);
+        if (call == .sleep) try can.wake(t.deadline());
+
+        // Reading the ring sets FMPIE0 again, and the waiting frame moves in.
+        const frame = (try can.receive()).?;
+        try std.testing.expectEqual(Identifier{ .standard = id - 1 }, frame.id);
+        try std.testing.expectEqual(0, t.model.pending(0));
+        try std.testing.expectEqual(t.all_sources, peripherals.CAN1.INTENR.raw);
+    }
+    try std.testing.expectEqual(Identifier{ .standard = 3 }, (try can.receive()).?.id);
+    try std.testing.expectEqual(0, t.violations);
+    try can.deinit(t.deadline());
+}
+
+test "CAN1 masking through can.zig faulted init leaves INTENR 0 and line 36 to USBD" {
+    const t = masking_test;
+    try t.setup();
+    var can: t.Can1 = .{};
+    defer t.teardown(&can);
+    var ring: [4]Frame = undefined;
+    t.latch_on_control = true;
+    t.model.ignore_init_request = true;
+    peripherals.TIM2.CNT.advance_on_read = 50;
+
+    const before = t.usb_served_masked;
+    try std.testing.expectError(error.Timeout, can.init(t.config, &.{}, &ring));
+    peripherals.TIM2.CNT.advance_on_read = 0;
+    try t.expect_settled(0, before);
+    try t.expect_attached(false);
+    try std.testing.expectError(error.Faulted, can.sleep(t.deadline()));
+
+    // deinit resets the faulted controller and frees it for the next init.
+    try can.deinit(t.deadline());
+    t.model.ignore_init_request = false;
+    try can.init(t.config, &.{}, &ring);
+    try std.testing.expectEqual(t.all_sources, peripherals.CAN1.INTENR.raw);
+    try can.deinit(t.deadline());
+    try std.testing.expectEqual(0, peripherals.CAN1.INTENR.raw);
+}
+
+test "CAN1 masking through can.zig faulted recover, sleep and wake leave INTENR 0 and line 36 to USBD" {
+    const t = masking_test;
+    try t.setup();
+    var can: t.Can1 = .{};
+    defer t.teardown(&can);
+    var ring: [4]Frame = undefined;
+    t.latch_on_control = true;
+
+    for ([_]enum { recover, sleep, wake }{ .recover, .sleep, .wake }) |call| {
+        try can.init(t.config, &.{}, &ring);
+        try t.expect_attached(true);
+        if (call == .wake) try can.sleep(t.deadline());
+        if (call == .recover) t.model.set_bus_off(true);
+
+        // The controller never answers the request, so the wait times out and faults CAN1.
+        // The model's TIM2 counts no rollover, so the deadline starts from 0.
+        t.model.ignore_requests = true;
+        peripherals.TIM2.CNT.write_raw(0);
+        peripherals.TIM2.CNT.advance_on_read = 50;
+        const before = t.usb_served_masked;
+        const result = switch (call) {
+            .recover => can.recover(t.deadline()),
+            .sleep => can.sleep(t.deadline()),
+            .wake => can.wake(t.deadline()),
+        };
+        try std.testing.expectError(error.Timeout, result);
+        peripherals.TIM2.CNT.advance_on_read = 0;
+        t.model.ignore_requests = false;
+
+        // The source stays masked at 0 and the slot is left empty: line 36 is USBD's alone.
+        try t.expect_settled(0, before);
+        try t.expect_attached(false);
+        try std.testing.expectError(error.Faulted, can.sleep(t.deadline()));
+
+        try can.deinit(t.deadline());
+        t.model.set_bus_off(false);
+    }
+}
+
+test "CAN1 masking through can.zig takes a request raised in a transition after it" {
+    const t = masking_test;
+    try t.setup();
+    var can: t.Can1 = .{};
+    defer t.teardown(&can);
+    var ring: [4]Frame = undefined;
+    try can.init(t.config, &.{}, &ring);
+
+    // A CAN1 request is pending in the PFIC when `sleep` masks; the hold ends inside the
+    // mask's write, and a USB latch comes with it. The unmask's restore raises another.
+    irq_share.testing.held = true;
+    t.model.receive(0, t.frame_words(5));
+    try std.testing.expect(irq_share.testing.pending[t.line36]);
+    t.serves_len = 0;
+    t.after_can1_len = 0;
+    t.probe_transitions = true;
+    try can.sleep(t.deadline());
+    t.probe_transitions = false;
+
+    // The mask's request ran once the transition was whole: the USBD service saw CAN1 masked
+    // and INTENR 0, and the dispatch skipped CAN1's service, so the frame stayed in FIFO 0
+    // for the reconcile. The unmask's request ran after the restore and the flag.
+    try std.testing.expectEqualSlices(t.Serve, &.{
+        .{ .masked = true, .intenr = 0, .fifo0 = 1 },
+        .{ .masked = false, .intenr = t.all_sources, .fifo0 = 0 },
+    }, t.serves[0..t.serves_len]);
+    try std.testing.expectEqual(1, t.after_can1[0]);
+    try std.testing.expectEqual(Identifier{ .standard = 5 }, (try can.receive()).?.id);
+    try std.testing.expectEqual(t.usb_raised, t.usb_served);
+    try std.testing.expectEqual(0, t.violations);
+    try can.wake(t.deadline());
+    try can.deinit(t.deadline());
 }

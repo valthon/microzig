@@ -30,7 +30,7 @@ pub fn main() void {
     var lines: Lines = .{};
     while (true) {
         console.poll();
-        lines.sync_configuration(console.device.get_configuration_generation());
+        lines.sync(Console.Identity.key(console.identity()));
         const serial = console.serial() orelse {
             greeted = false;
             lines.clear();

@@ -612,9 +612,10 @@ fn service_console(completed: bool) void {
         return;
     }
     console.poll(&usb_device, &usb_controller);
-    const generation = usb_device.get_configuration_generation();
-    if (lines.configuration_generation != generation) {
-        lines.sync_configuration(generation);
+    // Another configuration or terminal starts a fresh copy at byte zero.
+    const current = console.identity(&usb_device, &usb_controller);
+    if (!console.Identity.eql(console.Identity.from_key(lines.connection), current)) {
+        lines.sync(console.Identity.key(current));
         usb_cursor.rewind();
         replay_at = null;
     }
@@ -629,9 +630,10 @@ fn service_console(completed: bool) void {
         replay_at = null;
     }
     const bytes = usb_cursor.next();
+    // A closed terminal takes and drops the report, which does not complete a copy.
     if (bytes.len != 0) {
         usb_cursor.sent += cdc.write(bytes);
-    } else if (cdc.flush() and completed and replay_at == null) {
+    } else if (cdc.flush() and completed and replay_at == null and cdc.session().eligible()) {
         replay_at = now + 2_000_000;
     }
     var input: [16]u8 = undefined;

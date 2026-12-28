@@ -18,6 +18,7 @@ const console = @import("selftest_console.zig");
 const backup = microzig.hal.backup;
 const uf2_loader = microzig.board.uf2_loader;
 
+pub const ch32v_usbd = console.ch32v_usbd;
 pub const std_options = microzig.std_options(.{});
 
 pub const microzig_options: microzig.Options = .{ .hal = .{ .timebase = .systick } };
@@ -59,8 +60,10 @@ pub fn main() void {
         console.poll();
         var buffer: [64]u8 = undefined;
         const received = console.read(&buffer);
-        guard.poll(.{ .received = received, .port = console.port() });
-        for (received) |byte| {
+        guard.poll(.{ .received = received.bytes, .port = console.port() });
+        // A line begun in a session that has ended is not this one's command.
+        if (received.new_session) len = 0;
+        for (received.bytes) |byte| {
             if (byte == '\r' or byte == '\n') {
                 if (len != 0) run(line[0..len], guard.cause, starts) catch {};
                 len = 0;

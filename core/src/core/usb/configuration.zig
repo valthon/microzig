@@ -228,7 +228,8 @@ pub fn Configuration(
                 const runtime = &@field(driver_data, driver_field_name);
                 const alloc = &@field(driver_alloc, driver_field_name);
 
-                if (!@hasDecl(@TypeOf(runtime.*), "init"))
+                if (!@hasDecl(@TypeOf(runtime.*), "init") and
+                    (@TypeOf(alloc) == *void or !@hasDecl(@TypeOf(runtime.*), "init_with_alloc")))
                     @compileError(@typeName(@TypeOf(runtime.*)) ++ ".init() missing");
 
                 if (@TypeOf(alloc) == *void) {

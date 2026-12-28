@@ -17,12 +17,18 @@ pub var counter_enabled = false;
 pub var counter_available = true;
 pub var counter_running = true;
 pub var cycle: u32 = 0;
+/// How far the counter advances per read. The default ends a guard at its first read; a test
+/// that watches inside a guard sets a smaller step.
+pub var cycle_step: u32 = default_cycle_step;
+pub const default_cycle_step = 32_000;
 pub var drive_at: ?u32 = null;
 pub var cause_at_drive: u32 = 0;
 pub var on_cycle: ?*const fn () void = null;
 pub var on_dma_start: ?*const fn () void = null;
 pub var on_tail_read: ?*const fn () void = null;
 pub var irq_entries: usize = 0;
+/// Calls of `system_reset`. On the target the call does not return.
+pub var system_resets: usize = 0;
 
 pub fn reset() void {
     microzig.testing_io.reset();
@@ -36,12 +42,14 @@ pub fn reset() void {
     counter_available = true;
     counter_running = true;
     cycle = 0;
+    cycle_step = default_cycle_step;
     drive_at = null;
     cause_at_drive = 0;
     on_cycle = null;
     on_dma_start = null;
     on_tail_read = null;
     irq_entries = 0;
+    system_resets = 0;
 }
 
 pub fn read_power() PowerStatus {
@@ -110,7 +118,7 @@ pub fn enable_counter() error{CycleCounterUnavailable}!void {
 }
 
 pub fn cycles() u32 {
-    if (counter_running) cycle +%= 32_000;
+    if (counter_running) cycle +%= cycle_step;
     if (on_cycle) |hook| hook();
     return cycle;
 }
@@ -121,4 +129,8 @@ pub fn start_dma(dir: Dir, i: u4) void {
         .out => regs.TASKS_STARTEPOUT[i].write_raw(1),
     }
     if (on_dma_start) |hook| hook();
+}
+
+pub fn system_reset() void {
+    system_resets += 1;
 }
