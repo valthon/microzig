@@ -30,7 +30,8 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
   APB rate, known at comptime. `enable_bus` and `disable_bus`: a peripheral's APB gate. `open_bus`
   also removes a write protection that an image inherited. `connect`
   and `disconnect`: a generic clock channel, named by its `CLKCTRL` ID. `hal/clock_channels.zig`: the
-  record of the connected channels and the rules for them, apart from the registers.
+  record of the connected channels and the rules for them, apart from the registers. `lock`: a channel that
+  nothing changes until the next power-up.
 - `port/microchip/samd21/src/hal/time.zig`: `get_time_since_boot`, `get_ticks`, `Timeout`, `sleep_us`,
   `sleep_ms`, and the SysTick handler.
 - `port/microchip/samd21/src/hal/calibration.zig`: factory calibration values and serial number.
@@ -42,6 +43,8 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
 - `port/microchip/samd21/src/hal/adc.zig`: analog readings, described in [ADC](samd21-adc.md).
 - `port/microchip/samd21/src/hal/eic.zig`: pin interrupts and pin events, described in
   [external interrupts](samd21-eic.md).
+- `port/microchip/samd21/src/hal/watchdog.zig`, `hal/reset.zig`: the watchdog, why the chip last reset, and a reset
+  on request, described in [watchdog and reset cause](samd21-watchdog.md).
 - `port/microchip/samd21/src/hal/infrared.zig`: the infrared LED and receiver, described in
   [infrared](samd21-infrared.md).
 - `port/microchip/samd21/src/hal/usb.zig`: the USB device controller, described in [USB](samd21-usb.md).
@@ -173,7 +176,7 @@ instance's name.
 | 8 | Start the DFLL, or stop it, for the selected clock (below) | |
 | 9 | For a DFLL clock: set OSC8M's `ONDEMAND`; write generator 0's `GENDIV` then `GENCTRL`, one 32-bit write each; wait `SYNCBUSY` after each | DS 15.6.2.1; the changeover is free of glitches (15.6.2.6). With `ONDEMAND` set, OSC8M is disabled while no peripheral requests it (DS 14.6, 17.8.9) |
 | 10 | Set the wait states to exactly those of the new rate | Fewer wait states when the clock slowed |
-| 11 | Clear external pending interrupts again, start the time base and enable interrupts | An inherited mask would otherwise stop time after one period |
+| 11 | Clear external pending interrupts again, start the time base, enable the line of the watchdog if its callback was set before `hal.init`, and enable interrupts | An inherited mask would otherwise stop time after one period. Step 1 disabled the line of a [watchdog that covers startup](samd21-watchdog.md#sequences) |
 
 Step 5's two `DFLLRDY` waits go on when their bound expires instead of failing: an earlier image can
 have left the DFLL in USB recovery mode, where the bit is not reliable (ER 1.2.3).
@@ -271,7 +274,7 @@ board needs time to run in standby, where SysTick stops.
 | Wrap while interrupts are masked | as above | cannot happen | stays pending; readers add it; one wrap is kept, a second is lost | cannot happen |
 | Source not ready in its bound | cannot happen | to Failed | cannot happen | n/a |
 | USB start-of-frame appears or stops | cannot happen, USB is off | cannot happen | DFLL starts to follow it, or holds its last value; `main_hz` is unchanged | cannot happen |
-| Other interrupt | masked by step 1 | masked | runs | masked by the panic handler |
+| Other interrupt | masked by step 1 | masked. An early warning of the watchdog stays pending until step 11 | runs | masked by the panic handler |
 | Reset request | to Reset | to Reset | to Reset | to Reset |
 
 ### Entry points × phases
@@ -282,8 +285,9 @@ board needs time to run in standby, where SysTick stops.
 | `time.get_time_since_boot`, `get_ticks` | from startup step 1 on, returns 0: SysTick is stopped with its counter at 0, `epoch` is 0 and nothing is pending. A panic handler or logger may call it | yes | yes, except NMI and HardFault |
 | `time.sleep_us`, `sleep_ms` | panics: time does not advance. A panic handler must not call it | yes | only if the ISR's priority is below SysTick's, or for less than one period |
 | `time.Timeout` | no driver can wait yet; time stands still | yes | yes, except NMI and HardFault |
-| `clocks.enable_bus`, `disable_bus`, `connect`, `disconnect` | no | yes | yes |
-| `clocks.configure_generator` | no | yes, before connecting users | no |
+| `clocks.enable_bus`, `disable_bus`, `connect`, `disconnect` | no, but for `watchdog.start` with a locked clock | yes | yes |
+| `clocks.configure_generator` | as above | yes, before connecting users | no |
+| `watchdog`, `reset` | yes; `watchdog.start` needs a locked clock | yes | [some](samd21-watchdog.md#entry-points--phases) |
 | `gpio` | yes | yes | yes |
 | `flash` | no | yes | no |
 
@@ -350,7 +354,9 @@ A synchronization timeout is `Timeout`. The channel then stays in the record, so
 again. Keep the APB gate open until it succeeds.
 
 An image configures its unused generators with `configure_generator` before connecting channels.
-DS 15.6.3.4 allows a previous image to lock channels and their generators through a GCLK reset.
+`lock` connects a channel and locks it with its generator, through every reset but a power-up (DS 15.6.3.4). It is for
+the watchdog, which has to survive startup step 6. GCLK ignores a write to a locked generator, so
+`configure_generator` reads the settings back and returns `ChannelLocked` if they are not the requested ones.
 The image must use a generator it owns, at 1 kHz or more: the time-outs cover synchronization to such a
 generator. A slower 32 kHz source in `configure_generator` does not compile.
 
@@ -430,6 +436,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | --- | --- | --- |
 | `hal/adc.zig` ([ADC](samd21-adc.md)) | light sensor, thermistor, proximity sensor, analog pads | nothing |
 | `hal/eic.zig` ([external interrupts](samd21-eic.md)) | the accelerometer's interrupt pin, buttons, infrared receiver | nothing |
+| `hal/watchdog.zig` ([watchdog](samd21-watchdog.md)) | a program that has to recover from a hang | nothing |
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |

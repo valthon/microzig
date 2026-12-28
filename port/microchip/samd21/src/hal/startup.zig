@@ -80,6 +80,7 @@ pub fn run(io: anytype, comptime config: clock.Config, comptime systick: bool) E
     io.set_flash_wait_states(rws);
     io.clear_nvic();
     if (systick) io.start_systick();
+    io.enable_watchdog_line();
     io.enable_interrupts();
 }
 

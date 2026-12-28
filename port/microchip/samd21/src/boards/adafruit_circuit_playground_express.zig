@@ -117,14 +117,5 @@ comptime {
 pub fn reset_to_bootloader() noreturn {
     const reset_flag: *volatile u32 = @ptrFromInt(reset_flag_address);
     reset_flag.* = stay_in_bootloader;
-    // ARM DDI 0419E B3.2.6. The barrier completes the flag write before the reset.
-    microzig.cpu.dsb();
-    microzig.cpu.peripherals.scb.AIRCR.write(.{
-        .VECTCLRACTIVE = 0,
-        .SYSRESETREQ = 1,
-        .ENDIANNESS = 0,
-        .VECTKEY = 0x05fa,
-    });
-    microzig.cpu.dsb();
-    while (true) {}
+    hal.reset.request();
 }

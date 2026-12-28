@@ -4,6 +4,7 @@ const clock = @import("clock_config.zig");
 const clock_channels = @import("clock_channels.zig");
 const startup = @import("startup.zig");
 const time = @import("time.zig");
+const watchdog = @import("watchdog.zig");
 const calibration = @import("calibration.zig");
 
 const p = microzig.chip.peripherals;
@@ -133,6 +134,15 @@ pub fn disconnect(channel: Channel) Error!void {
     return channels.disconnect(ChannelRegisters{}, @backingInt(channel));
 }
 
+/// Connects the channel for good. Until the next power-up nothing changes it or its generator, not even the
+/// GCLK reset in `hal.init` (DS 15.6.3.4 and 15.8.1).
+pub fn lock(channel: Channel, generator: Generator) Error!void {
+    try connect(channel, generator);
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    gclk.CLKCTRL.write(.{ .ID = channel, .GEN = generator, .CLKEN = 1, .WRTLOCK = 1 });
+}
+
 const ChannelRegisters = struct {
     pub fn idle(_: @This()) bool {
         return wait_for(.gclk_idle);
@@ -160,7 +170,8 @@ const ChannelRegisters = struct {
 
 /// Configure an image-owned generator before connecting any channels to it.
 /// GCLK0 belongs to startup and GCLK2 to the watchdog and the I2C time-outs. The generator
-/// must run at `clock.min_generator_hz` or more: the time-outs here assume it.
+/// must run at `clock.min_generator_hz` or more: the time-outs here assume it. `ChannelLocked` if an
+/// earlier image has locked the generator with other settings.
 pub fn configure_generator(comptime generator: Generator, comptime source: Source, comptime divider: u8) Error!void {
     if (generator == .GCLK0 or generator == .GCLK2)
         @compileError("SAMD21 generator 0 and generator 2 are reserved");
@@ -176,7 +187,20 @@ pub fn configure_generator(comptime generator: Generator, comptime source: Sourc
     gclk.GENDIV.write(.{ .ID = @backingInt(generator), .DIV = divider });
     if (!wait_for(.main_div)) return error.Timeout;
     write_generator(generator, source);
+    if (!try generator_has(generator, source, divider)) return error.ChannelLocked;
+}
+
+/// Whether the generator runs with these settings.
+pub fn generator_has(generator: Generator, source: Source, divider: u8) error{Timeout}!bool {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
     if (!wait_for(.main_sync)) return error.Timeout;
+    select_id(&gclk.GENCTRL, @backingInt(generator));
+    const control = gclk.GENCTRL.read();
+    select_id(&gclk.GENDIV, @backingInt(generator));
+    // DS 15.8.4. Zero divides by one as well.
+    return control.SRC == source and control.GENEN != 0 and control.DIVSEL == .DIV1 and
+        @max(gclk.GENDIV.read().DIV, 1) == @max(divider, 1);
 }
 
 fn write_generator(generator: Generator, source: Source) void {
@@ -360,6 +384,9 @@ pub const StartupRegisters = struct {
     }
     pub fn start_systick(_: @This()) void {
         time.init();
+    }
+    pub fn enable_watchdog_line(_: @This()) void {
+        watchdog.enable_line();
     }
     pub fn enable_interrupts(_: @This()) void {
         microzig.interrupt.enable_interrupts();

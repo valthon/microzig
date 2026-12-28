@@ -198,8 +198,8 @@ a compile error. `SDAHOLD` is 300 to 600 ns.
   with NACK for STOP (DS 28.10.2).
 - **SCL low time-out** (`LOWTOUTEN`): when SCL stays low for 25 to 35 ms, the hardware lets go of it,
   sends a STOP and reports an error (DS 28.10.1). This needs a 32 kHz slow clock (DS 28.6.3.1), which
-  generator 2 provides. That oscillator runs between 25.6 and 38.0 kHz over temperature and supply (DS
-  Table 37-56), so the real limits are 21.5 and 45 ms. `Config.stretch_limit = .none` turns the
+  generator 2 provides. That oscillator runs between 25.6 and 38.0 kHz at up to 85 °C (DS Table
+  37-56), so the real limits are 21.5 and 45 ms. `Config.stretch_limit = .none` turns the
   time-out off for devices that stretch longer.
 - **The time-out also counts our own hold.** With interrupts masked for longer than 21.5 ms in the
   middle of a transaction, the hardware can end the transaction, and the result is `Timeout`. The
