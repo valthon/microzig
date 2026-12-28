@@ -45,8 +45,10 @@ pub fn expected(operation: Operation, route: Route) Expect {
         .software => .nothing,
         .steps => .hooks_only,
         .whole => switch (operation) {
-            .generator_mul, .sign, .muladd => .hooks_only,
-            .peer_mul, .ecdh_shared => .one_secret,
+            .generator_mul, .sign => .hooks_only,
+            // The multiply-add's peer term is the one term taken; its generator term and the
+            // sum run in the hardware-free software copy.
+            .peer_mul, .ecdh_shared, .muladd => .one_secret,
             .verify => .one_public,
         },
     };
@@ -268,10 +270,12 @@ test "every counted pass has the count its row expects" {
     }
     try std.testing.expect(counts_match(expected(.peer_mul, .whole), secret));
     try std.testing.expect(counts_match(expected(.ecdh_shared, .whole), secret));
+    try std.testing.expect(counts_match(expected(.muladd, .whole), secret));
+    try std.testing.expect(!counts_match(expected(.muladd, .whole), .{ .secret = 1, .hooks = 1 }));
     try std.testing.expect(!counts_match(expected(.peer_mul, .whole), .{ .secret = 1, .hooks = 1 }));
     try std.testing.expect(counts_match(expected(.verify, .whole), public));
     try std.testing.expect(!counts_match(expected(.verify, .whole), secret));
-    for ([_]Operation{ .generator_mul, .sign, .muladd }) |operation| {
+    for ([_]Operation{ .generator_mul, .sign }) |operation| {
         try std.testing.expect(counts_match(expected(operation, .whole), hooks));
         try std.testing.expect(!counts_match(expected(operation, .whole), .{ .hooks = 9, .secret = 1 }));
     }

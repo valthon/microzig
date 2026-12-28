@@ -5,6 +5,8 @@
 #include <mbedtls/platform_util.h>
 #include "bignum_core.h"
 #include "constant_time_internal.h"
+#include <openthread/platform/crypto.h>
+#include <stdint.h>
 
 static void commit(mbedtls_ecp_point *out, mbedtls_ecp_point *candidate)
 {
@@ -205,6 +207,37 @@ static int recoverable(int status)
         (status == MICROZIG_ECP_FAULT && microzig_ecp_handle_fault());
 }
 
+/* The image RNG: OpenThread's crypto generator in the f_rng shape, for the
+ * secret muladd terms, which Mbed TLS's muladd API gives no RNG. Any
+ * OpenThread error becomes MBEDTLS_ERR_ECP_RANDOM_FAILED and fails the
+ * request closed (the dispatcher maps MICROZIG_ECP_RNG to it, never to
+ * software). The generator's seed is guarded by its entropy source:
+ * every otPlatEntropyGet an image links fills the buffer or does not return. */
+static int microzig_image_rng(void *ctx, unsigned char *out, size_t size)
+{
+    (void) ctx;
+    while (size > 0) {
+        const uint16_t chunk = size > UINT16_MAX ? UINT16_MAX : (uint16_t) size;
+        if (otPlatCryptoRandomGet(out, chunk) != OT_ERROR_NONE) return MBEDTLS_ERR_ECP_RANDOM_FAILED;
+        out += chunk;
+        size -= chunk;
+    }
+    return 0;
+}
+
+/* Whether a checked term's magnitude is above one, read from check_term's
+ * bytes as one mask over all 32 of them: the time does not depend on the
+ * value, and the caller branches only on the verdict, the one upstream's
+ * mbedtls_ecp_mul_shortcuts also branches on (ecp.c:2746-2752). A checked term
+ * is negative only at -1 (read_scalar), so a magnitude above one is a scalar
+ * above one. */
+static int above_one(const microzig_scalar bytes)
+{
+    mbedtls_ct_uint_t rest = bytes[sizeof(microzig_scalar) - 1] & 0xFE;
+    for (size_t i = 0; i + 1 < sizeof(microzig_scalar); ++i) rest |= bytes[i];
+    return (int) mbedtls_ct_uint_if_else_0(mbedtls_ct_bool(rest), 1);
+}
+
 /* Only the accelerated scalar path can have populated the group's comb cache. */
 static void clear_cache(mbedtls_ecp_group *group)
 {
@@ -280,7 +313,10 @@ static int dispatch_muladd(MICROZIG_MULADD_ARGS, int is_public)
     if (!supports_p256(group))
         return microzig_step_muladd(group, out, m, p, n, q, NULL);
 
-    /* km and kn hold magnitudes: they reach `whole` only for terms above 1. */
+    /* km and kn hold magnitudes: they reach `whole` only for terms above 1.
+     * A public request is taken whole only when both scalars are above one; a
+     * secret request takes each term above one on its own, blinded with the
+     * image RNG. */
     microzig_scalar km, kn;
     microzig_affine ap, aq;
     int rc = check_term(group, m, p, 1, km, &ap);
@@ -295,9 +331,20 @@ static int dispatch_muladd(MICROZIG_MULADD_ARGS, int is_public)
     mbedtls_ecp_point_init(&candidate);
     rc = MICROZIG_ECP_UNAVAILABLE;
     int rng_error = 0;
-    const int answer = is_public ? microzig_ecp_has_multiply(1) : 0;
-    const int take_p = takes(answer, group, p), take_q = takes(answer, group, q);
-    if ((take_p || take_q) && mbedtls_mpi_cmp_int(m, 1) > 0 && mbedtls_mpi_cmp_int(n, 1) > 0) {
+    const int answer = microzig_ecp_has_multiply(is_public);
+    int take_p = takes(answer, group, p), take_q = takes(answer, group, q);
+    if (take_p || take_q) {
+        const int big_m = above_one(km), big_n = above_one(kn);
+        if (is_public) {
+            take_p = take_p && big_m && big_n;
+            take_q = take_q && big_m && big_n;
+        } else {
+            take_p = take_p && big_m;
+            take_q = take_q && big_n;
+        }
+    }
+    mbedtls_f_rng_t *const term_rng = is_public ? NULL : microzig_image_rng;
+    if (take_p || take_q) {
         mbedtls_ecp_point mp, nq;
         mbedtls_mpi one;
         mbedtls_ecp_point_init(&mp);
@@ -305,9 +352,9 @@ static int dispatch_muladd(MICROZIG_MULADD_ARGS, int is_public)
         mbedtls_mpi_init(&one);
         rc = mbedtls_mpi_lset(&one, 1);
         if (take_p && take_q) {
-            if (rc == 0) rc = whole(&mp, &km, &ap, 1, NULL, NULL, &rng_error);
+            if (rc == 0) rc = whole(&mp, &km, &ap, is_public, term_rng, NULL, &rng_error);
             if (rc == 0) {
-                rc = whole(&nq, &kn, &aq, 1, NULL, NULL, &rng_error);
+                rc = whole(&nq, &kn, &aq, is_public, term_rng, NULL, &rng_error);
                 if (rc == MICROZIG_ECP_UNAVAILABLE) rc = MICROZIG_ECP_FAULT;
             }
             if (rc == 0)
@@ -319,7 +366,8 @@ static int dispatch_muladd(MICROZIG_MULADD_ARGS, int is_public)
              * generator's comb table from flash. */
             const mbedtls_mpi *other_scalar = take_p ? n : m;
             const mbedtls_ecp_point *other_point = take_p ? q : p;
-            if (rc == 0) rc = whole(&mp, take_p ? &km : &kn, take_p ? &ap : &aq, 1, NULL, NULL, &rng_error);
+            if (rc == 0)
+                rc = whole(&mp, take_p ? &km : &kn, take_p ? &ap : &aq, is_public, term_rng, NULL, &rng_error);
             if (rc == 0) {
                 mbedtls_ecp_group fresh;
                 mbedtls_ecp_group_init(&fresh);

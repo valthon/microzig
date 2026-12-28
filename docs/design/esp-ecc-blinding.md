@@ -91,8 +91,11 @@ to a new file or to an existing one).
   checks, and `valid_normalized` (`z = 1` and on the curve, one combined verdict) for the
   normalize step check. `ecp_bridge.zig` calls them and branches only on the finished verdict;
   `test/g1_bridge.zig` is Gate G1's root over them in `modules/openthread`'s tests.
-- `modules/openthread/src/ecp_provider.c:dispatch_muladd` (existing), planned: secret terms may be
-  taken (Generator, peer and muladd terms), with `microzig_image_rng` as their RNG.
+- `modules/openthread/src/ecp_provider.c:dispatch_muladd`, done: a secret term is taken when the
+  provider binds `secret`, takes the term and the term's scalar is above one (`above_one`, a mask
+  over `check_term`'s magnitude bytes), with `microzig_image_rng` as its RNG (Generator, peer and
+  muladd terms); public requests keep the both-above-one rule. `test/ecp_routes.c` replaces
+  OpenThread's weak `otPlatCryptoRandomGet` with a stream it can make fail.
 - `port/espressif/esp/src/hal/ecc.zig`, done: `calculate` split into `power_up`, a
   non-acquiring `run_mode3`, `zero_operands` and `power_down`, which `calculate` keeps calling under
   its own owner hold; `multiply_blinded(scalar, point, rng, out) BlindedError!void` running

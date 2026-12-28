@@ -573,7 +573,7 @@ today, the two scalars against one (`ecp_provider.c:298-300`).
 | ECDSA verification, u1·G + u2·Q through the public entry (`ecp_provider.c:369-372`), both scalars above one (`:298-300`) | one `public` whole multiplication for u2·Q; then the hardware-free private copy computes u1·G and the sum in one multiply-add with the whole result as a term of scalar one, on a freshly loaded group as the retry path uses (`:260-266`, `:315-332`), so the step-enabled group's cache is not touched. A fresh group has the generator's comb table from flash (`ecp_curves.c:748`, with `MBEDTLS_ECP_FIXED_POINT_OPTIM`, `mbedtls-microzig-config.h:64`) | step path (`ecp_provider.c:341-346`) |
 | ECDSA verification with a scalar of zero or ±1 | step path: the upstream shortcuts apply | same |
 | ECDSA verification whose key equals the generator by value | the row for u1·G + u2·Q: the key is a point of the caller's (`ecdsa.c:658`), not the group's generator object, so it is one `public` whole multiplication, correct and without the comb's advantage | same |
-| Multiply-add through the default entry (EC-JPAKE; `ecp_provider.c:364-367`) | step path: classified secret, and the whole multiplication is never used inside it, as today | same |
+| Multiply-add through the default entry (EC-JPAKE's proof checks and key derivation; `mbedtls_ecp_muladd_restartable` in `ecp_provider.c`), classified `secret` | each term the provider takes whose own scalar is above one is one `secret` whole multiplication, blinded with the image RNG ([OpenThread §5](openthread.md#5-one-hardware-crypto-provider)); the other term and the sum run in the hardware-free private copy on a freshly loaded group, as for a verification. With `generator` false a term by the group's generator object is not taken. With no such term, the step path | step path |
 | BLE SMP key pair and DH | the SMP provider's sliced job (BLE P-256 on the PKA), not this interface | same |
 
 With both terms taken, which needs `generator` true or a caller that passes no generator object,
@@ -1590,10 +1590,13 @@ The tests:
   generator at another address makes one `secret` call (the route does not follow the point's
   value), a verification makes one `public` call and no step call and equals the software
   reference, a verification whose key is a copy of the generator makes one, and the default
-  multiply-add entry makes none; with `generator` left at its default the verification still
+  multiply-add entry makes one `secret` call per taken term above one and no step call, none
+  for terms of 0 or ±1, and returns `MBEDTLS_ERR_ECP_RANDOM_FAILED` with no other route when the
+  image RNG fails; with `generator` left at its default the verification still
   makes two whole calls (`crypto.c:67-71`). A complete EC-JPAKE exchange between two contexts
-  agrees on its secret with every multiplication by a point other than the generator object
-  counted as a `secret` whole call, the last one of the key derivation among them.
+  agrees on its secret with every multiplication by a point other than the generator object,
+  and every multiply-add term above one by such a point, counted as a `secret` whole call, the
+  key derivation's among them.
   `unavailable` from the one whole call of a verification takes the step path; an accepted
   fault returns `HW_ACCEL_FAILED` with no step and no software call.
 - Host, qualification failures: `whole_qualification_rules.zig` checks that failed RNG
@@ -1725,7 +1728,7 @@ The tests:
     | `ecp_mul` on the generator; ECDSA signing | no whole multiplication, at least one point hook | same | none of either |
     | `ecp_mul` on a peer point; `ecdh_shared` | one `secret`, no `public`, no point hook | no whole multiplication, at least one point hook | none of either |
     | complete ECDSA verification (`mbedtls_ecdsa_verify`) | one `public`, no `secret`, no point hook | no whole multiplication, at least one point hook | none of either |
-    | `ecp_muladd` through the default entry | no whole multiplication, at least one point hook | same | none of either |
+    | `ecp_muladd` through the default entry, d·G + d·P | one `secret` (the term by P), no `public`, no point hook | no whole multiplication, at least one point hook | none of either |
 
   - Whole-call t-tests, the `secret` check of Constant time, in the same run at setting `whole`:
     calls of `mbedtls_ecp_mul`, the entry a consumer calls (`ecp_provider.c:374-379`), with a
