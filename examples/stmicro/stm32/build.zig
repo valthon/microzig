@@ -13,6 +13,13 @@ pub fn build(b: *std.Build) void {
     const mb = MicroBuild.init(b, mz_dep) orelse return;
     const stm32 = mb.ports.stm32;
 
+    var wio_e5_loader_chip = stm32.boards.wio_e5_dev.chip;
+    const wio_e5_regions = b.allocator.dupe(microzig.MemoryRegion, wio_e5_loader_chip.memory_regions) catch @panic("out of memory");
+    // The loader has to end where the images for wio_e5_dev_serial start.
+    wio_e5_regions[0].length = stm32.boards.wio_e5_dev_serial.chip.memory_regions[0].offset - wio_e5_regions[0].offset;
+    wio_e5_loader_chip.memory_regions = wio_e5_regions;
+    const wio_e5_loader = stm32.boards.wio_e5_dev.derive(.{ .chip = wio_e5_loader_chip });
+
     const available_examples = [_]Example{
         .{ .target = stm32.boards.stm32f303nucleo, .name = "STM32F303nucleo_Blinky", .file = "src/blinky.zig" },
         .{ .target = stm32.boards.stm32f3discovery, .name = "STM32F3discovery", .file = "src/blinky.zig" },
@@ -28,6 +35,9 @@ pub fn build(b: *std.Build) void {
         .{ .target = stm32.boards.stm32l476discovery, .name = "STM32L476Discovery_HTS221", .file = "src/hts221.zig" },
         .{ .target = stm32.boards.wio_e5_dev, .name = "WioE5_Blinky", .file = "src/blinky.zig" },
         .{ .target = stm32.boards.wio_e5_dev, .name = "WioE5_Self_Test", .file = "src/wio_e5/self_test.zig" },
+        // The serial loader, and an image that runs behind it.
+        .{ .target = wio_e5_loader, .name = "WioE5_Loader", .file = "src/wio_e5/loader/main.zig", .optimize = .small },
+        .{ .target = stm32.boards.wio_e5_dev_serial, .name = "WioE5_Serial_Blinky", .file = "src/blinky.zig" },
         .{ .target = stm32.chips.STM32F103C8, .name = "STM32F1xx_blink", .file = "src/blinky.zig" },
         .{ .target = stm32.chips.STM32F100RB, .name = "STM32F1xx_semihost", .file = "src/semihosting.zig" }, //QEMU target: stm32vldiscovery
         .{ .target = stm32.chips.STM32F103C8, .name = "STM32F1xx_adc", .file = "src/stm32f1xx/adc.zig" },
@@ -64,7 +74,7 @@ pub fn build(b: *std.Build) void {
         const fw = mb.add_firmware(.{
             .name = example.name,
             .target = example.target,
-            .optimize = optimize,
+            .optimize = example.optimize orelse optimize,
             .root_source_file = b.path(example.file),
         });
 
@@ -83,4 +93,6 @@ const Example = struct {
     target: *const microzig.Target,
     name: []const u8,
     file: []const u8,
+    /// For firmware that has to fit into less than the whole flash.
+    optimize: ?std.lang.OptimizeMode = null,
 };
