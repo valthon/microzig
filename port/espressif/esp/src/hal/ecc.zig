@@ -106,10 +106,16 @@ pub fn multiply_blinded(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, o
 }
 
 /// Bytes `scrub_engine_stack` overwrites below its caller's frame. It must cover the deepest
-/// engine call chain below `multiply_blinded`'s frame: `BlindedEngine.multiply` and `run`, or
-/// `read_operand`, under `Blinded.run` when that is not inlined. In the ESP32-C6 ReleaseSmall image
-/// that chain is a fraction of this size. No gate measures it: a change to those functions, or a
-/// new optimize mode bound, rechecks it in the image's listing.
+/// engine call chain below the frame `multiply_blinded` runs in (its own, or its caller's when it
+/// is inlined): `BlindedEngine.multiply` and `run`, or `read_operand`, under `Blinded.run` when
+/// that is not inlined, `Blinded.run`'s frame included. `p256_ct`'s own scrub does not cover
+/// them: `Blinded.run` calls it before `begin`. No host gate measures it. `examples/espressif/esp/
+/// scripts/check_engine_scrub.py` checks it in the listing of every image a bench package carries
+/// that links this function: the scrub a leaf whose frame is exactly this size, at least one engine
+/// call reached from its caller, and the deepest engine chain no deeper, whether the caller makes
+/// the engine calls itself or through `p256_ct`'s `blinded.*` functions, whose frames on the way
+/// count. Any other image, a change to those functions or a new optimize mode bound runs that
+/// script on its own listing.
 const engine_scrub_bytes = 512;
 
 /// Overwrites the stack below the caller's frame, where the engine calls' frames were: `run`
