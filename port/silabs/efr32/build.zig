@@ -159,6 +159,52 @@ pub fn build(b: *std.Build) void {
     add_power_rejection_tests(b, test_step);
     add_crypto_rejection_tests(b, test_step);
     add_uart_pin_rejection_tests(b, test_step);
+    const serial = b.createModule(.{ .root_source_file = b.path("test/uart_dma.zig"), .target = b.graph.host });
+    const uart_state = b.createModule(.{ .root_source_file = b.path("src/hal/uart_dma_state.zig") });
+    serial.addImport("uart", uart_state);
+    const serial_run = b.addRunArtifact(b.addTest(.{ .root_module = serial }));
+    const uart_step = b.step("test-uart-dma", "Run LDMA UART model");
+    uart_step.dependOn(&serial_run.step);
+    test_step.dependOn(uart_step);
+    const send_cases = b.addWriteFiles();
+    const no_timer = b.createModule(.{
+        .root_source_file = send_cases.add("no_timer.zig",
+            \\pub const drivers = @import("drivers");
+            \\pub const hal = struct {
+            \\    pub const options = .{ .time_base = .none };
+            \\    pub const time = struct {
+            \\        pub fn get_time_since_boot() u64 { return 0; }
+            \\    };
+            \\};
+            \\comptime { _ = @import("adapter").clock_device(); }
+        ),
+        .target = b.graph.host,
+    });
+    no_timer.addImport("drivers", i2c_drivers);
+    const adapter = b.createModule(.{ .root_source_file = b.path("src/hal/drivers.zig") });
+    adapter.addImport("microzig", no_timer);
+    no_timer.addImport("adapter", adapter);
+    const clock_rejection = b.addObject(.{ .name = "clock-without-timer", .root_module = no_timer });
+    clock_rejection.expect_errors = .{ .contains = "clock_device requires the TIMER1 time base" };
+    uart_step.dependOn(&clock_rejection.step);
+    for ([_][]const u8{ "closed", "busy" }, 0..) |phase, busy| {
+        const name = b.fmt("send-{s}", .{phase});
+        const rejection = b.addObject(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .target = b.graph.host,
+                .root_source_file = send_cases.add(b.fmt("{s}.zig", .{name}), b.fmt(
+                    \\comptime {{
+                    \\    var port = @import("uart").Port(struct {{}}){{ .baud = {d}, .tx_until = {d} }};
+                    \\    port.send("");
+                    \\}}
+                , .{ busy * 115200, busy })),
+            }),
+        });
+        rejection.root_module.addImport("uart", uart_state);
+        rejection.expect_errors = .{ .contains = "DMA UART send requires open idle TX" };
+        uart_step.dependOn(&rejection.step);
+    }
     add_i2c_route_rejection_tests(b, test_step);
     const fetch_tests = b.addTest(.{ .root_module = sdk_fetch_module(b) });
     test_step.dependOn(&b.addRunArtifact(fetch_tests).step);
@@ -309,6 +355,26 @@ fn add_ownership_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void
         diagnostic: []const u8,
     }{
         .{
+            .name = "dma-uart-rx",
+            .claims = "&.{serial, claim(\"other\", .{ .dma_channel = 2 })}",
+            .diagnostic = "LDMA channel 2 claimed by DMA UART and other",
+        },
+        .{
+            .name = "dma-uart-tx",
+            .claims = "&.{serial, claim(\"other\", .{ .dma_channel = 3 })}",
+            .diagnostic = "LDMA channel 3 claimed by DMA UART and other",
+        },
+        .{
+            .name = "dma-uart-instance",
+            .claims = "&.{serial, claim(\"other\", .{ .peripheral = .EUSART0 })}",
+            .diagnostic = "EUSART0 claimed by DMA UART and other",
+        },
+        .{
+            .name = "dma-uart-pin",
+            .claims = "&.{serial, claim(\"other\", .{ .pin = .{ .port = .b, .index = 1 } })}",
+            .diagnostic = "PB1 claimed by DMA UART and other",
+        },
+        .{
             .name = "console-instance",
             .claims = "&.{claim(\"SPI\", .{ .peripheral = .USART0 })}",
             .diagnostic = "USART0 claimed by USB console and SPI",
@@ -387,6 +453,7 @@ fn add_ownership_rejection_tests(b: *std.Build, test_step: *std.Build.Step) void
             \\fn claim(comptime owner: []const u8, comptime resource: own.Resource) own.Claim {{
             \\    return .{{ .owner = owner, .resources = &.{{resource}} }};
             \\}}
+            \\const serial: own.Claim = .{{ .owner = "DMA UART", .resources = @import("hal").uart_dma.resources(.eusart0, .{{ .port = .b, .index = 1 }}, .{{ .port = .b, .index = 2 }}, .{{}}) }};
             \\const console: own.Claim = .{{ .owner = "USB console", .resources = &.{{
             \\    .{{ .peripheral = .USART0 }}, pin(.a, 8), pin(.a, 9),
             \\}} }};
@@ -540,6 +607,9 @@ fn add_ieee802154_tests(b: *std.Build, test_step: *std.Build.Step) void {
     const config = b.addOptions();
     config.addOption(bool, "asserts", true);
     drivers.addOptions("config", config);
+    const contract = b.createModule(.{
+        .root_source_file = b.path("../../../modules/openthread/test/receive_contract.zig"),
+    });
     const driver_step = b.step("test-ieee802154-driver", "Run the IEEE 802.15.4 driver on a simulated radio");
     for ([_][]const u8{
         "ieee802154_fake_rail_tests.zig",
@@ -553,7 +623,10 @@ fn add_ieee802154_tests(b: *std.Build, test_step: *std.Build.Step) void {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/hal/radio/{s}", .{source})),
             .target = b.graph.host,
-            .imports = &.{.{ .name = "radio_drivers", .module = drivers }},
+            .imports = &.{
+                .{ .name = "radio_drivers", .module = drivers },
+                .{ .name = "receive_contract", .module = contract },
+            },
         }) });
         driver_step.dependOn(&b.addRunArtifact(tests).step);
     }

@@ -192,6 +192,8 @@ pub const Preemption = struct {
 };
 
 pub const Controls = struct {
+    /// Observe an armed timer while the caller still holds the radio mask.
+    timer_armed: ?*const fn () void = null,
     hold: ?Hold = null,
     preemption: ?Preemption = null,
     /// Events that are never raised.
@@ -1323,6 +1325,7 @@ fn set_timer(time: u32, mode: rail.TimeMode, expired: *const fn () void) Status 
     if (mode == .absolute and (delay == 0 or delay > forward_range)) return .invalid_parameter;
     world.timer_callback = expired;
     world.timer_at = world.clock + delay;
+    if (controls.timer_armed) |observe| observe();
     return .ok;
 }
 

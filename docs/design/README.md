@@ -137,5 +137,6 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [EFR32MG24 low power](efr32mg24-low-power.md) | EM1, EM2 and EM4, wake by time and pin, time across sleep, sleep rules of the drivers, recovery of a sleeping board, what deep sleep with the radio needs |
 | [EFR32 radio](efr32-radio.md) | RAIL and its licences, library download, Bluetooth LE option, radio trial (design) |
 | [EFR32MG24 IEEE 802.15.4 driver](efr32-ieee802154.md) | the portable 802.15.4 radio over RAIL: launch, ACKs, timing, recovery, self-test |
+| [Thread on the EFR32MG24](efr32-openthread.md) | Thread node and radio co-processor: receive rules of the RCP hooks, DMA serial port, bindings (design) |
 | [EFR32MG24 Bluetooth LE controller](efr32-ble.md) | the vendor link layer behind `HCI_Transport`: its interrupt, memory, random numbers and packet encryption |
 | [CI selection and image comparison](ci.md) | when jobs run, port selection from the build files, package cache, firmware image comparison |

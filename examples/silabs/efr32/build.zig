@@ -5,6 +5,7 @@ const MicroBuild = microzig.MicroBuild(.{ .efr32 = true });
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const role = b.option(enum { ftd, mtd }, "thread-role", "Thread node role (default ftd)") orelse .ftd;
     const selected = b.option([]const u8, "example", "only build matching examples");
     const sleep_variant = b.option(enum {
         standard,
@@ -66,13 +67,40 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(watch_tests).step);
     test_step.dependOn(&b.addRunArtifact(aes_probe_tests).step);
 
+    if (b.graph.host.result.os.tag == .linux) {
+        const offline = b.addSystemCommand(&.{"bash"});
+        offline.addFileArg(b.path("test_no_openthread.sh"));
+        offline.addArg(b.graph.zig_exe);
+        offline.setCwd(b.path(""));
+        test_step.dependOn(&offline.step);
+    }
+    const link_uart = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/openthread_rcp_uart.zig"),
+        .target = b.graph.host,
+    }) });
+    link_uart.root_module.addAnonymousImport("spinel_uart", .{ .root_source_file = b.dependency("example_support", .{}).path("spinel_uart.zig") });
+    test_step.dependOn(&b.addRunArtifact(link_uart).step);
+    const reset_reason = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/openthread_reset_reason.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(reset_reason).step);
+    const uart_protocol = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/uart_dma_protocol.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(uart_protocol).step);
+    const uart_host = b.addSystemCommand(&.{ "python3", "-B" });
+    uart_host.addFileArg(b.path("tools/test_uart_dma_selftest.py"));
+    test_step.dependOn(&uart_host.step);
+
     const measure_tests = b.addSystemCommand(&.{ "python3", "-B" });
     measure_tests.addFileArg(b.path("tools/test_rail_measure.py"));
     test_step.dependOn(&measure_tests.step);
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
-    test_step.dependOn(&b.addRunArtifact(radio_plan_tests(b, mz_dep, mb.ports.efr32.chips.efr32mg24b220f1536im48.dep)).step);
+    add_radio_tests(b, mz_dep, mb.ports.efr32.chips.efr32mg24b220f1536im48.dep, test_step);
     const kv_trace = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/kv_flash_trace.zig"),
         .target = b.graph.host,
@@ -115,10 +143,13 @@ pub fn build(b: *std.Build) void {
 
     add_radio_rejection_tests(b, mb, test_step);
 
-    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "board_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest", "ble_observer", "ble_selftest" }) |name| {
+    for ([_][]const u8{ "blinky", "sleep_selftest", "boot_selftest", "uart_selftest", "uart_dma_selftest", "spi_selftest", "timer_selftest", "adc_selftest", "board_selftest", "i2c_selftest", "watchdog_selftest", "flash_selftest", "kv_selftest", "crypto_selftest", "rail_link", "rail_measure", "rail_ack", "rail_events", "rail_calls_probe", "rail_engines_selftest", "ieee802154_link", "ieee802154_selftest", "ble_observer", "ble_selftest", "openthread_cli", "openthread_rcp" }) |name| {
         if (sleep_variant != null and !std.mem.eql(u8, name, "sleep_selftest")) continue;
         const bluetooth = std.mem.startsWith(u8, name, "ble_");
-        const radio = bluetooth or std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
+        const cli = std.mem.eql(u8, name, "openthread_cli");
+        const rcp = std.mem.eql(u8, name, "openthread_rcp");
+        if ((cli or rcp) and selected == null) continue;
+        const radio = cli or rcp or bluetooth or std.mem.startsWith(u8, name, "rail_") or std.mem.startsWith(u8, name, "ieee802154_");
         if (selected) |filter| if (std.mem.indexOf(u8, name, filter) == null) continue;
         if (radio and !rail_msla) {
             if (selected != null)
@@ -126,7 +157,7 @@ pub fn build(b: *std.Build) void {
             continue;
         }
         const board = mb.ports.efr32.boards.seeed_xiao_mg24;
-        const storage = std.mem.eql(u8, name, "ble_selftest") or std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest") or std.mem.eql(u8, name, "crypto_selftest");
+        const storage = cli or std.mem.eql(u8, name, "uart_dma_selftest") or std.mem.eql(u8, name, "ble_selftest") or std.mem.eql(u8, name, "flash_selftest") or std.mem.eql(u8, name, "kv_selftest") or std.mem.eql(u8, name, "crypto_selftest");
         const target = if (storage)
             storage_target(b, board, std.mem.eql(u8, name, "crypto_selftest"))
         else if (std.mem.eql(u8, name, "boot_selftest")) blk: {
@@ -140,6 +171,34 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
         });
+        if (cli or rcp) {
+            const support = b.dependency("example_support", .{});
+            const ot = b.dependencyLazy("openthread", .{
+                .target = firmware.exe.root_module.resolved_target.?,
+                .optimize = optimize,
+                .role = if (rcp) "rcp" else @tagName(role),
+                .cli = cli,
+                .commissioner = cli and role == .ftd,
+                // Four KvFlash sectors hold at most 41 maximum-size records.
+                .max_children = @as(u16, 7),
+            }) catch return;
+            firmware.add_app_import("openthread", ot.module("openthread"), .{ .depend_on_microzig = true });
+            if (cli) {
+                const console = b.createModule(.{ .root_source_file = support.path("openthread_console.zig") });
+                console.addAnonymousImport("lines", .{ .root_source_file = support.path("lines.zig") });
+                firmware.add_app_import("openthread_console", console, .{});
+            } else {
+                const baud = b.option(u32, "rcp-baud", "Spinel baud rate (default 460800)") orelse 460800;
+                switch (baud) {
+                    115200, 230400, 460800, 921600 => {},
+                    else => b.getInstallStep().dependOn(&b.addFail("rcp-baud must be 115200, 230400, 460800 or 921600").step),
+                }
+                const options = b.addOptions();
+                options.addOption(u32, "baud", baud);
+                firmware.exe.root_module.addOptions("rcp_options", options);
+                firmware.exe.root_module.addAnonymousImport("spinel_uart", .{ .root_source_file = support.path("spinel_uart.zig") });
+            }
+        }
         if (std.mem.eql(u8, name, "ble_selftest")) {
             const config = b.addOptions();
             config.addOption(?u32, "packets", b.option(u32, "ble-buffer-memory", "Controller packet bytes for the stress sweep"));
@@ -177,9 +236,8 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// The IEEE 802.15.4 self-test with the driver on the simulated radio of the port,
-/// and without the rest of MicroZig.
-fn radio_plan_tests(b: *std.Build, mz_dep: *std.Build.Dependency, port: *std.Build.Dependency) *std.Build.Step.Compile {
+/// Run the self-test and Spinel with the same driver and simulated RAIL.
+fn add_radio_tests(b: *std.Build, mz_dep: *std.Build.Dependency, port: *std.Build.Dependency, test_step: *std.Build.Step) void {
     const config = b.addOptions();
     config.addOption(bool, "asserts", true);
     const drivers = b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/root.zig") });
@@ -197,7 +255,7 @@ fn radio_plan_tests(b: *std.Build, mz_dep: *std.Build.Dependency, port: *std.Bui
         ),
         .imports = &.{.{ .name = "radio_drivers", .module = drivers }},
     });
-    return b.addTest(.{
+    const plan = b.addTest(.{
         .name = "ieee802154-selftest-plan",
         .use_llvm = true,
         .root_module = b.createModule(.{
@@ -214,6 +272,47 @@ fn radio_plan_tests(b: *std.Build, mz_dep: *std.Build.Dependency, port: *std.Bui
             },
         }),
     });
+    test_step.dependOn(&b.addRunArtifact(plan).step);
+
+    // Configure OpenThread only in the child build requested by the test step.
+    if (b.option(bool, "test-spinel", "Configure Spinel host tests") orelse false) {
+        const ot_dep = b.dependencyLazy("openthread", .{
+            .role = .rcp,
+            .target = b.graph.host,
+            .test_profile = @as(u8, 3),
+        }) catch return;
+        const ot = ot_dep.module("openthread");
+        const core = b.createModule(.{
+            .root_source_file = ot_dep.path("test/microzig.zig"),
+            .imports = &.{.{ .name = "drivers", .module = drivers }},
+        });
+        ot.addImport("microzig", core);
+        const uart = b.createModule(.{ .root_source_file = b.path("src/openthread_rcp_uart.zig") });
+        uart.addAnonymousImport("spinel_uart", .{ .root_source_file = b.dependency("example_support", .{}).path("spinel_uart.zig") });
+        const traces = b.createModule(.{
+            .root_source_file = ot_dep.path("test/rcp_tests.zig"),
+            .imports = &.{
+                .{ .name = "openthread", .module = ot },
+                .{ .name = "microzig", .module = core },
+                .{ .name = "uart_fixture", .module = uart },
+            },
+        });
+        traces.addAnonymousImport("receive_contract", .{ .root_source_file = ot_dep.path("test/receive_contract.zig") });
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/openthread_spinel_tests.zig"),
+            .target = b.graph.host,
+            .imports = &.{
+                .{ .name = "traces", .module = traces },
+                .{ .name = "simulated_radio", .module = simulated },
+                .{ .name = "drivers", .module = drivers },
+            },
+        }) });
+        b.step("test-spinel", "Run Spinel traces over simulated RAIL").dependOn(&b.addRunArtifact(tests).step);
+    } else {
+        const spinel = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test-spinel", "-Dtest-spinel=true" });
+        spinel.setCwd(b.path(""));
+        test_step.dependOn(&spinel.step);
+    }
 }
 
 /// Options that an image with the radio must not have. Each fails to compile

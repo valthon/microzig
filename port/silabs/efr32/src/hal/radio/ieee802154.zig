@@ -77,22 +77,38 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
         };
 
         const Want = struct {
-            /// Earliest SFD end that can satisfy the outstanding one-shot.
+            /// A late frame must clear both the operation bound and the
+            /// start of the current request.
+            counts_from: u64 = 0,
             explicit_from: ?u64 = null,
             idle: bool = false,
             idle_suspended: bool = false,
             channel: u8 = 11,
             response_until: ?u64 = null,
             response_channel: u8 = 11,
+            promise: enum { none, behind_window, owed } = .none,
+            after_fault: ?struct { channel: u8, owed: bool } = null,
 
-            // A packet or its ACK can outlive the operation that owned RX.
-            fn resume_explicit(self: *Want, at: u64) void {
-                if (self.explicit_from) |from| self.explicit_from = @max(from, at);
+            fn intent(self: *const Want) ?u8 {
+                return if (self.explicit_from != null or (self.idle and !self.idle_suspended)) self.channel else null;
             }
 
-            fn end_response(self: *Want, now: u64) void {
+            fn withdraw(self: *Want) void {
+                self.explicit_from = null;
+                self.promise = .none;
+            }
+
+            fn save(self: *Want) void {
+                const channel = self.intent() orelse return;
+                const owed = if (self.after_fault) |old| old.channel == channel and old.owed else false;
+                self.after_fault = .{ .channel = channel, .owed = owed or self.promise != .none };
+            }
+
+            fn end_response(self: *Want, at: u64, promote: bool) void {
                 const until = self.response_until orelse return;
-                if (self.channel == self.response_channel) self.resume_explicit(@min(now, until));
+                self.counts_from = @max(self.counts_from, @min(at, until));
+                // A caller that withdraws the intent clears the promise with it.
+                if (promote and self.promise == .behind_window) self.promise = .owed;
                 self.response_until = null;
             }
         };
@@ -155,6 +171,8 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             /// Requested end of the SFD.
             at: ?u64 = null,
             receive_after: bool = false,
+            keep_receive: bool = false,
+            may_open_window: bool = true,
             retries_left: u8 = 0,
             attempt: u16 = 0,
 
@@ -517,6 +535,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             try self.enter();
             defer self.leave();
             if (self.phase == .quarantined) return;
+            self.want.after_fault = null;
             self.disable_live();
             if (self.phase == .quarantined) return error.HardwareFault;
         }
@@ -525,18 +544,17 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             if (self.phase == .disabled) return;
             self.stop();
             if (self.phase == .disabled or self.phase == .quarantined) return;
-            self.drop_wants();
             self.phase = .disabled;
             var wanted = self.desired();
             wanted.paused = true;
             if (!self.give(wanted)) self.raise(.unexpected_disabled);
             self.finish_fault();
+            self.drop_wants();
         }
 
         fn drop_wants(self: *Self) void {
             self.windows.cancel();
-            self.want.explicit_from = null;
-            self.want.response_until = null;
+            self.want.withdraw();
             self.held = false;
             self.recheck_at = null;
         }
@@ -587,6 +605,11 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
                 if (reading.verdict != .unusable or tries == rules.clock_sample_tries) break reading;
             };
             const now = chip.clock.note(reading.time);
+            // The timer may still be pending. Reconcile before foreground
+            // selection or callback delivery, using the deadline as the bound.
+            if (self.want.response_until) |until| if (now >= until) {
+                self.want.end_response(until, true);
+            };
             if (reading.verdict == .stalled and self.phase != .disabled and !self.stopping) self.raise(.clock_stalled);
             return now;
         }
@@ -634,7 +657,13 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             }
             self.in_section = true;
             self.nested = nested;
-            if (!nested) self.finish_fault();
+            if (nested) return;
+            self.finish_fault();
+            // Even a query or a second admission section can beat the timer.
+            if (self.want.response_until != null) {
+                _ = self.time();
+                self.finish_fault();
+            }
         }
 
         fn enter_live(self: *Self) error{ Busy, InvalidState }!void {
@@ -645,7 +674,8 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
 
         fn require_live(self: *Self) error{InvalidState}!void {
             if (self.phase == .disabled or self.phase == .quarantined) return error.InvalidState;
-            _ = self.time();
+            // An open response window was sampled at section entry.
+            if (self.want.response_until == null) _ = self.time();
             self.finish_fault();
             if (self.phase == .disabled or self.phase == .quarantined) return error.InvalidState;
         }
@@ -703,9 +733,6 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
                 self.recheck_at = null;
                 self.held = false;
                 self.windows.advance(now);
-                if (self.want.response_until) |until| if (now >= until) {
-                    self.want.end_response(now);
-                };
                 if (self.calibration_due and (self.phase == .off or self.phase == .rx)) {
                     self.calibration_due = false;
                     // RAIL raises the event again if it still wants one.
@@ -766,6 +793,8 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
         }
 
         fn stop(self: *Self) void {
+            // Keep the promise for recovery until the caller can drop the intent.
+            self.want.end_response(chip.clock.last, false);
             self.begin_stop();
             self.run_latched();
             self.settle();
@@ -808,9 +837,12 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             self.unsettled = false;
             self.stopping = false;
             self.watchdog = null;
+            self.want.save();
+            self.want.end_response(chip.clock.last, false);
             self.drop_wants();
             self.rx_closed = true;
             self.phase = if (!chip.asserted and !self.lost and self.reset_mac()) .disabled else .quarantined;
+            if (self.phase == .quarantined) self.want = .{ .counts_from = self.want.counts_from };
         }
 
         fn reset_mac(self: *Self) bool {
@@ -1009,7 +1041,9 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             if (self.watchdog) |*dog| next = @min(next, dog.at);
             if (self.staged.part != .none) next = @min(next, self.staged.watchdog.at);
             if (self.phase == .ed) next = @min(next, self.scan.next);
-            if (self.op == .transmit and self.tx.waiting and !self.held) next = @min(next, self.tx.due);
+            // A deferred retune cannot postpone a timed commitment.
+            if (self.op == .transmit and self.tx.waiting and (!self.held or self.tx.at != null))
+                next = @min(next, self.tx.due);
             return if (next == std.math.maxInt(u64)) null else next;
         }
 
@@ -1066,9 +1100,8 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
         }
 
         fn wanted_channel(self: *const Self) ?u8 {
-            if (self.want.explicit_from != null) return self.want.channel;
             if (self.want.response_until != null) return self.want.response_channel;
-            if (self.idle_rx()) return self.want.channel;
+            if (self.want.intent()) |channel| return channel;
             return self.windows.wanted();
         }
 
@@ -1180,7 +1213,15 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
         // Transmit
 
         fn transmit(ptr: *anyopaque, request: *const Interface.TxRequest) Error!void {
-            const self = get(ptr);
+            try get(ptr).submit(request, false, true);
+        }
+
+        pub fn transmit_with_poll_response(ptr: *anyopaque, request: *const Interface.TxRequest, allow_poll_response: bool) Error!void {
+            if (!is_channel(request.channel)) return error.InvalidArgument;
+            try get(ptr).submit(request, true, allow_poll_response);
+        }
+
+        fn submit(self: *Self, request: *const Interface.TxRequest, keep: bool, allow: bool) Error!void {
             {
                 try self.enter_live();
                 defer self.leave();
@@ -1192,7 +1233,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             defer self.leave();
             if (!self.is_running()) return error.InvalidState;
             try self.admits(request.tx_at_us == null);
-            try self.admit(request);
+            try self.admit(request, keep, allow);
         }
 
         /// Whether a new operation can begin. One that needs the radio at once
@@ -1246,7 +1287,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             tx.staged = true;
         }
 
-        fn admit(self: *Self, request: *const Interface.TxRequest) Error!void {
+        fn admit(self: *Self, request: *const Interface.TxRequest, keep: bool, allow: bool) Error!void {
             const tx = &self.tx;
             const now = chip.clock.last;
             if (tx.at) |at| if (!rules.is_plannable(now, at)) return error.InvalidArgument;
@@ -1265,7 +1306,8 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
                     tx.due = now;
                 }
             }
-            self.want.end_response(now);
+            tx.keep_receive = keep;
+            tx.may_open_window = allow;
             self.op = .transmit;
             if (!tx.waiting) {
                 self.apply();
@@ -1343,6 +1385,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
                 self.watchdog = null;
                 return false;
             }
+            self.want.end_response(chip.clock.last, true);
             self.enter_channel(tx.channel);
             self.rx_closed = false;
             return true;
@@ -1374,6 +1417,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
                 self.give_power();
                 if (self.stopping or !ready or ask(.start_csma_tx, .{ tx.channel, rail.TxOptions{ .cca_only = true }, tx.csma.? }) != .ok)
                     return self.abandon(.missed);
+                self.want.end_response(chip.clock.last, true);
                 self.enter_channel(tx.channel);
                 return;
             }
@@ -1392,6 +1436,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
                 @as(u32, @truncate(tx.expected)),
                 .abort,
             }) != .ok) return self.abandon(if (tx.at != null) .missed else .failed);
+            self.want.end_response(chip.clock.last, true);
             self.enter_channel(tx.channel);
             self.rx_closed = false;
         }
@@ -1672,7 +1717,9 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             const tx = &self.tx;
             var status = tx.verdict orelse reached;
             const by_stop = self.stopping and tx.verdict == null and (status == .failed or status == .missed);
-            if (chip.asserted) {
+            if (self.unsettled and self.phase == .ack_wait and tx.verdict == null and status != .acked) {
+                status = .no_ack;
+            } else if (chip.asserted) {
                 if (tx.verdict == null) status = .failed;
             } else if (by_stop or status == .aborted) {
                 status = if (self.unsettled and tx.reached_air) .failed else .aborted;
@@ -1683,15 +1730,21 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             self.op = .none;
             self.phase = .rx;
             self.watchdog = null;
-            if (tx.attempt != 0) self.want.resume_explicit(chip.clock.last);
+            if (tx.attempt != 0) self.want.counts_from = @max(self.want.counts_from, chip.clock.last);
             if (tx.at != null) self.windows.transmit_ended(chip.clock.last);
             if (!self.stopping) {
-                self.want.idle_suspended = false;
+                const want = &self.want;
                 if (tx.receive_after) {
-                    self.want.explicit_from = chip.clock.last;
-                    self.want.idle = true;
-                    self.want.channel = tx.channel;
+                    want.end_response(chip.clock.last, true);
+                    const keep = want.promise == .owed or (tx.keep_receive and !tx.reached_air);
+                    if (!keep or want.intent() == null) {
+                        want.promise = .none;
+                        want.explicit_from = chip.clock.last;
+                        want.channel = tx.channel;
+                    }
+                    want.idle = true;
                 }
+                want.idle_suspended = false;
             }
             self.terminal = .{ .tx = status };
         }
@@ -1712,6 +1765,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
                 return error.InvalidState;
             }
             self.enter_channel(channel);
+            self.want.end_response(chip.clock.last, true);
             self.op = .cca;
             self.phase = .cca;
             self.watchdog = .{ .at = chip.clock.last + rules.cca_limit_us };
@@ -1748,6 +1802,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
                 self.phase = .rx;
                 return error.InvalidState;
             }
+            self.want.end_response(chip.clock.last, true);
             self.op = .energy_scan;
             const now = chip.clock.last;
             self.scan = .{ .duration = duration_us, .next = now + rules.scan_sample_us, .settled_by = now + rules.scan_settling_us };
@@ -2268,11 +2323,13 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             // event or the completion of its ACK comes after a renewal.
             if (self.want.explicit_from) |from| {
                 const sync = frame.timestamp_us.?;
-                const response = self.want.response_until != null and frame.channel == self.want.response_channel and
-                    sync < self.want.response_until.?;
                 const during_tx = self.op == .transmit and self.tx.attempt != 0;
-                if (frame.fcs_ok and !self.idle_rx() and frame.channel == self.want.channel and
-                    sync >= from and !response and !during_tx) self.want.explicit_from = null;
+                if (frame.fcs_ok and frame.channel == self.want.channel and self.want.response_until == null and
+                    !during_tx and sync >= @max(from, self.want.counts_from))
+                {
+                    self.want.promise = .none;
+                    if (!self.idle_rx()) self.want.explicit_from = null;
+                }
             }
             if (self.unsettled) frame.timestamp_us = null;
             self.push(.{ .rx = slot });
@@ -2284,7 +2341,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             @memcpy(tx.ack_bytes[0..frame.bytes.len], frame.bytes);
             tx.ack = frame.*;
             tx.ack.bytes = tx.ack_bytes[0..frame.bytes.len];
-            if (tx.plan.possible_data_request and frame.bytes[0] & 0x10 != 0 and !self.want.idle and !self.stopping) {
+            if (tx.may_open_window and tx.plan.possible_data_request and frame.bytes[0] & 0x10 != 0 and !self.want.idle and !self.stopping) {
                 self.want.response_until = self.entered + rules.response_window_us;
                 self.want.response_channel = tx.channel;
             }
@@ -2669,6 +2726,92 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
 
         // Reception requests
 
+        fn withdraw_receive(self: *Self) void {
+            self.want.withdraw();
+            self.want.idle = false;
+        }
+
+        pub fn sleep_after_receive(ptr: *anyopaque, close_poll: bool) Error!void {
+            const self = get(ptr);
+            try self.enter_live();
+            defer self.leave();
+            self.withdraw_receive();
+            if (close_poll) self.want.end_response(chip.clock.last, false);
+            if (self.op == .transmit) {
+                self.tx.receive_after = false;
+                if (close_poll) self.tx.may_open_window = false;
+            }
+            self.conclude();
+            if (self.stopping) return error.InvalidState;
+        }
+
+        /// Only a live intent on this channel survives a platform Receive.
+        fn request_receive(self: *Self, channel: u8, renew: bool) void {
+            const want = &self.want;
+            want.after_fault = null;
+            if (want.response_until != null and want.response_channel == channel) {
+                want.promise = .behind_window;
+            } else if (want.response_until == null and want.intent() == channel) {
+                if (!renew) return;
+            } else {
+                want.end_response(chip.clock.last, false);
+                want.promise = .none;
+            }
+            want.channel = channel;
+            want.explicit_from = chip.clock.last;
+            want.idle_suspended = false;
+        }
+
+        pub fn receive_after_exchange(ptr: *anyopaque, channel: u8) Error!void {
+            if (!is_channel(channel)) return error.InvalidArgument;
+            const self = get(ptr);
+            try self.enter_live();
+            defer self.leave();
+            if (self.op != .none) return error.Busy;
+            self.request_receive(channel, false);
+            self.conclude();
+            if (self.stopping) return error.InvalidState;
+        }
+
+        pub fn receive_intent_channel(ptr: *anyopaque) ?u8 {
+            const self = get(ptr);
+            self.enter_always() catch return null;
+            defer self.leave();
+            return if (self.is_running()) self.want.intent() else null;
+        }
+
+        pub fn is_quarantined(ptr: *anyopaque) bool {
+            const self = get(ptr);
+            self.enter_always() catch return false;
+            defer self.leave();
+            return self.phase == .quarantined;
+        }
+
+        pub fn recover_fault_receive(ptr: *anyopaque, restore: bool) Error!?u8 {
+            const self = get(ptr);
+            try self.enter();
+            defer self.leave();
+            if (!restore) {
+                if (self.is_running() and self.want.response_until == null) _ = self.time();
+                self.want.after_fault = null;
+                if (self.want.idle) self.withdraw_receive();
+                if (self.is_running()) self.conclude();
+                return null;
+            }
+            try self.require_live();
+            if (self.op != .none) return error.Busy;
+            const saved = self.want.after_fault orelse return null;
+            self.request_receive(saved.channel, false);
+            if (saved.owed) {
+                // Enable may already have started idle RX on this channel.
+                if (self.want.explicit_from == null) self.want.explicit_from = 0;
+                if (self.want.response_until == null) self.want.promise = .owed;
+            }
+            self.conclude();
+            if (self.stopping) return error.InvalidState;
+            return saved.channel;
+        }
+
         fn receive(ptr: *anyopaque, channel: u8) Error!void {
             const self = get(ptr);
             if (!is_channel(channel)) return error.InvalidArgument;
@@ -2676,9 +2819,7 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             defer self.leave();
             if (self.op != .none) return error.Busy;
             if (self.active_channel != channel) try self.free_channel(null);
-            self.want.explicit_from = chip.clock.last;
-            self.want.channel = channel;
-            self.want.idle_suspended = false;
+            self.request_receive(channel, true);
             self.conclude();
             if (self.stopping) return error.InvalidState;
         }
@@ -2700,8 +2841,8 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             defer self.leave();
             self.stop();
             if (self.phase == .disabled or self.phase == .quarantined) return error.InvalidState;
-            self.want.explicit_from = null;
-            self.want.response_until = null;
+            self.want.withdraw();
+            self.want.after_fault = null;
             self.want.idle_suspended = true;
             self.windows.sleep();
             self.phase = .off;
@@ -2713,14 +2854,13 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             const self = get(ptr);
             try self.enter();
             defer self.leave();
+            if (self.is_running() and self.want.response_until == null) _ = self.time();
             self.tx.receive_after = false;
-            // Idle reception has served the last request.
-            if (self.want.idle and !on) self.want.explicit_from = null;
+            if (on) {
+                self.want.idle_suspended = false;
+            } else if (self.want.idle) self.want.withdraw();
             self.want.idle = on;
-            if (on) self.want.idle_suspended = false;
-            if (!self.is_running()) return;
-            _ = self.time();
-            self.conclude();
+            if (self.is_running()) self.conclude();
         }
 
         // Queries

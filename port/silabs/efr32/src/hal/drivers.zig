@@ -1,5 +1,5 @@
 const mz = @import("microzig");
-const hal = @import("../hal.zig");
+const hal = mz.hal;
 
 /// TIMER1 clock for shared drivers. Use the HAL's tolerance-aware delays.
 pub fn clock_device() mz.drivers.base.ClockDevice {

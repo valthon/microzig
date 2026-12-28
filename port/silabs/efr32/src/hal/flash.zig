@@ -42,9 +42,9 @@ pub fn image_end() usize {
 }
 
 /// A stationary foreground handle. Use disjoint regions for simultaneously
-/// live handles and keep the backend pointer borrowed by the Store. Keep
-/// LDMA idle and any enabled NMI handler and its vector fetch RAM-safe during
-/// mutations (EFR32xG24 RM §6.3.12).
+/// live handles and keep the backend pointer borrowed by the Store. During
+/// mutations no DMA may read or write flash. Keep any enabled NMI handler
+/// and its vector fetch RAM-safe (EFR32xG24 RM §6.3.12).
 pub const KvFlash = struct {
     pub const Error = FlashError;
     pub const read_size = 4;

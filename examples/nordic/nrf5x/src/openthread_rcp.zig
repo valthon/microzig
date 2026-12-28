@@ -24,9 +24,10 @@ var clock: nrf.drivers.ClockDevice = .{};
 var link: Link = undefined;
 var rcp: Rcp = undefined;
 var logging = false;
+var reset_flags: nrf.power.ResetReason = undefined;
 
 pub fn init() void {
-    _ = board.arm_bootloader_fallback(20_000);
+    reset_flags = board.arm_bootloader_fallback(20_000);
     nrf.init();
 }
 
@@ -48,6 +49,7 @@ pub fn main() !void {
         .eui64 = nrf.ieee802154.eui64(),
         .aes = encrypt_block,
         .transport = link.transport(),
+        .reset_reason = @import("openthread_reset_reason.zig").decode(Rcp.ResetReason, reset_flags),
         .fatal = fatal,
         .bootloader = enter_bootloader,
     });

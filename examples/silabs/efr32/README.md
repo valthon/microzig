@@ -15,6 +15,63 @@ then leaves the chip awake. It reports the lowest and highest of 50 battery
 readings in mV. No battery is needed. USB can put a voltage on the
 empty battery pad. Look for `board_selftest: PASS` at 115200 baud.
 
+## OpenThread node
+
+Select an image explicitly. Both Thread images use the closed RAIL library and
+require acceptance of the Silicon Labs MSLA.
+
+```sh
+zig build -Dexample=openthread_cli -Drail-msla=true -Doptimize=ReleaseSmall
+zig build -Dexample=openthread_cli -Dthread-role=mtd -Drail-msla=true -Doptimize=ReleaseSmall
+```
+
+The default `-Dthread-role=ftd` builds a full device with commissioner support.
+The last four flash pages hold settings for up to seven children. The storage
+self-tests and the flash cases of `uart_dma_selftest` use the same pages and
+can destroy these settings. The node refuses pages that hold another store and
+restarts over and over. Erase them first if the board ran one of those
+self-tests:
+
+```sh
+head -c 32768 /dev/zero | tr '\0' '\377' > erased.bin
+probe-rs download --chip EFR32MG24B220F1536IM48 --binary-format bin --base-address 0x08178000 erased.bin
+```
+
+Open the USB serial port at 115200 baud, 8N1 without flow control. Enter
+`help` for commands or `stats` for radio faults and loop timings. To form a
+network on the FTD, enter these commands one at a time.
+
+```text
+dataset init new
+dataset commit active
+ifconfig up
+thread start
+```
+
+Use `dataset active -x` on the first node and `dataset set active <hex>`
+on another node, then `ifconfig up` and `thread start` there.
+
+## OpenThread radio co-processor
+
+```sh
+zig build -Dexample=openthread_rcp -Drail-msla=true -Doptimize=ReleaseSmall
+```
+
+The serial port carries only Spinel over HDLC. Give `ot-br-posix` this radio
+URL, substituting the bridge's device name on the host.
+
+```text
+spinel+hdlc+uart:///dev/ttyACM0?uart-baudrate=460800
+```
+
+Use `ot-ctl` on the host. Set `-Drcp-baud` and `uart-baudrate` to the same
+value, either 115200, 230400, 460800 (default) or 921600.
+
+`otbr-agent` exits when the co-processor resets, so its service must start it
+again. The systemd unit of `ot-br-posix` does (`Restart=on-failure`). The init
+script that it installs without systemd's development files does not: add a
+drop-in or a unit with `Restart=on-failure` there.
+
 ## Bluetooth LE scan
 
 `ble_observer` scans for Bluetooth LE devices and prints the address, name and
@@ -205,3 +262,27 @@ core registers.
 
 For the UART check, verify that each numbered Drivers UART pair has
 a complete before line and a complete after line.
+
+## XIAO MG24 DMA UART
+
+Build `zig build -Dexample=uart_dma_selftest -Doptimize=ReleaseSmall` and
+load the image with the board's debug probe. SWD remains available. Run
+`python3 tools/uart_dma_selftest.py PORT` with pyserial on the USB bridge.
+The flash cases **erase and program the reserved scratch page** used by
+`flash_selftest`. The script checks all four rates with simultaneous reads
+and writes, then repeats with 1 ms masked pauses and with flash traffic.
+At each rate the host also sends zeros at half speed, restores the rate,
+pauses, checks that the loss counter advanced and verifies 4096 echoed
+bytes without another loss.
+
+Every byte echoes, including commands. A frame consists of NUL, ASCII
+`MG24`, opcode, one argument byte, opcode XOR argument XOR 0xa5, and 0x7e.
+`B` selects 115200, 230400, 460800 or 921600 by index 0–3. The
+board echoes the command and sends `BAUD <rate>` followed by LF at the old
+rate. The host verifies that line before switching. Three seconds without
+a valid command restores 115200. At 115200 only three seconds of silence
+clear an incomplete command. `P` enables
+(1) or disables (0) pauses. With argument zero, `K` keeps the rate active,
+`F` starts a page cycle and `C` appends a decimal line giving received
+octets, losses, pauses, verified pages and flash failures. Send rate and
+counter commands separately and wait for their responses.

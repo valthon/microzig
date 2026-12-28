@@ -110,6 +110,7 @@ pub fn main(init: std.process.Init) !void {
         .entropy = entropy,
         .aes = aes,
         .eui64 = .{ 2, 0, 0, 0, 0, 0, 0, 1 },
+        .reset_reason = .power_on,
         .fatal = fatal,
     });
     defer rcp.deinit();

@@ -23,7 +23,7 @@ pub const Link = struct {
     rx_progress: ?u64 = null,
     rx_discarding: bool = false,
     rx_deadline: u64 = 0,
-    flags_due: u2 = 0,
+    framing: @import("spinel_uart").Framing = .{},
 
     tx: [128]u8 = undefined,
     remaining: []const u8 = &.{},
@@ -110,7 +110,7 @@ pub const Link = struct {
 
     fn discard_rx(self: *Link) void {
         self.len = 0;
-        self.flags_due = 2;
+        self.framing.reset();
     }
 
     fn push(self: *Link, slot: u1, count: usize) void {
@@ -257,20 +257,7 @@ pub const Link = struct {
 
     fn receive(ptr: *anyopaque, buffer: []u8) usize {
         const self = cast(ptr);
-        const marker = @min(@as(usize, self.flags_due), buffer.len);
-        @memset(buffer[0..marker], 0x7e);
-        self.flags_due -= @intCast(marker);
-        var count: usize = 0;
-        // Bound a foreground pass to one complete Spinel command. A literal
-        // flag cannot occur in a frame body without HDLC escaping.
-        for (buffer[marker..][0..@min(buffer.len - marker, self.len)]) |*byte| {
-            byte.* = self.ring[self.head];
-            self.head = (self.head + 1) % self.ring.len;
-            count += 1;
-            if (byte.* == 0x7e) break;
-        }
-        self.len -= count;
-        return marker + count;
+        return self.framing.receive(buffer, &self.ring, &self.head, &self.len);
     }
 
     fn dtr(_: *anyopaque) bool {

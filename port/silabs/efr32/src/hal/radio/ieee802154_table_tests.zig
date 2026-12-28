@@ -660,6 +660,14 @@ const Column = enum {
 };
 
 const Call = enum {
+    retire,
+    close_poll,
+    poll_tx,
+    exchange,
+    intent,
+    restore,
+    discard,
+    quarantine,
     init,
     deinit,
     enable,
@@ -681,6 +689,12 @@ const Call = enum {
         const plain: Interface.TxRequest = .{ .bytes = own, .channel = 11, .max_frame_retries = 0 };
         var request = plain;
         switch (self) {
+            .retire, .close_poll => try Driver.sleep_after_receive(radio.ptr, self == .close_poll),
+            .poll_tx => try Driver.transmit_with_poll_response(radio.ptr, &request, true),
+            .exchange => try Driver.receive_after_exchange(radio.ptr, 12),
+            .intent => try std.testing.expectEqual(if (bench.driver.want.idle and bench.driver.phase != .quarantined) @as(?u8, 11) else null, Driver.receive_intent_channel(radio.ptr)),
+            .restore, .discard => try std.testing.expectEqual(null, try Driver.recover_fault_receive(radio.ptr, self == .restore)),
+            .quarantine => try std.testing.expectEqual(bench.driver.phase == .quarantined, Driver.is_quarantined(radio.ptr)),
             .init => try bench.driver.init(),
             .deinit => try bench.driver.deinit(),
             .enable => try radio.enable(),
@@ -712,13 +726,16 @@ const Call = enum {
     fn cell(self: Call, column: Column) ?Interface.Error {
         const operation: ?Interface.Error = if (!column.is_live()) error.InvalidState else if (column.has_operation()) error.Busy else null;
         return switch (self) {
+            .intent, .quarantine, .discard => null,
+            .retire, .close_poll => if (column.is_live()) null else error.InvalidState,
+            .restore, .exchange => operation,
             .init => error.Busy,
             .deinit => if (column == .quarantined) error.HardwareFault else if (column.has_operation() or column.has_frame()) error.Busy else null,
             .enable => if (column == .quarantined) error.HardwareFault else null,
             .disable => null,
             .sleep, .receive_at => if (column.is_live()) null else error.InvalidState,
             .receive, .transmit_timed => operation,
-            .receive_elsewhere, .transmit, .transmit_elsewhere, .transmit_without_cca, .cca, .energy_scan => operation orelse if (column.has_frame()) error.Busy else null,
+            .receive_elsewhere, .poll_tx, .transmit, .transmit_elsewhere, .transmit_without_cca, .cca, .energy_scan => operation orelse if (column.has_frame()) error.Busy else null,
             .rssi => switch (column) {
                 .rx, .arriving, .waiting, .csma, .csma_arriving => null,
                 .acking, .closed => error.Busy,
@@ -729,7 +746,7 @@ const Call = enum {
 
     fn starts_operation(self: Call) bool {
         return switch (self) {
-            .transmit, .transmit_elsewhere, .transmit_without_cca, .transmit_timed, .cca, .energy_scan => true,
+            .poll_tx, .transmit, .transmit_elsewhere, .transmit_without_cca, .transmit_timed, .cca, .energy_scan => true,
             else => false,
         };
     }
@@ -900,6 +917,58 @@ test "calls that work in every phase" {
         bench.collect();
         try std.testing.expectEqual(@as(usize, @intFromBool(column.has_operation())), bench.seen.terminals());
         try std.testing.expectEqual(@as(usize, 0), bench.seen.count(.fault));
+        try fake.check();
+    }
+}
+
+test "a fault in each live phase settles before a hook uses the handle" {
+    for (std.enums.values(Column)) |column| {
+        if (!column.is_live()) continue;
+        for ([_]bool{ false, true }) |assertion| {
+            errdefer std.debug.print("{t}, assertion {}\n", .{ column, assertion });
+            var fixture: Bench = undefined;
+            try column.reach(&fixture);
+            const radio = fixture.radio;
+            if (assertion) {
+                fake.controls.assert_at = fake.now();
+                fake.run_for(1);
+            } else {
+                fake.controls.refuse = .set_timer;
+                try std.testing.expectError(error.InvalidState, radio.receive_at(11, radio.now_us() + 300, 500));
+            }
+            try std.testing.expectEqual(assertion, Driver.is_quarantined(radio.ptr));
+            try std.testing.expectEqual(null, Driver.receive_intent_channel(radio.ptr));
+            try std.testing.expectError(error.InvalidState, Driver.recover_fault_receive(radio.ptr, true));
+            fixture.collect();
+            try std.testing.expectEqual(1, fixture.seen.count(.fault));
+            try std.testing.expectEqual(@as(usize, @intFromBool(column.has_operation())), fixture.seen.terminals());
+            if (column == .ack_wait) try std.testing.expectEqual(Interface.TxStatus.no_ack, (try fixture.seen.find(.tx_done)).tx_done.status);
+            if (assertion) {
+                try std.testing.expectEqual(null, fixture.driver.want.after_fault);
+            } else {
+                try radio.enable();
+                const saved = try Driver.recover_fault_receive(radio.ptr, true);
+                try std.testing.expectEqual(if (column == .off or column == .closed) null else @as(?u8, 11), saved);
+            }
+            try fake.check();
+        }
+    }
+}
+
+test "each hook is first to settle a pending callback fault" {
+    for ([_]Call{ .retire, .close_poll, .poll_tx, .exchange, .intent, .restore, .discard, .quarantine }) |call| {
+        var fixture: Bench = undefined;
+        try fixture.reach(.off, .none);
+        const radio = fixture.radio;
+        try radio.receive(11);
+        try radio.receive_at(12, radio.now_us() + 1000, 5000);
+        fake.controls.refuse = .set_timer;
+        fake.run_for(1200);
+        try std.testing.expect(fixture.driver.unsettled);
+        const result = call.run(&fixture);
+        if (call.cell(.disabled)) |err| try std.testing.expectError(err, result) else try result;
+        try std.testing.expectEqual(Driver.Phase.disabled, fixture.driver.phase);
+        try std.testing.expectEqual(call != .discard, fixture.driver.want.after_fault != null);
         try fake.check();
     }
 }

@@ -18,6 +18,11 @@ pub fn disable(reg: anytype, limit: clocks.Deadline) Error!void {
     try disable_io(Mmio(@TypeOf(reg)){ .reg = reg }, limit);
 }
 
+/// Recheck after expiry in case a callback interrupted the last poll.
+pub fn wait_bits(register: anytype, comptime names: []const []const u8, comptime set: bool, limit: clocks.Deadline) bool {
+    return clocks.wait_bits(register, names, set, limit) or clocks.wait_bits(register, names, set, .{ .start = limit.start, .budget = 0 });
+}
+
 const Command = enum { enable, disable, clear_triggers, set_divider, clear_tx, start_io, stop_io, phase_high, phase_low };
 const Status = enum { disable_complete, synced, tx_clear, io_enabled, io_disabled };
 
@@ -92,14 +97,14 @@ fn Mmio(comptime Register: type) type {
         fn wait_for(self: @This(), comptime status: Status, limit: clocks.Deadline) Error!void {
             const reg = self.reg;
             const ready = switch (status) {
-                .disable_complete => clocks.wait_bits(&reg.EN, &.{"DISABLING"}, false, limit),
-                .synced => clocks.wait_bits(&reg.SYNCBUSY, &.{
+                .disable_complete => wait_bits(&reg.EN, &.{"DISABLING"}, false, limit),
+                .synced => wait_bits(&reg.SYNCBUSY, &.{
                     "DIV",        "RXTEN",   "TXTEN",    "RXEN",      "RXDIS", "TXEN", "TXDIS", "RXBLOCKEN",
                     "RXBLOCKDIS", "TXTRIEN", "TXTRIDIS", "AUTOTXTEN",
                 }, false, limit),
-                .tx_clear => clocks.wait_bits(&reg.STATUS, &.{"CLEARTXBUSY"}, false, limit),
-                .io_enabled => clocks.wait_bits(&reg.STATUS, &.{ "TXENS", "RXENS" }, true, limit),
-                .io_disabled => clocks.wait_bits(&reg.STATUS, &.{ "TXENS", "RXENS" }, false, limit),
+                .tx_clear => wait_bits(&reg.STATUS, &.{"CLEARTXBUSY"}, false, limit),
+                .io_enabled => wait_bits(&reg.STATUS, &.{ "TXENS", "RXENS" }, true, limit),
+                .io_disabled => wait_bits(&reg.STATUS, &.{ "TXENS", "RXENS" }, false, limit),
             };
             if (!ready) return error.Timeout;
         }
