@@ -1120,6 +1120,28 @@ test "an operation waits for the end of an ACK" {
     };
 }
 
+test "a scan soon after an ACK sends nothing" {
+    var driver: Driver = undefined;
+    for (60..300) |after| {
+        errdefer std.debug.print("{} us after the ACK\n", .{after});
+        const radio = try start(&driver);
+        try radio.receive(11);
+        fake.hear(.{ .bytes = to_us, .channel = 11, .sfd_end = fake.now() + 400 });
+        const ack_end = for (0..5_000) |_| {
+            fake.run_for(1);
+            if (fake.last(.ack, 0)) |ack| if (ack.end) |end| break end;
+        } else return error.NoAck;
+        fake.run_until(ack_end + after);
+        try radio.energy_scan(11, 1_000);
+        fake.run_for(3_000);
+        try std.testing.expect(radio.poll().?.rx.ack_sent);
+        try std.testing.expectEqual(-95, radio.poll().?.energy_scan_done);
+        try std.testing.expectEqual(null, radio.poll());
+        try std.testing.expectEqual(@as(u32, 0), driver.impossible_events);
+        try fake.check();
+    }
+}
+
 test "an operation is refused while a frame that it could cut is in progress" {
     var driver: Driver = undefined;
     for (std.enums.values(Start)) |operation| for ([_]@FieldType(fake.Preemption, "at"){ .state, .start }) |point| for (0..50) |step| for (0..30) |length| {

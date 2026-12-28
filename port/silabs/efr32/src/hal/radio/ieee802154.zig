@@ -1733,6 +1733,12 @@ pub fn Radio(comptime drivers: type, comptime raw: rail.Calls, comptime enhanced
             defer self.leave();
             try self.admits(true);
             try self.free_channel(null);
+            // Without the abort, a scan that starts 160 to 215 us after the end of
+            // our ACK can make RAIL send a frame that nobody asked for (measured).
+            if (!self.stopping and ask(.idle, .{ .abort, true }) != .ok and !chip.asserted) {
+                self.lost = true;
+                self.raise(.radio_timeout);
+            }
             if (self.stopping) return error.InvalidState;
             self.phase = .ed;
             // The scan turns detection off, which ends a frame like a stop.

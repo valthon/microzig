@@ -25,6 +25,10 @@ const most_backoffs = 8;
 /// The receiver stops for the CCA this long before the result.
 const cca_deaf_us = 200;
 const warm_up_us = 100;
+/// Without frame detection, a receiver that starts so long after an ACK sends an
+/// empty frame, which ends so long after the ACK.
+const stray_start_us = [2]u64{ 160, 215 };
+const stray_end_us = 470;
 const stop_effect_us = 30;
 const schedule_lead_us = 150;
 const event_latency_us = 10;
@@ -361,6 +365,8 @@ const World = struct {
     packets_can_wait: bool = false,
 
     receiver_on: bool = false,
+    /// End of the last ACK, until the radio is aborted.
+    ack_ended_at: ?u64 = null,
     /// No new frame begins.
     closed: bool = false,
     channel: u8 = 0,
@@ -849,6 +855,7 @@ fn move_arrival(arrival: *Arrival) void {
             world.air[world.air_len - 1].end = at;
             note_ack_end(.sent);
             raise(.{ .txack_packet_sent = true });
+            world.ack_ended_at = at;
             end_arrival();
         },
     }
@@ -1411,6 +1418,7 @@ fn idle(mode: rail.IdleMode, wait: bool) Status {
         return .ok;
     }
     if (!wait) violate("the radio was aborted without a wait");
+    world.ack_ended_at = null;
     run_for(preempted(.abort));
     stop_transmit();
     while (world.transmit) |tx| {
@@ -1464,6 +1472,13 @@ fn start_rx(channel: u8) Status {
     if (!world.protocol or world.transmit != null) return .invalid_state;
     const cuts = world.channel != channel and world.arrival != null;
     if (cuts) abort_arrival();
+    if (world.ack_ended_at) |ended| if (world.rx_options.disable_frame_detection and
+        world.now >= ended + stray_start_us[0] and world.now <= ended + stray_start_us[1])
+    {
+        // The radio does this for one start in some 200, and here for each.
+        raise_at(.{ .tx_started = true }, world.now + 12);
+        raise_at(.{ .tx_underflow = true }, ended + stray_end_us);
+    };
     tune(channel);
     spend(if (cuts) retune_us else 9);
     return .ok;

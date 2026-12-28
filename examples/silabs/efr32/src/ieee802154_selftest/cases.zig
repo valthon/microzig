@@ -23,6 +23,7 @@ pub const Part = enum {
     timed_tx,
     timed_under_traffic,
     close_rx,
+    scan_after_ack,
     window,
     receive_after,
     csl,
@@ -336,6 +337,7 @@ fn entry(part: Part) Entry {
         .timed_tx => .{ .count = 3 * 3 * 2 * 40 + 4 * 20, .make = timed_tx },
         .timed_under_traffic => .{ .count = 249 * 2 * 3 * 4, .make = timed_under_traffic },
         .close_rx => .{ .count = 301 * 3 * 2 + 100, .make = close_rx },
+        .scan_after_ack => .{ .count = 28 * 150, .make = scan_after_ack },
         .window => .{ .count = 100 + 60, .make = window },
         .receive_after => .{ .count = 60, .make = receive_after },
         .csl => .{ .count = 2 * 2 * 40, .make = csl },
@@ -779,6 +781,19 @@ fn close_rx(digits: *Digits) Case {
         result.injection = .{ .kind = .skip_close };
         result.expect.provoke = .aborted;
     }
+    return result;
+}
+
+/// RAIL can send an empty frame when a scan starts 160 to 215 us after our ACK.
+/// The scan's receiver starts some 30 us after the call. Without the abort, about
+/// 1 scan in 240 sends one, so the part needs thousands of trials.
+fn scan_after_ack(digits: *Digits) Case {
+    const after = digits.sweep(130, 184, 2);
+    var result: Case = .{ .script = .{ .window = 10_000 }, .value = after };
+    result.send(first_us, legacy_to_dut, .acked);
+    // The turnaround, the ACK's preamble and SFD, and its 6 octets.
+    const ack_end = first_us + legacy_to_dut.air_us() + 192 + 160 + 6 * protocol.octet_us;
+    result.calls[0] = .{ .at = ack_end + @as(u32, @intCast(after)), .what = .scan };
     return result;
 }
 
