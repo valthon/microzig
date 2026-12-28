@@ -8,6 +8,11 @@ pub const ring_count = 2;
 /// Two for each ring. The lowest ones, since only these have event inputs and outputs (DS 20.8.19).
 pub const ring_channel_count = 2 * ring_count;
 
+/// The driver's own. The lowest one that no ring needs, since the lowest number goes first in a level (DS 20.6.2.4).
+pub const own_channel = ring_channel_count;
+/// The channels above, for transfers of one block.
+pub const claimable_count = channel_count - 1 - own_channel;
+
 /// The unit of one bus access. Its bytes move together.
 pub const Beat = enum(u2) {
     byte,
@@ -92,7 +97,7 @@ pub const Phase = enum { free, idle, running, stuck };
 /// A free channel for one-block transfers, the highest first.
 pub fn choose_channel(phases: *const [channel_count]Phase) ?u4 {
     var channel: u4 = channel_count;
-    while (channel > ring_channel_count) {
+    while (channel > own_channel + 1) {
         channel -= 1;
         if (phases[channel] == .free) return channel;
     }
@@ -156,8 +161,10 @@ test "the highest free channel is chosen" {
     try expect(10, choose_channel(&phases));
     phases = @splat(.idle);
     try expect(null, choose_channel(&phases));
-    phases[ring_channel_count] = .free;
-    try expect(ring_channel_count, choose_channel(&phases));
+    phases[own_channel] = .free;
+    try expect(null, choose_channel(&phases));
+    phases[own_channel + 1] = .free;
+    try expect(own_channel + 1, choose_channel(&phases));
 }
 
 test "one-block transfers and rings never share a channel" {

@@ -135,8 +135,8 @@ pub const Channel = struct {
     }
 
     /// Requests one beat of a `.software` transfer. The hardware keeps one request. A second one before
-    /// that beat has started can be lost, also through a `trigger` of another channel: the register has
-    /// one bit for each channel, and a write of 0 clears it (DS 20.8.8).
+    /// that beat has started can be lost: the register has one bit for each channel, and a write of 0 clears
+    /// it (DS 20.8.8). Any call of this driver can write it for another channel, and so can its handler.
     pub fn trigger(channel: Channel) void {
         controller.io.request_beat(channel.number);
     }
@@ -204,7 +204,7 @@ pub fn Controller(comptime Io: type) type {
         failed: ?u4 = null,
         /// Transfers that ran while the DMAC lost one.
         suspect: [rules.channel_count]bool = @splat(false),
-        /// Source and destination of the transfer that is there to be lost.
+        /// Source and destination of the driver's own transfer.
         scratch: [2]u32 = @splat(0),
         rings: [rules.ring_count]RingState = @splat(.{}),
 
@@ -297,6 +297,8 @@ pub fn Controller(comptime Io: type) type {
                 .idle => {},
             }
             try self.halt(channel);
+            // The driver's own transfer has selected another one.
+            self.io.select_channel(channel);
             self.descriptors[channel] = descriptor;
             self.callbacks[channel] = transfer.on_done;
             self.suspect[channel] = false;
@@ -501,7 +503,7 @@ pub fn Controller(comptime Io: type) type {
 
             self.quiet_ring(ring) catch return .bus_error;
             const lost = self.may_be_lost(other);
-            self.recover(channel) catch return .bus_error;
+            self.recover() catch return .bus_error;
             self.set_ring_phase(ring, if (lost) .idle else .running);
             self.forget_ring_start(ring);
             self.io.barrier();
@@ -548,7 +550,7 @@ pub fn Controller(comptime Io: type) type {
         fn halt(self: *Self, channel: u4) error{Timeout}!void {
             self.phases[channel] = .stuck;
             try self.quiet(channel);
-            try self.recover(channel);
+            try self.recover();
             self.phases[channel] = .idle;
             self.started &= ~bit(channel);
             self.io.barrier();
@@ -557,7 +559,7 @@ pub fn Controller(comptime Io: type) type {
         /// The same for both channels of a ring.
         fn halt_ring(self: *Self, ring: u1) error{Timeout}!void {
             try self.quiet_ring(ring);
-            try self.recover(rules.ring_channel(ring, 0));
+            try self.recover();
             self.set_ring_phase(ring, .idle);
             self.forget_ring_start(ring);
             self.io.barrier();
@@ -589,8 +591,12 @@ pub fn Controller(comptime Io: type) type {
                 self.io.clear_flags(channel, flags);
                 self.note_failure(channel);
             }
-            // After a bus error ABUSY stays set, whatever happens to the channel.
-            if (self.failed != channel and !self.wait(.channel_written_back, channel)) return error.Timeout;
+            // Not in the data sheet: a channel that is disabled while the DMAC reads its descriptor stays the
+            // active one until another channel is served. After a bus error the recovery does this.
+            if (self.failed == null and !self.io.reached(.channel_written_back, channel)) {
+                try self.move_own_word();
+                self.io.select_channel(channel);
+            }
             if (!self.reset_selected(channel)) return error.Timeout;
         }
 
@@ -601,32 +607,38 @@ pub fn Controller(comptime Io: type) type {
 
         /// After a bus error the DMAC completes the next transfer that it serves, on any channel, without
         /// copying anything. The data sheet does not mention it. This makes one word that nobody needs the
-        /// next transfer. The channel is reset.
-        fn recover(self: *Self, channel: u4) error{Timeout}!void {
+        /// next transfer.
+        fn recover(self: *Self) error{Timeout}!void {
             if (self.failed == null) return;
-            const lost = 0;
-            const copied = 1;
-            self.scratch = .{ copied, lost };
+            try self.move_own_word();
+            // If the word is there, another channel was served first.
+            if (self.scratch[1] == self.scratch[0]) self.suspect_running();
+            self.failed = null;
+        }
+
+        /// Makes the DMAC serve another channel than the last one. When this returns, it holds the descriptor of no
+        /// channel that was stopped before. Leaves its own channel selected.
+        fn move_own_word(self: *Self) error{Timeout}!void {
+            const channel = rules.own_channel;
+            self.io.select_channel(channel);
+            // It still runs if the last attempt has timed out.
+            self.io.disable_channel();
+            if (!self.wait(.channel_disabled, channel)) return error.Timeout;
+            if (!self.reset_selected(channel)) return error.Timeout;
+            self.scratch = .{ 1, 0 };
             self.descriptors[channel] = rules.encode(
                 .{ .fixed = self.io.address_of(&self.scratch[0]) },
                 .{ .fixed = self.io.address_of(&self.scratch[1]) },
                 .word,
                 1,
             ) catch unreachable;
-            self.io.select_channel(channel);
             self.io.set_up_channel(.level3, .software);
             self.io.barrier();
             self.io.enable_channel();
             self.io.request_beat(channel);
             if (!self.wait(.channel_complete, channel)) return error.Timeout;
             if (!self.wait(.channel_written_back, channel)) return error.Timeout;
-            if (!self.reset_selected(channel)) return error.Timeout;
             self.io.barrier();
-            if (self.scratch[1] == copied) {
-                // Another channel was served first.
-                self.suspect_running();
-            }
-            self.failed = null;
         }
 
         /// The recovery finds out only about one error, so one that still waits for it is settled here.

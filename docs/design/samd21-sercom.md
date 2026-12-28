@@ -642,7 +642,7 @@ checked at compile time.
 | I2C default deadline | 50 ms plus twice the wire time | above the hardware limit, for one stretch | `poll` |
 | I2C clock hold we cause | up to 6 ms during a flash erase | DS Table 37-45 | below the 21.5 ms limit |
 | I2C byte at 400 kHz | 23 to 25 µs, 1,100 to 1,200 CPU cycles | rate table above | one handler run per byte. Its length is not known; the self-test measures it |
-| NeoPixel byte | 2.7 µs, 128 CPU cycles | `BAUD` 7 | longest DMA delay allowed: the top priority level waits for one beat |
+| NeoPixel byte | 2.7 µs, 128 CPU cycles | `BAUD` 7 | longest DMA delay allowed: the top priority level waits for the beat in progress, and for one word of [the DMA driver's own](samd21-dmac.md#the-drivers-own-transfer) |
 | NeoPixel frame | 126 bytes, 336 µs; 358 µs at the slowest clock | 4 + 120 + 2 bytes | longest wait of an I2C call for the SERCOM |
 | Configuring a SERCOM again | not known | the self-test measures it | that wait, and step 2 of a frame |
 | SPI byte at 8 MHz | 1 µs, 48 cycles | `BAUD` 2 | two bytes of receive buffer, so 96 cycles of DMA delay |

@@ -36,6 +36,8 @@ const Fault = enum(u5) {
     traffic,
     /// The late handlers did not meet each part of the window.
     not_hit,
+    /// The DMAC still names a channel as active after its stop.
+    still_active,
 };
 
 var faults: u32 = 0;
@@ -55,7 +57,7 @@ pub const Results = extern struct {
     faults: [6]u32 = @splat(0xffff_ffff),
     /// Halves of the rings that ran beside other channels without a pause.
     halves: u32 = 0,
-    /// Transfers of ordinary channels beside rings that ended, and that were stopped.
+    /// Transfers of ordinary channels beside rings that ended, and all that were stopped, also without a ring.
     transfers_done: u32 = 0,
     transfers_stopped: u32 = 0,
     restarts: u32 = 0,
@@ -230,7 +232,7 @@ fn is_below(a: u16, b: u16) bool {
 
 /// Transfers on ordinary channels, which start, move beats and stop at random times.
 const Traffic = struct {
-    slots: [8]Slot = undefined,
+    slots: [7]Slot = undefined,
     done: u32 = 0,
     stopped: u32 = 0,
 
@@ -272,10 +274,19 @@ const Traffic = struct {
     }
 
     fn start(slot: *Slot) void {
-        slot.count = 1 + random(max_beats);
         slot.by_timer = random(2) == 0;
-        slot.result = null;
+        fill(slot, 1 + random(max_beats));
+        begin(slot, @fromBackingInt(@as(u2, @intCast(random(4)))), if (random(2) == 0) .init(note_result, slot) else null);
+    }
+
+    fn fill(slot: *Slot, count: usize) void {
+        slot.count = count;
         for (&slot.source) |*value| value.* = random(1 << 24);
+    }
+
+    /// `slot.by_timer` is set.
+    fn begin(slot: *Slot, priority: dmac.Priority, on_done: ?dmac.Callback) void {
+        slot.result = null;
         @as(*volatile [max_beats + 1]u32, &slot.memory).* = @splat(untouched);
         slot.channel.start(.{
             .source = .{ .increment = @intFromPtr(&slot.source) },
@@ -283,8 +294,8 @@ const Traffic = struct {
             .beat = .word,
             .count = slot.count,
             .trigger = if (slot.by_timer) trigger_timer.trigger else .software,
-            .priority = @fromBackingInt(@as(u2, @intCast(random(4)))),
-            .on_done = if (random(2) == 0) .init(note_result, slot) else null,
+            .priority = priority,
+            .on_done = on_done,
         }) catch return add_fault(.traffic);
         slot.running = true;
     }
@@ -474,6 +485,83 @@ pub fn check_restarts(results: *Results) void {
         const now = @as(*volatile [2][half_length]u16, &counts.buffer).*;
         if (counts.get().ends != ends or !std.meta.eql(buffer, now)) add_fault(.after_stop);
     }
+    stop_in_fetches(results);
+}
+
+/// Stops a ring or an ordinary channel at the trigger at which another channel moves its last beat first. The DMAC
+/// then reads the descriptor of the stopped one, and has nothing else to do afterwards. The time of the call
+/// varies by single cycles over a whole beat, since only a few of them meet the reading.
+fn stop_in_fetches(results: *Results) void {
+    traffic.stop_all();
+    const first = &traffic.slots[0];
+    const channel = &traffic.slots[1];
+    first.by_timer = true;
+    channel.by_timer = true;
+    Traffic.fill(first, 2);
+    Traffic.fill(channel, Traffic.max_beats);
+    for (0..24_576) |i| {
+        // It takes longer than the watchdog's period at 8 MHz.
+        if (i % 4_096 == 0) clear_watchdog();
+        // Before the starts, since a division takes as long as half a beat. A ring must not get to the end of a half.
+        const wait = random(beat_cycles);
+        const steps = random(delay_steps);
+        const ring: ?*Counts = if (i % 2 == 0) &rings[i / 2 % 2] else null;
+        if (ring) |counts| {
+            counts.start() catch return add_fault(.start);
+        } else Traffic.begin(channel, .level2, null);
+        Traffic.begin(first, .level3, null);
+        const start = self_test.cycle_counter();
+        const beat: *const volatile u32 = &first.memory[0];
+        while (beat.* == Traffic.untouched and self_test.cycles_since(start) < 2 * beat_cycles) {}
+        wait_cycles(wait);
+        delay(steps);
+        if (ring) |counts| {
+            counts.stop();
+            results.restarts += 1;
+            const buffer = @as(*volatile [2][half_length]u16, &counts.buffer).*;
+            wait_cycles(beat_cycles);
+            if (active_channel()) |number| {
+                if (number / 2 == i / 2 % 2) add_fault(.still_active);
+            }
+            if (!std.meta.eql(buffer, @as(*volatile [2][half_length]u16, &counts.buffer).*)) add_fault(.after_stop);
+        } else {
+            traffic.stop(channel);
+            const beats = Traffic.moved_beats(channel);
+            wait_cycles(beat_cycles);
+            if (active_channel() == channel.channel.number) add_fault(.still_active);
+            if (beats == 0 or Traffic.moved_beats(channel) != beats) add_fault(.traffic);
+        }
+        if (first.channel.poll() == .done and Traffic.moved_beats(first) == 2) {
+            first.running = false;
+        } else {
+            add_fault(.traffic);
+            traffic.stop(first);
+        }
+    }
+}
+
+fn active_channel() ?u5 {
+    const active = microzig.chip.peripherals.DMAC.ACTIVE.read();
+    return if (active.ABUSY != 0) active.ID else null;
+}
+
+const delay_steps = 32;
+
+/// `steps` cycles and a fixed number more. Not inline, since the compiler takes the assembly for shorter than it is.
+noinline fn delay(steps: u32) void {
+    asm volatile (
+        \\ adr r1, 1f
+        \\ adds r1, r1, %[skipped]
+        \\ adds r1, #1
+        \\ bx r1
+        \\ .balign 4
+        \\ 1:
+        \\ .rept 32
+        \\ nop
+        \\ .endr
+        :
+        : [skipped] "l" (2 * (delay_steps - steps)),
+        : .{ .r1 = true, .apsr = true });
 }
 
 /// The interrupt of one half comes late, at a chosen time.

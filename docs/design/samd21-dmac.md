@@ -45,8 +45,10 @@ In `port/microchip/samd21/src/hal/dmac.zig`:
 - **`CHID` is used only with interrupts masked.** Every `CH*` register belongs to the channel that `CHID`
   selects (DS 20.8.17). The write of `CHID` and the accesses that depend on it are one critical section, in
   the foreground and in every ISR, so a preempting ISR can never redirect an access.
-- **Channels 0 to 3 are for rings, 4 to 11 for transfers of one block.** Only the first four have events. No
-  descriptor has a link: `DESCADDR` is always zero. [The reason](#rings) is a fault of the chip.
+- **Channels 0 to 3 are for rings, 4 is the driver's own, 5 to 11 are for transfers of one block.** Only the
+  first four have events. The driver needs its own one for [a stop](#a-stop-in-a-descriptor-fetch) and
+  [after a bus error](#after-a-bus-error). No descriptor has a link: `DESCADDR` is always zero.
+  [The reason](#rings) is a fault of the chip.
 - **Descriptors are static.** `BASEADDR` and `WRBADDR` point to two arrays of 12 descriptors in SRAM, 384 bytes,
   aligned to 16. The data sheet asks for 64-bit alignment (DS 20.8.15, 20.8.16, 20.10.5) and 16 meets it.
 - **Buffers belong to the DMAC from `start` until a result or `stop`.** Beat-sized alignment is checked.
@@ -68,7 +70,7 @@ In `port/microchip/samd21/src/hal/dmac.zig`:
 
 ## Design tables
 
-These describe transfers of one block, on channels 4 to 11, and what they share with rings.
+These describe transfers of one block, on channels 5 to 11, and what they share with rings.
 
 ### Phases of a channel
 
@@ -77,7 +79,7 @@ These describe transfers of one block, on channels 4 to 11, and what they share 
 | `free` | channel disabled | reset, `release` | `claim` | foreground |
 | `idle` | channel disabled, flags clear | `claim`, a result, `stop` | `start`, `release` | foreground or `on_done` |
 | `running` | enabled; waits for triggers and moves beats | `start` | block end, error, `stop` | whoever takes the flag first in a critical section |
-| `stuck` | unknown | `stop`, the reset in `start` or the recovery from a bus error timed out | `stop` succeeds | caller |
+| `stuck` | unknown | `stop`, the reset in `start` or the driver's own transfer timed out | `stop` succeeds | caller |
 
 ### Ownership
 
@@ -88,9 +90,10 @@ These describe transfers of one block, on channels 4 to 11, and what they share 
 | `started`: a bit for each channel that can have an error flag | `start` sets it, also that of a ring; a result and `stop` clear it | the search for an unhandled error | critical section |
 | `failed`: the channel with the last bus error, until a transfer has been lost to it | whoever finds the error flag; the recovery clears it | every result, `start`, `stop` | critical section |
 | `suspect[12]`: transfers that ran while one was lost | the recovery, and whoever finds a second error before it; `start` clears its own | every result | critical section |
-| `scratch`: source and destination of the recovery's transfer | the recovery, the DMAC | the recovery | critical section |
-| base descriptor `n` | `start` and the recovery, while `n` is disabled | DMAC | channel phase |
-| write-back descriptor `n` | the DMAC while `n` runs | DMAC | channel phase |
+| `scratch`: source and destination of the driver's own transfer | that transfer: CPU before it, then DMAC | the recovery | critical section |
+| channel 4 and its base descriptor | the driver's own transfer, while the channel is disabled | DMAC | critical section |
+| base descriptor `n` | `start`, while `n` is disabled | DMAC | channel phase |
+| write-back descriptor `n` | the DMAC, from `start` until a result is taken or `stop` returns | DMAC | channel phase |
 | `CTRL`, `BASEADDR`, `WRBADDR`, `QOSCTRL` | first `claim` | hardware | critical section; enable-protected (DS 20.6.2.1) |
 | `CHID`, `CH*` | all contexts | all contexts | critical section |
 
@@ -125,7 +128,7 @@ itself.
 | `interrupt` | returns | returns | services every pending channel | returns |
 
 All calls work in the foreground, in an ISR and with interrupts masked. `stop` waits, but only for one
-beat, and after a bus error for one more.
+beat, and for one more of the driver's own after a bus error or in a descriptor fetch.
 
 `trigger` can be used for one request at a time: the next one follows when the beat has started. A first
 request goes to `CHSTATUS.PEND` at once and its bit in `SWTRIGCTRL` stays 0, so a `trigger` of another
@@ -157,15 +160,56 @@ caller.
 
 1. Clear `ENABLE` and wait until it reads 0. The current beat ends first (DS 20.6.3.6).
 2. Read the flags. `TERR` sets `failed`: nobody else has to have seen this error.
-3. Unless this channel is `failed`, wait until `ACTIVE` does not name it with `ABUSY` set, so that the
-   hardware has written its descriptor back (DS 20.8.14).
+3. If no channel is `failed` and `ACTIVE` names this one with `ABUSY` set, the DMAC still holds its descriptor (DS
+   20.8.14). End that [with a transfer of the driver's own](#a-stop-in-a-descriptor-fetch).
 4. Reset the channel. That clears a completion that came first.
-5. If any channel is `failed`, recover.
+5. If any channel is `failed`, recover. That transfer has the effect of step 3 too.
 
 `interrupt` reads `INTPEND`, which names the lowest pending channel and its flags. In one critical section
 per channel it clears those flags, updates the phase and calls `on_done`; for a ring it calls `on_half` after
 the critical section. It repeats until no flag is set, at most 24 times, and then returns; the line stays
 active if more work exists. So a fast channel that restarts itself cannot hold the CPU in one entry.
+
+### The driver's own transfer
+
+One word from `scratch[0]` to `scratch[1]` on channel 4, at level 3, with one software trigger. It first disables
+and resets the channel, which can still run if an earlier attempt has timed out. Then it waits for `TCMPL` and
+until `ACTIVE` does not name channel 4 with `ABUSY` set. All of it is inside the critical section that needs it.
+Its software trigger can cancel a second `trigger` of another channel, as any other `trigger` can.
+
+It has two users: a stop in a descriptor fetch, and the recovery from a bus error. Channel 4 belongs to nobody
+else, so it is always free, and the DMAC always has to change to it.
+
+### A stop in a descriptor fetch
+
+The DMAC holds the descriptor of one channel, the active one. When it changes to another channel, it writes that
+descriptor back if the block has not ended, and fetches the other one's: from the base section for a new block, and
+from the write-back section for one that has begun (DS 20.6.2.5).
+If a channel is disabled during its fetch, no beat moves, `ENABLE` reads 0 at once, and the channel stays the
+active one with `ABUSY` set. A later write of `ENABLE`, the reset of the channel and time do not
+change that. The next beat of any other channel does. The data sheet and the errata do not mention it.
+
+By the data sheet `ABUSY` stands until the descriptor is written back (DS 20.8.14). On a board that write does not
+come in this state, also not when another channel is served. But the DMAC still has the stopped channel as its active
+one, and nothing says what it makes of the descriptor inside it when that channel starts again: a channel that is
+granted twice in a row goes on with that one (DS 20.6.2.5). So `stop` does not return in this state. It gives the DMAC
+another channel to serve. When that transfer is complete, the DMAC holds nothing of the stopped channel, whatever it
+does with it.
+
+This needs no other traffic, so it works for the only channel that is left, which is the case in which `ABUSY`
+would stay for good. Other channels keep running and see one more beat at level 3. A DMAC that
+hangs does not complete the transfer either, and that is a `Timeout`.
+
+What does not do:
+
+| Instead | Why not |
+| --- | --- |
+| wait for `ABUSY` | without another active channel it never ends |
+| `ENABLE` alone, or no wait | `ENABLE` reads 0 while the DMAC still holds the descriptor. The next start would rest on behavior that no document states, and the state can last until the stop after it |
+| the write-back descriptor | is already equal to what the DMAC holds, so it does not show the state |
+| a beat on the stopped channel | a channel that is granted twice in a row goes on with the descriptor inside the DMAC (DS 20.6.2.5), which is the one of the old buffer |
+| any idle channel | all can be running |
+| reset of the DMAC, or `DMAENABLE` | ends or stops all other channels |
 
 ### After a bus error
 
@@ -176,9 +220,7 @@ The data sheet does not describe these two effects:
 - The next transfer that the DMAC serves, on any channel, sets `TCMPL` without having copied anything. The one
   after it is right, and `ABUSY` is clear again.
 
-So the recovery runs a transfer that nobody needs. It is one word from `scratch[0]` to `scratch[1]` on the
-channel that is being stopped, which is disabled and has no owner's transfer at that time, at level 3, with one
-software trigger. It waits for `TCMPL` and for the write-back, and resets the channel. This happens in the
+So the recovery is [the driver's own transfer](#the-drivers-own-transfer), which nobody needs. This happens in the
 critical section that found the error: in the handler, in `poll`, in `stop`, and in `start`, whose reset step
 finds a `failed` that an earlier attempt left. A step that does not end leaves the channel `stuck` and `failed`
 set. The next `start` of an `idle` channel tries again, and so does the next `stop` of a channel that is
@@ -197,7 +239,6 @@ The first two rows can also fail a transfer that is right, because the DMAC does
 The recovery finds out only about one error. If another one is found while `failed` is still set, all running
 channels become `suspect` at once.
 What this means for a ring is [below](#a-ring-and-a-bus-error).
-The recovery's software trigger can cancel a second `trigger` of another channel, as any other `trigger` can.
 
 The image installs `hal.dmac.interrupt` as `microzig_options.interrupts.DMAC`. A `Callback` is
 built with `Callback.init`, which, like `claim_ring`, does not compile without the handler. Drivers that
@@ -211,6 +252,7 @@ the beat in progress plus the channels above it.
 | Level | User | Why |
 | --- | --- | --- |
 | 3 | NeoPixel data | a gap of one byte time corrupts the frame; it runs for about 0.34 ms |
+| 3 | the driver's own transfer | one word, and a critical section waits for it |
 | 2 | rings: audio, both directions | a lost sample is heard; the deadline is one sample, 62 µs at 16 kHz, or one word of the microphone, 29 µs |
 | 1 | SPI receive | bytes are lost when the buffer is full |
 | 0 | SPI and UART transmit | a late byte only makes a gap |
@@ -225,7 +267,7 @@ value is written because the data sheet gives two different reset values for the
 | --- | --- | --- | --- |
 | Beats per block | 1 to 65535 | DS 20.10.2 | `InvalidLength`; the SPI driver splits longer transfers |
 | `stop` | one beat, a few bus cycles | DS 20.6.3.6 | each wait is at most 1,000 reads, then `Timeout` |
-| Recovery from a bus error | one beat at level 3 | arbitration after every beat | the same; inside the critical section |
+| The driver's own transfer, at most one in a `stop` of a channel | the beat in progress and one at level 3 | arbitration after every beat; the lowest number goes first in a level (DS 20.6.2.4), so only rings at level 3 can be before it | four such waits, inside the critical section |
 | Channel and controller reset | bus clock only | DS 20.6.2.2 | wait of 1,000 reads |
 | Pending requests per channel | 1 | DS 20.6.2.6 | a SERCOM request is a level that stays until `DATA` is accessed, so none is lost (DS 26.6.4.1, 27.6.4.1) |
 | Sleep | the DMAC runs in active and Idle 0 | DS 20.6.7 | a deeper sleep mode needs idle channels |
@@ -260,8 +302,8 @@ then one block (DS 20.6.3.4). Its descriptor gives an event at the end of the bl
 
 Linked descriptors would need one channel and no handler to go on. They do not work beside other channels: a
 descriptor that the DMAC fetches for another channel sometimes ends up in the linked one, which then writes
-to that channel's buffer. A stop can also meet the fetch of the next block, and `ACTIVE.ABUSY` then stays
-set until another channel is served. The errata of the SAMD21 name neither. The errata of Microchip's IEEE
+to that channel's buffer. A stop can also meet the fetch of the next block, with the same effect as [in any other
+fetch](#a-stop-in-a-descriptor-fetch). The errata of the SAMD21 name neither. The errata of Microchip's IEEE
 802.15.4 Sub-GHz System-in-Package, whose controller is a SAM L21, have the first one for its DMAC
 (reference 15670), with the pair of channels as the workaround. The quality of service (DS 20.8.7), the
 arbitration levels and the time of a start do not avoid it. One channel that the CPU starts again at each
@@ -272,7 +314,7 @@ A ring needs the DMAC handler; there is no `poll`.
 ### Rules
 
 - **Two rings, on channels 0 to 3.** Only these channels have event inputs and outputs (DS 20.8.19). Speaker and
-  microphone of the Circuit Playground Express need one each. Channels 4 to 11 are for transfers of one block.
+  microphone of the Circuit Playground Express need one each. Channels 5 to 11 are for transfers of one block.
 - **Rings are independent.** Nothing is linked, so ER 1.7.2 does not apply, and they start and stop in any
   order.
 - **A channel is reset each time before it is armed.** A channel that has moved a block and is only enabled
@@ -335,7 +377,7 @@ The two channels of a ring always have the same phase.
 
 | Field | Written by | Read by | Guard |
 | --- | --- | --- | --- |
-| the two descriptors | `start`, while the ring is `idle`; a recovery on one of the two channels, after which the ring does not go on | DMAC, each time that the channel is armed | phase; critical section |
+| the two descriptors | `start`, while the ring is `idle` | DMAC, each time that the channel is armed | phase; critical section |
 | `next_ends[2]`: the half that ends next | `start`, then the handler | handler | critical section |
 | `paused[2]`: the half that ends next began after a pause | `start` clears it, the handler sets it when it starts the ring again, and clears it at the next end | handler | critical section |
 | `on_half`, level and trigger of each ring | `start`, while the ring is `idle` | handler, which copies `on_half` before it calls it, and sets level and trigger each time that it arms a channel | phase |
@@ -403,8 +445,8 @@ The end of a block, in the handler:
    but leave the ring `running`. Then call `on_half` for the other half, with interrupts enabled.
 5. In a third critical section, do steps 3 to 5 of `start`, but give the software event to the channel of
    the half that is due, which is the one of step 3. Set `next_ends` to it, set `paused`, and
-   clear the `suspect` and set the `started` of both channels. The descriptors are still those of `start`: only
-   a recovery overwrites them, and if step 4 had to recover, a beat may be lost and the ring does not go on.
+   clear the `suspect` and set the `started` of both channels. The descriptors are still those of
+   `start`. If step 4 had to recover, a beat may be lost, and the ring does not go on.
 
 `on_half` gets `bus_error`, and steps 4 and 5 do not go on, if a wait does not end (the ring is then
 `stuck`), or if step 4 finds that a beat may be lost to a [bus error](#a-ring-and-a-bus-error) (the ring is
@@ -416,10 +458,10 @@ channel does not stop, the other one is still tried.
 
 ### Costs
 
-A ring takes two channels and two event channels of the twelve. `claim` has eight channels; the drivers of
-the Circuit Playground Express together use fewer. The CPU has to arm a channel in every half, so a ring
-does not run while interrupts are masked for longer than a half. The handler's bound of 24 results per entry
-holds for rings too.
+A ring takes two channels and two event channels of the twelve. `claim` has seven channels, since the driver
+keeps one; the drivers of the Circuit Playground Express together use fewer. The CPU has to arm a channel in
+every half, so a ring does not run while interrupts are masked for longer than a half. The handler's bound of
+24 results per entry holds for rings too.
 
 ## Prior art
 
@@ -434,6 +476,9 @@ holds for rings too.
   interrupts. Adafruit's `ZeroDMA` masks interrupts around `CHID` and gives out channels from 0 upward.
   `atsamd-rs` checks buffers and channels at compile time and leaves flag handling to the application
   unless its async mode is used. This design adds bounded stops.
+- None of these, nor Microchip's ASF, Zephyr, NuttX and CircuitPython, looks at `ACTIVE.ABUSY` when it stops a
+  channel. They clear `ENABLE`, and Harmony and `atsamd-rs` wait until it reads 0. So they start a channel again
+  while the DMAC may still hold its old descriptor. This driver does not rely on that being harmless.
 
 ## Shared patterns
 
@@ -446,7 +491,9 @@ holds for rings too.
 ## Evidence
 
 Host tests in `hal/dmac_rules.zig` and `hal/dmac_tests.zig`, over a register model that applies `CHID`
-selection, flag clearing, enable protection and both effects of a bus error:
+selection, flag clearing, enable protection, both effects of a bus error, and a descriptor that stays in the DMAC
+if its channel is disabled in the fetch, and is written back when another channel is served, which is the worst that
+the data sheet allows:
 
 - descriptor words and end addresses for each beat size and increment, and lengths 0, 1, 65535 and 65536;
 - claims until no channel is left, and after a release;
@@ -455,6 +502,10 @@ selection, flag clearing, enable protection and both effects of a bus error:
 - `on_done` that starts its own channel, from the handler and from `poll`;
 - an ISR that starts a transfer between any two foreground register accesses;
 - `stop` with an enable bit that never clears, then a successful retry; the same for the reset in `start`;
+- `stop` of a channel and of a ring in the fetch, after each number of beats and in each half, with no other channel,
+  beside one that runs, and with a bus error at the same time; a start right after it, whose descriptor
+  and buffer stay its own; a pause of a ring that stops the channel in its fetch; a DMAC that does not serve the driver's
+  own transfer, which gives `Timeout`, and a later `stop` that succeeds;
 - a bus error found by the handler, by `poll` and by `stop`, with a copy after it on the same and on another
   channel; a transfer on another channel that is lost before, during or after each of these is never `done`;
 - a recovery whose transfer does not complete: the channel is stuck, the others' results are doubtful, and a
@@ -487,6 +538,9 @@ Playground Express with silicon revision D:
 - the number of its beats against the number of triggers, from a second timer that runs with the first one,
   while ordinary channels start, end and stop at random times. None may be missing or too many;
 - a stop at a random time and a new start, many times: the first half begins with its first beat;
+- stops of a ring and of a channel around the fetch of their descriptor, which follows the last beat of another channel,
+  in steps of single cycles and with nothing else running: each ends, the DMAC no longer names the channel as active,
+  nothing is written afterwards, and the next start is right;
 - interrupts masked for longer than a half, and until just before or after the end of a half: the ring goes
   on, the half that began late has `paused` when it ends, no other one has, and no half is mixed;
 - both rings at once, started and stopped in each order;
