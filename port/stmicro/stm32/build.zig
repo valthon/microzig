@@ -12,6 +12,7 @@ boards: struct {
     stm3240geval: *const microzig.Target,
     stm32f429idiscovery: *const microzig.Target,
     stm32f303nucleo: *const microzig.Target,
+    wio_e5_dev: *const microzig.Target,
 },
 
 pub fn init(dep: *std.Build.Dependency) ?Self {
@@ -80,6 +81,12 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .imports = hal_imports,
                 },
             }),
+            .wio_e5_dev = chips.STM32WLE5JC.derive(.{
+                .board = .{
+                    .name = "WIO_E5_DEV",
+                    .root_source_file = b.path("src/boards/WIO_E5_DEV.zig"),
+                },
+            }),
         },
     };
 }
@@ -120,7 +127,13 @@ pub fn build(b: *std.Build) !void {
     const data = try b.dependencyLazy("stm32-data-generated", .{});
     const regz = b.dependency("microzig/tools/regz", .{ .optimize = .safe }).artifact("regz");
 
-    add_hal_tests(b, test_step, core, drivers, test_chip_module(b, regz, data, "STM32F303VC"));
+    inline for (.{
+        .{ "STM32F303VC", .{ "STM32F103/drivers.zig", "common/i2c_v2.zig", "common/pins_v2.zig", "common/spi_v2.zig", "common/systick.zig" } },
+        .{ "STM32WLE5JC", .{ "STM32WLE/watchdog.zig", "common/uart_v4.zig" } },
+    }) |entry| {
+        const device, const files = entry;
+        add_hal_tests(b, test_step, core, drivers, test_chip_module(b, regz, data, device), device, &files);
+    }
     try add_usb_tests(b, test_step, core, drivers, regz, data);
 }
 
@@ -130,23 +143,22 @@ fn add_hal_tests(
     core: *std.Build.Module,
     drivers: *std.Build.Module,
     chip: *std.Build.Module,
+    comptime device: []const u8,
+    comptime files: []const []const u8,
 ) void {
     const sources = b.addWriteFiles();
     // Keep relative imports between HAL files within the host test module.
     _ = sources.addCopyDirectory(b.path("src/hals"), "hals", .{});
-    const test_root = sources.add("tests.zig",
-        \\test {
-        \\    _ = @import("hals/STM32F103/drivers.zig");
-        \\    _ = @import("hals/common/i2c_v2.zig");
-        \\    _ = @import("hals/common/spi_v2.zig");
-        \\    _ = @import("hals/common/systick.zig");
-        \\}
-    );
+    comptime var imports: []const u8 = "";
+    inline for (files) |file| imports = imports ++ "_ = @import(\"hals/" ++ file ++ "\");\n";
+    const test_root = sources.add("tests.zig", "test {\n" ++ imports ++ "}\n");
     // Host tests use real peripheral register layouts and portable drivers.
     // ARM interrupt instructions and SysTick registers have host stand-ins.
     const shim = b.createModule(.{ .root_source_file = sources.add("microzig.zig",
         \\pub const chip = @import("chip");
-        \\pub const config = .{ .chip_name = "STM32F303VC" };
+        \\pub const config = .{ .chip_name = "
+    ++ device ++
+        \\" };
         \\pub const mmio = @import("core").mmio;
         \\pub const utilities = @import("core").utilities;
         \\pub const drivers = @import("drivers");
@@ -181,7 +193,7 @@ fn add_hal_tests(
     shim.addImport("drivers", drivers);
 
     const tests = b.addTest(.{
-        .name = "stm32-hal",
+        .name = "stm32-hal-" ++ device,
         .root_module = b.createModule(.{
             .root_source_file = test_root,
             .target = b.graph.host,

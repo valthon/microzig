@@ -284,6 +284,16 @@ fn generate_chips_file(
                 \\
             );
         }
+        // Not the dual-core STM32WL5x, and only the parts with 256 KB of flash. The register data has
+        // wrong RAM regions for the smaller ones (DS13105 Table 2 and 3.5.2).
+        if (std.mem.startsWith(u8, chip_file.name, "STM32WLE") and std.mem.endsWith(u8, chip_file.name, "C")) {
+            try writer.writeAll(
+                \\        .hal = .{
+                \\            .root_source_file = b.path("src/hals/STM32WLE.zig"),
+                \\        },
+                \\
+            );
+        }
 
         try writer.writeAll(
             \\    };

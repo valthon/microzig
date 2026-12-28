@@ -128,6 +128,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [SAMD21 capacitive touch](samd21-touch.md) | PTC measurements, which register facts rest on FreeTouch and how they are tested |
 | [CH32V203 UF2 loader](ch32v203-uf2-loader.md) | resident USB loader for the QT Py CH32V203, watchdog return path, image contract |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
+| [STM32WLE5 port and the Wio-E5 Development Kit](stm32wle5.md) | clocks, time base, serial ports, watchdog, board wiring, flashing and recovery |
 | [EFR32MG24 port and the XIAO MG24](efr32mg24.md) | chip and board, bus security, startup, clocks, time base, flashing and recovery, phases of the port (design) |
 | [EFR32MG24 peripheral drivers](efr32mg24-peripherals.md) | LDMA, UART, SPI, I²C, TIMER, PWM, IADC, watchdog, and internal flash for the key-value store |
 | [EFR32MG24 crypto hardware](efr32mg24-crypto.md) | Secure Engine mailbox, random numbers, SHA-256, P-256, RADIOAES blocks, provider bindings |

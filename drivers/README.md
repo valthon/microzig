@@ -76,6 +76,7 @@ Drivers with a checkmark are already implemented, drivers without are missing:
 - **Sensors**
   - [x] [LIS3DH](../docs/design/lis3dh.md) via `drivers.sensor.LIS3DH.Stream` for I²C FIFO streaming,
     polled acceleration, motion events, relative temperature, and self-test.
+  - [x] LM75A and LM75B via `drivers.sensor.LM75A`: temperature, limits and configuration.
 
 - **Display**
   - [x] SSD1306 (I²C works, [3-wire SPI](https://github.com/ZigEmbeddedGroup/microzig/issues/251) and [4-wire SPI](https://github.com/ZigEmbeddedGroup/microzig/issues/252) are missing)
