@@ -215,6 +215,7 @@ fn add_hal_tests(
         \\    pub const rcc = struct {
         \\        pub const Peripherals = enum { GPIOA };
         \\        pub fn enable_clock(_: Peripherals) void {}
+        \\        pub fn get_clock(comptime _: anytype) u32 { return 48_000_000; }
         \\    };
         \\};
     ) });
