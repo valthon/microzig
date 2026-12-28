@@ -13,7 +13,10 @@ pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
-    .interrupts = .{ .TC3 = .{ .c = on_timer } },
+    .interrupts = .{
+        .TC3 = .{ .c = on_timer },
+        .USB = self_test.usb_interrupt,
+    },
 };
 comptime {
     _ = microzig.export_startup();
@@ -142,7 +145,7 @@ fn measure(comptime pad: ptc.Pad, settings: ptc.Settings) u16 {
 }
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "touch", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -238,6 +241,8 @@ fn registers_hold_values() bool {
 
 /// `SYNC` and `CONVERT` are seen set and then clear.
 fn handshake_works() bool {
+    const window = self_test.quiet();
+    defer window.end();
     // Nobody says which registers cross the clock domains, so one of these is enough. Each is written
     // with what it holds.
     inline for (.{ .CTRLA, .CONVCTRL, .INTCAP }) |register| {
@@ -295,6 +300,8 @@ fn reads_clear_of_limits(comptime pad: ptc.Pad, reading: *Readings) bool {
 }
 
 fn samples_add_up() bool {
+    const window = self_test.quiet();
+    defer window.end();
     for (sample_counts, &record.sample_sums, &record.sample_cycles) |samples, *sum, *cycles| {
         const start = hal.time.get_ticks();
         sum.* = measure(pads[0], .{ .samples = samples });

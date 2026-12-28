@@ -43,7 +43,7 @@ and no second microphone.
 - **The amplifier is on only while the DAC holds a level or plays.** It is off before the
   CPU writes to the DAC, and stays off if a step fails.
 - **Decimation runs in the foreground**, in `read`. It takes more than a millisecond per half, and a handler
-  of that length would lose UART characters and infrared bits, since all handlers have one priority.
+  of that length would lose UART characters and infrared bits, since all handlers but USB's have one priority.
 - **The I2S is disabled when it is reset** (ER 1.10.5): a reset of the chip leaves it so, and `start` turns off
   what an earlier `start` or `stop` left on. Its registers are not touched while their
   `SYNCBUSY` bit is set: such an access is a bus error (DS 29.6.10).
@@ -287,7 +287,8 @@ per half. With interrupts masked it ends with `Timeout`.
 Both rings, their triggers and their clocks are independent, so the two drivers start and stop in any order. Together
 they use both rings of `hal.dmac`, and another `claim_ring` returns `NoChannel`. `start` and `stop` of the output
 wait for `settle_ms`, by default longer than a half of the microphone's ring, so a recording that runs meanwhile
-loses samples, and `read` reports that.
+loses samples, and `read` reports that. What a program with USB has to know is in [SAMD21
+USB](samd21-usb.md#beside-the-speaker-and-the-microphone).
 
 CPU time is about 20 % for the microphone, and up to 2 % for the output at 16 kHz.
 

@@ -127,6 +127,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [SAMD21 infrared](samd21-infrared.md) | carrier and envelope by timers and DMA, capture of received marks, NEC protocol, timer ownership of the port |
 | [SAMD21 audio](samd21-audio.md) | PDM microphone over a DMA ring, decimation; DAC output from a sample queue, amplifier switching |
 | [SAMD21 capacitive touch](samd21-touch.md) | PTC measurements, which register facts rest on FreeTouch and how they are tested |
+| [SAMD21 USB device](samd21-usb.md) | full-speed device behind the shared stack: EP0 arms that do not outlive their SETUP, retirement in place, polled or from its interrupt; the self-tests' console over USB |
 | [CH32V203 UF2 loader](ch32v203-uf2-loader.md) | resident USB loader for the QT Py CH32V203, watchdog return path, image contract |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
 | [STM32WLE5 port and the Wio-E5 Development Kit](stm32wle5.md) | clocks, time base, serial ports, watchdog, board wiring, flashing and recovery |

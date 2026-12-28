@@ -12,7 +12,10 @@ pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
-    .interrupts = .{ .SERCOM1 = .{ .c = Bus.interrupt } },
+    .interrupts = .{
+        .SERCOM1 = .{ .c = Bus.interrupt },
+        .USB = self_test.usb_interrupt,
+    },
 };
 comptime {
     _ = microzig.export_startup();
@@ -161,7 +164,7 @@ fn ok(result: anytype) bool {
 }
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "i2c", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -267,6 +270,8 @@ fn reads_into_two_buffers() bool {
 }
 
 fn keeps_the_bus() bool {
+    const window = self_test.quiet();
+    defer window.end();
     if (!start_read(long_length, null)) return false;
     record.second_start = code_of(Bus.start(accelerometer, chunk_of_address, null, null));
     const undisturbed = ok(finish_read()) and std.mem.allEqual(u8, buffer[0..long_length], identity);
@@ -278,6 +283,8 @@ fn keeps_the_bus() bool {
 
 /// 0 if the read fails.
 fn measure_read(comptime Which: type) u32 {
+    const window = self_test.quiet();
+    defer window.end();
     const start = hal.time.get_ticks();
     if (!ok(Which.write_then_read(accelerometer, &.{who_am_i}, buffer[0..long_length], null))) return 0;
     return @truncate(hal.time.get_ticks() - start);
@@ -298,6 +305,8 @@ fn rate_fits(comptime Which: type, rate_hz: u32, cycles: u32) bool {
 /// Watches the CPU's own time during a read. A gap between two looks is a run of the handler, with its
 /// entry and exit.
 fn measure_handler() void {
+    const window = self_test.quiet();
+    defer window.end();
     // Without a transfer the longest interval is the loop itself.
     const loop = watch(1_000, std.math.maxInt(u32)).longest;
     if (!start_read(long_length, null)) return;
@@ -342,6 +351,8 @@ fn shares_the_sercom() bool {
 
 /// The hardware ends the transaction when the clock was held for too long, here by the masked handler.
 fn times_out() bool {
+    const window = self_test.quiet();
+    defer window.end();
     // The time-out of the call is far away.
     if (!start_read(long_length, 1_000_000)) return false;
     hal.time.sleep_us(500);
@@ -360,6 +371,8 @@ fn times_out() bool {
 /// Reads the identity by GPIO, but stops while the accelerometer drives a 0. That is what a reset in the
 /// middle of a read leaves behind.
 fn frees_a_stuck_bus() bool {
+    const window = self_test.quiet();
+    defer window.end();
     Bus.deinit();
     const present = Wire.start_read();
     // Its first two bits are 0. The second one is on the line.

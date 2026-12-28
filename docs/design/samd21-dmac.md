@@ -329,9 +329,9 @@ A ring needs the DMAC handler; there is no `poll`.
   channel can take one beat for a trigger that did not come. So an owner calls `Ring.stop` first. It starts
   the source last, so that the first trigger finds the ring ready.
 - **`on_half` runs in the handler, outside the critical section.** It has up to a half's time of work, and
-  masked interrupts that long would harm every other driver. The handlers of the drivers have one priority, so
-  `on_half` still delays them; its users keep it as short as their data allows and state the time. No
-  foreground call can come between, since the foreground does not run.
+  masked interrupts that long would harm every other driver. The handlers of the drivers have one priority,
+  and USB's a lower one, so `on_half` still delays them; its users keep it as short as their data allows and
+  state the time. No foreground call can come between, since the foreground does not run.
 - **A half belongs to its owner while `on_half` runs.** The handler arms the channel again only after
   `on_half` has returned. The DMAC can therefore never use a half that is being filled. An owner that works
   on the half later, as the microphone's `read` does, has until the other half ends, and checks that itself.
@@ -411,7 +411,8 @@ The two channels of a ring always have the same phase.
 | `release` | assertion | runs | assertion | assertion |
 
 No call comes from `on_half`, or from an ISR that can interrupt the DMAC handler. The handler can then rely
-on the ring's phase between its critical sections. The drivers of this port give all handlers one priority.
+on the ring's phase between its critical sections. The drivers of this port give all handlers one
+priority, and USB's a lower one.
 
 ### Sequences of a ring
 

@@ -10,7 +10,10 @@ const peripherals = microzig.chip.peripherals;
 
 pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
-pub const microzig_options: microzig.Options = .{ .hal = .{ .clock = self_test.clock } };
+pub const microzig_options: microzig.Options = .{
+    .hal = .{ .clock = self_test.clock },
+    .interrupts = .{ .USB = self_test.usb_interrupt },
+};
 comptime {
     _ = microzig.export_startup();
 }
@@ -113,7 +116,7 @@ fn count_of(input: adc.Input) u32 {
 }
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "adc", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -217,6 +220,8 @@ fn dac_is_ready() bool {
 }
 
 fn takes_its_time() bool {
+    const window = self_test.quiet();
+    defer window.end();
     for (0..16) |_| {
         const start = self_test.cycle_counter();
         const count = count_of(.supply_quarter);

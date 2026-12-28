@@ -475,16 +475,16 @@ the `.osc8m` clock, or `Config.reference`: a generator fed by OSC8M. Under a DFL
 MHz, which reaches 62500 baud. A slower reference is a compile error, since the waits for the block count
 register reads.
 
-**Receive: one interrupt per byte into a ring.** DMA is not used here. The error bits belong to the byte
-about to be read and must be read before it (DS 26.8.8), the block has no idle-line time-out to report a
-partly filled buffer, and an endless DMA ring takes one of the two pairs of channels that audio needs. The block holds two
-characters and receives a third, so the handler may be late by two characters: 174 µs at 115200 baud, 40 µs
-at 500 kbaud. All handlers have the same priority, and the longest one the drivers have is that of the DMAC
-when it starts the next part of a UART's own transmission. By a count of its instructions it takes longer
-than two characters at 1 Mbaud with a 48 MHz clock, so a UART that sends and receives at the same time
-needs a lower rate. Sending alone works up to `f / 16`. `init` enables the receiver only after the pins are
-attached, so it does not take the change of the pin for a start bit. A flash erase masks interrupts for up
-to 6 ms, so bytes that arrive then are lost and reported.
+**Receive: one interrupt per byte into a ring.** DMA is not used here. The error bits belong to the byte about
+to be read and must be read before it (DS 26.8.8), the block has no idle-line time-out to report a partly
+filled buffer, and an endless DMA ring takes one of the two pairs of channels that audio needs. The block
+holds two characters and receives a third, so the handler may be late by two characters: 174 µs at 115200
+baud, 40 µs at 500 kbaud. All handlers but USB's, which is lower, have the same priority, and the longest one
+of them is that of the DMAC when it starts the next part of a UART's own transmission. By a count of its
+instructions it takes longer than two characters at 1 Mbaud with a 48 MHz clock, so a UART that sends and
+receives at the same time needs a lower rate. Sending alone works up to `f / 16`. `init` enables the receiver
+only after the pins are attached, so it does not take the change of the pin for a start bit. A flash erase
+masks interrupts for up to 6 ms, so bytes that arrive then are lost and reported.
 
 **`RXC` is the only SERCOM interrupt that is enabled.** `ERROR` is not needed, because no error comes
 without `RXC`: `FERR` and `PERR` belong to a received byte, and `BUFOVF` needs a full buffer. `COLL` and

@@ -15,6 +15,7 @@ pub const microzig_options: microzig.Options = .{
         .SERCOM0 = .{ .c = Fast.interrupt },
         .SERCOM4 = .{ .c = Plain.interrupt },
         .SERCOM5 = .{ .c = Parity.interrupt },
+        .USB = self_test.usb_interrupt,
     },
 };
 comptime {
@@ -177,7 +178,7 @@ var pattern: [600]u8 = undefined;
 var buffer: [601]u8 = undefined;
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "uart", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -232,6 +233,8 @@ fn run() void {
 /// Sends and receives at the same time, since the length can be above that of the rings. A `write` that waits
 /// for space would leave the bytes that arrive to the receive ring alone.
 fn loops(comptime Which: type, length: usize) bool {
+    const window = self_test.quiet();
+    defer window.end();
     @memset(&buffer, 0xa5);
     var sent: usize = 0;
     var received: usize = 0;
@@ -248,6 +251,8 @@ fn loops(comptime Which: type, length: usize) bool {
 
 /// 0 if it fails.
 fn measure(comptime Which: type) u32 {
+    const window = self_test.quiet();
+    defer window.end();
     if (!ok(Which.write(pattern[0..timed_length], null))) return 0;
     // `write` copies all the bytes before it starts the DMA.
     const start = hal.time.get_ticks();
@@ -278,6 +283,8 @@ fn loops_seven_bits() bool {
 
 /// Nobody takes the bytes while interrupts are masked. The buffer has two, and the shift register one more.
 fn keeps_the_buffer() bool {
+    const window = self_test.quiet();
+    defer window.end();
     {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
@@ -293,6 +300,8 @@ fn keeps_the_buffer() bool {
 }
 
 fn keeps_what_fits() bool {
+    const window = self_test.quiet();
+    defer window.end();
     if (!ok(Fast.write(pattern[0..100], null)) or !ok(Fast.flush(null))) return false;
     hal.time.sleep_us(200);
     record.ring_bytes = @truncate(Fast.read(&buffer, 0) catch 0);
@@ -302,6 +311,8 @@ fn keeps_what_fits() bool {
 
 /// More than the ring, so that a write has to wait for the DMA without its interrupt.
 fn works_masked() bool {
+    const window = self_test.quiet();
+    defer window.end();
     {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
@@ -314,6 +325,8 @@ fn works_masked() bool {
 }
 
 fn streams() bool {
+    const window = self_test.quiet();
+    defer window.end();
     var adapter: hal.drivers.UART_StreamDevice(Plain) = .init(.{ .read = .from_ms(2) });
     const device = adapter.stream_device();
     const start = hal.time.get_ticks();

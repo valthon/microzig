@@ -13,7 +13,10 @@ const sector_size = SPI_NOR.sector_size;
 
 pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
-pub const microzig_options: microzig.Options = .{ .hal = .{ .clock = self_test.clock } };
+pub const microzig_options: microzig.Options = .{
+    .hal = .{ .clock = self_test.clock },
+    .interrupts = .{ .USB = self_test.usb_interrupt },
+};
 comptime {
     _ = microzig.export_startup();
 }
@@ -177,7 +180,7 @@ pub fn init() void {
         recover();
         crash_report.annotate(if (record.recovered == .verified) "restored. " else "NOT RESTORED. ");
     }
-    self_test.init(magic);
+    self_test.init(.{ .name = "spi_flash", .magic = magic, .console = .windows });
     if (Backup.is_valid()) recover();
 }
 
@@ -345,6 +348,8 @@ fn pattern(i: usize) u8 {
 /// The time from here until the end of `restore` is the only one in which the chip lacks the content, so
 /// everything else happens outside.
 fn change(flash: SPI_NOR, sector: u32) void {
+    const window = self_test.quiet();
+    defer window.end();
     enter(.erase);
     var start = hal.time.get_ticks();
     if (!ok(flash.erase_sector(sector))) return mark(.erased, false);

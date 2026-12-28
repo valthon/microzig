@@ -38,8 +38,8 @@ In `port/microchip/samd21/src/hal/eic.zig`:
 - **A callback runs once per flag, with the flag cleared first.** An edge that arrives while the callback runs
   sets the flag again and gives another call. Edges that come faster than the handler runs are merged into
   one: the callback learns that there was an edge, not how many.
-- **Callbacks run in the handler**, at the priority all drivers of this port share. They are short, as
-  those of the DMAC are.
+- **Callbacks run in the handler**, at the priority that all drivers of this port but USB share. They
+  are short, as those of the DMAC are.
 - **Interrupts are edges only.** A level interrupt sets its flag again at once while the level lasts (DS
   21.6.3), so a callback that cannot remove the cause would never leave the handler. A user that needs
   the level reads the pin after attaching and at the end of each service.

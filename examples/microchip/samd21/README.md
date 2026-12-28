@@ -27,6 +27,8 @@
 | `audio_self_test` checks the speaker output's driver with the amplifier off | yes | no |
 | `sound_level` shows on the ten NeoPixels how loud it is at the microphone | yes | no |
 | `microphone_self_test` checks the microphone's driver, and that the microphone hears the speaker | yes | no |
+| `usb_cdc` is a USB serial port that sends back what it receives | yes | no |
+| `usb_self_test` and `usb_self_test_interrupt` check the USB driver, polled and in the interrupt, with a script on the host | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -52,6 +54,9 @@ away from the board while the example starts and measures that.
 In `touch`, each of the first seven NeoPixels stands for a pad, A1 first. Do not touch the pads while the board starts.
 While button A is held, they show how far the highest pad reads above its lowest reading so far: the first LED comes
 on at 32, and each next one at twice as much. The full scale is 16,368.
+
+`usb_cdc` returns to the bootloader when the host opens its port at 1200 baud and closes it, as the Arduino IDE does
+before an upload.
 
 An image can open the drive itself with `microzig.board.reset_to_bootloader()`.
 
@@ -91,6 +96,77 @@ The first four bytes name the test:
 - `FL21`: flash chip
 - `DA21`: audio output
 - `MI21`: microphone
+- `US21`: USB
+
+### Self-test console
+
+While a self-test runs on the Circuit Playground Express, the board is a USB serial port at which the host can ask
+where the test is, and end it. The test does not wait for a host and gives the same result with and without one.
+
+Open the port with any terminal, or use the script `scripts/self_test_console.py`. The commands are lines:
+
+| Command | While the test runs | After its record is written |
+| --- | --- | --- |
+| `status` | answers `test=dma step=ring_beats console=windows state=running` | the same with `state=passed` or `state=failed` |
+| `abort` | ends the test | answers `nothing runs` |
+| `bootloader`, or opening the port at 1200 baud and closing it | ends the test | opens the drive without waiting for the blinks |
+
+A test that is ended this way leaves a [hang record](#hang-record) with its step and the text `aborted by host`, and
+the board opens the drive. `spi_flash_self_test` first puts back what it has changed, as after a hang.
+
+`console` in the answer is the mode of the test:
+
+- `windows`: the console pauses while the test times something, and a command waits until then. All tests but the two
+  below have this mode.
+- `off`: there is no console. `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
+  script](#usb-self-test). With `-Dself-test-clock=osc8m` no test has a console, because USB needs the other clock.
+
+Nothing answers if a test hangs with interrupts masked or in an interrupt handler. Then the watchdog ends it.
+
+Many of the tests take less than a second, so they are done before a host has opened the port. Only `audio_self_test`,
+`dma_self_test`, `microphone_self_test` and `touch_self_test` run for longer. The timed parts of a test can also make
+the host lose the enumeration, and it may then have no port for some seconds or until the board returns. If one of the
+short tests hangs after that, the host may be unable to abort it. The watchdog ends it after about 16 seconds.
+
+The script needs Python 3.8 or later and the package `pyserial` 3.5 or later, on Windows or Linux. Run it from
+`scripts`, before or after you load the image:
+
+```sh
+python self_test_console.py status
+python self_test_console.py watch
+python self_test_console.py abort --at ring_beats --drive E:/
+```
+
+`watch` asks for the status without a pause until the test is over, and exits with 0 if it has passed. A test has to pass
+with that as it does alone. `abort`, `bootloader` and `touch`, which is the close at 1200 baud, can wait for a step
+(`--at`), for the end of the test (`--done`) and for some seconds after that (`--after`).
+
+After each of these three the board leaves USB, but every test also does that by itself in the end. So the script asks
+what proves that the command did it:
+
+- the record of a test that was `aborted by host`, which it reads from the bootloader's drive if `--drive` has its path, or
+- a board that has left sooner than the blinks after a test allow, about 4 s if it passed and 0.8 s if it failed. The
+  script counts from the last request that was answered with `state=running`. A slow host only makes this proof harder.
+
+| Exit status | The script has shown |
+| --- | --- |
+| 0 | that the board has left because of the command. For `status` and `watch`, that all went as expected |
+| 1 | that something is wrong: the board stays, does not answer or answers something else, its record does not fit, or the test that `watch` followed has failed |
+| 2 | nothing, because `pyserial` is missing |
+| 3 | nothing, because the board has left and may have done so by itself. A line says why, and what would prove it |
+
+These cases always end with 3: `abort` after the end of a test, which leaves nothing to abort, and any of the three if
+the test was over at the first answer. Without `--drive` a panic at the moment of the command looks the same as the
+command. `python -m unittest test_self_test_console` runs the tests of the script's own logic.
+
+On a board, run each of these lines. `dma_self_test` lasts long enough for all of them. All but the last must exit with 0:
+
+| Case | Arguments, with `--drive` |
+| --- | --- |
+| while the test loops in the foreground | `abort`, `bootloader` and `touch`, each with `--at ring_beats` |
+| among masked sections and timed ones | `abort`, `bootloader` and `touch`, each with `--at ring_late` |
+| after the test | `bootloader` and `touch`, each with `--done` |
+| after the test, where nothing is left to end | `abort --done` exits with 3 |
 
 ## Startup self-test
 
@@ -349,6 +425,60 @@ and a noisy room.
 At the end the speaker plays a tone of 1,065 Hz for less than half a second, and the microphone must hear it:
 at that frequency the level must be four times as high as beside it. Do not cover the speaker or the
 microphone. The test needs a 48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
+
+## USB self-test
+
+`usb_self_test` checks the USB driver together with a script on the host, and measures what the data sheet does not
+say about the controller. `usb_self_test_interrupt` is the same test with the driver in the USB interrupt. The
+board only needs its USB cable. Run the script before or after you load the
+image:
+
+```sh
+python scripts/usb_self_test.py --log usb_self_test.log
+```
+
+The script finds the device by its strings, runs one step after the other, prints the record, and sends the board
+back to its bootloader. It exits with 0 if every check has passed, 1 if one has failed, 2 if something that it
+needs is missing, and 3 if a check has no result, for example because `--steps` left it out. If it cannot use the
+device, the log has each reason once. It also has the first errors of each step in full, those that the device has seen
+included. The script has tests of its own logic: `python -m unittest test_usb_self_test` in
+`scripts`.
+
+It needs Python 3.8 or later, and:
+
+- **On Windows** 8.1 or later, nothing that has to be installed for most steps. The device has a vendor interface
+  and tells Windows with Microsoft OS 2.0 descriptors to use its own driver WinUSB, which needs no administrator.
+  The script calls `winusb.dll` directly. The last step, `serial`, needs the package `pyserial` 3.5 or later.
+- **On Linux**, write access to the device in `/dev/bus/usb`, and `pyserial` for the last step. The step
+  `suspended` writes to the device's files in `/sys`, so run it as root or leave the step out. Linux also resets
+  the port.
+
+The board never waits for a button. It returns to its bootloader
+
+- when the script has ended the test,
+- after 60 seconds without a host that configures it,
+- after 120 seconds without a command, counted from the first configuration,
+- 30 seconds after the last request or packet of a script that has fallen silent,
+- after a hang or a panic, as described above.
+
+In all of these cases the row in the flash has the measurements up to that point. The first steps check what the driver
+depends on most. If a step fails, the script waits for the device and goes on with the
+next one.
+
+| Step | What happens |
+| --- | --- |
+| `setup_timing` | The host sends requests, and gives some of them up. The test watches the registers with interrupts masked while each SETUP arrives |
+| `late_withdrawal` | The test answers requests by hand. It arms the status as soon as the request has come, and withdraws it after up to 10 µs. None may go out within the time in which the driver withdraws an answer that has come too late |
+| `retire` | The driver takes packets back at swept times. None may be lost or doubled |
+| `withdraw` | The same by hand, without the driver. If `retire` fails and this passes, the fault is in the driver |
+| `clock_with_frames` | The CPU clock against OSCULP32K and against the host's frames |
+| `echo` | Every length from 0 to 130 bytes |
+| `abandoned` | The device answers late at random times, so that the host gives requests up in every stage. The next request must succeed |
+| `halt` | Both endpoints halt during traffic, and the host clears each halt. Then the test sees what a packet does to a halted endpoint whose bank is closed, and to one whose bank is open. The driver always closes it, so the second is a measurement |
+| `load` | Numbered packets in both directions while the DMA controller moves memory, a word every 16 cycles, and the microphone and the NeoPixels run. The interrupt image keeps the USB interrupt off for half of the time while it computes samples. `--load-seconds` sets the length |
+| `suspended` | The host suspends the device twice. The device ends the first suspend, the host the second one. Without a suspend, the checks have no result |
+| `reattach` | The device leaves the bus and comes back several times. The first time it attaches for less than the 100 ms that a host waits, and sends its own resume signal |
+| `serial` | The device comes back as a serial port. The host closes it and opens it again during traffic in both directions, once at 1200 baud. In every other session the script raises DTR only after the port is open, and then every frame must arrive. A program that raises DTR when it opens the port, as pyserial does, can lose the first ones itself |
 
 ## Flash result
 
@@ -954,9 +1084,92 @@ Results are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `ChannelInUse`, 4 `ChannelLocke
 Results are 0 for none, 1 `Busy`, 2 `NotSupported`, 3 `Timeout`, 4 `ChannelInUse`, 5 `ChannelLocked`, 6
 `NoChannel`, 7 `BusError`, 8 `NotRunning`, 9 another error, and 255 not run.
 
+### USB record
+
+The script prints it in words. It also reads the record after each step, so its log has what was measured up to
+then even if the board does not come back. Numbers of samples, errors and other events are 16 bits wide and stop at
+65,535. So do times in CPU cycles.
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `55 53 32 31` (`US21`) |
+| 0x04 | Version, currently 3 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | One byte each: 1 if the driver runs in the interrupt, last step in the order of `Step` in the source, end of the test (below), silicon revision, 0 for A |
+| 0x18–0x24 | CPU cycles in 2,048 periods of OSCULP32K: before the first attach, with the host's frames, suspended, after the resume |
+| 0x28 | CPU cycles in 100 frames of the host |
+| 0x2C–0x2E | Enumerations, and those with more than one address or more than two bus resets |
+| 0x30–0x32 | Milliseconds from an attach to the configuration: the first one, the longest one |
+| 0x34–0x38 | Before and after the first bus reset, one byte each: EPSTATUS of endpoint 1 with every bit set, of endpoint 2 with every bit clear, and of endpoint 0, and EPCFG of endpoint 1 |
+| 0x3C–0x3E | From the last look before a SETUP changed BK0RDY or BK1RDY to RXSTP: samples, longest time in CPU cycles, too long by up to one look at each register |
+| 0x40–0x43 | One byte each: EPSTATUS before that change and at it, times that RXSTP came first, times that it did not come |
+| 0x44–0x4A | From the last look before the first byte of the buffer changed to RXSTP: samples and longest time on an idle endpoint, then after an abandoned status |
+| 0x4C–0x50 | A status that was withdrawn by hand after `RXSTP`, which was cleared before: samples, the longest time in CPU cycles up to which none went out, and the next time in the sweep, 0 if none went out at all |
+| 0x52–0x56 | The same with `RXSTP` still set |
+| 0x58 | Longest time of an EP0 arm by the driver, in CPU cycles with interrupts masked |
+| 0x5A–0x5C | Numbers of the requests that came twice, and gaps in them |
+| 0x5E | Zero |
+| 0x60–0x64 | Packets to a halted endpoint whose OUT bank is closed, one byte each: packets, those that set TRCPT0, moved the toggle, and wrote to the buffer. Then in 16 bits the largest BYTE_COUNT |
+| 0x66–0x6A | The same with an open bank |
+| 0x6C–0x76 | Packets that the driver took back: to the host, sent and not sent, from the host, received and not received, those that ended meanwhile, and errors |
+| 0x78–0x82 | The same by hand |
+| 0x84–0x86 | Echo: packets, errors |
+| 0x88–0x8A | Abandoned requests, errors |
+| 0x8C–0x90 | Halts, wrong packets of the host, wrong packets of the device |
+| 0x92 | Serial port: closes at 1200 baud, of which the script makes one |
+| 0x94–0x9A | Load: packets in 32 bits, times that RAMACER set, wrong packets |
+| 0x9C–0x9F | Load: halves of the microphone's ring, and in one byte each its gaps and overruns |
+| 0xA0–0xA4 | Load: NeoPixel frames, pauses within one, and in 32 bits the blocks of 4 KiB that the DMA controller moved |
+| 0xA8–0xA9 | One byte each: suspends by the host, and the result of the remote wakeup (below) |
+| 0xAA | What the flags did in `suspended`, a mask (below) |
+| 0xAC–0xAE | Remote wakeup: microseconds from the call to the signal, and length of the signal |
+| 0xB0–0xB2 | The same mask for the attachment without a host, and the length of the signal in microseconds |
+| 0xB4–0xB8 | Serial port: sessions, errors, and in 32 bits the frames received |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | The driver takes packets back without losing or doubling one |
+| 1 | The same by hand |
+| 2 | RXSTP sets at most 1 µs after a SETUP takes back the first bank |
+| 3 | RXSTP sets at most 10 µs after the first byte of a SETUP |
+| 4 | A status that is withdrawn within 2.4 µs after RXSTP does not go out, and no request is lost or comes twice |
+| 5 | The driver's arms of EP0 are short enough for that |
+| 6 | The CPU clock is within 0.25 % of the host's |
+| 7 | Each enumeration took one address and at most two bus resets |
+| 8 | The state before the first bus reset was as written. What the reset changes is only recorded |
+| 9 | Echo |
+| 10 | Requests after abandoned ones succeed |
+| 11 | Halts, set and cleared during traffic |
+| 12 | Packets under load, without RAMACER |
+| 13 | The microphone and the NeoPixels keep their deadlines under load |
+| 14 | Suspend and resume by the host, and SUSPEND sets again after a remote wakeup |
+| 15 | Remote wakeup: a signal of 1 to 15 ms, WAKEUP, and frames of the host after it |
+| 16 | Without a host, SUSPEND sets, sets again after a signal, and SOF stays clear |
+| 17 | Without a host, a signal of 1 to 15 ms, and WAKEUP |
+| 18 | Serial port: no session gets data of another one, and none is lost. The close at 1200 baud counts once |
+
+The end is 0 for none, 1 the script, 2 the script over the serial port, 3 no host, 4 no script, and 5 a silent
+script. The remote wakeup is 0 not tried, 1 done, 2 `NotSuspended`, 3 `NotSupported`, 4 `NotConfigured`, 5
+`NotEnabledByHost`, 6 `Timeout`, and 7 no suspend by the host. The bits of the masks are:
+
+| Bit | Seen |
+| --- | --- |
+| 0 | SUSPEND set |
+| 1 | SUSPEND set again after it was cleared, in the same silence |
+| 2 | SUSPEND set again after a signal |
+| 3 | SOF set, or FNUM moved, without a frame |
+| 4–5 | The device's own signal began, and ended |
+| 6 | The signal set WAKEUP |
+| 7 | The signal cleared SUSPEND |
+| 8 | SUSPEND was set when the signal began |
+| 9–10 | The host's frames came back after the signal, and after the suspend that the host ended |
+
 ### Hang record
 
-After a hang or a panic, or if the watchdog did not start, the row holds this 64-byte record instead:
+After a hang or a panic, if the host has ended the test, or if the watchdog did not start, the row holds this 64-byte
+record instead:
 
 | Offset | Field |
 | --- | --- |
@@ -966,5 +1179,5 @@ After a hang or a panic, or if the watchdog did not start, the row holds this 64
 | 0x0C | Step, in the order of `Step` in the source file of that test, from 0 for startup |
 | 0x10 | PM.RCAUSE |
 | 0x14 | Return address of a panic, otherwise zero |
-| 0x18 | Start of the panic message, or `the watchdog does not run`, zero-filled. The flash chip's test puts a note before it |
+| 0x18 | Start of the panic message, `the watchdog does not run`, or `aborted by host`, zero-filled. The flash chip's test puts a note before it |
 | 0x3C | CRC-32/ISO-HDLC of bytes 0x00 through 0x3B |

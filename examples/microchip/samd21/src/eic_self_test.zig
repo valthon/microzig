@@ -15,6 +15,7 @@ pub const microzig_options: microzig.Options = .{
     .interrupts = .{
         .EIC = .{ .c = eic.interrupt },
         .SERCOM1 = .{ .c = Bus.interrupt },
+        .USB = self_test.usb_interrupt,
     },
 };
 comptime {
@@ -129,7 +130,7 @@ fn ok(result: anytype) bool {
 }
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "eic", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -317,6 +318,8 @@ const timer_user = 0x12;
 
 /// The path that a timer capture uses: the line's level, the event system, and TC3.
 fn measures_a_level() bool {
+    const window = self_test.quiet();
+    defer window.end();
     pull(.up);
     if (!ok(eic.attach_event(board.a4, .low))) return false;
     defer eic.detach(board.a4);
