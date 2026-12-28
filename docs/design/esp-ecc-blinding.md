@@ -13,7 +13,15 @@ BLE SMP adapter (`key_pair`, `dh`). For OpenThread, which has a software path, a
 blinded path for one chip, chip revision and optimize mode only after the gates and the on-board
 qualification of that key pass; a key that does not pass binds no secret service, and the decision
 goes to David with the measured numbers. The BLE SMP has no software path and gave the engine its
-private key before this design: it runs on the blinded path on every build (BLE SMP adapter).
+private key before this design: it runs on the blinded path on every build (BLE SMP adapter). The
+Secret policy (amendment) lets an application select another path for both consumers and makes the
+default `secure_only`, the engine's constant-time mode alone, on every chip and revision whose
+Espressif documentation specifies that mode, and `blinded` on every other (Default). David decided
+it on 2026-12-28, OpenThread's use of `secure_only` included (question 4). His answers to questions
+3 and 3a change the binding rule above: under the policy, OpenThread runs on hardware whether or not
+its triple has a record, logging which, and only a passing qualification is recorded, which is the
+parent session's reading of his answer to 3a, not his words (Secret policy, Per consumer). The
+policy is planned, so until it lands nothing below changes.
 
 The software around the engine is part of the claim: the scalar arithmetic, the range checks and
 the curve checks of secret values run in one constant-time P-256 primitive whose object code has no
@@ -21,8 +29,10 @@ conditional branch, predicated instruction or data-indexed memory access in any 
 image binds, and whose entry points no caller can inline (Constant-time primitive). The same
 primitive has replaced std's P-256 field arithmetic in the OpenThread bridge's curve checks, which
 branched on secret points on RV32 (Pre-existing defect). The primitive and the two-call request
-sequence are shared code, so a later provider (the EFR32MG24 Secure Engine of the XIAO MG24)
-supplies only an engine adapter (Shared code).
+sequence are shared code, so a later provider supplies only an engine adapter (Shared code). The
+EFR32MG24 Secure Engine of the XIAO MG24, the candidate ruling (b) names, binds no secret
+multiplication today ([EFR32MG24 crypto](efr32mg24-crypto.md), Secret multiplications are not
+bound), and its BLE SMP gives the engine the private key (Secret policy, Other providers).
 
 It does not claim resistance to power, electromagnetic or fault-injection attacks; its claim is
 CPU-observable timing and control flow, as the CC310 design's
@@ -42,14 +52,24 @@ include it". What each one means here:
    muladd terms, which carry no caller RNG, are blinded with the image RNG (RNG contract), and every
    EC-JPAKE multiplication runs on the blinded path once its key qualifies. Alternatives recorded:
    leave secret muladd in Mbed TLS software (the previous contract), or bind only `mbedtls_ecp_mul`.
-2. **H2 at revision 1.2 or later: open until measured (David asked for real numbers).** The H2
-   qualification runs blinding with `SECURITY_MODE = 1` and blinding alone side by side, same
-   classes, timings, t-tests and counter gate; the choice is David's from those numbers. Until then
-   no H2 secret entry is recorded. Alternatives recorded: the security mode alone (ineligible under
-   §5, which requires blinding), blinding alone, both.
+2. **H2 at revision 1.2 or later: open until measured (David: "test and give me real numbers").**
+   The H2 qualification runs blinding with `SECURITY_MODE = 1` and blinding alone side by side,
+   same classes, timings, t-tests and counter gate, and `secure_only` beside them (Qualification per
+   value). The Secret policy has since decided the H2's default: `secure_only` from revision 1.2,
+   where the TRM specifies the mode, and `blinded` below it (David, 2026-12-28, Default). Entries
+   are per policy: each configuration's passing H2 run in the new pass order is to be recorded as
+   its policy's entry (planned, Record and lookup). A missing entry no longer keeps OpenThread in
+   software (question 3), and a run that does not pass records nothing (the parent session's reading
+   of question 3a), so bench #20's H2 runs leave both blinded configurations with no record, run on
+   hardware (Open questions). Alternatives recorded: the security mode alone (ineligible under §5 as
+   it stood, which required blinding; the §5 amendment, now decided, admits it), blinding alone,
+   both.
 3. **ESP BLE SMP on the blinded path in this stack (David).** `smp_hardware.zig` `key_pair` and
    `dh` call `multiply_blinded` with the SMP's own RNG and get their own qualification (Evidence).
-   Alternative recorded: a separate issue after the Thread work.
+   Alternative recorded: a separate issue after the Thread work. The Secret policy (amendment)
+   routes the SMP through the HAL's `multiply_secret`, which runs the image's policy: the default,
+   `secure_only` where the chip's documentation specifies the mode and `blinded` elsewhere, or the
+   value the application selects (Secret policy, Default, Per consumer).
 
 Two rulings from coordination with the XIAO MG24 (EFR32MG24) Thread work, which reuses this
 design's shared code. They are not David's decisions; the case each one sends to David is named.
@@ -135,19 +155,26 @@ to a new file or to an existing one).
 - `examples/espressif/esp/src/ecc_provider.zig`, done: `run`, `deployed_run` and `kat_run` take
   the `provider.Rng`; the adapter's RNG context keeps the C status (RNG contract); `deployed_run`
   sends a `secret` request to `blinded_run` where the binding holds a secret cost and the image is
-  not the KAT image (`serves_secret`). In an image built with `ecc_security_mode` (the H2
-  qualification image only; any other image refuses the option at compile time) `security_mode`
-  sends `blinded_run` to `multiply_blinded_security_mode` while it is set; no other image has the
-  setting.
+  not the KAT image (`serves_secret`). In an image whose `ecc_configs` is anything but `blinded`
+  alone (the H2 qualification images only; any other image refuses the option at compile time) `config`
+  sends `blinded_run` to `multiply_blinded_security_mode` for `blinded_secure` and to
+  `multiply_secure_only` for `secure_only`; no other image has the setting.
 - `examples/espressif/esp/src/ecc_binding.zig:Entry`, done: gains `secret_max_us`, refused at zero
-  and under Debug.
+  and under Debug. The Secret policy keys secret entries by policy, and an entry gives the cost and
+  the record status the start log prints instead of gating the hardware path; only a passing run
+  is recorded (the parent session's reading of question 3a) (Record and lookup); planned.
 - `examples/espressif/esp/src/ecc_feasibility.zig`, `ecc_feasibility_rules.zig`, done: the gates
   and the feasibility modes on the C6, and the `qualify` mode, the secret qualification of a key on
   the C6 and the H2, built as `openthread_ecc_qualify` (both chips) and
-  `openthread_ecc_qualify_secure` (H2, with `ecc_security_mode`) (Evidence, Qualification, per
-  key). `ecc_kat.zig` keeps the public qualification and declines `secret` requests.
+  `openthread_ecc_qualify_secure` and `openthread_ecc_qualify_secure_only` (H2, by `ecc_configs`)
+  (Evidence, Qualification, per key). `ecc_kat.zig` keeps the public qualification and declines `secret` requests.
 
 ## Invariants
+
+These hold for the blinded path, every image's path today. The Secret policy keeps each of them
+under `blinded`, the default where the chip's documentation does not specify the security mode,
+except the OpenThread record rule below, and lists, per value, the ones another value changes, the
+default `secure_only` included (Secret policy, Invariants this amendment changes).
 
 - The accelerator never receives the secret scalar `k`. It receives `r` and `s = k·r⁻¹ mod n`,
   with `r` drawn for this request and never reused, `r ∉ {0, 1, k}`.
@@ -173,9 +200,18 @@ to a new file or to an existing one).
   clocked, before reset and power-down, on every path that wrote it (Release).
 - An OpenThread secret request on a chip, revision or optimize mode without a qualified secret
   entry never reaches the accelerator: the record holds no secret entry and the request runs in
-  software as today, by capability selection before acceptance.
+  software as today, by capability selection before acceptance. Under the Secret policy (planned)
+  this rule goes, by David's answers to questions 3 and 3a: a missing entry, or one for another
+  revision or eFuse state, no longer keeps the request off the accelerator, and only a passing run
+  is recorded (the parent session's reading of 3a); the start log says that the (chip, revision,
+  policy) has no record, and the cost is the no-entry cost, which the provider sets at start
+  (Record and lookup; recommended `test_cost`, open for David, Cost without an entry). A target
+  and optimize mode that fail Gate G1, and Debug, still bind no secret service (Per consumer).
 - A BLE SMP request reaches the accelerator only through `multiply_blinded`, on every build: the
-  private key never passes through `hal.ecc.multiply` (BLE SMP adapter).
+  private key never passes through `hal.ecc.multiply` (BLE SMP adapter). Under the Secret policy the
+  SMP reaches it only through `multiply_secret`, which runs the image's policy
+  (`multiply_secure_only` under the default where the chip's documentation specifies the mode,
+  `multiply_blinded` elsewhere); the private key still never passes through `hal.ecc.multiply`.
 
 ## Design tables
 
@@ -197,7 +233,7 @@ Why this one. The accelerator constrains the choice:
 | Randomized projective coordinates of the input (Coron 1999; the CC310's secret mode, Mbed TLS `ecp_randomize_jac`, `ecp.c:1679-1720`) | Every multiplication mode takes an affine point; the Jacobian modes complete `Z = 1` in hardware (C6 TRM v1.2 §20.4.2.4; H2 TRM v1.2 §20.4.2.4). |
 | Additive splitting `k = k₁ + k₂`, two calls on `P`, software addition | Both calls see `P`, which is secret in EC-JPAKE's last multiplication (`ecjpake.c:749-750`), and it needs a constant-time point addition and affine conversion in software. |
 | H2 point addition or modular division (H2 TRM v1.2 §20.4.2 Table 20.4-2 modes 5, 11) | §20.4.3 promises constant latency only for modes 0, 3, 4 and 7; the C6 has neither mode. |
-| H2 security mode alone | Ineligible under §5 (a whole provider must blind with an RNG), absent on the C6 (`SECURITY_MODE` reserved, C6 TRM v1.2 §20.9 Register 20.5) and on H2 before 1.2 (ESP32-H2 Errata v1.4 §3.12, ECC-11400). |
+| H2 security mode alone | Not a scheme of the blinded path: absent on the C6 (`SECURITY_MODE` reserved, C6 TRM v1.2 §20.9 Register 20.5) and on H2 before 1.2 (ESP32-H2 Errata v1.4 §3.12, ECC-11400), and ineligible under §5 as it stood (a whole provider must blind with an RNG). The Secret policy makes it a value of its own, `secure_only`, and the default where the chip's documentation specifies the mode, the H2 from 1.2 among them, for the BLE SMP and for OpenThread under the §5 amendment (David, 2026-12-28; Secret policy, Default). |
 | Padding to a fixed time or dummy operations (ESP-IDF `CONFIG_MBEDTLS_HARDWARE_ECDSA_SIGN_MASKING_CM`, `..._CONSTANT_TIME_CM`, v6.1.1 `components/mbedtls/Kconfig`) | Hides the duration, not the dependence; kept as an option if a key fails with blinding (Open questions). |
 
 **What each call sees, and what a timing test can see.** Write the request's time as
@@ -272,8 +308,12 @@ grown into the module, under the same gate.
 ### Shared code (`p256-ct`)
 
 Ruling (b): everything a provider's secret path needs that is not its engine lives in
-`modules/p256-ct`, so the EFR32MG24 Secure Engine provider (XIAO MG24, Cortex-M33; prospective)
-reuses it with only an engine adapter.
+`modules/p256-ct`, so a later provider reuses it with only an engine adapter. The candidate is the
+EFR32MG24 Secure Engine (XIAO MG24, Cortex-M33), and it is prospective for secret service only:
+its public multiplication, `DH` and `CREATE_KEY` are implemented and board-tested without
+`p256-ct`, it binds no secret multiplication, and its `DH` returns the product to the host, so an
+adapter would also need its own answer to where `Q` lives (the engine contract below;
+[EFR32MG24 crypto](efr32mg24-crypto.md), Secret multiplications are not bound).
 
 | Piece | Where |
 | --- | --- |
@@ -433,7 +473,10 @@ Errors: every `multiply_blinded` error, a fault in `hal.ecc.verify` and a failed
 controllers answer as they answer `-1`); they return `-1` when key material is unavailable
 (`can_use_keys`), as before. There is no software path and no binding: the SMP runs blinded on
 every chip, revision and optimize mode, since the path it replaces gave the engine the private key
-itself. The BLE SMP qualification (Evidence) measures that path; it does not gate it.
+itself. The BLE SMP qualification (Evidence) measures that path; it does not gate it. This holds
+under `blinded`; under the Secret policy the SMP runs the image's policy, whose default is
+`secure_only` where the chip's documentation specifies the mode, and how it runs and logs each value
+is that section's (Default, Per consumer).
 
 The blinded request writes `p256-ct`'s `scrub_bytes` (1536) and `engine_scrub_bytes` (512) of
 stack below its frame in the tasks that run SMP: the controller task, for the opt-in hooks, and the
@@ -492,9 +535,9 @@ Other ESP code that touches secrets through std P-256 or variable-time code, fou
 
 | Site | Secret | Fix in this stack |
 | --- | --- | --- |
-| `hal/ecc.zig` `multiply_mode`: `std.mem.order` and `allEqual` on the scalar, `canonical` on the point | SMP's private key and peer point today; EC-JPAKE's `P` if reused | secret callers use `multiply_blinded`, whose checks are `p256-ct` masks; `multiply_mode` stays for public callers |
+| `hal/ecc.zig` `multiply_mode`: `std.mem.order` and `allEqual` on the scalar, `canonical` on the point | SMP's private key and peer point today; EC-JPAKE's `P` if reused | secret callers use `multiply_blinded`, whose checks are `p256-ct` masks; `multiply_mode` stays for public callers. Under the Secret policy they use `multiply_secret`, whose one-call values also check the scalar with `p256-ct`'s `scalar_check` and never call `multiply_mode` |
 | `smp_hardware.zig` `key_pair`: `std.mem.eql` of the private key with the debug key | the private key | constant-time equality mask, verdict branched on |
-| `smp_hardware.zig` `key_pair`, `dh`: `ecc.multiply` with the private key | the private key | `multiply_blinded` (decision 3) |
+| `smp_hardware.zig` `key_pair`, `dh`: `ecc.multiply` with the private key | the private key | `multiply_blinded` (decision 3); under the Secret policy `multiply_secret`, which by default runs `multiply_secure_only` where the chip's documentation specifies the mode and `multiply_blinded` elsewhere (Default) |
 | `selftest_ecc.zig`, `ecc_kat_rules.zig` (std P-256) | none: fixed test vectors in test images | none |
 | `drivers/src/ble/smp.zig` `TestCrypto` (std P-256) | none: host-test fake | none |
 
@@ -540,7 +583,7 @@ is powered and clocked; after a `Timeout` the reset pulse stops the engine befor
 | Verification false | — | — | — | `InvalidPoint`: fault | `InvalidPoint`: fault | — | with `CALC_DONE` |
 | Poll bound reached | — | — | — | `Timeout`: fault | `Timeout`: fault | reset pulse before zeroing | n/a |
 | Result fails curve check | — | — | — | — | — | fault (bridge; SMP `CryptoFailed`) | n/a |
-| Revision differs from the bound one | `unavailable` before Draw (`Whole.run`) | | | | | | n/a |
+| Revision differs from the bound one | today `unavailable` before Draw (`Whole.run_blinded`); under the Secret policy (planned) the request runs, and one log line per boot names the entry's revision and the chip's and says the board's revision has no record (Secret policy, Failures name the revision) | — | — | — | — | — | n/a |
 
 A fault follows the image's policy, `retry_software` on both ESP Thread images
 ([OpenThread §5](openthread.md#5-one-hardware-crypto-provider), Faults): the dispatcher reruns the
@@ -610,7 +653,7 @@ row is done but `selftest_ecc.zig`'s, which is planned, and the EFR32MG24 row, w
 | BLE SMP `smp_hardware.zig`, `controller_p256.zig` | `ecc.multiply`, unblinded, `std.mem.eql`; the controller's hooks in every BLE image, their peer checked only inside `ecc.multiply` | `smp_p256.zig` over `multiply_blinded` with `random`; constant-time debug-key test and result check; the peer key checked by `hal.ecc.verify` on both entries; the hooks only with `hal.radio.ble_controller_p256`, `Declined` otherwise, done | all errors `CryptoFailed`; the opt-in hooks return `sm_key_err`, 0x12 for a peer key off the curve, or `-1` without key material; `Declined` returns `-1` |
 | H2 clocks | panics on change while owned | unchanged rule | — |
 | `hal.ecc` `multiply_blinded` | — | `p256_ct.Blinded` over the ESP engine adapter | engine errors after `begin` are faults and still run `end` |
-| EFR32MG24 Secure Engine provider (prospective, Thread on the XIAO MG24) | not designed | `p256_ct.Blinded` over its own engine adapter; the core for its checks; G1 on Cortex-M33; its own qualification per key, the point class included | the engine contract above; its design names where `Q` lives and its on-chip counters |
+| EFR32MG24 Secure Engine provider (Thread on the XIAO MG24) | public multiplication, `DH` and `CREATE_KEY` implemented and board-tested without `p256-ct`; secret multiplications not bound ([EFR32MG24 crypto](efr32mg24-crypto.md), Secret multiplications are not bound); `SMP_Crypto` gives the SE the private key | prospective, for secret service only: `p256_ct.Blinded` over its own engine adapter; the core for its checks; G1 on Cortex-M33; its own qualification per key, the point class included. Needs first a contract that admits the SE (that document's condition) and an answer to where `Q` lives, since `DH` returns its product | the engine contract above; its design names where `Q` lives and its on-chip counters |
 
 ## Prior art
 
@@ -638,7 +681,10 @@ row is done but `selftest_ecc.zig`'s, which is planned, and the EFR32MG24 row, w
   as is. v6.2-beta1's `ecc_alt.c` is the same file; its `esp_ecc.c` adds `curve_from_len`. Only the
   default branch adds range checks of the scalar (`esp_ecc.c`), and its coordinate checks in
   `ecc_alt.c` use `mbedtls_mpi_cmp_*`, which is not constant time. None blinds. This design differs
-  because §5 does not accept an engine mode in place of blinding, and the C6 has no such mode.
+  because §5 does not accept an engine mode in place of blinding, and the C6 has no such mode. The
+  Secret policy's §5 amendment, which David decided on 2026-12-28, changes the first for
+  `secure_only` only, on a chip and revision whose documentation specifies the mode (OpenThread §5
+  and the one-call values).
 
 ## Shared patterns
 
@@ -657,8 +703,15 @@ everywhere and F2 in the one image, is bench #17 (XIAO ESP32-C6): its noise sets
 below, and its Q-window probe found the C6 residue that release now zeroes. Bench #18 ran F2 at
 those counts and bench #19 the `main` mode under G3's A/A rules, both on XIAO ESP32-C6. The
 secret qualification exists as the KAT image's third mode, `qualify` (`openthread_ecc_qualify`
-for the XIAO ESP32-C6 and the ESP32-H2, `openthread_ecc_qualify_secure` for the ESP32-H2), and has
-not run on a board. The BLE SMP qualification and the host tests below still marked planned are
+for the XIAO ESP32-C6 and the ESP32-H2, `openthread_ecc_qualify_secure` and
+`openthread_ecc_qualify_secure_only` for the ESP32-H2). Bench #20 ran `openthread_ecc_qualify` on
+a XIAO ESP32-C6 and `openthread_ecc_qualify_secure` on an ESP32-H2-Zero: the C6 qualified `blinded`,
+and the H2 qualified neither of its configurations, because G3's control did not detect there
+(Qualification, measured). Bench #24 ran `openthread_ecc_qualify_secure_only` on an ESP32-H2-Zero at
+v1.2: every part `secure_only`'s verdict needs under Gates per path passed; the run's own verdict
+line, printed under the earlier rule that required G3, failed on G3, whose Prepare t was at or over
+the threshold, a result that bears on the H2's blinded configurations, whose path runs Prepare
+(Secret policy, Values). The BLE SMP qualification and the host tests below still marked planned are
 the plan the rest of the implementation's evidence follows.
 
 - **Gate G1, disassembly (host, per commit).** Build an object with `-ffunction-sections` (each
@@ -1217,8 +1270,9 @@ the plan the rest of the implementation's evidence follows.
     set. Otherwise the work stops and goes to David with the t values and costs.
 - **Qualification, per key.** The `qualify` mode of the KAT image, built as
   `openthread_ecc_qualify` (XIAO ESP32-C6 and ESP32-H2, blinding alone) and
-  `openthread_ecc_qualify_secure` (ESP32-H2 only, with the `ecc_security_mode` build option: a
-  build option of this image, not a shipped default), on each chip, revision and optimize mode to
+  `openthread_ecc_qualify_secure` (ESP32-H2 only, `blinded` and `blinded_secure`) and
+  `openthread_ecc_qualify_secure_only` (ESP32-H2 only, `secure_only`), the configurations named by
+  each image's `ecc_configs` build option (a build option of these images, not a shipped default), on each chip, revision and optimize mode to
   bind. Its one input is the abort line; it stops at its time limit (210 minutes per configuration)
   and rests as the feasibility images do. In order:
   - G2 and G3 with their controls and A/A steps, as in `main`: they time the software core, which no
@@ -1251,18 +1305,66 @@ the plan the rest of the implementation's evidence follows.
   numbers, and no masking is added before he has them (Secret point). Per class the image prints:
 
   ```
-  ESPECC whole_ttest_provider <class> config=<blinded|blinded_secure> n=<pairs> t1=<t> t2=<t> inner_t=<t> fixed_max_cycles=<c> random_max_cycles=<c> software_checked=<n> passes=<bool>
+  ESPECC whole_ttest_provider <class> config=<blinded|blinded_secure|secure_only> n=<pairs> t1=<t> t2=<t> inner_t=<t> fixed_max_cycles=<c> random_max_cycles=<c> software_checked=<n> passes=<bool>
   ```
 
-  and per configuration `ESPECC qualify secret config=<…> qualifies=<bool> gates=<bool>
-  t_under_threshold=<bool> point_class=<bool> control_detected=<bool> faster=<bool> complete=<bool>
-  max_run_us=<us> max_retry_hold_us=<us> secret_max_us=<us> revision=<rev>`, with its own
-  `secret_qualifies_<config>` check. A passing key's entry is
+  where `config` is one of the image's `ecc_configs`, and per configuration `ESPECC qualify secret
+  config=<…> qualifies=<bool> gates=<bool> t_under_threshold=<bool> point_class=<bool>
+  control_detected=<bool> faster=<bool> complete=<bool> max_run_us=<us> max_retry_hold_us=<us>
+  secret_max_us=<us> revision=<rev>`, with its own `secret_qualifies_<config>` check. A one-call
+  configuration (`secure_only`) adds the parts of Secret policy, Qualification per value, and their
+  lines:
+
+  ```
+  ESPECC f1 <class> n=<pairs> t1=<t> t2=<t> fixed_max_cycles=<c> random_max_cycles=<c> detects=<bool>
+  ESPECC f1 <class> config=<one-call config> n=<pairs> t1=<t> t2=<t> fixed_max_cycles=<c> random_max_cycles=<c> passes=<bool>
+  ESPECC q_wipe config=<one-call config> before=<n> control_nonzero=<n> after_multiply=<n> after_path=<n> of=24 control_done=<bool> product_ok=<bool> kept=<bool> wiped=<bool>
+  ESPECC qualify secret config=<one-call config> f1_under_threshold=<bool> f1_control_detected=<bool> q_control_kept=<bool> q_wiped=<bool>
+  ```
+
+  The first `f1` line of each class is the plain engine, F1's control (`detects`), and the second
+  the configuration's path (`passes`), interleaved pair by pair; `after_path` counts the Q words
+  after one request on the path. A configuration the chip's revision cannot run prints `ESPECC
+  qualify config=<…> unavailable revision=<rev> (the security mode needs 102 or later)` and fails
+  the run before any of its parts (`configs_available`). A t that is degenerate prints as in G3.
+  A passing key's entry is
   `{ chip, optimize, revision, public_max_us, secret_max_us }` with a comment naming the board and
-  self-test; the binding checks the revision at run time (`ecc_binding.zig`). On the H2 no secret
-  entry is recorded until David has chosen between the configurations from these numbers
-  (decision 2). A change that can move the figures (Zig, Mbed TLS, OpenThread, the HAL, `p256-ct`,
+  self-test; the binding checks the revision at run time (`ecc_binding.zig`). On the H2 a
+  configuration's passing run in the new pass order is recorded as its policy's entry (Secret
+  policy, Record and lookup), `blinded`'s included; the H2's default is decided (Secret policy,
+  Default). A run that does not pass records nothing (Secret policy; the parent session's reading of
+  question 3a). A change that can move the figures (Zig, Mbed TLS, OpenThread, the HAL, `p256-ct`,
   the adapter, the dispatcher) reruns it in the same PR.
+- **Qualification, measured, bench #20.** One complete run of each image, ReleaseSmall, ending in
+  its `DONE` line, with no abort and no stop.
+  - XIAO ESP32-C6, revision v0.1, `openthread_ecc_qualify` (`blinded`): qualifies. G2 and its
+    control passed. G3's base passed raw (t1 = −0.02, t2 = −0.03; the cropped series degenerate
+    with equal means), and its control detected the first step, 4 cycles injected, in both
+    statistics, its A/A step passing. Every F2 class passed both orders at 5,120 pairs: largest
+    |t1| 1.56 (`high_weight`), |t2| 1.62 (`scalar_n_minus_one`), inner |t| 1.64 (`scalar_one`).
+    F2's control did not detect 2,048 cycles (t1 = 2.87) and detected 4,096 (t1 = 6.90). F3,
+    blinded against software, means: key generation 26.6 ms against 65.3, peer multiplication
+    26.5 against 205.6, signing 46.2 against 84.6. Longest blinded run 28,988 µs, longest hold
+    with the injected fault and its software retry 232,689 µs: `secret_max_us = 232,690`.
+  - ESP32-H2-Zero, revision v1.2, `openthread_ecc_qualify_secure` (`blinded`, `blinded_secure`):
+    neither qualifies, and the cause is the same in both: `gates=false`, because G3's control did
+    not detect in the raw statistic within the 16-cycle bound. Its steps injected 4, 9, 9, 13 and
+    21 cycles; the raw |t1| stayed at or below 2.99 while the cropped t1 detected at 4 cycles
+    (66.09) and its A/A step passed. The H2's raw Prepare samples spread far more than the C6's:
+    each side's variance was 0.8·10⁸ to 1.8·10⁸ cycles² in the control steps, at most 4 on the C6,
+    and the crop kept about 4,800 of 16,640 samples a side in the base series. G3's base series
+    itself passed, as did G2, every F2 class of both configurations at 5,120 pairs (largest |t1|
+    1.37, |t2| 1.39 and inner |t| 1.84 for `blinded`; 1.17, 1.11 and 1.48 for `blinded_secure`),
+    both F2 controls (`blinded` detected 4,096 cycles, t1 = 4.97, not 2,048; `blinded_secure`
+    detected 2,048, t1 = 9.49), F3 and the holds. F3 means, against software: key generation
+    34.3 ms (`blinded`) and 47.7 ms (`blinded_secure`) against 55.6, peer multiplication 34.2 and
+    47.2 against 172.6, signing 51.2 and 64.5 against 72.4. `secret_max_us` would have been
+    205,869 µs (`blinded`) and 218,670 µs (`blinded_secure`). No H2 secret entry is recorded.
+    This run measured G3 in the first order. Bench #23's figures show that order leaving the H2's
+    second passes cold: the moment update between a pair's two passes evicts Prepare from the
+    cache, an inference from those figures, not measured apart (G3, Pass order; Why the first
+    order was wrong). G3's rules are unchanged and the H2's gates need a run in the new order
+    before either configuration can qualify (Open questions).
 - **BLE SMP qualification (decision 3).** `dh` through `Provider.start`/`step` timed in cycles: the
   five classes on the private key against random keys, and the point class on the peer key;
   `key_pair` through a KAT-only hook that supplies the private-key draw, same classes. Gates G1 and
@@ -1323,16 +1425,998 @@ the plan the rest of the implementation's evidence follows.
   returns `MBEDTLS_ERR_ECP_RANDOM_FAILED` with no step and the output unchanged; the EC-JPAKE
   exchange's secret counts with its proof checks and key derivation taken.
 
+## Secret policy (amendment)
+
+Status: David's four questions and the follow-up question 3a decided on 2026-12-28, and the default
+with them: later the same day David replaced question 1's answer, `blinded` on every chip, with
+`secure_only` wherever the chip's documentation specifies the security mode, and answered question 4
+for OpenThread in the same message (Default, OpenThread §5 and the one-call values). The binding
+changes: OpenThread's secret requests no longer stay in Mbed TLS software for want of a passing
+record, but run on hardware the value OpenThread runs (Per consumer) and log the record status. The
+policy below is planned except where an entry says done. Decided: the default is `secure_only` on
+every chip and revision whose Espressif documentation specifies constant-time point multiplication,
+and `blinded` on every other and on a board the documented row does not cover (Default); one
+acknowledgement admits an explicit value (How an application picks a value); a value with no passing
+record runs on hardware and is logged `no record`, with no software fall-back (Per consumer);
+OpenThread runs `secure_only` where the image runs it, under the §5 amendment (OpenThread §5 and the
+one-call values). That a run that does not pass is never recorded is the parent session's reading of
+David's answer to question 3a, which asked whether the chosen setting always runs on hardware; it is
+not his words (Record and lookup). `none` stays ineligible for OpenThread under §5 with the
+amendment, so OpenThread runs `blinded` under it. Open for David: the cost a triple without an entry
+carries; this section recommends `test_cost` (Cost without an entry), and where it writes
+`test_cost` for the no-entry cost it means that recommendation. Also for David: the literal reading
+of question 3a against OpenThread running `blinded` in place of the chosen value, under `none` and
+under an explicit one-call or security-mode value on an H2 before 1.2 (Open questions, Secret
+policy). Choices this section makes beyond those are recommendations, listed in Open questions.
+
+David, on who makes the choice: "since microzig is a low level framework, that we'd want to give
+developers the choice of using one, both, or neither of the security approaches. It's important to
+have good defaults, but also important to allow the actual application developer to make their own
+decisions about performance and security tradeoffs." The two approaches are this design's blinding
+and the engine's constant-latency mode (`ECC_MULT_SECURITY_MODE`); the policy names which of them a
+secret request uses.
+
+### Values
+
+| Policy | Engine calls per request | Engine sees `k` | RNG draw per request | What protects the scalar's timing | OpenThread qualification runs (chip, revision): result, recorded |
+| --- | --- | --- | --- | --- | --- |
+| `blinded` (default where the documentation does not specify the mode) | 2, `SECURITY_MODE = 0` | no (`r`, then `s = k·r⁻¹`) | yes, the request's RNG | blinding (Scheme), on any engine; first- and second-order whole-call tests (Evidence) | ESP32-C6 v0.1: passed (bench #20), not recorded yet. ESP32-H2 v1.2: inconclusive (bench #20: G3's control did not detect, G3 in the first order, which the new order supersedes), not recorded. G3 on the same chip and revision in bench #24's `secure_only` image, whose build predates the pass-order fix, so G3 ran in the first order too: Prepare's t at or over the threshold, with its control detected and its A/A steps passed. That is a first-order result, which the new order supersedes, so it does not say whether an H2 `blinded` run in the new order passes G3 (Gates per path) |
+| `blinded_secure` | 2, `SECURITY_MODE = 1` in both | no | yes | blinding, and the engine's constant latency under it | ESP32-H2 v1.2: inconclusive (bench #20, as `blinded`), not recorded; bench #24's first-order G3 bears on it as on `blinded` |
+| `secure_only` (default where the documentation specifies the mode) | 1, `SECURITY_MODE = 1` | yes | no | the engine's constant latency alone (Residual risk) | ESP32-H2 v1.2: passed under Gates per path (bench #24; the run's own verdict line, printed under the earlier rule that required G3, failed on G3 alone), not recorded yet |
+| `none` | 1, `SECURITY_MODE = 0` | yes | no | nothing documented: the engine's latency follows `k` on the C6 (F1) and on the H2 v1.2 (bench #24's F1 control, `none`) | never qualified (`none`) |
+
+The last column lists measured results, not the status a start log prints, and says which of them
+the record holds; it changes only with a qualification run. The start log's status has one
+source, the record entry the consumer's lookup selects (Record and lookup): `qualified` where it
+selects an entry whose revision and eFuse state match the board, which is always a passing one,
+since only a passing run is recorded (the parent session's reading of question 3a), and `no
+record` where it selects none, a result listed here but not recorded included. So
+until bench #20's C6 run is recorded, a C6 image logs `blinded` as `no record`. The status is per
+consumer: the record holds OpenThread's entries only, and the BLE SMP has none (Per consumer), so
+the SMP's status is `no record` on every board, whatever OpenThread's entry for the same triple
+says. A triple with no record runs on hardware all the same (questions 3 and 3a).
+
+What a run that finds a real leak means for users: the triple is not recorded (the parent session's
+reading of question 3a, not David's words), and this table lists the measured result (for example
+the t at or over the threshold). An application that selects it still runs it on hardware, and the
+start log says `no record`. The published results are how users learn which triples leaked, so they
+can choose another value. A run that is inconclusive is not a leak finding, and this table lists it
+as inconclusive: a control that did not detect, or a method since superseded, such as G3 under the
+old pass order, which every ESP32-H2 qualification image so far ran.
+
+`secure_only` is the one-call request: scalar check in `p256-ct`, the same owner hold, power-up,
+mode 3 with `K = k` and the caller's point, read, the same release and the same engine-stack scrub
+(Invariants per value). It costs about the security mode's one call against blinding's two calls
+and Prepare. An estimate from bench #20's ESP32-H2 figures: `blinded_secure` key generation took
+47.7 ms on average, of which Prepare is about 7.1 ms (681,675 cycles, the run's `cost prepare`
+mean, at the H2's 96 MHz), which leaves about 20 ms per secure-mode call, so a `secure_only` key
+generation would take about 21 ms against 34.3 ms `blinded` and 55.6 ms in software. That is
+arithmetic on other configurations' figures, not a measurement; the qualification below measures
+it.
+
+### How an application picks a value
+
+| Option | Where | Prior art | Covers | Verdict |
+| --- | --- | --- | --- | --- |
+| `microzig_options.hal.ecc.secret_policy` | a field of the HAL options, read at comptime by `hal.ecc` | `hal.radio.ble_controller_p256` (`radio.zig`): an application's opt-in to a P-256 service, read where the HAL builds it | every `hal.ecc` secret consumer: the OpenThread provider and the BLE SMP adapter | recommended |
+| A build option of each image | `build.zig` | `ecc_configs` and the qualify images | one image; each consumer would need its own | no: the application, not the build script, owns the choice, and two consumers could disagree |
+| A provider parameter | the OpenThread provider descriptor | `fault_policy` (OpenThread §5) | OpenThread only | no: BLE SMP calls `hal.ecc` directly and would keep the default whatever the provider said |
+
+The options, both in `microzig_options.hal.ecc`: `secret_policy: ?SecretPolicy = null` and
+`secret_policy_not_default: bool = false`. `null` is the default, which is not one value: `hal.ecc`
+resolves it per chip at comptime and, on a chip whose documentation specifies the mode only from
+some revision, per board once at start (Default). Decided (David, 2026-12-28, question 2): one
+explicit acknowledgement admits every value other than the default, `none` included, and there is no
+second opt-in for `none`. Since the default is no single value, this design reads every explicit
+value as leaving it, `blinded` and `secure_only` included: `hal.ecc` refuses at compile time an
+explicit `secret_policy` without `secret_policy_not_default = true`. It also refuses
+`secret_policy_not_default = true` with no value, so the option is never left set by a copied line
+that no longer opts out; that refusal, and the reading that an explicit `blinded` or `secure_only`
+needs the acknowledgement, are this design's choices, which David was not asked about (Open
+questions). The name states what the application acknowledges, that it leaves the default; it claims
+nothing about qualification, which is a fact of a (chip, revision, policy) triple the HAL cannot see
+at compile time and each consumer logs at start (Per consumer). The earlier name,
+`secret_policy_unqualified`, asserted something false of a value that has qualified on the board it
+runs on, and something true of the default where it has not (Values). The warnings of `none` stay,
+in this document and in the start log (`none`).
+
+The HAL exports one secret entry, `multiply_secret(scalar, point, rng, out)`, which dispatches on
+the policy; `multiply_blinded`, `multiply_blinded_security_mode`, `multiply_secure_only` and a
+`none` path are the four it calls. An explicit value is chosen at comptime. The default is chosen at
+comptime on a chip with one row in Default per chip, and on the H2 once at start, from the board's
+revision and eFuse state, between `multiply_secure_only` and `multiply_blinded`, so an H2 image
+links both. An image with an explicit value links the selected path, plus `multiply_blinded` when
+OpenThread is built in and the selected value is one OpenThread does not run on every board: `none`,
+and on the H2 `secure_only` and `blinded_secure`, which it does not run before revision 1.2. The
+OpenThread provider does not call `multiply_secret` where its value differs from the image's: there
+it calls `multiply_blinded` directly (Per consumer, Consumer trace). Under the one-call values `rng`
+is never called; the caller still passes it, so the signature is the same for every value. The
+qualify image is the exception: it selects several paths at once to compare them in one sitting,
+through its own build option (Qualification per value).
+
+### Default
+
+David asked, on 2026-12-28 at 16:18Z: "it sounds like, when available, we should prefer security
+mode to blinding?" Asked then whether OpenThread on the H2 should run the security mode alone too,
+he answered at 16:27Z: "yes, thread too.  one default and faster joins are both wins.  I'm not sure
+we need to physically measure all those chips if they have appropriately spec'd hardware.  Maybe we
+assume it's find if the spec-sheet says it is, but it won't hurt to verify the ones currently
+available to the bench and keep around a longer-term task to verify and potentially revert to
+blinding for chips who we've seen don't actually meet our security bar."
+
+So the default is decided as follows (David, 2026-12-28, 16:27Z, replacing question 1's answer of
+the same day, `blinded` on every chip and revision):
+
+- `secure_only` on every chip and revision whose Espressif documentation, a TRM section or ESP-IDF's
+  enabling code at the latest release, specifies constant-time point multiplication for the mode
+  `secure_only` uses; the rows are in Default per chip, below. Every consumer runs it, OpenThread
+  included ("yes, thread too"), under the §5 amendment (OpenThread §5 and the one-call values).
+- `blinded` where the documentation does not specify the mode or its wording is unclear, on every
+  chip a later port adds until its row is filled from such a citation, and on a board the row does
+  not cover. The fall-back is always `blinded`, never a value with less protection and never
+  software.
+- A row is "measured" when a qualification of `secure_only` on that chip and revision has passed on
+  a board, and "documented only" when it rests on the documentation alone. A documented-only row is
+  the default without a measurement: that is David's "Maybe we assume it's find if the spec-sheet
+  says it is". The chips on the bench are measured ("it won't hurt to verify the ones currently
+  available to the bench"). A follow-up issue (#334) tracks measuring each documented-only row once
+  a board is at hand, and reverting to `blinded` the default of any chip whose run fails
+  ("potentially revert to blinding for chips who we've seen don't actually meet our security bar").
+
+The default must run on every revision of its chip: one H2 image runs on every H2 revision
+(`ecc_binding.zig`, the revision the build cannot fix), and the H2's documentation specifies the
+mode only from revision 1.2. So on the H2 the default is a run-time choice (planned): `hal.ecc`
+makes it on first use, inside the first `multiply_secret` call or `resolved_default()` read of any
+consumer and before that call's engine request, so it needs no caller, no init and no value before
+it. It stores the value under a once-guard (a critical section around the reads and the store;
+the use that stored the value writes its log line after leaving it, so the line never runs with
+interrupts masked), so two first uses racing in two tasks store one value and log it once. It reads
+the chip revision and `EFUSE_ECC_FORCE_CONST_TIME`, and resolves the default to `secure_only` where
+the revision is 1.2 or later and the eFuse state
+does not differ from the one the measured row records, and to `blinded` on every other board, with
+one log line naming the revision, the eFuse state and the value chosen (Failures name the revision).
+The eFuse half of that rule is this design's reading. The eFuse does not change what `secure_only`
+runs, since that path sets the mode itself; it changes what `blinded` runs (as `blinded_secure`,
+Residual risk), so a fall-back on a burned board loses no protection. Bench #24's run did not read
+the eFuse (the `build_key` line that prints it is planned, Qualification per value), so the row
+records no state yet, and until it does the eFuse takes no part in the choice. Every consumer reads
+the resolved value; none resolves it on its own. On the C6 the default is `blinded` at comptime,
+with no run-time choice.
+
+| Option | Default on the H2 | Runs on every revision | What it costs | Verdict |
+| --- | --- | --- | --- | --- |
+| The documented mode where it is specified, `blinded` elsewhere, chosen on first use on a chip whose documentation names a revision | `secure_only` from 1.2 with the measured eFuse state, `blinded` below or otherwise | yes, by linking two paths | both paths in every H2 image (the flash this costs is to be measured); two H2 boards running one image run different values by default, which the first-use log names; `secure_only`'s one protection (Residual risk); record entries for both values before OpenThread logs `qualified` on every board | decided (David, 2026-12-28, 16:27Z) |
+| A revision-safe default | `blinded` on every chip and revision; any other value only by the application's own choice | yes | the H2 at 1.2 or later does not get the security mode unless the application asks for it; slower joins | decided earlier the same day (question 1) and replaced by the row above |
+| A policy value "X if available, else Y" | not a default; for example `blinded_secure_else_blinded`, which the application selects | yes | the same two linked paths and entries as the default's first-use choice, but only where an application asked; the fallback is always `blinded`, never a value with less protection | possible later value, not proposed now |
+
+Whatever the default, every mismatch between a selected value and the chip fails clearly with a log
+line that names the revision, and the default's first-use choice logs what it chose (Failures name
+the revision).
+
+#### Default per chip
+
+Each row cites the document and section that specify the mode for that chip and revision, or says
+that none does. ESP-IDF is cited at v6.1.1, its latest stable release: `soc_caps.h` is
+`components/soc/esp32<chip>/include/soc/soc_caps.h` and its `SOC_ECC_CONSTANT_TIME_POINT_MUL`;
+`ecc_ll.h` is `components/esp_hal_security/esp32<chip>/include/hal/ecc_ll.h` and its
+`ecc_ll_enable_constant_time_point_mul`; `ecc_mult_reg.h` is
+`components/soc/esp32<chip>/register/soc/ecc_mult_reg.h` and its `ECC_MULT_SECURITY_MODE`. Each TRM
+is the latest Espressif publishes. The TRMs state no revision condition for the mode; a row's
+revision condition comes from the chip's errata or ESP-IDF, as cited. The latest errata of the C5,
+C61, P4 and S31 list no ECC timing erratum. Only the C6 and the H2 are in this HAL; the other rows
+take effect when a port adds the chip, and that port's PR reads the chip's TRM and errata again
+before it takes the row.
+
+| Chip | Revision | Document and section that specify the mode | Status | Default |
+| --- | --- | --- | --- | --- |
+| ESP32-H2 | v1.2 and later | H2 TRM v1.2 §20.4.3, Register 20.5, with no revision condition; the revision from ESP32-H2 Errata v1.4 §3.12, ECC-11400 ("Fixed in chip revision v1.2"), and ESP-IDF v6.1.1 `ecc_ll.h`, which sets the mode only at `ESP_CHIP_REV_ABOVE(efuse_hal_chip_revision(), 102)`; `soc_caps.h`. IDF's `ecc_mult_reg.h` (bit 8) calls the bit "Reserved" (Residual risk) | measured; the run did not read `EFUSE_ECC_FORCE_CONST_TIME` | `secure_only`; `blinded` on a board whose eFuse state differs from the one the row records, once it records one (this design's reading, above) |
+| ESP32-H2 | v0.0, v0.1 | none: not constant time (ESP32-H2 Errata v1.4 §3.12, ECC-11400) | not documented | `blinded` |
+| ESP32-C6 | every | none: `SECURITY_MODE` reserved (C6 TRM v1.2 §20.9 Register 20.5); IDF v6.1.1 `ecc_ll.h` is a no-op ("Not supported for ESP32-C6"), and `soc_caps.h` has no `SOC_ECC_CONSTANT_TIME_POINT_MUL` | not documented | `blinded` |
+| ESP32-C5 | every | C5 TRM v1.1 §23.4.3, Register 23.5; IDF v6.1.1 `ecc_ll.h` sets the mode with no revision check, `soc_caps.h`, and `ecc_mult_reg.h` bit 9, "enable constant-time calculation in all point multiplication modes" | documented only | `secure_only`, once ported |
+| ESP32-C61 | every | C61 TRM v1.0 §21.4.3, Register 21.5; IDF v6.1.1 `ecc_ll.h` with no revision check, `soc_caps.h`, and `ecc_mult_reg.h` bit 8, described as on the C5 | documented only | `secure_only`, once ported |
+| ESP32-S31 | every | S31 TRM pre-release v0.2 §14.4.3, Register 14.5; IDF v6.1.1 `ecc_ll.h` with no revision check, `soc_caps.h`, and `ecc_mult_reg.h` bit 9, described as on the C5 | documented only, on a pre-release TRM | `secure_only`, once ported |
+| ESP32-P4 | v3.0 and later | P4 TRM v1.0 §29.4.3, Register 29.5, with no revision condition; its Register 29.5 has the bit layout of IDF's v3.0 header (the work mode at bits 5 to 8, the security mode at 9), this design's reading of the register figure; IDF v6.1.1 `ecc_ll.h` with no revision check, `soc_caps.h`, and `components/soc/esp32p4/register/hw_ver3/soc/ecc_mult_reg.h` bit 9, described as on the C5 | documented only | `secure_only`, once ported, chosen on first use as on the H2 |
+| ESP32-P4 | before v3.0 | none: the TRM v1.0 gives the v3.0 register layout and says nothing of earlier revisions, and IDF v6.1.1's header for them (`register/hw_ver1/soc/ecc_mult_reg.h`, chosen by `CONFIG_ESP32P4_SELECTS_REV_LESS_V3`) calls bit 8 "Reserved" | not documented | `blinded` |
+
+### Platform support
+
+Which chips have the mode, from each chip's latest TRM and errata and ESP-IDF v6.1.1 (latest stable)
+`components/esp_hal_security/esp32<chip>/include/hal/ecc_ll.h`,
+`ecc_ll_enable_constant_time_point_mul`. Every TRM that documents it says the same of
+point-multiplication modes 0, 3, 4 and 7: "The execution latency is constant for a given operation."
+and "Power consumption variations are minimized." Only the C6 and the H2 are in this HAL; the others
+are listed for later ports.
+
+| Chip | ECC | Security mode | Source | Evidence |
+| --- | --- | --- | --- | --- |
+| ESP32-C3 | none | — | C3 TRM v1.4: Part IV, Cryptography/Security Component, has chapters 18 to 22 (AES, HMAC, RSA, SHA, RSA_DS) and no ECC accelerator, and Chapter 3's peripheral address map (Table 3.3-3) lists none; `ecc.zig` refuses the C3 at compile time | evidenced |
+| ESP32-C6 | yes | none: `SECURITY_MODE` reserved | C6 TRM v1.2 §20.9 Register 20.5; IDF's function is a no-op ("Not supported for ESP32-C6"); no `SOC_ECC_CONSTANT_TIME_POINT_MUL` | evidenced |
+| ESP32-H2 | yes | from wafer revision 1.2 | H2 TRM v1.2 §20.4.3, Register 20.5; IDF sets it only at `ESP_CHIP_REV_ABOVE(…, 102)`; v0.0 and v0.1 not constant time (ESP32-H2 Errata v1.4 §3.12, ECC-11400). IDF's register header (`soc/esp32h2/register/soc/ecc_mult_reg.h`, bit 8) still calls the bit "Reserved". The eFuse `EFUSE_ECC_FORCE_CONST_TIME` turns the mode on permanently (H2 TRM v1.2 §5.3.1 Table 5.3-1, Register 5.13) | evidenced |
+| ESP32-C5 | yes | yes | C5 TRM v1.1 §23.4.3, Register 23.5; IDF sets it unconditionally; ESP32-C5 Errata v1.3 lists no ECC timing erratum (its ECC item, ECC-833, is the ECDSA_DS power-down bypass) | the mode evidenced; every revision from the TRM's lack of a revision condition, IDF and the errata |
+| ESP32-C61 | yes | yes | C61 TRM v1.0 §21.4.3, Register 21.5; IDF sets it unconditionally; ESP32-C61 Errata v1.0 lists no ECC erratum | as the C5 |
+| ESP32-P4 | yes | yes from revision 3; below 3 not documented | P4 TRM v1.0 §29.4.3, Register 29.5, whose bit layout is IDF's `hw_ver3` (this design's reading of the register figure); IDF sets it unconditionally, but its register header for revisions below 3 (`hw_ver1`, chosen by `CONFIG_ESP32P4_SELECTS_REV_LESS_V3` in `components/soc/CMakeLists.txt`) calls the bit "Reserved", and the bit moves from 8 to 9 at `hw_ver3`; ESP32-P4 Errata v1.7 lists no ECC timing erratum (its ECC item, ECC-893, is P-384) | revision 3 from the TRM's layout and IDF; below 3 not documented |
+| ESP32-S31 | yes | yes | S31 TRM pre-release v0.2 §14.4.3, Register 14.5; IDF sets it unconditionally; ESP32-S31 Errata v0.5 lists no ECC timing erratum (ECC-893, P-384) | the mode evidenced on a pre-release TRM; revisions from IDF and the errata |
+
+The C6 TRM v1.2 names no eFuse that forces the mode (a search of its text for
+`ECC_FORCE_CONST_TIME` finds none).
+
+### Failures name the revision
+
+A value the chip cannot run, and a record entry the board does not match, fail at the first point
+that can see the mismatch, and every run-time case logs one line per boot that names the revision
+(or the eFuse) and what runs instead. The log lines are planned; the code today returns the errors
+without them (`ecc_multiply.zig`, `require_h2_security_mode`).
+
+| Case | Where it fails | Result | Log (planned, once per boot, `ecc` scope) |
+| --- | --- | --- | --- |
+| `secure_only` or `blinded_secure` selected on the C6 | build | `@compileError` naming C6 TRM v1.2 §20.9 Register 20.5 | — |
+| an explicit value without `secret_policy_not_default`, or that option with no value | build | `@compileError` (How an application picks a value) | — |
+| any policy on a chip without ECC | build | `ecc.zig`'s existing `@compileError` | — |
+| the default on an H2 before 1.2, or whose eFuse state differs from the one the measured row records (Default) | nothing fails: the default's choice on first use (planned) | the default resolves to `blinded` for every consumer, OpenThread included | info: the default, the chip's revision as `v<major>.<minor>`, the eFuse state, and `blinded` chosen |
+| the default on an H2 at 1.2 or later | nothing fails: the same choice on first use (planned) | the default resolves to `secure_only` for every consumer | info: the default, the revision, the eFuse state, and `secure_only` chosen |
+| an explicit `secure_only` or `blinded_secure` on an H2 before 1.2 | BLE SMP and hooks: `multiply_secret`, before any draw or register write (`require_h2_security_mode`, done). OpenThread: the provider at start, from the revision it reads there (planned) | `UnsupportedRevision`: the BLE SMP fails with `CryptoFailed`. The OpenThread provider never calls the value on that revision: it calls `multiply_blinded` directly there, a second path linked beside `multiply_secret` and chosen from the revision read at start (planned, Per consumer): the value cannot run there, and software would leave the secret muladd terms unblinded. Its cost is then `blinded`'s entry's, or the no-entry cost (Record and lookup) | error: the policy, "needs ESP32-H2 v1.2 or later", the chip's revision as `v<major>.<minor>`, and what each consumer does |
+| OpenThread: the entry's revision is not the chip's | today `Whole.run_blinded`, before any draw (done, without the log; `unavailable`, Mbed TLS software); under the policy the provider at start, where it sets its secret cost (planned, Record and lookup) | under the policy (planned): the request runs on the path OpenThread runs at the no-entry cost the provider set at start (recommended `test_cost`, Cost without an entry), question 3; the entry counts as none, since it covers only its recorded revision | warning: the policy, the entry's revision, the chip's, "`no record` on this revision" |
+| OpenThread: the entry's eFuse state is not the board's (H2) | the same check at start (planned, Record and lookup) | as the revision row | warning: the policy, `ECC_FORCE_CONST_TIME` as recorded and as read, "`no record` with this eFuse state" |
+| `EFUSE_ECC_FORCE_CONST_TIME` burned on an H2 | nothing fails: the engine runs every call in the security mode | `blinded` runs as `blinded_secure`, `none` as `secure_only` | info at start: the eFuse is burned and which value the selected one runs as |
+
+### Record and lookup
+
+The OpenThread provider's secret cost has to be the one qualified for the policy the image runs,
+and its start log has to give that triple's record status (Values). Under question 3 a missing
+entry no longer keeps the request off the accelerator; an entry gives the cost and the record
+status, and only a passing run makes one (the parent session's reading of question 3a).
+Today `examples/espressif/esp/build.zig` binds the record through `ecc_binding.bind` on the key
+`{chip, optimize}` (`ecc_binding.zig` `Key`), one entry per key (`record_error`), and passes the
+entry's `secret_max_us`, `public_max_us` and `revision` to the image as build options. The policy is
+in the application's root (`microzig_options.hal.ecc`), which `build.zig` cannot see, and the
+revision is known only at run time. If `build.zig` kept binding by `{chip, optimize}` alone, an
+application that sets `blinded_secure` would get the `blinded` entry's `secret_max_us`, which
+understates its hold (Residual risk, eFuse), and the start log would call an unqualified policy
+qualified. So the lookup by policy has to happen where the policy is known.
+
+| Option | Where the lookup by policy happens | What `build.zig` passes | Costs | Verdict |
+| --- | --- | --- | --- | --- |
+| The build passes every policy's entry; the provider selects by policy at comptime and by board at start | `ecc_provider.zig`: at comptime the entry of each policy OpenThread can run in the image, through a function of `ecc_binding.zig` that the image imports as well, so the build's and the image's rules are one tested file; at start the one whose revision and eFuse state match the board, which sets the secret cost (below) | the key's public entry and every secret entry of `{chip, optimize}`, each with its policy, revision and eFuse state | a few words of comptime data per entry; `ecc_binding.zig` must stay plain Zig that builds for the host and the firmware target (it imports only `std` today) | recommended |
+| The policy is a build option, mirrored into the root and compared | `build.zig`, which binds the one entry of the build option's policy; the root sets `.hal.ecc.secret_policy` from the same option, and the provider refuses a mismatch at compile time | the one entry, as today, and the policy | the application's choice lives in the build script, against How an application picks a value; every root must mirror the option, and an image without OpenThread still needs the HAL option | no |
+| The secret record moves into the firmware's source | the provider, at comptime, from a record file it imports, keyed by the HAL's chip, `builtin.mode` and the policy | the public entry only | two record files; `build.zig` decides whether OpenThread links the multiply capability (`crypto_multiply`) without seeing the secret entries; the record's own checks run in every image instead of once at configure time | no |
+
+With the recommended option:
+
+- A secret entry is `{ chip, optimize, policy, revision, force_const_time, secret_max_us }`, beside
+  the public entries, which keep `{ chip, optimize, revision, public_max_us }`. The lookup key is
+  `(chip, optimize, policy)`, at most one entry per lookup key (`record_error`). The revision and
+  `force_const_time` are not part of the lookup: they are facts of the board the entry was measured
+  on, which the image checks at run time (once at start, below; `Whole.run_blinded` checks the
+  revision per request today), so one entry serves one revision and one eFuse state, as Open
+  questions record.
+- Only a passing run is recorded. That is the parent session's reading of David's answer to question
+  3a ("yes to your "always hardware" question"), which asked whether the chosen setting always runs
+  on hardware; the answer does not speak of recording. A run that does not pass, whether it found a
+  leak or was inconclusive, adds no entry and is listed in Values only, so a triple has a passing
+  entry or none. A passing entry covers only the revision and eFuse state it records; a board of
+  another revision has no record for that triple until a run on that revision passes.
+- `record_error` refuses an entry whose policy is `none` (no entry, ever: `none`) and admits one
+  whose policy is `secure_only`, since question 4 is decided for OpenThread's use of it (OpenThread
+  §5 and the one-call values). A `secure_only` run is listed in Values whether or not it is
+  recorded.
+- The policy OpenThread runs is the image's: the explicit `secret_policy`, or the value the default
+  resolves to on the board (Default), except under `none`, under which it runs `blinded`, and under
+  an explicit `secure_only` or `blinded_secure` on an H2 before 1.2, where it runs `blinded` too
+  (Per consumer, Failures name the revision). Its secret cost is that of the candidate entry of the
+  policy OpenThread runs on this board; with no entry, the no-entry cost (recommended
+  `test_cost`, open for David, Cost without an entry), and the start log says the triple has no
+  record. A missing entry no longer leaves a secret request in software.
+- An entry whose revision or eFuse state is not the board's counts as no entry at run time: the
+  request runs at the no-entry cost, logged once per boot as `no record` on that board (Failures
+  name the revision).
+- The secret cost is a run-time value (planned). Today `ecc_provider.zig` fills OpenThread's
+  descriptor at comptime (`multiply`, `.secret_max_us = options.secret_max_us`), and
+  `provider.Multiply.secret_max_us` (`modules/openthread/src/provider.zig`) is a plain field of
+  that comptime descriptor, so a cost chosen from the board cannot go there. Under the policy the
+  descriptor keeps at comptime only that a secret mode is bound, which does not depend on the
+  board; the cost becomes a value the provider sets once in `ecc_provider.start()` (planned).
+  `openthread_cli.zig`'s `main`, the image's OpenThread platform init, calls it after
+  `radio.init` and before `node.init`, whose `Node.init` (`modules/openthread/src/root.zig`)
+  initialises the OpenThread instance (`otInstanceInitSingle`), so it runs before OpenThread's
+  first request. There it reads the chip revision and, on the H2, `EFUSE_ECC_FORCE_CONST_TIME`,
+  and sets the cost: the `secret_max_us` of the candidate entry of the policy OpenThread runs on
+  this board where both match that entry, the no-entry cost otherwise. `secret_qualified` is set at
+  the same point, from the same comparison, after the default's choice of value on the H2
+  (Default), and so is the path on an H2 before 1.2 under an explicit `secure_only` or
+  `blinded_secure`. Before `start()` the three values are the safe ones: the path `blinded`, the
+  no-entry cost and `secret_qualified = false`, so a request that arrives first runs `blinded` at
+  that cost (Events × phases). Every reader of the cost's value reads it after start, never at
+  comptime: any admission rule `ecp_bridge.zig` gains, the start log, and the CLI's
+  `P-256 binding:` line. `ecp_bridge.zig`'s comptime checks keep only the test that a mode
+  is bound, and `microzig_ecp_has_multiply` reads only whether a cost is present, which start does
+  not change; the bridge's comptime refusal of a zero secret cost moves to where the entry is made
+  (`ecc_binding.zig` already refuses a zero `secret_max_us`).
+- `build.zig` decides `crypto_multiply` from whether the key has a public entry or binds secret
+  service. Secret service is bound on every key whose target and optimize mode pass Gate G1, which
+  runs per commit on the host, entry or not; never under Debug. G2, G3 and the F parts run on a
+  board, as parts of a qualification: a triple without a passing qualification has no record and
+  is served (questions 3 and 3a; that it has no record is the parent session's reading of 3a),
+  not refused.
+- Host tests in `ecc_binding.zig` (planned), with the board's revision and eFuse state as the
+  selection's arguments, as the provider passes them at start: a record with only a `blinded`
+  entry selects no entry for `blinded_secure`, which then carries the no-entry cost and
+  `secret_qualified = false`; each policy selects its own entry, with `secret_qualified = true`;
+  `none`, and an explicit `secure_only` or `blinded_secure` on a revision before 1.2, select the
+  `blinded` entry; the default selects `secure_only`'s entry on an H2 at 1.2 or later and
+  `blinded`'s below it, and `blinded`'s on the C6; two entries for one lookup key are refused, two
+  policies of one `{chip, optimize}` are not; a `none` entry is refused and a `secure_only` entry
+  admitted; an entry whose revision or eFuse state differs from the board's is treated as no entry;
+  Debug binds no secret service.
+
+### Per consumer
+
+Three consumers reach `hal.ecc`'s secret path: the BLE ones through `multiply_secret`, OpenThread
+through it or, where it runs `blinded` in place of the image's value, through `multiply_blinded`
+(How an application picks a value). They differ in whether they have a software path and a
+record. Decided for a missing record (David, 2026-12-28, question 3: "no, be optimistic"): a
+consumer runs the selected value on hardware where that (chip, revision, policy) has no
+qualification record, with no fall-back to software for want of one, and logs at start what it
+runs and the triple's record status (Values says where the status comes from). For a run that
+does not pass, David answered question 3a (2026-12-28) "yes to your "always hardware" question":
+its triple runs on hardware the same way. That such a run is never recorded, so that its triple
+has no record, is the parent session's reading of that answer, not David's words. A build gate is
+not a record: a target and optimize mode that fail Gate G1, and Debug, bind no secret service, as
+today (Record and lookup).
+
+| Consumer | Software path | Record | What it runs |
+| --- | --- | --- | --- |
+| OpenThread provider (`ecc_provider.zig` `deployed_run`, `blinded_run`) | Mbed TLS, for the fault policy's retry and an `unavailable` answer such as `Busy` (`ecp_provider.c` `recoverable`), never for want of a record | yes (Record and lookup): the cost and the record status; not a gate | the image's policy, the default's resolved value and `secure_only` included ("yes, thread too", Default), except `blinded` under `none` always, and under an explicit `secure_only` or `blinded_secure` on an H2 before 1.2 (below) |
+| BLE host `Provider` (`smp_hardware.zig` over `smp_p256.zig`) | none (decision 3) | none: the BLE SMP qualification measures, it does not gate (BLE SMP adapter) | the image's policy, the default's resolved value and `secure_only` included (David, question 4: "I'm fine w/ bluetooth pairing using it sooner"; Default) |
+| BLE controller hooks (`controller_p256.Hooks`, only with `hal.radio.ble_controller_p256`) | none | none | the same: the image's policy, as for every consumer (Default) |
+
+OpenThread's `Busy` and fault retries keep today's §5 software retry: `recoverable` in
+`ecp_provider.c` sends `unavailable`, and a fault the fault policy retries, to Mbed TLS software,
+which for a muladd is `microzig_sw_ecp_muladd_restartable`, the unblinded software multiply-add.
+That is existing behaviour, which this amendment does not change, and the reason below for keeping
+OpenThread off software applies to these retries as well.
+
+| Option | Behaviour | Costs | Verdict |
+| --- | --- | --- | --- |
+| Run on hardware where there is no record, log the record status; record only passing runs | every consumer runs the value it runs (table above) on every board whose chip can run it, with or without a record; OpenThread's cost comes from its entry or, without one, is the no-entry cost (recommended `test_cost`, open for David, Cost without an entry); each consumer logs at start (table below) | a board can run a triple no qualification has passed, including one whose run found a leak; the log and the published results (Values) are what make that visible | decided (David, 2026-12-28, questions 3 and 3a) for running on hardware; recording only passing runs is the parent session's reading of 3a |
+| OpenThread in Mbed TLS software without an entry | the request stays in software when the record has no entry for the triple | slower than either hardware path, and weaker for the secret muladd terms, which Mbed TLS does not blind (below) | rejected by David's questions 3 and 3a |
+| Give the SMP a record | the BLE SMP qualification becomes a gate with entries per `(chip, optimize, policy)` | the SMP qualification has not run on a board and would become a gate, which decision 3 did not ask for; a second record to keep | no, for now; possible once the SMP qualification has run |
+| Silent fallback to another value or to software | — | — | rejected: an application would run a path it did not select, without knowing |
+
+What each consumer runs and logs at start (planned). Every line names the policy selected, the
+path run, the chip and its revision as `v<major>.<minor>`, and the record status of the triple
+run, taken from the selected record entry only (Values): `qualified` or `no record`, which
+`secret_qualified` carries, set by the provider at start with the cost (Record and lookup).
+OpenThread's adds its cost, or `cost unmeasured`. The
+BLE consumers have no record, so their status is always `no record`.
+
+| Value | OpenThread provider | BLE `Provider` and controller hooks |
+| --- | --- | --- |
+| `blinded` (the default where the documentation does not specify the mode, Default per chip) | `qualified`: runs it on its entry's cost; info. `no record`: runs it on the no-entry cost (recommended `test_cost`); info | runs it; info, `no record` |
+| `blinded_secure` | runs it, as `blinded`, with the same two statuses, and a warning unless `qualified`; on an H2 before 1.2 runs `blinded` through `multiply_blinded`, with `blinded`'s status and the revision line (Failures name the revision) | runs it; warning: `no record` for the SMP; before 1.2 `CryptoFailed`, with the revision line |
+| `secure_only` (the default where the documentation specifies the mode) | runs it, as `blinded`, with the same two statuses, and "the engine receives the key; constant latency is its only timing protection" (Residual risk): info as the default, a warning as an explicit value unless `qualified`; an explicit value on an H2 before 1.2 runs `blinded` through `multiply_blinded`, with `blinded`'s status and the revision line | runs it; the same text, info as the default and a warning as an explicit value, with `no record` for the SMP; an explicit value before 1.2 `CryptoFailed`, with the revision line |
+| `none` | runs `blinded` (below), with `blinded`'s status; warning: "`none` selected; OpenThread secret P-256 runs `blinded`" | runs it; warning: secret P-256 runs with no timing protection, in the chip's text (`none`) |
+
+Why OpenThread runs `blinded` under `none`, and under an explicit one-call or security-mode value on
+an H2 before 1.2, calling `multiply_blinded` directly rather than `multiply_secret`, which would run
+the image's value. Software would be the wrong place for them, as the earlier recommendation already
+found: `mbedtls_ecp_mul` blinds with the caller's RNG, but Mbed TLS's multiply-add takes no RNG
+(`mbedtls_ecp_muladd_restartable`, see Prior art; OpenThread §5: it "does not offer the
+constant-time guarantee of RNG-bearing `ecp_mul`"), so EC-JPAKE's secret multiply-add terms (the ZKP
+check and `derive_k`) would move from the hardware path to unblinded software: weaker than either
+hardware value, not only slower. David's answers to questions 3 and 3a remove that fall-back for
+every triple. `none` stays ineligible for OpenThread for good: the §5 amendment needs a vendor
+document of constant latency, which `none` has not, so question 4 does not reach it. `secure_only`
+is eligible under the amendment, which David decided with the default (16:27Z: "yes, thread too"),
+so OpenThread runs it wherever the image runs it, the default's resolved value included. On an H2
+before 1.2 an explicit `secure_only` or `blinded_secure` cannot run, so OpenThread runs `blinded`
+there, where the BLE SMP fails (Failures name the revision). These are the cases where a consumer
+runs a value other than the selected one; none is silent. The default's own choice of `blinded` on
+such a board is not one of them: the default selects no single value, and every consumer runs the
+value it resolves to. Read literally, question 3a, which asked whether the application's chosen
+setting always runs on hardware and which David answered yes, asks more: in these cases OpenThread
+runs on hardware, but not the chosen setting. That tension is listed for David (Open questions,
+Secret policy). An image that selects `none` builds: `secret_policy_not_default` is the one
+acknowledgement David's answer to question 2 asks for, and OpenThread runs `blinded` there (this
+design's reading of questions 2 and 4, not David's words).
+
+### Cost without an entry
+
+OpenThread's descriptor carries a secret cost (`provider.Multiply.secret_max_us`,
+`modules/openthread/src/provider.zig`; a comptime field today, a value the provider sets at start
+under the policy, Record and lookup), and §5 makes it an admission fact: any admitted foreground
+hold stays below 200 ms beside BLE, and admission counts the worst retry path ([OpenThread
+§5](openthread.md#5-one-hardware-crypto-provider), timing table). Under question 3 a triple without
+an entry is served, and by the parent session's reading of question 3a that includes every triple
+whose run did not pass, so it needs a cost no run measured. §5 says the descriptor declares
+"measured maximum foreground costs for those modes"; a cost no run measured is not one, so that
+sentence of §5 changes with this section (§5 amendment, Code map for this amendment). What uses the
+cost today: `ecp_bridge.zig` refuses at compile time a zero cost and a descriptor with neither cost,
+and `microzig_ecp_has_multiply` reads it only as present or absent; no ESP image compares it with a
+limit yet. Every measured ESP secret cost is already above 200 ms, because the hold with its
+software retry dominates: bench #20 measured 232,690 µs for the ESP32-C6's `blinded` (longest run
+28,988 µs), and 205,869 µs and 218,670 µs would have been the ESP32-H2's `blinded` and
+`blinded_secure` (Evidence, Qualification, measured).
+
+| Option | Cost a triple without an entry carries | Costs | Verdict |
+| --- | --- | --- | --- |
+| A bound from the HAL's poll limits | the engine's worst case: `ecc.zig` `run` polls at most 10,000,000 times per call, one or two calls per request | the limit is a count of register reads whose cycles are not measured, so it gives no microseconds without a measurement; it bounds the engine calls only, not Prepare, the checks or the software retry that §5 counts in the hold and that dominates it (28,988 µs run against a 232,689 µs hold on the C6) | no: not a bound of the hold |
+| The nearest measured entry | the same chip's entry for another policy, revision or eFuse state | can understate: `blinded_secure`'s cost exceeds `blinded`'s by 12,801 µs on the H2 v1.2 (bench #20); it is the borrowing the Timing budget forbids; the start log would print a figure no run of this triple measured | no |
+| No admission limit, with a log | a cost every admission accepts | the same today, since nothing on ESP compares the cost; once an ESP image gets §5's BLE coexistence admission, a hold no run measured is admitted beside an open BLE connection | no |
+| Unmeasured, refused by every admission limit | `ecc_binding.test_cost` (`maxInt(u32)`), the cost the KAT image binds so that "no admission accepts" it ([ESP OpenThread](esp-openthread.md) §9), with `secret_qualified = false` beside it for the log, both set by the provider at start | the request is served (the cost is present), and a future admission rule refuses it beside BLE, as it would refuse every measured ESP secret cost; the CLI's `P-256 binding:` line must print `unmeasured` rather than the number | recommended |
+
+Recommendation, for David: unmeasured, refused by every admission limit. It keeps question 3 for
+serving and §5's hold rule for admission, and it costs nothing today: every measured ESP secret
+entry is over the BLE limit too. Whether question 3's optimism also covers admission beside an open
+BLE connection (the third row) is David's call.
+
+### OpenThread §5 and the one-call values
+
+[OpenThread §5](openthread.md#5-one-hardware-crypto-provider) says that whole providers "must use
+the passed RNG for an established blinding implementation of their own; ignoring it is ineligible
+for secret service, even on a constant-latency engine." `secure_only` and `none` ignore the passed
+RNG, so under §5 as it stands neither may serve OpenThread's secret requests, whatever its record.
+The §5 amendment below admits `secure_only`, and only `secure_only`.
+
+| Option | OpenThread under `secure_only` | Costs | Verdict |
+| --- | --- | --- | --- |
+| Adopt the §5 amendment below | served on the hardware path with or without an entry, logged (Per consumer); `record_error` admits a `secure_only` entry | the contract rests on the vendor's document where no run has measured the chip; one protection (Residual risk) | decided (David, 2026-12-28, 16:27Z: "yes, thread too", answering whether OpenThread on the H2 should run the security mode alone too; Default) |
+| Ineligible until measured | `blinded`, with the start log (Per consumer); `record_error` refuses a `secure_only` entry; the BLE SMP and the hooks run `secure_only` | an H2 OpenThread image gets the security mode only as `blinded_secure`; two defaults, one per consumer | no: was this design's reading of David's earlier question 4 answer ("how long until we get the real numbers?"), replaced by his 16:27Z answer. For the BLE SMP, decided earlier the same day (David: "I'm fine w/ bluetooth pairing using it sooner"); the controller hooks with it, by this design's reading that they are bluetooth pairing too |
+
+Bench #24 is the H2 `secure_only` qualification: F1 on the path with its control, F2, F3 and the
+Q-window wipe on the ESP32-H2-Zero. G3 times Prepare, which the `secure_only` path never calls, so
+its result does not reach that configuration's verdict (Qualification per value, Gates per path).
+Its results are in Values; it makes the H2 v1.2 row of Default per chip a measured one.
+
+#### §5 amendment (decided)
+
+Decided with the default (David, 2026-12-28, 16:27Z, Default). Text to follow the sentence quoted
+above in §5, which changes in the PR that implements the policy (Documents, below):
+
+> One exception: a whole provider may serve secret requests without the passed RNG on an engine
+> whose vendor documents constant-latency point multiplication for the mode it uses, on the chip
+> and revision the request runs on. A record entry for that policy is made only once its
+> qualification has passed F1 on the path, with the plain engine's F1 detecting, the Q-window wipe
+> on the path, and every part that path needs, the point class included. Without such an entry the
+> provider serves the request at the cost it declares for a mode no qualification has measured and
+> logs that the mode has no record. A provider that ignores the RNG on any other engine stays
+> ineligible.
+
+The earlier draft of this text served the exception only on a passing record entry. Serving it
+without one, on the vendor's document, follows David's "Maybe we assume it's find if the spec-sheet
+says it is" (16:27Z); that the sentence covers the record as well as the default is this design's
+reading of it.
+
+Its consequences:
+
+- Provider contract. On that path `f_rng` is passed and never called: an RNG failure no longer
+  fails such a request, though Mbed TLS's own draw of a private key still does. §5's requirement to
+  retain Mbed TLS's blinding guarantee no longer holds for those requests: the vendor's latency
+  claim replaces it, which leaves one protection (Residual risk of `secure_only`). The RNG
+  contract's Draw and Failure rules apply to the blinded values only.
+- Qualification. F1 on the path becomes the test of the engine itself, since the engine sees `k`;
+  F2 still runs, but the blinding argument (Scheme) no longer stands behind it, so its control's
+  detected delay (about 4,096 cycles) is the whole-call test's bound and F1 at 256 pairs is the
+  engine's.
+- Record. `record_error` admits `secure_only` entries; `none` stays refused. As every value under
+  question 3, `secure_only` is served without an entry, logged as `no record`, at the no-entry cost
+  (recommended `test_cost`, open for David, Cost without an entry); a passing run gives it an entry,
+  its measured cost and the status `qualified`.
+- Declared costs. §5 says "The descriptor also declares which whole-multiply secrecy modes meet
+  the contract and measured maximum foreground costs for those modes." A triple served without
+  an entry declares the no-entry cost, which no run measured (Cost without an entry), and the
+  provider sets its secret cost at start rather than at comptime (Record and lookup), so this
+  sentence changes with question 3's code as well as with the exception.
+  Proposed text, if David takes the recommended `test_cost`: "…and, for each of those modes, either
+  its measured maximum foreground cost or, where no qualification has measured one, a cost no
+  admission limit accepts; a provider may set the cost once at start, before the first request,
+  from facts of the board." Under another no-entry cost, the second clause names that cost
+  instead. It changes with the code of question 3, in the same PR (Code map for this amendment).
+- Which providers it reaches. The ESP32-H2 at revision 1.2 or later (H2 TRM v1.2 §20.4.3), and each
+  documented row of Default per chip once a port adds the chip. Not the C6, which has no such mode.
+  Not the EFR32MG24 SE: "no document promises constant time" ([EFR32MG24
+  crypto](efr32mg24-crypto.md), Secret multiplications are not bound), and the exception needs a
+  vendor document. Not the CC310, whose secret path blinds (Other providers).
+- Documents. The PR that implements the policy changes openthread.md §5 and esp-openthread.md §9
+  with this document (AGENTS.md rule 8), and two contracts outside §5 that the run-time cost
+  reaches, all planned:
+  - openthread.md:81, "one immutable `openthread_crypto` descriptor", and :306, the Descriptor and
+    policy row, "immutable for image lifetime": the descriptor is no longer wholly immutable; the
+    secret cost, `secret_qualified` and the path are set once at start and immutable after.
+  - nrf-cc310.md:537, the Descriptor row, where `ecp_bridge.zig` rejects a zero cost: the
+    zero-cost check moves to where the entry is made, and the CC310 descriptor sets its values at
+    build time through the same shape.
+
+  The sentences of openthread.md §5 that change, by what changes them, all planned:
+  - With question 3's code: :165-166, the declared costs (above); :243-246, a whole provider that
+    passes the point unmasked "qualifies for secret service only on a key whose whole-call point
+    class passes", where an ESP key is now served without a passing point class, which decides its
+    record status instead; :340, the timing table's whole-multiplication row, "a build whose inputs
+    … were not measured binds no whole multiplication", where an ESP build binds secret service
+    without a measurement, at the no-entry cost; :361 and :362, the ESP32-C6 and ESP32-H2 ECC rows,
+    where the adapter declines `secret` requests and, on the H2, "a request on another revision runs
+    in software"; and :417-421, the implementation paragraph, `secret` requests on the blinded path
+    "only where the entry also carries a secret cost" and "An image whose key has no entry binds
+    nothing".
+  - With the exception: :230-232, the RNG rule the exception follows; :228-229, "Mbed TLS's blinding
+    guarantee", which the vendor's latency claim replaces for those requests (Provider contract,
+    above); :152, the `p256.multiply` row's "secret service requires constant-time control flow and
+    blinding"; and :167-168, "A provider cannot declare secret support solely because its HAL
+    function is named constant latency", since without an entry the vendor's document is the ground,
+    which the new text names in place of a function's name.
+
+### Qualification per value
+
+A secret entry's lookup key becomes `(chip, optimize, policy)` (Record and lookup): an entry
+qualified for one policy says nothing about another, because each policy is a different request
+with its own timing. The provider uses the candidate entry of the policy OpenThread runs on this
+board; a policy with no entry runs on hardware all the same, at the no-entry cost (recommended
+`test_cost`) and logged as `no record` (Per consumer); a policy whose run did not pass has no entry
+either (the parent session's reading of question 3a).
+
+The qualify image runs each value but `none` through the same Evidence rules: G2, G3 with its A/A
+steps (each value's verdict taking the gates its path runs, Gates per path), F2 with its control,
+F3, the holds with the injected fault, the same 4.5 threshold, the same pair counts and the same
+abort, time-limit and resting rules. Its configurations are a build-option list (`ecc_configs`), so
+one image can carry any subset of the values a chip can run, interleaved in one sitting. `none` is
+not qualified: F1's plain-engine control is its measurement, on the C6 and on the H2 v1.2 (`none`).
+The
+one-call values add two parts:
+
+- **F1 on the policy's path.** F1's classes, 256 pairs each, timed on the one-call path with
+  `SECURITY_MODE = 1`, interleaved with F1 on the plain engine as its control: each pair's inputs
+  are drawn once and taken by both paths in a random order, each with its two sides in a random
+  order, and each path's two sides are one timed pair in G3's pass order (G3, Pass order), after a
+  warm-up, one untimed call of that path (the one-call request, or the plain `hal.ecc.multiply`) on
+  a fresh scalar and the fixed point, so that each timed pass follows a call of its own path
+  whichever path and side is first. Pass: every class of the secure path under 4.5 in both orders,
+  and the plain engine showing at least one class at or over 4.5 (else the harness cannot see a
+  known leak). This is the test that blinding made unnecessary for the blinded values and that
+  `secure_only` rests on. The control assumes that the H2's plain engine leaks. The H2 TRM v1.2
+  §20.4.3 promises constant latency only with the security mode and says nothing of the plain
+  engine's latency; on the ESP32-H2 v1.2 the control detected (bench #24), and each new chip or
+  revision measures it again. If the H2's plain engine shows no class at or over 4.5 at 256 pairs,
+  or the board has `EFUSE_ECC_FORCE_CONST_TIME` burned (then the "plain" engine runs in the security
+  mode too), the control fails and `secure_only` cannot qualify on that board: the rule fails safe.
+  What to do then (more pairs, or a control that injects a known delay as F2's does) is David's.
+- **Q-window wipe after the policy's path.** The wipe check run after one `secure_only` request, on
+  the H2: the count of nonzero Q words after the release must be zero. The H2's mode 3 writes the
+  Jacobian result there (H2 TRM v1.2 §20.4.2.3); under `secure_only` that is `k·P` itself, not a
+  blinded intermediate.
+
+A `secure_only` configuration qualifies when everything a blinded configuration needs passes and
+both added parts pass. The image refuses to run a configuration the chip or revision cannot run: it
+prints the configuration as unavailable and fails, before any of its parts (Evidence, Qualification,
+per key, for the lines). Planned: the image's `build_key` line also prints the board's
+`force_const_time` (Register 5.13), and an entry records it (Record and lookup).
+
+### `none`
+
+A plain hardware multiply by the secret scalar. On the C6, F1 shows what it leaks: on XIAO
+ESP32-C6, bench #17, the unblinded engine's `scalar_two` class gave t1 = −964.12 at 256 pairs
+(threshold 4.5), and three other scalar classes −124 to −663: the engine's time follows the scalar,
+so a peer that can time requests can learn about the key. On the H2 the plain engine's latency is
+not documented (H2 TRM v1.2 §20.4.3 describes only the security mode), and on the ESP32-H2 v1.2 F1's
+control on the plain engine showed its time following the scalar too (bench #24, Qualification per
+value). It is for applications whose threat model has no timing observer, and it is never a default.
+
+| Rule | Why |
+| --- | --- |
+| Selecting it needs `secret_policy = .none` and `secret_policy_not_default = true`, the one acknowledgement every explicit value needs, and no second one (David, 2026-12-28, question 2: "explicit, but not twice") | an explicit opt-in that no one sets by accident, without a second option that would add nothing the warnings do not say |
+| The warning stays, in this document (above) and in the start log: secret P-256 runs with no timing protection. Its text depends on the chip: on the C6 it quotes bench #17's F1 figure above; on the H2 it says that the plain engine's latency is not documented and that F1's control found it following the scalar on v1.2, and quotes no C6 figure | the choice is visible in every log, in text true of the chip being built |
+| No record entry, ever; no qualification; OpenThread runs `blinded` under it, and the BLE SMP and the hooks run `none` (Per consumer) | there is nothing to qualify, and §5 makes it ineligible for OpenThread, under the amendment too |
+| The scalar check, the release with its Q-window wipe and the engine-stack scrub still hold | they protect the key after the request, not its timing |
+| On the C6, `k = 1` returns the engine's 2P (`multiply_mode`); a constant-time select of the point when `k = 1`, in `p256-ct` under G1, comes with the `none` implementation | correctness, not timing |
+
+### Invariants per value
+
+| Rule | `blinded` | `blinded_secure` | `secure_only` | `none` |
+| --- | --- | --- | --- | --- |
+| Scalar check `1 ≤ k < n` in `p256-ct`, before the engine | yes | yes | yes | yes |
+| The engine never receives `k` | yes | yes | no | no |
+| RNG draw, rejection rules, fail closed before the engine (RNG contract) | yes | yes | no draw | no draw |
+| RNG fail closed at key generation (Mbed TLS or the SMP's `random` draws the private key) | yes | yes | yes | yes |
+| One owner hold per request; `Busy` before acceptance only | yes | yes | yes | yes |
+| Poll bound, `Timeout`, reset pulsed before the zeroing | yes | yes | yes | yes |
+| Release zeroes `K`, `PX`, `PY`, `QX`–`QZ` before reset and power-down | yes | yes | yes, and on the H2 `QX`–`QZ` held `k·P` | yes |
+| Engine-stack scrub after the release, on every return | yes | yes | yes | yes |
+| `p256-ct`'s stack scrub after the check and the draw | yes | yes | yes, after the check | yes, after the check |
+| OpenThread provider: entry's revision and eFuse state compared with the board's once at start, before its first request; a mismatch sets the no-entry cost (recommended `test_cost`), logged as `no record` | yes | yes; below 1.2 the provider calls `multiply_blinded` directly, chosen from the revision read at start | yes; for an explicit value below 1.2 the provider calls `multiply_blinded` directly, as under `blinded_secure` | OpenThread runs `blinded`, always |
+| BLE SMP and controller hooks: revision check | none: runs on every revision | the HAL's ≥ 1.2, `UnsupportedRevision` logged | the same for an explicit value; as the default, chosen only where the revision is 1.2 or later (Default) | none |
+| Record entry before OpenThread serves secret requests | no: an entry gives the cost and the record status (questions 3 and 3a) | no, the same | no, the same; an explicit value on an H2 before 1.2 runs as `blinded` | `none` itself never runs for OpenThread; requests run as `blinded` |
+
+### Invariants this amendment changes
+
+Each of these holds as written above (Invariants, BLE SMP adapter, Purpose) under `blinded`, the
+default where the chip's documentation does not specify the mode. Another value, the default
+`secure_only` where it does, changes it so:
+
+- "The accelerator never receives the secret scalar `k`": `blinded` and `blinded_secure` only.
+  `secure_only` and `none` give the engine `k`.
+- "Every RNG draw happens before the owner is acquired" and "An RNG failure fails the request": the
+  blinded values only. The one-call values draw nothing; the private key's own draw (Mbed TLS, the
+  SMP's `random`) still fails closed.
+- "The intermediate point `Q = r·P` never leaves the engine": there is no `Q` in a one-call
+  request. Its product sits in `PX`, `PY` and, on the H2, in `QX`–`QZ` as Jacobian `k·P`, and
+  Release zeroes all of them, as for the blinded values.
+- "An OpenThread secret request on a chip, revision or optimize mode without a qualified secret
+  entry never reaches the accelerator": gone under every value, `blinded` included (David,
+  2026-12-28, question 3: "no, be optimistic"; question 3a: "yes to your "always hardware"
+  question"). A request reaches it on every key whose target and optimize mode pass Gate G1,
+  whether its triple has no record because no run passed (a run that does not pass is not
+  recorded, the parent session's reading of 3a) or because none ran; the entry, for the policy
+  OpenThread runs, gives the cost and the record status, and its revision and eFuse state are
+  compared with the board's once at start for the log and the cost only.
+- "A BLE SMP request reaches the accelerator only through `multiply_blinded`, on every build": only
+  through `multiply_secret`, which runs the image's policy; `multiply_blinded` under the default
+  where the chip's documentation does not specify the mode, `multiply_secure_only` where it does.
+  Decision 3's blinded SMP becomes the default on those chips only.
+- Purpose and §5: an OpenThread secret request is blinded under `blinded` and `blinded_secure`, and
+  under `none`, where OpenThread runs `blinded`. Under `secure_only`, the default where the chip's
+  documentation specifies the mode, it is not blinded: the engine receives `k`, and the vendor's
+  constant latency is its timing protection, under the §5 amendment (Residual risk of
+  `secure_only`).
+
+### Residual risk of `secure_only`
+
+- One protection only. Blinding makes the engine's inputs independent of `k`; `secure_only` gives
+  the engine `k` and relies on the hardware's constant latency. A flaw in that mode, on some
+  revision, voltage or clock, leaks directly, with no defence behind it. `blinded_secure` keeps
+  both.
+- Documented only. Where `secure_only` is the default on a row of Default per chip that no run has
+  measured, the vendor's document is the only evidence for that chip, as David chose ("Maybe we
+  assume it's find if the spec-sheet says it is"); the follow-up issue (#334) measures those rows
+  and reverts any that fails to `blinded`.
+- The TRM's claim is qualitative: constant latency "for a given operation" and power consumption
+  variations "minimized", with no figure and no statement on electromagnetic emission or fault
+  injection. This design tests only the timing a CPU can observe, as before; it does not test the
+  power claim.
+- The vendor's own register header for the H2 still names the bit "Reserved" (Platform support);
+  the TRM and ESP-IDF's enabling code are the evidence that it acts.
+- The H2's result for `k = 1` in mode 3 is not documented; the C6 returns 2P. F2's `scalar_one`
+  class compares both products of every sixteenth pair with software, so a wrong `1·P` fails the
+  qualification. If it does, the fix is the constant-time select listed for `none`.
+- The whole-call test does not rule out a leak below its control's detected delay (about 4,096
+  cycles, F2), as for the blinded values; F1 on the secure path adds the engine alone at 256 pairs.
+- `EFUSE_ECC_FORCE_CONST_TIME` (H2 TRM v1.2 §5.3.1 Table 5.3-1, Register 5.13
+  `EFUSE_RD_REPEAT_DATA0_REG`) permanently sets the mode on a board that has it burned. There every
+  call runs in the security mode: `blinded` runs as `blinded_secure` and `none` as `secure_only`.
+  That changes the hold, not only the protection: on bench #20's H2, whose eFuse was not burned
+  (inferred, not read: its `blinded` key generation ran 13.3 ms faster than `blinded_secure`'s,
+  which a forced mode would not allow), `blinded`'s `secret_max_us` came to 205,869 µs and
+  `blinded_secure`'s to 218,670 µs, so a `blinded` entry taken on an unforced board understates a
+  forced board's hold by 12,801 µs, and an entry taken on a forced board labels `blinded_secure`
+  figures as `blinded`. So the eFuse is read twice (planned): at qualification, where the
+  `build_key` line prints it and the entry records it, and at run time, where the provider compares
+  it with the entry as it compares the revision, once at start, and on a mismatch sets the no-entry
+  cost (recommended `test_cost`) and logs the triple as `no record` (Failures name the revision,
+  Record and lookup, Cost without an entry). The HAL never burns it. The field's bit position is to
+  be read from Register 5.13 and the H2 SVD the port generates from, which does not name the field
+  today, so the port's `patches/esp32_h2.zon` adds it.
+
+### Design tables for the amendment
+
+DRIVER_DESIGN.md's tables for `multiply_secret`, the `secret_policy` options, `p256_ct.Direct` and
+the one-call request. The blinded values keep the tables above (Phases to Consumer trace); these
+add what the policy and the one-call request change.
+
+#### Phases
+
+| Phase | Who acts | Holds | Ends when |
+| --- | --- | --- | --- |
+| Select | `multiply_secret`, at comptime; in the qualify image `ecc_provider.config`, between requests | nothing | an explicit value's path is linked, plus `multiply_blinded` when OpenThread is built in and the value is one it does not run on every board (`none`, and `secure_only` and `blinded_secure` on the H2); under the default, the chip's row's path, and on the H2 both `multiply_secure_only` and `multiply_blinded` (Default); a refused option set is a `@compileError` (Failures name the revision) |
+| Resolve the default on first use (H2, planned) | `hal.ecc`, inside the first `multiply_secret` call or `resolved_default()` read of any consumer, before that call's engine request; under a once-guard, so racing first uses store one value | nothing | the chip revision and `EFUSE_ECC_FORCE_CONST_TIME` read; the default resolved to `secure_only` or `blinded` (Default) and logged once; never changed after |
+| Bind at start (OpenThread provider, planned) | `ecc_provider.start()`, once, before OpenThread's first request, reading the default through `hal.ecc.resolved_default()` (which resolves it if no call has yet): `openthread_cli.zig` `main` calls it before `node.init`, which initialises the OpenThread instance (Record and lookup); until it returns, the path is `blinded`, the cost the no-entry cost and `secret_qualified = false` | nothing | the chip revision and, on the H2, `EFUSE_ECC_FORCE_CONST_TIME` read; the secret cost, `secret_qualified` and, under an explicit `secure_only` or `blinded_secure` on the H2, the path (`multiply_secret`, or `multiply_blinded` before 1.2) set (Record and lookup) |
+| Revision check | `require_h2_security_mode`, for `blinded_secure` and `secure_only` (done); none for `blinded` and `none` | nothing | revision ≥ 1.2, or `UnsupportedRevision` with no draw and no register write, logged once per boot (planned); the default never reaches it before 1.2, where it resolves to `blinded` |
+| Validate | as the blinded path: the dispatcher's `check_term`, the SMP's `hal.ecc.verify` on a peer key | nothing | as the blinded path |
+| Check (one-call) | `p256_ct.Direct.run`: `scalar_check`, then the stack scrub (done) | `k` | verdict computed and the stack below scrubbed; `InvalidScalar` before `begin` on a miss |
+| Draw, Prepare (blinded values) | as the blinded path | as the blinded path | as the blinded path |
+| Acquire | `owner.acquire` | owner flag | owned, or `Busy` (nothing written) |
+| Power up | `power_up` | engine | as the blinded path |
+| Call (one-call) | engine, mode 3, `SECURITY_MODE = 1` (`secure_only`) or 0 (`none`); the task polls `CALC_DONE_INT_RAW` | `K = k`, `PX`, `PY = P` | done and valid, or `InvalidPoint`, or `Timeout` |
+| Release | the HAL entry | engine | as the blinded path; on the H2 the zeroed `QX`–`QZ` held `k·P` |
+| Check and commit, Wipe | as the blinded path | | as the blinded path |
+
+#### Ownership
+
+| Resource | Owner | Rule |
+| --- | --- | --- |
+| `secret_policy`, `secret_policy_not_default` | the application's root (`microzig_options.hal.ecc`) | read at comptime by `hal.ecc` and by `ecc_provider.zig`; nothing writes them at run time |
+| The default's resolved value (H2) | `hal.ecc`, written once on first use under its once-guard, by whichever consumer's call comes first (planned) | never written after; read by `multiply_secret` and by `ecc_provider.zig` at its start through `resolved_default()`; no consumer resolves it on its own |
+| The qualify image's `config` | `ecc_provider.zig`, set by `ecc_feasibility.zig` between requests | never changed while a request runs; no other image has it (done) |
+| Candidate secret entries | `ecc_provider.zig`, at comptime from the build's entries: the entry of each policy OpenThread can run in the image | read-only; compared with the board once at start (planned) |
+| OpenThread's secret cost, `secret_qualified`, and the path under an explicit `secure_only` or `blinded_secure` | `ecc_provider.zig`, set once by `ecc_provider.start()` (planned); before it, the path `blinded`, the no-entry cost and `secret_qualified = false` | never written after start; read after start, never at comptime, by `ecp_bridge.zig` (and any admission rule it gains), the start log and the CLI's `P-256 binding:` line; `ecp_bridge.zig`'s comptime checks read only that a secret mode is bound |
+| `k` in the one-call request | the caller's buffer; `Direct.run` reads it by pointer | the engine's copies are zeroed at Release; the stack below is scrubbed after the check and after the release |
+| Engine, operand memory, H2 clock | as the blinded path | unchanged |
+
+#### Events × phases
+
+| Event | Select | Revision check | Check | Acquire | Call | Release | Cleared |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Policy the chip cannot build (`blinded_secure` or `secure_only` on the C6), option set refused | `@compileError` | — | — | — | — | — | n/a |
+| `UnsupportedRevision` (explicit value, H2 before 1.2) | — | returned to the BLE SMP and hooks, `CryptoFailed`; impossible for OpenThread, whose provider calls `multiply_blinded` on that revision (path set at start), and under the default, which resolves to `blinded` there; logged once | — | — | — | — | n/a |
+| First `multiply_secret` call or `resolved_default()` read (H2, under the default) | the default resolved there, then that call runs the resolved value; no state precedes it | the resolved value's (none before 1.2, where it is `blinded`) | as the resolved value | as the resolved value | as the resolved value | as the resolved value | n/a |
+| Request or cost read before `ecc_provider.start()` (OpenThread) | the path's value before start, `blinded`, through `multiply_blinded`; never `multiply_secret` | never reached: `multiply_blinded` has no revision check, so no `UnsupportedRevision`; the cost read is the no-entry cost, with `secret_qualified = false`; nothing logged beyond `blinded`'s own lines | as `blinded` | as `blinded` | as `blinded` | as `blinded` | n/a |
+| Entry's revision or eFuse state not the board's (OpenThread) | — | none per request: found at start, which set the no-entry cost (recommended `test_cost`, Cost without an entry); logged once as `no record` | — | — | — | — | n/a |
+| `InvalidScalar` | — | — | before `begin`, after the scrub; OpenThread `invalid_input`, SMP redraw or `CryptoFailed` (BLE SMP adapter) | — | — | — | n/a |
+| RNG error or fourth rejection | — | — | impossible on the one-call values (no draw); the blinded values as above | — | — | — | n/a |
+| `Busy` | — | — | — | `Busy`: OpenThread `unavailable`, SMP `CryptoFailed` | impossible (held) | — | n/a |
+| `CALC_DONE` (`MULT_INT_RAW`) | — | — | — | — | completion: read `VERIFICATION_RESULT`, then the result | latch from an earlier call: impossible, cleared before the start | `MULT_INT_CLR` before `START` and after completion |
+| Verification false | — | — | — | — | `InvalidPoint`: fault | — | with `CALC_DONE` |
+| Poll bound reached | — | — | — | — | `Timeout`: fault | reset pulse before zeroing | n/a |
+| Result fails curve check | — | — | — | — | — | fault (bridge; SMP `CryptoFailed`) | n/a |
+
+A fault follows the image's fault policy as on the blinded path; on the one-call values the
+software retry is OpenThread's only (the SMP has none).
+
+#### Entry points × phases
+
+| Entry point | Select | Revision check | Check–Prepare | Acquire–Release |
+| --- | --- | --- | --- | --- |
+| `hal.ecc.multiply_secret` under `blinded` (planned) | comptime: `multiply_blinded` | none | runs | runs; `Busy` while held |
+| under `blinded_secure` (planned; H2 only) | comptime: `multiply_blinded_security_mode` (done) | runs | runs | runs; `Busy` while held |
+| under `secure_only` (planned; H2 only) | comptime: `multiply_secure_only` (done, qualify image only) | runs | the check only | runs; `Busy` while held |
+| under the default (planned) | the C6: comptime, `multiply_blinded`; the H2: the value resolved on first use, `multiply_secure_only` or `multiply_blinded` | none: the choice on first use read the revision | as the resolved value | runs; `Busy` while held |
+| under `none` (planned) | comptime: the `none` path | none | the check only | runs; `Busy` while held |
+| `hal.ecc.resolved_default()` (planned; H2; any context that may call `multiply_secret`) | resolves the default on first use, then returns it; never changes after | reads the chip revision and `EFUSE_ECC_FORCE_CONST_TIME` | — | — : writes no engine register |
+| OpenThread provider `ecc_provider.start()` (planned; foreground, once, from `openthread_cli.zig` `main` before `node.init`) | reads the default's resolved value and the candidate entries; sets the path, the cost and `secret_qualified` | reads the chip revision and, on the H2, `EFUSE_ECC_FORCE_CONST_TIME`; returns no `UnsupportedRevision` | — | — : writes no engine register |
+| OpenThread provider `deployed_run` (task) | `multiply_secret` where it runs the image's value, `multiply_blinded` where it runs `blinded` in its place; candidate entries at comptime, the entry, cost and (under an explicit `secure_only` or `blinded_secure`) path set at start | none per request for the entry (start compared it); the HAL's for `blinded_secure` at 1.2 or later | runs | runs |
+| BLE `Provider` `key_pair`, `dh` (task; refuses in an ISR) | the HAL's | the HAL's | runs | runs; `Busy`: `CryptoFailed` |
+| BLE controller hooks with `hal.radio.ble_controller_p256` (controller task) | the HAL's | the HAL's | runs | runs; `Busy`: `sm_key_err` |
+| `Declined` hooks | — | — | — | — : returns `-1` |
+| `hal.ecc.multiply`, `verify` (public callers) | — | — | — | `Busy` while held |
+| H2 crypto clock change | — | — | — | panics while owned |
+| Interrupts | unaffected | unaffected | unaffected | unaffected: the HAL polls with interrupts enabled |
+
+#### Timing budget
+
+| Quantity | Bound | Source |
+| --- | --- | --- |
+| One security-mode call (H2) | not documented: constant latency "for a given operation", at the maximum runtime; not yet measured alone | H2 TRM v1.2 §20.4.3; ESP-IDF v6.1.1 `esp_ecc.c`, "increases the time taken (by almost 50%)" |
+| Poll bound | the HAL's iteration bound per call; one wait for the one-call values, two for the blinded values | `ecc.zig:calculate` |
+| `secret_max_us` | per `(chip, optimize, policy)` entry, from that policy's own qualification, as defined above (Timing budget); never borrowed from another policy's entry. Measured on bench #20, not recorded: ESP32-C6 v0.1 `blinded` 232,690 µs; ESP32-H2 v1.2 `blinded` 205,869 µs, `blinded_secure` 218,670 µs | Evidence, Qualification, measured |
+| `secure_only` | measured on the ESP32-H2 v1.2 by bench #24's F3 and holds, not recorded yet; on a documented-only row, unmeasured, so the no-entry cost applies | Values, Default per chip |
+| A triple without an entry | the no-entry cost, set by the provider at start; recommended, open for David: `ecc_binding.test_cost`, refused by every admission limit, logged `cost unmeasured` | Cost without an entry |
+| `none` | no entry, so no cost; OpenThread runs `blinded` under it | — |
+| A board with `EFUSE_ECC_FORCE_CONST_TIME` burned | a `blinded` request runs as `blinded_secure`: an unforced `blinded` entry understates its hold by 12,801 µs on bench #20's figures; the eFuse check at start treats the entry as absent there, so the no-entry cost (recommended `test_cost`) applies | Residual risk |
+
+#### Spec rules
+
+| Rule | Source | Where it holds | Host test |
+| --- | --- | --- | --- |
+| `SECURITY_MODE = 1`: constant latency, modes 0, 3, 4, 7 | H2 TRM v1.2 §20.4.3, Register 20.5 | `blinded_secure`, `secure_only`, and the default on the H2 from 1.2 | `ecc.zig` "multiply_secure_only: one call in the security mode, given k, then the blinded release" (done): one start with the mode set, given `k` |
+| The mode needs H2 revision 1.2 or later | ESP-IDF v6.1.1 `esp32h2/include/hal/ecc_ll.h` (`>= 102`); ESP32-H2 Errata v1.4 §3.12, ECC-11400 | `require_h2_security_mode`; the default's choice on first use | the same test, before 1.2: `UnsupportedRevision` with no register write (done); the default resolves to `blinded` before 1.2 and to `secure_only` from 1.2 (planned) |
+| `SECURITY_MODE` reserved on the C6 | C6 TRM v1.2 §20.9 Register 20.5 | `@compileError` | — (build) |
+| H2 mode 3 writes the Jacobian result to `QX`–`QZ` | H2 TRM v1.2 §20.4.2.3, Table 20.3-1 | Release zeroes them; under `secure_only` they held `k·P` | the same test: `q_residue_words` is 0 after the request (done); on the board, the Q-window wipe after the path |
+| Mode 3 verifies, then multiplies | C6 and H2 TRM v1.2 §20.4.2.3 | the one call | `blinded.zig` "Direct: one call, given k and the point, product k·P, no draw" (done) |
+| `EFUSE_ECC_FORCE_CONST_TIME` turns the mode on permanently | H2 TRM v1.2 §5.3.1 Table 5.3-1, Register 5.13 | read at qualification and at run time (planned) | `ecc_binding.zig`: an entry whose eFuse state differs is treated as no entry at run time (planned) |
+| No ECC on the C3 | C3 TRM v1.4 Part IV, Table 3.3-3 | `ecc.zig`'s `@compileError` (existing) | — (build) |
+
+#### Consumer trace
+
+DRIVER_DESIGN.md §7 for `multiply_secret` and the policy options. Every call is synchronous, so
+there is no correlation to keep and no notification: a request's result is its return. Buffers:
+`scalar`, `point` and `rng` are read only during the call, `out` is written only on success, as
+for `multiply_blinded`. Errors: one set for every value, `BlindedError` and `UnsupportedRevision`;
+`RngFailed` cannot come from a one-call value's engine request. Argument rules: under the one-call
+values `rng` is ignored, never called. Unavailable: the HAL needs no init for the engine (the owner
+flag starts free) or for the default, which it resolves on first use; but the OpenThread provider
+does: `ecc_provider.start()`, called once from
+`openthread_cli.zig` `main` before `node.init` initialises the OpenThread instance, sets its path,
+cost and `secret_qualified`, and a request before it runs `blinded` at the no-entry cost with
+`secret_qualified = false` (Events × phases); a revision or eFuse mismatch is the logged answer
+above. Same meaning across ports: the policy is an option of the ESP HAL only and builds nothing
+elsewhere, but the run-time secret cost changes the shared descriptor shape (`provider.Multiply`)
+for every provider, each of which sets its values through that shape (Other providers).
+
+| Consumer | Before | With the policy | Errors and lifetime |
+| --- | --- | --- | --- |
+| `smp_p256.zig` `key_pair`, `shared_x` | `multiply_blinded` with the adapter's `random` | `multiply_secret` with the same `random`, which the one-call values do not call for blinding; the private-key draw, the debug-key test and the result check unchanged | every error `CryptoFailed`, `UnsupportedRevision` included, logged once; `product` wiped on every return |
+| `controller_p256.zig` `Hooks` `key`, `dh` | the same through `smp_p256` | the same | `sm_key_err` for every error, `UnsupportedRevision` included; `-1` without key material, as before |
+| `ecc_provider.zig` `deployed_run`, `blinded_run` | `multiply_blinded` where the build's one entry holds a secret cost | the policy OpenThread runs (the image's, the default's resolved value included; `blinded` under `none`, and under an explicit `secure_only` or `blinded_secure` on an H2 before 1.2); `engine.multiply_blinded` becomes `multiply_secret` where OpenThread runs the image's value, and stays `multiply_blinded`, called directly, where it runs `blinded` in its place; candidate entries at comptime, and in `start()` the cost (that of the candidate entry of the policy OpenThread runs on this board where its revision and eFuse state match, or the no-entry cost, recommended `test_cost`), `secret_qualified` and the path; the start log (Per consumer) | as `blinded_run` today: `rng_failed(status)` on the blinded values only; a revision or eFuse mismatch, found at start, runs at the no-entry cost, logged once as `no record` |
+| `ecc_multiply.zig` `Whole.run_blinded` | checks the bound revision; `unavailable` before any draw on a mismatch | no per-request comparison: the provider compares the entry's revision and eFuse state with the board's once at start, for the log and the cost; `Whole.run`, the public path, keeps its check and still declines on a mismatch | no `unavailable` from the comparison on the secret path |
+| `ecc_binding.zig` `Entry`, `bind`, `record_error` | one entry per `{chip, optimize}` | public entries as today; secret entries keyed `(chip, optimize, policy)` with revision and eFuse state, passing runs only (the parent session's reading of question 3a; Record and lookup); a selection function both the build and the image use, which takes the board's revision and eFuse state and answers an entry or the no-entry cost (recommended `test_cost`) with `secret_qualified = false` | `record_error` refuses a repeated lookup key and a `none` entry, and admits a `secure_only` entry |
+| `ecc_feasibility.zig` qualify image | `ecc_configs`, `config` (done) | unchanged; prints the eFuse state (planned) | — |
+
+### Other providers
+
+How each provider in this tree handles a secret P-256 multiplication, for OpenThread and for the
+BLE SMP. The policy is an option of the ESP HAL (`port/espressif/esp`) only: no other port has
+`hal.ecc.secret_policy`, so the policy builds or refuses nothing there. The run-time secret cost
+does reach them: it changes the shared descriptor shape (`provider.Multiply`,
+`modules/openthread/src/provider.zig`) for every provider, so `cc310_provider.zig` and
+`crypto_fakes.zig` move to it and set their values at build time (Code map for this amendment).
+
+| Provider | OpenThread secret multiplication | BLE SMP P-256 | In this design's terms |
+| --- | --- | --- | --- |
+| ESP32-C6 and ESP32-H2 `hal.ecc` (this design) | blinded, on a qualified entry; otherwise Mbed TLS software. Under the policy (planned): the policy OpenThread runs, on hardware with or without an entry | blinded (decision 3); under the policy, the image's policy | the policy; the default `secure_only` where the chip's documentation specifies the mode, `blinded` elsewhere (Default per chip) |
+| nRF52840 CC310 ([CC310 design](nrf-cc310.md)) | its `secret` mode randomizes the projective point with the caller's RNG (CC310 design, Spec rules: "Secret whole multiplication uses the caller's RNG for projective randomization") | a job of PKA units the CPU sequences, unblinded: "neither BLE backend blinds the scalar or randomizes Z", and its timing rule is that the sequence of units and PKA opcode words is the same for every scalar (CC310 design, Constant time) | OpenThread: the counterpart of `blinded`. BLE: none of the four values, since its protection is the job's fixed trace, not an engine mode, and no ESP-style option exists there. Whether the PKA's operations have constant latency is not stated by any document this tree cites, so this design claims nothing about it |
+| EFR32MG24 Secure Engine ([EFR32MG24 crypto](efr32mg24-crypto.md)) | not bound: "The SE takes no randomness from the host, and no document promises constant time", so ECDH, EC-JPAKE and signing stay in software (Secret multiplications are not bound) | `SMP_Crypto`, implemented and tested on a board without `p256-ct`: `CREATE_KEY` makes the private key and `DH` takes it, so the SE sees the key | BLE: the engine sees `k` with no documented timing protection, the `none` case as far as documents go, or `secure_only` if a vendor document ever promised constant time. Prior art for the one-call values: a provider that already gives its engine the key |
+| Mbed TLS software | `mbedtls_ecp_mul` blinds with the caller's RNG itself (`ecp_randomize_jac`); its multiply-add takes no RNG and is not blinded (`mbedtls_ecp_muladd_restartable`, Prior art) | — | not affected: the policy chooses an accelerator path only. A fall-back to software therefore leaves secret multiply-add terms unblinded (Per consumer) |
+
+### Prior art
+
+- This document's blinded path: the engine adapter, the release, the scrubs and the qualification
+  are reused unchanged; `secure_only` is its request with call B removed and `k` in call A.
+- ESP-IDF v6.1.1 `components/mbedtls/port/ecc/esp_ecc.c` `esp_ecc_point_multiply` calls
+  `ecc_ll_enable_constant_time_point_mul` before every multiplication on chips with
+  `SOC_ECC_CONSTANT_TIME_POINT_MUL` and sends the scalar as is: IDF's only protection is the mode,
+  that is `secure_only`, with its "almost 50%" cost note. It checks no revision outside the H2's
+  `ecc_ll.h` and runs no timing test. `bt/common/tinycrypt/port/esp_tinycrypt_port.c` does the same
+  for BLE.
+- [EFR32MG24 crypto](efr32mg24-crypto.md): `SMP_Crypto` gives the Secure Engine the BLE private
+  key, and the OpenThread secret multiplications stay unbound because no document promises the
+  SE constant time. Here the §5 amendment admits `secure_only` on the strength of a vendor document,
+  and `none` has no document, which is the SE's case.
+- `hal.radio.ble_controller_p256`: the HAL option pattern this policy follows.
+- OpenThread §5 requires blinding for secret service; the §5 amendment above, decided, admits
+  `secure_only` on a documented engine, and `none` stays ineligible, so OpenThread runs `blinded`
+  under it.
+- `ecc_binding.test_cost`: the KAT image's cost that no admission accepts, reused as the no-entry
+  cost if David takes the recommendation (Cost without an entry).
+
+### Code map for this amendment
+
+- `modules/p256-ct` `Direct`: the one-call request's order (scalar check, scrub, verdict, one
+  `multiply`), beside `Blinded`, under Gate G1; done.
+- `port/espressif/esp/src/hal/ecc.zig` `multiply_secure_only`: the one-call request on `Direct`,
+  H2 only, done for the qualify image. Planned: `multiply_secret`, the `Options` fields
+  `secret_policy` and `secret_policy_not_default` and their compile-time checks, the `none` path,
+  the once-per-boot `UnsupportedRevision` log, and the read of `EFUSE_ECC_FORCE_CONST_TIME` with its
+  start log; the default (`secret_policy = null`) resolved per chip from the rows of Default per
+  chip, at comptime on the C6 and once at start on the H2, with its log line; and the flash cost of
+  linking both paths in an H2 image, measured in that PR.
+- `port/espressif/esp/patches/esp32_h2.zon`: the `ECC_FORCE_CONST_TIME` field of
+  `EFUSE_RD_REPEAT_DATA0`; planned.
+- `port/espressif/esp/src/hal/radio/ble/smp_p256.zig`: `multiply_secret` in place of
+  `multiply_blinded`, and the start log of Per consumer (the value run, the chip and revision, not
+  qualified for the SMP); planned.
+- `examples/espressif/esp/src/ecc_feasibility_rules.zig` `Config.secure_only` and the qualify
+  verdict's F1 and Q-window parts; `ecc_feasibility.zig`; `ecc_provider.zig`'s dispatch on the
+  configuration; `build.zig`'s `ecc_configs` option and the `openthread_ecc_qualify_secure_only`
+  image (ESP32-H2): done for the qualify image. Planned: the eFuse state in the `build_key` line.
+- `examples/espressif/esp/src/ecc_binding.zig`: secret entries keyed by policy, with revision and
+  eFuse state, passing runs only (the parent session's reading of question 3a), and the selection
+  function, which takes the board's revision and eFuse state and answers an entry (with
+  `secret_qualified = true`) or the no-entry cost with `secret_qualified = false`; the no-entry
+  cost is `test_cost` if David takes the recommendation (Cost without an entry), and these entries
+  follow his choice. `build.zig` passing every secret entry of the key and binding secret service
+  on every key that passes Gate G1. `ecc_provider.zig` selecting candidate entries at comptime;
+  `ecc_provider.start()`, which reads the revision and eFuse and then sets the secret cost,
+  `secret_qualified` and, under an explicit `secure_only` or `blinded_secure` on the H2, the path,
+  with the path `blinded`, the no-entry cost and `secret_qualified = false` until it runs;
+  calling `multiply_secret` where it runs the image's value and `multiply_blinded` directly where
+  it runs `blinded` in its place; and logging at start. `ecc_multiply.zig` `Whole.run_blinded`'s
+  per-request revision comparison, which moves to the provider's start and no longer declines, with
+  its once-per-boot mismatch log; `Whole.run`, the public path, keeps declining on a revision
+  mismatch. `openthread_cli.zig`: `main` calls `ecc_provider.start()` after `radio.init` and
+  before `node.init`, which initialises the OpenThread instance; its `P-256 binding:` line prints
+  `unmeasured` for the no-entry cost if it is `test_cost`, and reads the cost after start. Planned.
+- `modules/openthread/src/provider.zig` `Multiply` and `ecp_bridge.zig`: the secret cost read at
+  run time, after the provider's start, in place of the comptime field `secret_max_us`, which
+  `ecc_provider.zig` fills from the build option today; the bridge's comptime checks keep the
+  test that a secret mode is bound, and a zero cost is refused where the entry is made. Every
+  provider that fills the descriptor (`cc310_provider.zig`, `crypto_fakes.zig`) moves to the same
+  shape, with a value fixed at build where its cost does not depend on the board. The policy
+  builds nothing outside the ESP HAL, but this shape is shared, so it changes for every provider.
+  Planned.
+- `docs/design/openthread.md` :81 ("one immutable `openthread_crypto` descriptor") and :306 (the
+  Descriptor and policy row, "immutable for image lifetime"): the descriptor is no longer wholly
+  immutable; the secret cost, `secret_qualified` and the path are set once at start and immutable
+  after. Changed in the same PR as the code; planned.
+- `docs/design/nrf-cc310.md` :537 (the Descriptor row, where `ecp_bridge.zig` rejects a zero
+  cost): the zero-cost check moves to where the entry is made, and the CC310 descriptor sets its
+  values at build time through the same shape. Changed in the same PR as the code; planned.
+- `docs/design/esp-openthread.md` §9, its binding table ("no entry binds nothing" for secret
+  service, and the adapter declining a request on another revision): changed in the PR that
+  implements question 3, with the code (AGENTS.md rule 8); planned.
+- `docs/design/openthread.md` §5: the sentences §5 amendment, Documents lists as changing with
+  question 3's code, among them the declared costs ("measured maximum foreground costs for those
+  modes"), which a triple served without an entry no longer meets and whose replacement text depends
+  on David's choice of the no-entry cost (Declared costs), change in the same PR as question 3's
+  code, and so do the ones that change with the exception, decided with the default. Planned.
+
 ## Open questions
 
 - B1 fallback: if G1 or G2 cannot be met for some optimize mode, that mode binds no secret entry;
   whether to ship such a mode at all is David's.
-- H2 revisions before 1.2 and a second revision of one key: the record serves one revision per
-  (chip, optimize); serving more needs the key to include the revision and `Whole` to serve a set.
+- H2 revisions before 1.2 and a second revision of one key: an entry serves one revision, checked
+  at run time; today the lookup key is `(chip, optimize)`, and under the Secret policy
+  `(chip, optimize, policy)`, the revision staying a fact of the entry rather than part of the
+  lookup. Serving more revisions needs `Whole` to serve a set. For David.
 - OpenThread's DTLS RNG discards DRBG errors (`CryptoSecurePrng`); the draw's checks catch a DRBG
   that writes nothing or stops between blocks. Drawing `mbedtls_ecp_mul`'s blinding from the image
   RNG instead (same generator, errors visible) would need a further §5 amendment; David's call.
-- The H2 configuration (decision 2) after its numbers.
+- The H2's blinded configurations (decision 2) after their numbers. The H2's default is decided
+  (Secret policy, Default): `secure_only` from revision 1.2, `blinded` below it and on a board the
+  measured row does not cover, so `blinded` stays the H2's fall-back and an explicit choice. Bench
+  #20 qualified neither blinded H2 configuration because G3's raw statistic did not detect its
+  control within the bound, while the cropped one did at 4 cycles (Evidence, Qualification,
+  measured). That run measured G3 in the first order, which bench #23's figures show leaving the
+  H2's second passes cold, an inference from those figures and not measured apart (G3, Pass order;
+  Why the first order was wrong). Bench #24's `secure_only` image on the ESP32-H2 v1.2 was built
+  before the pass-order fix, so it too ran G3 in the first order: its control detected and its A/A
+  steps passed, and Prepare's t was at or over the threshold (Values). Whether Prepare's time
+  follows its inputs on the H2, or that t is the first order's cold second passes, is open until G3
+  runs on the H2 in the new order; a passing new-order run of either blinded configuration is
+  recorded as its policy's entry.
 - If a key fails with blinding: software, fixed-time padding, or no secret service on that key.
+  Under the Secret policy such a key is not recorded (the parent session's reading of question 3a,
+  below) and its OpenThread requests run on hardware, logged `no record`, so this question is about
+  what the published result should lead to, not about a fall-back.
 - Where the shared Welch accumulator lives, so the nRF and ESP self-tests import one copy
   (`examples/nordic/nrf5x/src/selftest/welch.zig` today).
+- Secret policy. David's four questions, the follow-up 3a, his answers of 2026-12-28, and his
+  message of 16:27Z the same day, which replaced the answer to question 1 and answered question 4
+  for OpenThread; his words are quoted as he wrote them, and the parent session's reading of each is
+  a separate line, not his words:
+  1. Is the default blinded on every chip and revision (Default)?
+     - David (12-28): "1) ok"
+     - David (12-28, 16:18Z, a question): "it sounds like, when available, we should prefer security
+       mode to blinding?"
+     - David (12-28, 16:27Z, asked whether OpenThread on the H2 should run the security mode alone
+       too): "yes, thread too.  one default and faster joins are both wins.  I'm not sure we need to
+       physically measure all those chips if they have appropriately spec'd hardware.  Maybe we
+       assume it's find if the spec-sheet says it is, but it won't hurt to verify the ones currently
+       available to the bench and keep around a longer-term task to verify and potentially revert to
+       blinding for chips who we've seen don't actually meet our security bar."
+     - Parent's reading: decided, replacing "1) ok"; the default is `secure_only` on every chip and
+       revision whose Espressif documentation specifies the mode, and `blinded` elsewhere (Default
+       per chip). A documented-only row is the default without a measurement; the bench's chips are
+       measured; a follow-up issue (#334) measures the rest and reverts any that fails.
+  2. Does opting out need an explicit acknowledgement, plus a second one for `none` (How an
+     application picks a value, `none`)?
+     - David (12-28): "2) explicit, but not twice."
+     - Parent's reading: decided; one explicit acknowledgement for any value other than the
+       default, `none` included, and no second opt-in for `none`. The warning text stays in the
+       docs and in the start log. This design names the acknowledgement
+       `secret_policy_not_default` (How an application picks a value says why).
+  3. If a setting has no qualification record on that chip, does OpenThread fall back to software
+     and log it (Per consumer)?
+     - David (12-28): "3) no, be optimistic."
+     - Parent's reading: decided for a missing record; no software fall-back. A consumer runs the
+       selected value on hardware even when that chip has no qualification record for it, and
+       logs at start what it runs and the triple's record status, taken from the record entry
+       only; the docs list the measured results and say which are recorded (Values).
+     - Open from it, for David: the cost a triple without an entry carries (Cost without an
+       entry); recommended, `test_cost`, refused by every admission limit.
+     - 3a. Should the application's chosen setting always run on hardware, even where it has not
+       passed our leak test on that chip, with a line in the log saying so?
+       - David (12-28): "yes to your "always hardware" question"
+       - Parent's reading: decided; a triple with no passing record runs on hardware and logs `no
+         record`. The parent session also reads it as: only a passing run is recorded, and a run
+         that finds a leak or is inconclusive is listed in Values (Record and lookup, Per
+         consumer). The question asked about running on hardware, not about recording, so that
+         part is the parent's reading, not David's answer.
+       - Open from it, for David: read literally, the chosen setting always runs on hardware. That
+         pulls against OpenThread running `blinded` in place of the chosen value under `none`
+         (always, since §5 makes it ineligible) and under an explicit `secure_only` or
+         `blinded_secure` on an H2 before 1.2 (Per consumer). OpenThread does run on hardware in
+         each case, logged, but not the setting chosen. Whether that meets his answer is David's.
+  4. Does OpenThread stay off `secure_only` until the H2 run has numbers, with BLE pairing allowed
+     to use it sooner (OpenThread §5 and the one-call values)?
+     - David (12-28): "4) how long until we get the real numbers? I'm fine w/ bluetooth pairing
+       using it sooner."
+     - David (12-28, 16:27Z): "yes, thread too.", quoted in full under question 1.
+     - Parent's reading: decided; OpenThread runs `secure_only` wherever the image runs it, under
+       the §5 amendment, which serves it with or without a record entry (§5 amendment). The question
+       does not reach `none`, which stays ineligible for OpenThread under §5 with the amendment;
+       OpenThread runs `blinded` under it.
+  - Recommendations of this design that David has not been asked about: where the lookup by policy
+    happens (Record and lookup), recommended, the build passes every policy's entry of the key and
+    the provider selects candidate entries at comptime and the board's entry and cost at start;
+    OpenThread under an explicit `secure_only` or `blinded_secure` on an H2 before 1.2 runs
+    `blinded` (Failures name the revision), at the cost of linking `multiply_blinded` beside the
+    security-mode path in every H2 image that selects one of them with OpenThread, and of a run-time
+    revision rule in the provider that picks the path at start; the eFuse half of the default's
+    choice on first use (Default); every explicit value, `blinded` and `secure_only` included,
+    needing
+    `secret_policy_not_default`, and `hal.ecc` refusing that option with no value (How an
+    application picks a value); the §5 amendment serving `secure_only` without an entry, read from
+    David's "assume it's find if the spec-sheet says it is" (§5 amendment); and an image that
+    selects `none` building, with OpenThread on `blinded` (Per consumer).
+  - If a chip's plain engine shows no F1 leak, so that `secure_only` cannot qualify (Qualification
+    per value): more pairs, or a delay-injection control in place of the plain engine. On the H2
+    v1.2 the plain engine's control detected, so this stays open for other chips and revisions.
+- `EFUSE_ECC_FORCE_CONST_TIME`: its bit position (Register 5.13 and the H2 SVD, which does not
+  name the field today), and reading it at qualification and at run time (Residual risk); whether
+  the ESP32-P4 below revision 3 has the security mode.
