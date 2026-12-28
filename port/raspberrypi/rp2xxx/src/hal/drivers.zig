@@ -487,6 +487,7 @@ pub const CYW43_PIO_Device = struct {
         std.log.info("before gpio init", .{});
 
         self.cyw43_pio_spi = try hal.cyw49_pio_spi.init(config.spi);
+        errdefer self.cyw43_pio_spi.deinit();
         self.cyw43_spi = self.cyw43_pio_spi.cyw43_spi();
 
         config.pwr_pin.set_function(.sio);

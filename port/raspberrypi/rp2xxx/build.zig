@@ -501,11 +501,25 @@ fn add_i2c_host_imports(b: *std.Build, tests: *std.Build.Module) !bool {
     generate_chip.addFileArg2(pico_sdk.path("src/rp2040/hardware_regs/RP2040.svd"), .{});
 
     const chip = b.createModule(.{ .root_source_file = chip_dir.path(b, "RP2040.zig") });
+    const config: microzig.Config = .{
+        .has_hal = false,
+        .has_board = false,
+        .cpu_name = "cortex_m0plus",
+        .chip_name = "RP2040",
+        .board_name = null,
+        .ram_image = false,
+        .asserts = true,
+        .stack = .{ .ram_region_index = 0 },
+        .memory_regions = &.{},
+    };
+    const config_file = b.addWriteFiles().add("config.zon", b.fmt("{f}", .{std.zon.fmt(config, .{})}));
     const core = b.createModule(.{
         .root_source_file = b.path(core_path),
         .imports = &.{
             .{ .name = "chip", .module = chip },
             .{ .name = "drivers", .module = b.createModule(.{ .root_source_file = b.path(drivers_path) }) },
+            .{ .name = "build-internals", .module = internals.module("build-internals") },
+            .{ .name = "config", .module = b.createModule(.{ .root_source_file = config_file }) },
         },
     });
     chip.addImport("microzig", core);

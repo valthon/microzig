@@ -1699,10 +1699,43 @@ fn t_base_sm_busy() !Result {
 var cyw43_attempted = false;
 
 fn t_cyw43() !Result {
+    cyw43_attempted = true;
+    // A full instruction memory fails the init. There are only four SMs, so
+    // five failures that each kept one would leave none for the real init.
+    const full = try pio0.add_program(full_program);
+    const spi_pins = [_]gpio.Pin{ gpio.num(24), gpio.num(25), gpio.num(29) };
+    var functions: [spi_pins.len]u32 = undefined;
+    for (spi_pins, &functions) |p, *function| function.* = p.get_regs().ctrl.raw;
+    const bypass = pio0.get_regs().INPUT_SYNC_BYPASS.raw;
+    for (0..5) |_| {
+        if (hal.cyw43.init()) |_| return fail("init succeeded without instruction memory", .{}) else |err| {
+            if (err != error.NoSpace) return err;
+        }
+    }
+    for ([_]pio.StateMachine{ .sm0, .sm1, .sm2, .sm3 }) |sm| {
+        if (pio0.is_claimed(sm)) return fail("failed init kept {t}", .{sm});
+    }
+    for (spi_pins, functions) |p, function| {
+        if (p.get_regs().ctrl.raw != function) return fail("failed init took GPIO {}", .{@backingInt(p)});
+    }
+    if (pio0.get_regs().INPUT_SYNC_BYPASS.raw != bypass) return fail("failed init kept an input synchronizer bypass", .{});
+    try pio0.remove_program(full_program, full);
+
+    // A released transport gives everything back, also the flag its program sets.
+    var transport = try hal.cyw49_pio_spi.init(.{ .pio = pio0, .cs_pin = gpio.num(25), .io_pin = gpio.num(24), .clk_pin = gpio.num(29) });
+    pio0.force_irq_flags(1 << 0);
+    transport.deinit();
+    for ([_]pio.StateMachine{ .sm0, .sm1, .sm2, .sm3 }) |sm| {
+        if (pio0.is_claimed(sm)) return fail("deinit kept {t}", .{sm});
+    }
+    // Fits only in an empty instruction memory.
+    try pio0.remove_program(full_program, try pio0.add_program(full_program));
+    if (pio0.get_regs().INPUT_SYNC_BYPASS.raw != bypass) return fail("deinit kept an input synchronizer bypass", .{});
+    if (pio0.irq_flags() != 0) return fail("deinit kept IRQ flags {b}", .{pio0.irq_flags()});
+
     // Force relocation and SM1 DREQs rather than testing only offset 0/SM0.
     // No GPIO is touched by this reservation. All earlier DMA claims have
     // been released, and no reset_all() may follow CYW43 initialization.
-    cyw43_attempted = true;
     try pio0.claim_state_machine(.sm0);
     _ = try pio0.add_program(common("filler"));
     try hal.cyw43.init();
