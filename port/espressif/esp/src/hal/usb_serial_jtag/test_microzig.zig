@@ -59,6 +59,7 @@ pub const options = .{ .hal = .{
         .tick_freq = @import("hal-under-test").rtos.TickFrequency.from_hz(1000),
         .ready_queue_force_no_buckets = false,
         .preempt_same_priority_tasks_on_tick = false,
+        .paint_stack_byte = @as(?u8, 0xa5),
         .cpu_interrupt = struct {
             pub fn set_pending(_: bool) void {}
         },

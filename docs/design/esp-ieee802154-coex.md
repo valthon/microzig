@@ -599,7 +599,6 @@ duration:
 | Flash program and sector erase | Masked, cache suspended, one ROM call | None: delays the restore by its duration |
 | `rsa.zig:mod_exp`, `multiply` | Masked for the whole operation, up to about 753 ms for a 3072-bit exponentiation (C6 TRM v1.2 Table 22.3-1, as cited in `rsa.zig`) | None |
 | `adc/esp32_c6.zig:Adc1.init` | Masked through front-end setup and self-calibration | None |
-| `rtos.zig:log_task_info` | Masked through a log write | None |
 | Any application task above the lifecycle task's priority, and interrupt load | Busy, not masked | None possible: no gate can refuse a computation |
 
 The last row is why per-caller gates cannot close the class, and why the

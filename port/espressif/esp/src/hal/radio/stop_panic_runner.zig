@@ -16,11 +16,17 @@ pub const stop_panic_runner = {};
 pub const panic = std.debug.FullPanic(check_panic);
 pub const std_options: std.Options = .{
     .log_level = .warn,
-    .log_scope_levels = &.{.{ .scope = .esp_radio_osi, .level = .debug }},
-    .logFn = count_osi_logs,
+    .log_scope_levels = &.{
+        .{ .scope = .esp_radio_osi, .level = .debug },
+        .{ .scope = .rtos, .level = .debug },
+    },
+    .logFn = count_logs,
 };
 
 pub var osi_logs: usize = 0;
+pub var rtos_logs: usize = 0;
+/// Called for each line of the scheduler's log.
+pub var on_rtos_log: ?*const fn () void = null;
 pub var isr_yield_requests: usize = 0;
 
 /// The addresses around a probe's slot call. A slot that stops does not
@@ -33,8 +39,12 @@ pub const esp_radio_heap_fault_host = {};
 /// Set by the record writer that consumes the bench fault.
 pub var esp_coex_fault_reached = false;
 
-fn count_osi_logs(comptime _: std.log.Level, comptime scope: @EnumLiteral(), comptime _: []const u8, _: anytype) void {
+fn count_logs(comptime _: std.log.Level, comptime scope: @EnumLiteral(), comptime _: []const u8, _: anytype) void {
     if (scope == .esp_radio_osi) osi_logs += 1;
+    if (scope == .rtos) {
+        rtos_logs += 1;
+        if (on_rtos_log) |callback| callback();
+    }
 }
 
 pub var scenario: []const u8 = "";
