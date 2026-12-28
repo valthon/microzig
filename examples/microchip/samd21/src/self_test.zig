@@ -67,9 +67,17 @@ pub fn cycle_counter() u32 {
 
 /// CPU cycles since `cycle_counter` returned `start`, less than a SysTick period of 262 ms ago.
 pub fn cycles_since(start: u32) u32 {
-    const now = cycle_counter();
+    return cycles_between(start, cycle_counter());
+}
+
+/// Of a read of `VAL`, whose upper bits are reserved.
+pub fn counter_value(raw: u32) u32 {
+    return @as(@TypeOf(systick.VAL.read()), @bitCast(raw)).CURRENT;
+}
+
+pub fn cycles_between(start: u32, end: u32) u32 {
     // The counter runs down.
-    return if (start >= now) start - now else start + cycle_period() - now;
+    return if (start >= end) start - end else start + cycle_period() - end;
 }
 
 pub fn cycle_period() u32 {

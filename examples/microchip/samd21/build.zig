@@ -60,6 +60,8 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-sound_level", .file = "src/sound_level.zig" },
         .{ .target = board, .name = "circuit_playground_express-microphone_self_test", .file = "src/microphone_self_test.zig", .self_test = true, .needs_48_mhz = true },
         .{ .target = board, .name = "circuit_playground_express-usb_cdc", .file = "src/usb_cdc.zig", .uses_bootloader_request = true },
+        .{ .target = board, .name = "circuit_playground_express-usb_self_test", .file = "src/usb_self_test.zig", .self_test = true, .usb_dispatch = .foreground },
+        .{ .target = board, .name = "circuit_playground_express-usb_self_test_interrupt", .file = "src/usb_self_test.zig", .self_test = true, .usb_dispatch = .interrupt },
     };
 
     for (available_examples) |example| {
@@ -68,6 +70,7 @@ pub fn build(b: *std.Build) void {
             if (!std.mem.containsAtLeast(u8, example.name, 1, selected_example))
                 continue;
         if (example.needs_48_mhz and self_test_clock == .osc8m) continue;
+        if (example.usb_dispatch != null and self_test_clock != null and self_test_clock != .dfll48m_usb) continue;
 
         // `add_firmware` basically works like addExecutable, but takes a
         // `microzig.Target` for target instead of a `std.zig.CrossTarget`.
@@ -85,6 +88,11 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.dependency("example_support", .{}).path("bootloader_request.zig"),
         }));
         if (example.self_test) fw.exe.root_module.addOptions("self_test_options", self_test_options);
+        if (example.usb_dispatch) |dispatch| {
+            const usb_self_test_options = b.addOptions();
+            usb_self_test_options.addOption(bool, "interrupt", dispatch == .interrupt);
+            fw.exe.root_module.addOptions("usb_self_test_options", usb_self_test_options);
+        }
 
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
@@ -121,4 +129,6 @@ const Example = struct {
     ram_end: usize = trace_address,
     needs_48_mhz: bool = false,
     uses_bootloader_request: bool = false,
+    /// Of a self-test that uses USB. It needs the clock source `dfll48m_usb`.
+    usb_dispatch: ?enum { foreground, interrupt } = null,
 };
