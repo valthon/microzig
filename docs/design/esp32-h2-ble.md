@@ -209,7 +209,8 @@ so the core treats those three as callable from an ISR.
 | `task_create`, `task_delete` | task; asserted | run | run | run |
 | `assert` | any | panic | panic | panic |
 | `random` | any | run, bounded spacing wait | run, bounded spacing wait | run, bounded spacing wait |
-| `ecc_key`, `ecc_dh` | task; ISR returns -1 | -1 | run | -1 |
+| `ecc_key`, `ecc_dh` with `hal.radio.ble_controller_p256` | task; ISR returns -1 | -1 | run | -1 |
+| `ecc_key`, `ecc_dh` without it | task; logs a warning | -1 | -1 | -1 |
 | `reset_modem` | any; critical section inside | run | run | run |
 
 The hook return values on both chips follow these IDF v6.1.1 sources.
@@ -394,12 +395,13 @@ Spec rules:
   the controller hook returns one hardware read and increments `ble_spacing_timeouts` because
   its ABI has no error result. H2 drops the unusable timestamp and waits a full interval after
   the next valid snapshot. The hook feeds the controller's link-layer PRNG (`r_ble_ll_rand`).
-- SMP entropy (both chips): the provider and the `ecc_key` and `ecc_dh` hooks perform
-  key operations in task context. Random bytes and private scalars come from the fallible
-  `rng.ble_random_u32` on H2 and `rng.c6_ble_random_u32` on C6. A timing failure propagates
-  as `CryptoFailed`. Key operations
-  refuse (`CryptoFailed`, or -1 at the ABI) until `keys_enabled`. An attempted ABI key
-  operation that fails returns 0x17. While the controller is
+- SMP entropy (both chips): the provider performs key operations in task context, and so do
+  the `ecc_key` and `ecc_dh` hooks in an image that sets `hal.radio.ble_controller_p256`;
+  without it the hooks return -1 and perform none. Random bytes and private scalars come from
+  the fallible `rng.ble_random_u32` on H2 and `rng.c6_ble_random_u32` on C6. A timing failure
+  propagates as `CryptoFailed`. Key operations refuse (`CryptoFailed`, or -1 at the ABI) until
+  `keys_enabled`. With the option, a hook whose key operation fails returns 0x17
+  (`BLE_SM_KEY_ERR`). While the controller is
   enabled, the RF subsystem feeds its ADC noise into the RNG (IDF v6.1.1
   `docs/en/api-reference/system/random.rst`; on ESP32-H2 the RF subsystem is "Bluetooth or
   802.15.4 Thread/Zigbee").

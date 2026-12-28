@@ -3197,6 +3197,18 @@ silently dropped. Commands and ACL traffic must obey HCI credits in the host.
 Transport calls and receive have a single host owner; packet callbacks never log
 or block. Buffers support 255-byte ACL payloads and full-length HCI events.
 
+The controller answers HCI LE Read Local P-256 Public Key and LE Generate DHKey
+(Bluetooth Core v6.2 Vol 4 Part E §7.8.36, §7.8.37) only in an image that sets
+`.radio = .{ .ble_controller_p256 = true, ... }` (C6 and H2). Without it both
+commands decline: the controller answers with an HCI Command Status of Unknown
+HCI Command (0x01), as Vol 4 Part E §4.5.1 requires for an unsupported command,
+and the HAL logs one `esp_ble` warning per command that names the option. Set it
+when an external host drives the controller over HCI and pairs through it; the
+Zig host below never sends these commands and needs no option. With or without
+it, the C6 and H2 controllers leave the bits of all three commands (P-256 key,
+DHKey v1 and v2) clear in Read Local Supported Commands (§7.4.2, §6.27), so a
+host that reads that list first does not send them.
+
 `selftest_ble_hci` needs no peer or wiring. It checks HCI Reset, Read Local Version,
 Read BD_ADDR and LE Read Buffer Size, including completion status and response
 length. It also enables non-connectable advertising, checks that HCI still responds
@@ -3459,8 +3471,9 @@ Controller source/settings follow ESP-IDF **v6.1**:
 - [`bt.c`, `esp_ecc_gen_key_pair`, `esp_ecc_gen_dh_key`, `s_ext_funcs`,
   `ble_sm_alg_gen_key_pair`, `ble_sm_alg_gen_dhkey`](https://github.com/espressif/esp-idf/blob/v6.1/components/bt/controller/esp32c6/bt.c):
   IDF's wrappers gate ECC with `CONFIG_BT_LE_SM_LEGACY || CONFIG_BT_LE_SM_SC`.
-  Our `ExtFuncs.ecc_key/ecc_dh` are real C6 hardware implementations with the
-  same little-endian ABI. Legacy pairing
+  With `hal.radio.ble_controller_p256` our `ExtFuncs.ecc_key/ecc_dh` are C6
+  and H2 hardware implementations with the same little-endian ABI; without it
+  they return -1, IDF's result when ECC is unavailable. Legacy pairing
   remains disabled in the host. Host SMP computes ECDH directly; it does not
   require HCI Read Local P-256 Public Key / Generate DHKey.
 - [`esp_bt_cfg.h`](https://github.com/espressif/esp-idf/blob/v6.1/components/bt/controller/esp32c6/esp_bt_cfg.h)
