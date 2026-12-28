@@ -145,11 +145,14 @@ pub fn build(b: *std.Build) !void {
     const regz = b.dependency("microzig/tools/regz", .{ .optimize = .safe }).artifact("regz");
 
     inline for (.{
-        .{ "STM32F303VC", .{ "STM32F103/drivers.zig", "common/i2c_v2.zig", "common/pins_v2.zig", "common/spi_v2.zig", "common/systick.zig" } },
-        .{ "STM32WLE5JC", .{ "STM32WLE/flash.zig", "STM32WLE/watchdog.zig", "common/uart_v4.zig" } },
+        .{ "STM32F103C8", .flash, .{ "common/bdma_v1.zig", "common/vector_table.zig" } },
+        .{ "STM32F103C8", .ram_image, .{"common/vector_table.zig"} },
+        .{ "STM32L476VG", .flash, .{"common/bdma_v2.zig"} },
+        .{ "STM32F303VC", .ram, .{ "STM32F103/drivers.zig", "common/i2c_v2.zig", "common/pins_v2.zig", "common/spi_v2.zig", "common/systick.zig" } },
+        .{ "STM32WLE5JC", .ram, .{ "STM32WLE/flash.zig", "STM32WLE/watchdog.zig", "common/uart_v4.zig" } },
     }) |entry| {
-        const device, const files = entry;
-        add_hal_tests(b, test_step, core, drivers, test_chip_module(b, regz, data, device), device, &files);
+        const device, const vectors, const files = entry;
+        add_hal_tests(b, test_step, core, drivers, test_chip_module(b, regz, data, device), device, vectors, &files);
     }
     try add_usb_tests(b, test_step, core, drivers, regz, data);
 
@@ -170,6 +173,7 @@ fn add_hal_tests(
     drivers: *std.Build.Module,
     chip: *std.Build.Module,
     comptime device: []const u8,
+    comptime vectors: enum { flash, ram, ram_image },
     comptime files: []const []const u8,
 ) void {
     const sources = b.addWriteFiles();
@@ -185,16 +189,23 @@ fn add_hal_tests(
         \\pub const chip = @import("chip");
         \\pub const config = .{ .chip_name = "
     ++ device ++
-        \\" };
+        \\", .ram_image =
+    ++ (if (vectors == .ram_image) " true };\n" else " false };\n") ++
         \\pub const mmio = @import("core").mmio;
         \\pub const utilities = @import("core").utilities;
         \\pub const drivers = @import("drivers");
         \\pub const interrupt = struct {
         \\    pub fn enter_critical_section() Section { return .{}; }
         \\    const Section = struct { pub fn leave(_: Section) void {} };
+        \\    pub const Handler = extern union { c: *const fn () callconv(.c) void };
+        \\    pub const unhandled: Handler = .{ .c = ignore };
+        \\    fn ignore() callconv(.c) void {}
+        \\    pub fn enable(_: cpu.Interrupt) void {}
         \\};
         \\pub const cpu = struct {
-        \\    pub const using_ram_vector_table = true;
+        \\    pub const Interrupt = enum(i32) { _ };
+        \\    pub const using_ram_vector_table =
+    ++ (if (vectors == .ram) " true;\n" else " false;\n") ++
         \\    pub var ram_vector_table: struct { SysTick: struct { c: *const fn () callconv(.c) void } } = undefined;
         \\    pub const peripherals = struct {
         \\        const Timer = extern struct {
@@ -207,11 +218,19 @@ fn add_hal_tests(
         \\        };
         \\        var timer: Timer = @import("std").mem.zeroes(Timer);
         \\        pub const systick: *volatile Timer = &timer;
+        \\        const ControlBlock = struct { VTOR: usize };
+        \\        var control_block: ControlBlock = .{ .VTOR = 0 };
+        \\        pub const scb: *volatile ControlBlock = &control_block;
         \\    };
         \\};
         \\pub const hal = struct {
         \\    pub fn get_sys_clk() u32 { return 48_000_000; }
         \\    pub fn get_systick_clk() u32 { return 48_000_000; }
+        \\    pub const rcc = struct {
+        \\        pub const Peripherals = enum { GPIOA };
+        \\        pub fn enable_clock(_: Peripherals) void {}
+        \\        pub fn get_clock(comptime _: anytype) u32 { return 48_000_000; }
+        \\    };
         \\};
     ) });
     chip.addImport("microzig", shim);
@@ -220,7 +239,7 @@ fn add_hal_tests(
     shim.addImport("drivers", drivers);
 
     const tests = b.addTest(.{
-        .name = "stm32-hal-" ++ device,
+        .name = "stm32-hal-" ++ device ++ (if (vectors == .ram_image) "-ram-image" else ""),
         .root_module = b.createModule(.{
             .root_source_file = test_root,
             .target = b.graph.host,

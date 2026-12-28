@@ -9,11 +9,18 @@ const SPI_Peripheral = spi_v2.SPI;
 pub const Instances = enums.SPI_Type;
 const Error = error{
     MissingGpioPin,
+    /// Even the largest divider gives a clock above `max_frequency`.
+    FrequencyTooLow,
+    /// The transfers move single bytes, so a frame has at most 8 bits.
+    UnsupportedDataSize,
 } || Digital_IO.SetDirError || Digital_IO.SetBiasError || Digital_IO.WriteError || Digital_IO.ReadError;
 
 const ChipSelect = enum {
-    NSS, //hardware slave management using NSS pin
-    GPIO, //software slave management using external GPIO
+    /// The peripheral drives its NSS pin low from `apply` on, and does not raise it between transfers
+    /// (RM0316 30.5.5). For a device that needs an edge for each transfer, use `GPIO`.
+    NSS,
+    /// The driver holds the given pin low during each transfer.
+    GPIO,
 };
 
 pub const Config = struct {
@@ -36,9 +43,14 @@ fn Spi(comptime Peripheral: type) type {
         nss: ?*Digital_IO,
 
         pub fn apply(self: *const Self, config: Config) Error!void {
-            const clk = hal.rcc.get_clock(self.instance);
+            if (@backingInt(config.data_size) > @backingInt(spi_v2.DS.Bits8)) return Error.UnsupportedDataSize;
+            if (config.max_frequency == 0) return Error.FrequencyTooLow;
 
-            const divider = (clk / config.max_frequency) + 1;
+            const clk = switch (self.instance) {
+                inline else => |instance| hal.rcc.get_clock(enums.to_peripheral(instance)),
+            };
+
+            const divider = (clk - 1) / config.max_frequency + 1;
 
             const br: spi_v2.BR = switch (divider) {
                 0...2 => .Div2,
@@ -48,7 +60,8 @@ fn Spi(comptime Peripheral: type) type {
                 17...32 => .Div32,
                 33...64 => .Div64,
                 65...128 => .Div128,
-                else => .Div256,
+                129...256 => .Div256,
+                else => return Error.FrequencyTooLow,
             };
 
             self.spi.CR1.raw = 0; // Disable SPI end clear configs before configuration
@@ -120,7 +133,6 @@ fn Spi(comptime Peripheral: type) type {
                 self.spi.DR8 = byte;
                 while (!self.check_tx()) {}
             }
-            std.log.info("Status {any}", .{self.spi.SR.read()});
 
             // Empting the read fifo
             while (self.check_rx()) {
@@ -128,13 +140,10 @@ fn Spi(comptime Peripheral: type) type {
             }
 
             self.busy_wait();
-
-            std.log.info("Status {any}", .{self.spi.SR.read()});
         }
 
-        ///this function is full-duplex only and does not support 3-wire mode and data burst
-        ///if the revice buffer is bigger than the transmit buffer dummy bytes will be sent until the receive buffer is full
-        ///if the transmit buffer is bigger than the receive buffer, all additional bytes will be ignored
+        /// Sends `out`, then receives `in` while it sends zeros. What arrives during `out` is dropped.
+        /// Needs both data lines: 3-wire mode and data bursts are not supported.
         pub fn transceive_blocking(self: *const Self, out: []const u8, in: []u8) Error!void {
             const pin = self.software_nss();
             if (pin) |nss| {
@@ -145,42 +154,25 @@ fn Spi(comptime Peripheral: type) type {
                     @panic("NSS pin can not unselect chip");
                 };
             };
-            const out_len = out.len;
-            const in_len = in.len;
-
-            var out_remain = out_len - 1;
-            // Each byte sent to MOSI is read back as 0x00
-            var in_remain = in_len + out_len;
+            const total = out.len + in.len;
+            if (total == 0) return;
 
             //  Let's purge the RX fifo
             while (self.check_rx()) {
                 std.mem.doNotOptimizeAway(self.spi.DR8);
             }
 
-            //load the first byte
-            //the RX value will be loaded into the shift register, and will be loaded into the DR register after the first clock cycle
-            self.spi.DR8 = out[0];
-            while ((out_remain > 0) or (in_remain > 0)) {
-                while (!self.check_tx()) {}
-                if (out_remain > 0) {
-                    self.spi.DR8 = out[out_len - out_remain];
-                    out_remain -= 1;
-                } else {
-                    // Keep the clock running
-                    self.spi.DR8 = 0;
+            // Writing one byte ahead of the reads keeps the clock running.
+            self.spi.DR8 = if (out.len > 0) out[0] else 0;
+            for (0..total) |at| {
+                const next = at + 1;
+                if (next < total) {
+                    while (!self.check_tx()) {}
+                    self.spi.DR8 = if (next < out.len) out[next] else 0;
                 }
-
                 while (!self.check_rx()) {}
-                if (in_remain > 0) {
-                    if (in_remain > in_len) {
-                        // Discarding the bytes sent during transmit
-                        std.mem.doNotOptimizeAway(self.spi.DR8);
-                        in_remain -= 1;
-                    } else {
-                        in[in_len - in_remain] = @intCast(self.spi.DR8);
-                        in_remain -= 1;
-                    }
-                }
+                const byte = self.spi.DR8;
+                if (at >= out.len) in[at - out.len] = byte;
             }
 
             self.busy_wait();
@@ -191,6 +183,68 @@ fn Spi(comptime Peripheral: type) type {
             return .{ .spi = enums.get_regs(Peripheral, spi_inst), .instance = spi_inst, .nss = nss };
         }
     };
+}
+
+test "the SPI clock stays at or below the wanted frequency" {
+    var regs = std.mem.zeroes(SPI_Peripheral);
+    const spi: SPI = .{ .instance = .SPI1, .spi = &regs, .nss = null };
+    try spi.apply(.{ .max_frequency = 1_000_000 });
+    // 48 MHz / 64 = 750 kHz.
+    try std.testing.expectEqual(.Div64, regs.CR1.read().BR);
+    try std.testing.expectEqual(1, regs.CR1.read().SPE);
+    // The slowest clock is 48 MHz / 256 = 187.5 kHz.
+    try spi.apply(.{ .max_frequency = 187_500 });
+    try std.testing.expectEqual(.Div256, regs.CR1.read().BR);
+    try std.testing.expectError(error.FrequencyTooLow, spi.apply(.{ .max_frequency = 187_499 }));
+    try std.testing.expectError(error.FrequencyTooLow, spi.apply(.{ .max_frequency = 0 }));
+}
+
+test "frames of more than 8 bits are refused before the peripheral changes" {
+    var regs = std.mem.zeroes(SPI_Peripheral);
+    const spi: SPI = .{ .instance = .SPI1, .spi = &regs, .nss = null };
+    try std.testing.expectError(error.UnsupportedDataSize, spi.apply(.{ .data_size = .Bits9, .max_frequency = 1_000_000 }));
+    try std.testing.expectEqual(0, regs.CR1.raw);
+    try spi.apply(.{ .data_size = .Bits4, .max_frequency = 1_000_000 });
+    try std.testing.expectEqual(.Bits4, regs.CR2.read().DS);
+}
+
+test "a transfer clocks as many bytes as it sends and receives" {
+    const total = 5;
+    const Status = @FieldType(SPI_Peripheral, "SR").underlying_type;
+    const Peripheral = struct {
+        CR1: @FieldType(SPI_Peripheral, "CR1") = .{ .raw = 0 },
+        SR: StatusRegister = .{},
+        DR8: u8 = idle,
+
+        // Answers are idle + 1, idle + 2 and so on. The driver sends none of these values.
+        const Self = @This();
+        const idle = 0xA0;
+        const StatusRegister = struct {
+            sent: [8]u8 = undefined,
+            sent_count: usize = 0,
+            received: u8 = 0,
+
+            fn read(self: *volatile @This()) Status {
+                const spi: *volatile Self = @alignCast(@fieldParentPtr("SR", self));
+                if (spi.DR8 != idle + self.received) {
+                    self.sent[self.sent_count] = spi.DR8;
+                    self.sent_count += 1;
+                }
+                const under_way = self.sent_count - self.received;
+                // The receiver answers late, so that a driver may send one byte ahead.
+                const answer = under_way == 2 or (under_way == 1 and self.sent_count >= total);
+                if (answer) self.received += 1;
+                spi.DR8 = idle + self.received;
+                return std.mem.zeroInit(Status, .{ .TXE = 1, .RXNE = @intFromBool(answer) });
+            }
+        };
+    };
+    var regs: Peripheral = .{};
+    const spi: Spi(Peripheral) = .{ .instance = undefined, .spi = &regs, .nss = null };
+    var input: [3]u8 = undefined;
+    try spi.transceive_blocking("xy", &input);
+    try std.testing.expectEqualSlices(u8, "xy\x00\x00\x00", regs.SR.sent[0..regs.SR.sent_count]);
+    try std.testing.expectEqualSlices(u8, &.{ 0xA3, 0xA4, 0xA5 }, &input);
 }
 
 test "blocking SPI transfers toggle a supplied GPIO only in software NSS mode" {

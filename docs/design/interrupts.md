@@ -23,7 +23,8 @@ purpose. It does not cover RTOS scheduling (`hal/rtos.zig`) or the radio blobs' 
 - `core/src/cpus/cortex_m.zig:generate_vector_table`: user handler, else
   `hal.default_interrupts`, else a panicking default; overriding a HAL vector is a compile error
   without `overwrite_hal_interrupts`. With a RAM vector table, `ram_vector_table` can be written at
-  run time (`stm32/src/hals/common/systick.zig:init` installs SysTick that way). NVIC
+  run time (`stm32/src/hals/common/vector_table.zig:set_handler` installs SysTick and the DMA
+  interrupts that way). NVIC
   `set_priority` (`highest = 0`), `executing_isr()`. ARMv6-M accepts only word accesses to the
   priority registers (ARM DDI 0419 B3.4), so on Cortex-M0 and M0+ `set_priority` replaces one byte
   of a word in a critical section (`cortex_m/priority_word.zig`). Other cores store the byte.
@@ -96,9 +97,10 @@ Applications use priorities 2–7.
   recording overhead. The legacy form samples before masking and records after restoring.
 - A HAL that owns a vector declares it: `hal.default_interrupts` on Cortex-M and WCH installs
   the HAL's handler (and an app override is a compile error); `expect_handler` on ESP makes a
-  missing app handler a compile error. One exception today: stm32 `systick.zig:init` writes
-  SysTick at run time and checks the flash-table case only with a `std.debug.assert`, which
-  ReleaseFast and ReleaseSmall builds do not check. New HAL code uses a compile-time mechanism.
+  missing app handler a compile error. One exception today: stm32
+  `vector_table.zig:set_handler`, for SysTick and DMA, writes the RAM table at run time and checks
+  the table that VTOR points at only with a `std.debug.assert`, which ReleaseFast and
+  ReleaseSmall builds do not check. New HAL code uses a compile-time mechanism.
 - Singleton routing, for new drivers: one `var owner: ?*Handle = null`, set under a critical
   section at init; a second owner is rejected; a routed ISR or callback drops events when there
   is no owner. Clear `owner` under a critical section and keep old completions from reaching a
