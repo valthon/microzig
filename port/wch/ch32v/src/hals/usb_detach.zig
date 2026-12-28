@@ -67,7 +67,7 @@ pub const testing = struct {
     const usb = microzig.core.usb;
     const types = usb.types;
 
-    pub const Controller = usb.DeviceController(.{
+    const options: usb.Options = .{
         .bcd_usb = .v2_00,
         .device_triple = .unspecified,
         .vendor = .{ .id = 0x1209, .str = "MicroZig" },
@@ -75,58 +75,91 @@ pub const testing = struct {
         .bcd_device = .v1_00,
         .serial = "0",
         .device_capabilities = .{ .max_packet_size0 = 64, .max_packet_size = 64 },
-    }, &.{usb.Configuration(.{
+    };
+    const config: usb.ConfigurationOptions = .{
         .attributes = .{ .self_powered = false },
         .max_current_ma = 50,
-    }, .{ .serial = usb.drivers.CDC{} })});
+    };
+
+    pub const Controller = usb.DeviceController(options, &.{usb.Configuration(config, .{ .serial = usb.drivers.CDC{} })});
+    /// Two CDC functions in one configuration: `serial` first, then `second`.
+    pub const TwoController = usb.DeviceController(options, &.{usb.Configuration(config, .{
+        .serial = usb.drivers.CDC{},
+        .second = usb.drivers.CDC{},
+    })});
 
     pub const Phase = usb.drivers.CDC.Runtime.Phase;
 
-    pub const Probe = struct {
-        ctl: Controller = .init,
-        /// Runs after each SETUP callback returns, before the HAL's poll continues.
-        after_setup: ?*const fn () void = null,
-        /// Runs before each completion is dispatched.
-        before_buffer: ?*const fn () void = null,
-        setups: usize = 0,
-        buffers: usize = 0,
-        resets: usize = 0,
+    pub const Probe = ProbeFor(Controller);
+    pub const TwoProbe = ProbeFor(TwoController);
 
-        pub fn on_setup_req(self: *Probe, itf: *usb.DeviceInterface, setup: *const types.SetupPacket) void {
-            self.setups += 1;
-            self.ctl.on_setup_req(itf, setup);
-            if (self.after_setup) |hook| hook();
-        }
+    pub fn ProbeFor(comptime C: type) type {
+        return struct {
+            const Self = @This();
 
-        pub fn on_ep0_status_in(self: *Probe, itf: *usb.DeviceInterface) void {
-            self.ctl.on_ep0_status_in(itf);
-        }
+            ctl: C = .init,
+            /// Runs before each SETUP is handed to the controller.
+            before_setup: ?*const fn () void = null,
+            /// Runs after each SETUP callback returns, before the HAL's poll continues.
+            after_setup: ?*const fn () void = null,
+            /// Runs before each completion is dispatched.
+            before_buffer: ?*const fn () void = null,
+            setups: usize = 0,
+            buffers: usize = 0,
+            resets: usize = 0,
 
-        pub fn on_buffer(self: *Probe, itf: *usb.DeviceInterface, comptime ep: types.Endpoint) void {
-            if (self.before_buffer) |hook| hook();
-            self.buffers += 1;
-            self.ctl.on_buffer(itf, ep);
-        }
+            pub fn on_setup_req(self: *Self, itf: *usb.DeviceInterface, setup: *const types.SetupPacket) void {
+                self.setups += 1;
+                if (self.before_setup) |hook| hook();
+                self.ctl.on_setup_req(itf, setup);
+                if (self.after_setup) |hook| hook();
+            }
 
-        pub fn on_bus_reset(self: *Probe, itf: *usb.DeviceInterface) void {
-            self.resets += 1;
-            self.ctl.on_bus_reset(itf);
-        }
+            pub fn on_ep0_status_in(self: *Self, itf: *usb.DeviceInterface) void {
+                self.ctl.on_ep0_status_in(itf);
+            }
 
-        pub fn serial(self: *Probe) ?*usb.drivers.CDC.Runtime {
-            return if (self.ctl.drivers()) |d| &d.serial else null;
-        }
+            pub fn on_buffer(self: *Self, itf: *usb.DeviceInterface, comptime ep: types.Endpoint) void {
+                if (self.before_buffer) |hook| hook();
+                self.buffers += 1;
+                self.ctl.on_buffer(itf, ep);
+            }
 
-        /// The CDC bulk endpoint numbers of the selected configuration.
-        pub fn bulk(self: *Probe) struct { out: u4, in: u4 } {
-            const descriptor = self.serial().?.descriptor;
-            assert(descriptor.itf_notifi.interface_number == 0);
-            return .{
-                .out = @backingInt(descriptor.ep_out.endpoint.num),
-                .in = @backingInt(descriptor.ep_in.endpoint.num),
-            };
-        }
-    };
+            pub fn on_bus_reset(self: *Self, itf: *usb.DeviceInterface) void {
+                self.resets += 1;
+                self.ctl.on_bus_reset(itf);
+            }
+
+            /// The first CDC function's runtime.
+            pub fn serial(self: *Self) ?*usb.drivers.CDC.Runtime {
+                return self.function("serial");
+            }
+
+            pub fn function(self: *Self, comptime name: []const u8) ?*usb.drivers.CDC.Runtime {
+                return if (self.ctl.drivers()) |d| &@field(d, name) else null;
+            }
+
+            /// The endpoints of the first CDC function, whose communication interface is 0.
+            pub fn bulk(self: *Self) Bulk {
+                const endpoints = bulk_of(self.serial().?);
+                assert(endpoints.interface == 0);
+                return endpoints;
+            }
+        };
+    }
+
+    pub const Bulk = struct { out: u4, in: u4, notifi: u4, interface: u8 };
+
+    /// The endpoint numbers and communication interface of one CDC function.
+    pub fn bulk_of(cdc: *const usb.drivers.CDC.Runtime) Bulk {
+        const descriptor = cdc.descriptor;
+        return .{
+            .out = @backingInt(descriptor.ep_out.endpoint.num),
+            .in = @backingInt(descriptor.ep_in.endpoint.num),
+            .notifi = @backingInt(descriptor.ep_notifi.endpoint.num),
+            .interface = descriptor.itf_notifi.interface_number,
+        };
+    }
 
     /// A controller that serves control writes packet by packet the way core does: it
     /// listens on SETUP, reads each packet once with `ep_readv(.ep0)`, then listens again
@@ -211,10 +244,15 @@ pub const testing = struct {
     /// SET_CONTROL_LINE_STATE to the CDC function's communication interface, the only
     /// interface of `Controller`'s configuration that is numbered 0.
     pub fn line_state(dtr: bool) types.SetupPacket {
+        return line_state_at(0, dtr);
+    }
+
+    /// SET_CONTROL_LINE_STATE to the communication interface numbered `interface`.
+    pub fn line_state_at(interface: u8, dtr: bool) types.SetupPacket {
         return .{
             .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
             .request = @backingInt(usb.drivers.CDC.ManagementRequestType.SetControlLineState),
-            .index = .from(0),
+            .index = .from(interface),
             .length = .from(0),
             .value = .from(@intFromBool(dtr)),
         };
