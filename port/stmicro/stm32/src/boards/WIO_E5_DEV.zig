@@ -4,6 +4,23 @@
 const microzig = @import("microzig");
 const hal = microzig.hal;
 
+comptime {
+    // An ELF note that names the board. It takes no flash. The host tool of the serial loader refuses
+    // a file without it.
+    asm (
+        \\.section .note.microzig.board, "", %note
+        \\.balign 4
+        \\.long 2f - 1f
+        \\.long 4f - 3f
+        \\.long 1
+        \\1: .asciz "MicroZig"
+        \\2: .balign 4
+        \\3: .ascii "wio_e5_dev"
+        \\4: .balign 4
+        \\.previous
+    );
+}
+
 /// The module has a 32.768 kHz crystal.
 pub const clocks: hal.rcc.Config = .{ .lse = .MediumLow };
 

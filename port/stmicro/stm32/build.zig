@@ -13,6 +13,9 @@ boards: struct {
     stm32f429idiscovery: *const microzig.Target,
     stm32f303nucleo: *const microzig.Target,
     wio_e5_dev: *const microzig.Target,
+    /// The same board, with the image behind the serial loader in
+    /// examples/stmicro/stm32/src/wio_e5/loader.
+    wio_e5_dev_serial: *const microzig.Target,
 },
 
 pub fn init(dep: *std.Build.Dependency) ?Self {
@@ -28,6 +31,12 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     }) catch @panic("out of memory");
 
     const chips = Chips.init(dep, hal_imports) orelse return null;
+    const wio_e5_dev = chips.STM32WLE5JC.derive(.{
+        .board = .{
+            .name = "WIO_E5_DEV",
+            .root_source_file = b.path("src/boards/WIO_E5_DEV.zig"),
+        },
+    });
     return .{
         .chips = chips,
         .boards = .{
@@ -81,14 +90,22 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .imports = hal_imports,
                 },
             }),
-            .wio_e5_dev = chips.STM32WLE5JC.derive(.{
-                .board = .{
-                    .name = "WIO_E5_DEV",
-                    .root_source_file = b.path("src/boards/WIO_E5_DEV.zig"),
-                },
+            .wio_e5_dev = wio_e5_dev,
+            .wio_e5_dev_serial = wio_e5_dev.derive(.{
+                .chip = behind_loader(b, wio_e5_dev.chip, 8 * 1024),
             }),
         },
     };
+}
+
+/// The chip without the flash that a resident loader takes.
+fn behind_loader(b: *std.Build, chip: microzig.Chip, loader_size: u64) microzig.Chip {
+    var result = chip;
+    const regions = b.allocator.dupe(microzig.MemoryRegion, chip.memory_regions) catch @panic("out of memory");
+    regions[0].offset += loader_size;
+    regions[0].length -= loader_size;
+    result.memory_regions = regions;
+    return result;
 }
 
 pub fn build(b: *std.Build) !void {
@@ -129,12 +146,21 @@ pub fn build(b: *std.Build) !void {
 
     inline for (.{
         .{ "STM32F303VC", .{ "STM32F103/drivers.zig", "common/i2c_v2.zig", "common/pins_v2.zig", "common/spi_v2.zig", "common/systick.zig" } },
-        .{ "STM32WLE5JC", .{ "STM32WLE/watchdog.zig", "common/uart_v4.zig" } },
+        .{ "STM32WLE5JC", .{ "STM32WLE/flash.zig", "STM32WLE/watchdog.zig", "common/uart_v4.zig" } },
     }) |entry| {
         const device, const files = entry;
         add_hal_tests(b, test_step, core, drivers, test_chip_module(b, regz, data, device), device, &files);
     }
     try add_usb_tests(b, test_step, core, drivers, regz, data);
+
+    const loader_source = "../../../examples/stmicro/stm32/src/wio_e5/loader/protocol.zig";
+    if (try have_checkout_sources(b, &.{loader_source})) {
+        const loader_tests = b.addTest(.{
+            .name = "wio-e5-loader",
+            .root_module = b.createModule(.{ .root_source_file = b.path(loader_source), .target = host }),
+        });
+        test_step.dependOn(&b.addRunArtifact(loader_tests).step);
+    }
 }
 
 fn add_hal_tests(
@@ -149,6 +175,7 @@ fn add_hal_tests(
     const sources = b.addWriteFiles();
     // Keep relative imports between HAL files within the host test module.
     _ = sources.addCopyDirectory(b.path("src/hals"), "hals", .{});
+    _ = sources.addCopyDirectory(b.path("src/boards"), "boards", .{});
     comptime var imports: []const u8 = "";
     inline for (files) |file| imports = imports ++ "_ = @import(\"hals/" ++ file ++ "\");\n";
     const test_root = sources.add("tests.zig", "test {\n" ++ imports ++ "}\n");
