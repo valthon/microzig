@@ -1299,32 +1299,37 @@ fn expire_sleepers(through: u32) linksection(".ram_text") void {
     }
 }
 
+/// The stack scan and the log write run with interrupts enabled, so `task` must not be freed
+/// before this returns.
 pub fn log_task_info(task: *Task) void {
     if (comptime s31_fp) require_core0();
-    const cs = enter_critical_section();
-    defer cs.leave();
+    const priority, const state = info: {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        break :info .{ task.priority, task.state };
+    };
 
     if (rtos_options.paint_stack_byte) |paint_byte| {
-        const stack_usage = for (task.stack, 0..) |byte, i| {
-            if (byte != paint_byte) {
-                break task.stack.len - i;
-            }
-        } else task.stack.len;
-
         log.debug("task {?s} with prio {} in state {t} uses {} bytes out of {} for stack", .{
             task.name,
-            @backingInt(task.priority),
-            task.state,
-            stack_usage,
+            @backingInt(priority),
+            state,
+            stack_usage(task.stack, paint_byte),
             task.stack.len,
         });
     } else {
         log.debug("task {?s} with prio {} in state {t}", .{
             task.name,
-            @backingInt(task.priority),
-            task.state,
+            @backingInt(priority),
+            state,
         });
     }
+}
+
+/// The most of a painted stack that has been in use.
+fn stack_usage(stack: []const u8, paint_byte: u8) usize {
+    const unused = std.mem.indexOfNone(u8, stack, &.{paint_byte}) orelse stack.len;
+    return stack.len - unused;
 }
 
 pub inline fn in_isr() bool {
@@ -2674,6 +2679,25 @@ test "RTOS make_ready and priority change cover all scheduler states" {
     TestScheduler.tick();
     try std.testing.expectEqual(.reaped, reaped.state);
     try std.testing.expectEqual(null, rtos_state.ready_queue.pop(.none));
+}
+
+test "RTOS task info is logged with interrupts enabled" {
+    const root = @import("root");
+    if (!@hasDecl(root, "on_rtos_log")) return error.SkipZigTest;
+    const Log = struct {
+        var enabled = false;
+
+        fn line() void {
+            enabled = microzig.interrupt.globally_enabled();
+        }
+    };
+    root.on_rtos_log = Log.line;
+    defer root.on_rtos_log = null;
+    var task = TestTasks.task(.lowest);
+    TestScheduler.init(&task);
+    log_task_info(&task);
+    try std.testing.expectEqual(1, root.rtos_logs);
+    try std.testing.expect(Log.enabled);
 }
 
 test "RTOS priority change rebuckets a sleeper before a pending tick can ready it" {
