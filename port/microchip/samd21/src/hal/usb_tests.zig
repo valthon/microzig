@@ -1719,7 +1719,7 @@ test "a restart that fails leaves the device stopped" {
 
 // Suspend
 
-const BusCase = enum { awake, suspended, waking, waking_after_signal };
+const BusCase = enum { awake, awake_until_next_frame, suspended, waking, waking_after_signal };
 
 fn enter_bus_case(f: anytype, case: BusCase) !void {
     const model = f.io();
@@ -1727,6 +1727,10 @@ fn enter_bus_case(f: anytype, case: BusCase) !void {
     try f.expect_done(allow_wakeup);
     model.host.reads = false;
     if (case == .awake) return;
+    if (case == .awake_until_next_frame) {
+        if (@TypeOf(f.*) == Fixture(.interrupt)) f.device.wake_at_next_frame();
+        return;
+    }
     model.host.sends_frames = false;
     model.host.answers_wakeup = false;
     try f.run(3_500, 20);
@@ -2015,6 +2019,46 @@ test "no flag or pair of flags enters the handler for ever, in any state" {
             try expect(!model.interrupt_asserted());
         };
     };
+}
+
+test "a pass at the next frame is asked for once each time" {
+    const S = struct {
+        var f: Fixture(.interrupt) = undefined;
+    };
+    const f = &S.f;
+    try f.init();
+    const model = f.io();
+    try f.enumerate();
+    try enter_bus_case(f, .awake);
+    try f.run(3_000, 20);
+
+    var passes = f.passes;
+    try f.run(3_000, 20);
+    try expectEqual(passes, f.passes);
+    for (0..3) |_| {
+        // Two calls ask for the same pass, and an old flag does not count.
+        f.device.wake_at_next_frame();
+        f.device.wake_at_next_frame();
+        try expect(!model.interrupt_asserted());
+        try f.run(3_000, 20);
+        passes += 1;
+        try expectEqual(passes, f.passes);
+    }
+
+    // The pass that reports the suspend takes the place of this one.
+    f.device.wake_at_next_frame();
+    model.host.sends_frames = false;
+    model.frame_at = model.now + 1_000_000_000;
+    try f.run(3_500, 20);
+    try expectEqual(passes + 1, f.passes);
+    try expectEqual(.suspended, f.device.bus_state);
+    f.device.wake_at_next_frame();
+    try expect(!model.interrupt_asserted());
+
+    f.device.stop();
+    const accesses = model.accesses;
+    f.device.wake_at_next_frame();
+    try expectEqual(accesses, model.accesses);
 }
 
 // Leaving

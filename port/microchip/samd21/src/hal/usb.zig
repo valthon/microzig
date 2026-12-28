@@ -270,6 +270,18 @@ pub fn Device(comptime IO: type, comptime config: Config) type {
             }.handler;
         }
 
+        /// Asks for a pass at the next start of a frame, for a class that has to wait. Call it in the dispatch
+        /// context after `poll` has returned. It does nothing if the bus is not in use. Then the event that
+        /// brings it back brings a pass too.
+        pub fn wake_at_next_frame(self: *Self) void {
+            if (config.dispatch != .interrupt) @compileError("this USB device is polled in the foreground");
+            assert(!self.in_poll);
+            if (self.phase != .live or !self.interface.live() or self.bus_state != .awake) return;
+            // The flag is set at every frame, also while nobody asks.
+            self.io.clear_events(.{ .start_of_frame = true });
+            self.io.enable_events(.{ .start_of_frame = true });
+        }
+
         /// Leaves the bus. Blocks for about 2.5 ms, so that the host sees it before a reset.
         pub fn stop(self: *Self) void {
             assert(!self.in_poll);
@@ -669,6 +681,9 @@ pub fn Device(comptime IO: type, comptime config: Config) type {
                     self.io.clear_events(.{ .suspended = true, .start_of_frame = true });
                     self.enter(.suspended, .{ .start_of_frame = true });
                     controller.on_suspend(&self.interface);
+                } else if (config.dispatch == .interrupt and events.start_of_frame and self.io.read_enables().start_of_frame) {
+                    // The pass of `wake_at_next_frame`.
+                    self.enter(.awake, .{ .suspended = true });
                 },
                 .suspended, .waking => {
                     if (events.start_of_frame) {
