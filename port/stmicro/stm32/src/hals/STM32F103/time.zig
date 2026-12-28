@@ -1,5 +1,6 @@
 //High-level API for timekeeping
 
+const std = @import("std");
 const microzig = @import("microzig");
 const rcc = @import("rcc.zig");
 const bkp = @import("backup.zig");
@@ -12,6 +13,13 @@ var tim_ctx: ?timer.GP_Timer = null;
 var period: u32 = 0;
 var get_time: ?*const fn () time.Absolute = null;
 var deinit_fn: ?*const fn () void = null;
+/// Keeps a sleep that starts at the end of a tick from ending early.
+var extra_us: u32 = 0;
+
+/// One tick, and a microsecond more if it is not a whole number of them.
+fn tick_margin_us(hz: u32) u32 {
+    return 1_000_000 / hz + if (1_000_000 % hz == 0) @as(u32, 0) else 2;
+}
 
 pub fn deinit() void {
     const callback = deinit_fn orelse return;
@@ -41,6 +49,7 @@ pub fn init_rtc() void {
         rcc.disable_clock(.PWR);
         rcc.disable_clock(.BKP);
     }
+    extra_us = tick_margin_us(rcc.get_clock(.RTC));
     get_time = rtc_get_time_since_boot;
     deinit_fn = deinit_rtc;
 }
@@ -82,6 +91,7 @@ pub fn init_timer(comptime tim: timer.Instances) void {
     gptim.start();
 
     tim_ctx = gptim;
+    extra_us = tick_margin_us(1_000_000);
     get_time = timer_get_time_since_boot;
     deinit_fn = deinit_timer;
 }
@@ -153,10 +163,70 @@ pub fn get_time_since_boot() time.Absolute {
 }
 
 pub fn sleep_ms(time_ms: u32) void {
-    sleep_us(time_ms * 1000);
+    sleep_us(time.Duration.from_ms(time_ms).to_us());
 }
 
+/// Sleeps for at least `time_us` microseconds.
 pub fn sleep_us(time_us: u64) void {
-    const end_time = time.make_timeout_us(get_time_since_boot(), time_us);
+    if (time_us == 0) return;
+    // One tick more, because the sleep may start at the end of a tick.
+    const end_time = time.make_timeout_us(get_time_since_boot(), time_us +| extra_us);
     while (!end_time.is_reached_by(get_time_since_boot())) {}
+}
+
+test "sleep_ms sleeps for the requested time for every length" {
+    // Advances with every reading, so a sleep of any length ends.
+    const Clock = struct {
+        var now_us: u64 = 0;
+        var step_us: u64 = 1;
+
+        fn read() time.Absolute {
+            now_us += step_us;
+            return .from_us(now_us);
+        }
+    };
+    get_time = Clock.read;
+    defer get_time = null;
+    // The product with 1000 passes the range of a u32 from 4_294_968 ms.
+    for ([_]u32{ 0, 1, 1_000, 4_294_967, 4_294_968, std.math.maxInt(u32) }) |ms| {
+        const us = @as(u64, ms) * 1_000;
+        Clock.step_us = us / 8 + 1;
+        const start = Clock.now_us;
+        sleep_ms(ms);
+        const elapsed = Clock.now_us - start;
+        try std.testing.expect(elapsed >= us);
+        try std.testing.expect(elapsed <= us + 2 * Clock.step_us);
+    }
+}
+
+test "sleep_us never ends early, wherever in a tick it starts" {
+    const Clock = struct {
+        var now_ns: u64 = 0;
+        var hz: u64 = 0;
+
+        fn read() time.Absolute {
+            now_ns += 100;
+            const ticks = now_ns * hz / 1_000_000_000;
+            return .from_us(ticks * 1_000_000 / hz);
+        }
+    };
+    get_time = Clock.read;
+    defer get_time = null;
+    defer extra_us = 0;
+    // The timer, the LSE and HSE/128.
+    for ([_]u32{ 1_000_000, 32_768, 62_500 }) |hz| {
+        Clock.hz = hz;
+        extra_us = tick_margin_us(hz);
+        const tick_ns = 1_000_000_000 / hz + 1;
+        for ([_]u64{ 1, 10, 31, 1_000 }) |us| {
+            for (0..50) |phase| {
+                Clock.now_ns = 1_000_000 + phase * 700;
+                const start = Clock.now_ns + 100; // The first reading.
+                sleep_us(us);
+                const elapsed = Clock.now_ns - start;
+                try std.testing.expect(elapsed >= us * 1_000);
+                try std.testing.expect(elapsed <= us * 1_000 + 3 * tick_ns);
+            }
+        }
+    }
 }

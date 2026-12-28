@@ -406,6 +406,7 @@ pub const ClockDevice = struct {
             .ptr = undefined,
             .vtable = &.{
                 .get_time_since_boot = get_time_since_boot_fn,
+                .sleep = sleep_fn,
             },
         };
     }
@@ -413,6 +414,10 @@ pub const ClockDevice = struct {
     fn get_time_since_boot_fn(td: *anyopaque) mdf.time.Absolute {
         _ = td;
         return time.get_time_since_boot();
+    }
+
+    fn sleep_fn(_: *anyopaque, time_us: u64) void {
+        time.sleep_us(time_us);
     }
 };
 
@@ -430,10 +435,15 @@ pub fn clock_device() drivers.ClockDevice {
     const S = struct {
         const vtable: drivers.ClockDevice.VTable = .{
             .get_time_since_boot = get_time_since_boot_fn,
+            .sleep = sleep_fn,
         };
 
         fn get_time_since_boot_fn(_: *anyopaque) mdf.time.Absolute {
             return time.get_time_since_boot();
+        }
+
+        fn sleep_fn(_: *anyopaque, time_us: u64) void {
+            time.sleep_us(time_us);
         }
     };
 

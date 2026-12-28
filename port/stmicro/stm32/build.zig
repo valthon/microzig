@@ -148,7 +148,7 @@ pub fn build(b: *std.Build) !void {
         .{ "STM32F103C8", .flash, .{ "common/bdma_v1.zig", "common/vector_table.zig" } },
         .{ "STM32F103C8", .ram_image, .{"common/vector_table.zig"} },
         .{ "STM32L476VG", .flash, .{"common/bdma_v2.zig"} },
-        .{ "STM32F303VC", .ram, .{ "STM32F103/drivers.zig", "common/i2c_v2.zig", "common/pins_v2.zig", "common/spi_v2.zig", "common/systick.zig" } },
+        .{ "STM32F303VC", .ram, .{ "STM32F103/drivers.zig", "STM32F103/time.zig", "common/i2c_v2.zig", "common/pins_v2.zig", "common/spi_v2.zig", "common/systick.zig" } },
         .{ "STM32WLE5JC", .ram, .{ "STM32WLE/flash.zig", "STM32WLE/watchdog.zig", "common/uart_v4.zig" } },
     }) |entry| {
         const device, const vectors, const files = entry;

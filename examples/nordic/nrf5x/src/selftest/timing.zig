@@ -18,6 +18,7 @@ const poll_limit = 1_000_000;
 
 pub fn main() void {
     check_timer() catch |err| harness.check(suite, "timer_elapsed", false, "{s}", .{@errorName(err)});
+    check_sleep() catch |err| harness.check(suite, "sleep_ms", false, "{s}", .{@errorName(err)});
     check_rtc();
     check_gpiote() catch |err| harness.check(suite, "gpiote_edge", false, "{s}", .{@errorName(err)});
     check_gpiote_port();
@@ -48,6 +49,36 @@ fn check_timer() !void {
         elapsed_us >= 9_500 and elapsed_us <= 10_500, "match={} capture={d} rtc_us={d}", .{
         matched, captured, elapsed_us,
     });
+}
+
+/// The RTC times the sleep and TIMER1 measures it from the other clock.
+fn check_sleep() !void {
+    const timer: nrf.timer.Timer = .timer1;
+    timer.stop();
+    defer timer.stop();
+    try timer.apply(.{ .prescaler = 4 }); // 1 tick per microsecond
+    for ([_]u32{ 1, 10, 100, 1_000 }) |ms| {
+        timer.clear();
+        timer.start();
+        nrf.time.sleep_ms(ms);
+        const elapsed_us = timer.capture(1);
+        timer.stop();
+        const us = ms * 1_000;
+        // 1 % for the difference of the clocks, and three RTC ticks more at most.
+        harness.check(suite, "sleep_ms", elapsed_us >= us - us / 100 and
+            elapsed_us <= us + us / 100 + 100, "ms={d} timer_us={d}", .{ ms, elapsed_us });
+    }
+    // Shorter than an RTC tick, so an early end shows, wherever in a tick the sleep starts.
+    var shortest: u32 = 0xffff_ffff;
+    for (0..100) |i| {
+        nrf.time.sleep_us(i % 7);
+        timer.clear();
+        timer.start();
+        nrf.time.sleep_us(20);
+        shortest = @min(shortest, timer.capture(1));
+        timer.stop();
+    }
+    harness.check(suite, "sleep_us", shortest >= 20, "us=20 shortest_us={d}", .{shortest});
 }
 
 const alarm_rtc: nrf.rtc.Rtc = .rtc1;

@@ -270,12 +270,17 @@ pub const ClockDevice = struct {
     }
     const vtable = drivers.ClockDevice.VTable{
         .get_time_since_boot = get_time_since_boot_fn,
+        .sleep = sleep_fn,
     };
 
     fn get_time_since_boot_fn(td: *anyopaque) time.Absolute {
         _ = td;
         const t = hal.time.get_time_since_boot().to_us();
         return @fromBackingInt(t);
+    }
+
+    fn sleep_fn(_: *anyopaque, time_us: u64) void {
+        hal.time.sleep_us(time_us);
     }
 };
 
@@ -426,10 +431,15 @@ pub fn clock_device() drivers.ClockDevice {
     const S = struct {
         const vtable: drivers.ClockDevice.VTable = .{
             .get_time_since_boot = get_time_since_boot_fn,
+            .sleep = sleep_fn,
         };
 
         fn get_time_since_boot_fn(_: *anyopaque) time.Absolute {
             return hal.time.get_time_since_boot();
+        }
+
+        fn sleep_fn(_: *anyopaque, time_us: u64) void {
+            hal.time.sleep_us(time_us);
         }
     };
 

@@ -430,6 +430,20 @@ pub fn build(b: *std.Build) !void {
     const use_fake_registers = target.query.isNative() and try add_i2c_host_imports(b, unit_tests.root_module);
     unit_tests.root_module.addImport("i2c-test-options", i2c_test_options(b, use_fake_registers));
 
+    if (use_fake_registers) {
+        const time_tests = b.addTest(.{
+            .name = "time",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/time_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "drivers", .module = b.createModule(.{ .root_source_file = b.path("../../../drivers/src/root.zig") }) }},
+            }),
+        });
+        time_tests.root_module.addImport("microzig", time_tests.root_module);
+        test_step.dependOn(&b.addRunArtifact(time_tests).step);
+    }
+
     const unit_tests_run = b.addRunArtifact(unit_tests);
     test_step.dependOn(&unit_tests_run.step);
 
