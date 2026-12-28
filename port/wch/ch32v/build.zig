@@ -384,7 +384,7 @@ fn add_uf2_loader(b: *std.Build) *std.Build.Step.Compile {
     loader.root_module.addAssemblyFile(b.path("uf2_loader/startup.S"));
     loader.root_module.addCSourceFiles(.{
         .root = b.path("uf2_loader"),
-        .files = &.{ "boot.c", "policy.c", "upload.c", "usb.c" },
+        .files = &.{ "boot.c", "policy.c", "upload.c", "usb.c", "volume.c" },
         .flags = &.{
             "-std=gnu23",
             "-ffreestanding",
@@ -409,7 +409,7 @@ fn add_uf2_loader_tests(b: *std.Build) *std.Build.Step.Compile {
         .target = b.graph.host,
         .link_libc = true,
     });
-    for ([_][]const u8{ "policy", "upload" }) |name| {
+    for ([_][]const u8{ "policy", "upload", "volume" }) |name| {
         tests.addImport(name, b.addTranslateC(.{
             .root_source_file = b.path(b.fmt("uf2_loader/{s}.h", .{name})),
             .target = b.graph.host,

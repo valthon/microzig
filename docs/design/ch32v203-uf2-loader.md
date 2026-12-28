@@ -23,6 +23,7 @@ install, replace or remove it, so the loader never writes the option bytes or it
   - `policy.c:boot_decide`: which of loader, image, or double-tap wait a reset leads to.
   - `upload.c:upload_sector`: the upload session: which block is written, held back or refused.
   - `usb.c:usb_run`: polled USBD, mass storage and the synthesized FAT16 volume.
+  - `volume.c`: the root directory and file contents of that volume.
   - `startup.S`, `boot.c`: reset entry, watchdog start, jump to the image, flash programming.
   - `emulate.py`: runs the linked loader against a model of the chip and of a USB host.
 - `port/wch/ch32v/src/boards/uf2_loader.zig`: the image's side: `Guard`, which feeds the
@@ -203,6 +204,7 @@ for a host that writes a file from its start. A host that reorders the blocks of
 | USB MSC BOT 1.0 §3.1, §3.2 | mass storage reset and GET MAX LUN are answered | loader emulation test |
 | USB MSC BOT 1.0 §5.2, §6.7.2 | never send more than the host asked for, and report what is missing | loader emulation test |
 | USB MSC BOT 1.0 §5.2 | a failed write reports CSW status 1 | loader emulation test |
+| Microsoft FAT specification, Date and Time Formats | every directory entry has a valid date and time: FastFAT reads date 0 as the year 1601 | `every directory entry has a valid date and time` |
 
 ## Prior art
 
@@ -233,7 +235,7 @@ The visit that installs the loader checks it before it ends:
 
 ## Evidence
 
-- Boot decision and upload session: host tests in `port/wch/ch32v/uf2_loader/tests.zig`.
+- Boot decision, upload session and directory entries: host tests in `port/wch/ch32v/uf2_loader/tests.zig`.
 - The linked loader, with uploads, failures and every boot path: `emulate.py`, run by hand.
 - Return paths on the board: `uf2_selftest` on the QT Py CH32V203.
 

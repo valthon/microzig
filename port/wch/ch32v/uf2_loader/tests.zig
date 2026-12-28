@@ -1,4 +1,4 @@
-//! Host tests of the loader's boot decision and upload session, against the C code
+//! Host tests of the loader's boot decision, upload session and synthesized volume, against the C code
 //! the loader is built from. docs/design/ch32v203-uf2-loader.md has the tables.
 const std = @import("std");
 const expect = std.testing.expect;
@@ -6,6 +6,7 @@ const expectEqual = std.testing.expectEqual;
 
 const policy = @import("policy");
 const c = @import("upload");
+const volume = @import("volume");
 
 const pin: u32 = 1 << 26;
 const por: u32 = 1 << 27;
@@ -364,4 +365,36 @@ test "nothing is programmed while the first page cannot be erased" {
     bad_erase = image_page;
     try expect(!fixture.send(block(1, 2, 1), 0));
     try std.testing.expectEqualDeep(&[_]Operation{.{ .erase = image_page }}, operations.items);
+}
+
+// The synthesized volume.
+
+/// A FAT date: the day in bits 0-4 from 1, the month in bits 5-8 from 1, the year since 1980 above
+/// (Microsoft FAT specification, fatgen103, "Date and Time Formats"). FastFAT turns a date that is
+/// not a day of the calendar into time 0, the year 1601 (fastfat timesup.c, FatFatDateToNtTime).
+fn valid_date(value: u16) bool {
+    const day = value & 0x1f;
+    const month = (value >> 5) & 0xf;
+    const year = 1980 + (value >> 9);
+    if (month < 1 or month > 12) return false;
+    const leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0);
+    const days = [12]u16{ 31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    return day >= 1 and day <= days[month - 1];
+}
+
+/// A FAT time: two-second count in bits 0-4, minutes in bits 5-10, hours above.
+fn valid_time(value: u16) bool {
+    return value & 0x1f <= 29 and (value >> 5) & 0x3f <= 59 and value >> 11 <= 23;
+}
+
+test "every directory entry has a valid date and time" {
+    for (0..volume.ROOT_DIR_USED) |i| {
+        const entry = volume.ROOT_DIR[i * volume.DIRENT_SIZE ..][0..volume.DIRENT_SIZE];
+        // Creation, last access and last write date.
+        for ([_]usize{ 16, 18, 24 }) |offset|
+            try expect(valid_date(std.mem.readInt(u16, entry[offset..][0..2], .little)));
+        // Creation and last write time.
+        for ([_]usize{ 14, 22 }) |offset|
+            try expect(valid_time(std.mem.readInt(u16, entry[offset..][0..2], .little)));
+    }
 }
