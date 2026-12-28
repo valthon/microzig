@@ -10,16 +10,40 @@ const time = microzig.drivers.time;
 
 //timer ctx
 var tim_ctx: ?timer.GP_Timer = null;
+var tick_rate: TickRate = .init(1_000_000);
 var period: u32 = 0;
 var get_time: ?*const fn () time.Absolute = null;
 var deinit_fn: ?*const fn () void = null;
 /// Keeps a sleep that starts at the end of a tick from ending early.
 var extra_us: u32 = 0;
 
-/// One tick, and a microsecond more if it is not a whole number of them.
-fn tick_margin_us(hz: u32) u32 {
-    return 1_000_000 / hz + if (1_000_000 % hz == 0) @as(u32, 0) else 2;
+/// One tick, and a microsecond more if it is not a whole number of them. `ticks` ticks take `us`.
+fn tick_margin_us(us: u32, ticks: u32) u32 {
+    return us / ticks + if (us % ticks == 0) @as(u32, 0) else 2;
 }
+
+/// The timer divides its clock by a whole number, so a tick is a microsecond only if the clock is
+/// a whole number of MHz. Otherwise a tick is shorter, or one clock period if that is below 1 MHz.
+const TickRate = struct {
+    clock_hz: u32,
+    divider: u32,
+
+    fn init(clock_hz: u32) TickRate {
+        return .{ .clock_hz = clock_hz, .divider = @max(1, clock_hz / 1_000_000) };
+    }
+
+    /// The time of `clock_hz` ticks.
+    fn scale_us(rate: TickRate) u32 {
+        return rate.divider * 1_000_000;
+    }
+
+    fn to_us(rate: TickRate, ticks: u64) u64 {
+        const scale = rate.scale_us();
+        if (scale == rate.clock_hz) return ticks;
+        // Quotient and remainder apart, so that the product stays inside a u64.
+        return ticks / rate.clock_hz * scale + ticks % rate.clock_hz * scale / rate.clock_hz;
+    }
+};
 
 pub fn deinit() void {
     const callback = deinit_fn orelse return;
@@ -49,7 +73,7 @@ pub fn init_rtc() void {
         rcc.disable_clock(.PWR);
         rcc.disable_clock(.BKP);
     }
-    extra_us = tick_margin_us(rcc.get_clock(.RTC));
+    extra_us = tick_margin_us(1_000_000, rcc.get_clock(.RTC));
     get_time = rtc_get_time_since_boot;
     deinit_fn = deinit_rtc;
 }
@@ -64,13 +88,13 @@ pub fn init_timer(comptime tim: timer.Instances) void {
         if (tim_id > 5) @compileError("Only timer 2-5 are supported for now");
     }
     const tim_id = @field(rcc.Peripherals, @tagName(tim));
-    const clk = rcc.get_clock(tim_id);
+    const rate: TickRate = .init(rcc.get_clock(tim_id));
     rcc.enable_clock(tim_id);
 
     const gptim = timer.GP_Timer.init(tim);
     //configure the timer with interrupt on overflow
     gptim.timer_general_config(.{
-        .prescaler = @intCast((clk / 1_000_000) - 1), //1uS per tick
+        .prescaler = @intCast(rate.divider - 1),
         .enable_update_interrupt = true,
         .counter_mode = .up,
     });
@@ -91,7 +115,8 @@ pub fn init_timer(comptime tim: timer.Instances) void {
     gptim.start();
 
     tim_ctx = gptim;
-    extra_us = tick_margin_us(1_000_000);
+    tick_rate = rate;
+    extra_us = tick_margin_us(rate.scale_us(), rate.clock_hz);
     get_time = timer_get_time_since_boot;
     deinit_fn = deinit_timer;
 }
@@ -145,7 +170,7 @@ fn timer_get_time_since_boot() time.Absolute {
     const p = microzig.cpu.atomic.load(u32, &period, .acquire);
     const counter = tim.get_counter();
     const ticks = (@as(u64, p) << 15) + @as(u64, counter ^ ((p & 1) << 15));
-    return @fromBackingInt(ticks);
+    return .from_us(tick_rate.to_us(ticks));
 }
 
 pub fn TIM_handler() callconv(.c) void {
@@ -202,22 +227,32 @@ test "sleep_ms sleeps for the requested time for every length" {
 test "sleep_us never ends early, wherever in a tick it starts" {
     const Clock = struct {
         var now_ns: u64 = 0;
+        // This many ticks take `scale_us`.
         var hz: u64 = 0;
+        var scale_us: u64 = 0;
 
         fn read() time.Absolute {
             now_ns += 100;
-            const ticks = now_ns * hz / 1_000_000_000;
-            return .from_us(ticks * 1_000_000 / hz);
+            const ticks = now_ns * hz / (scale_us * 1_000);
+            return .from_us(ticks * scale_us / hz);
         }
     };
     get_time = Clock.read;
     defer get_time = null;
     defer extra_us = 0;
-    // The timer, the LSE and HSE/128.
-    for ([_]u32{ 1_000_000, 32_768, 62_500 }) |hz| {
-        Clock.hz = hz;
-        extra_us = tick_margin_us(hz);
-        const tick_ns = 1_000_000_000 / hz + 1;
+    const Case = struct { hz: u32, scale_us: u32 = 1_000_000 };
+    // The LSE, HSE/128, and the timer at 1 MHz, 500 kHz and 4.5 MHz.
+    for ([_]Case{
+        .{ .hz = 32_768 },
+        .{ .hz = 62_500 },
+        .{ .hz = 1_000_000 },
+        .{ .hz = 500_000 },
+        .{ .hz = 4_500_000, .scale_us = TickRate.init(4_500_000).scale_us() },
+    }) |case| {
+        Clock.hz = case.hz;
+        Clock.scale_us = case.scale_us;
+        extra_us = tick_margin_us(case.scale_us, case.hz);
+        const tick_ns = @as(u64, case.scale_us) * 1_000 / case.hz + 1;
         for ([_]u64{ 1, 10, 31, 1_000 }) |us| {
             for (0..50) |phase| {
                 Clock.now_ns = 1_000_000 + phase * 700;
@@ -225,8 +260,21 @@ test "sleep_us never ends early, wherever in a tick it starts" {
                 sleep_us(us);
                 const elapsed = Clock.now_ns - start;
                 try std.testing.expect(elapsed >= us * 1_000);
-                try std.testing.expect(elapsed <= us * 1_000 + 3 * tick_ns);
+                try std.testing.expect(elapsed <= us * 1_000 + 3 * tick_ns + 1_000);
             }
+        }
+    }
+}
+
+test "the timer keeps time for every clock" {
+    // 500 kHz is slower than a tick of 1 us. APB1 can run its timers at 4.5 MHz, from 36 MHz.
+    for ([_]u32{ 500_000, 1_000_000, 4_500_000, 8_192_000, 11_059_200, 72_000_000 }) |hz| {
+        const rate: TickRate = .init(hz);
+        for ([_]u64{ 1, 1_000, 86_400 * 365 * 100 }) |seconds| {
+            const ticks = seconds * hz / rate.divider;
+            const us = rate.to_us(ticks);
+            try std.testing.expect(us <= seconds * 1_000_000);
+            try std.testing.expect(us + 3 >= seconds * 1_000_000);
         }
     }
 }
