@@ -434,7 +434,7 @@ pub const GlobalConfiguration = struct {
                         switch (pin_config.mode orelse .input) {
                             .input => @field(ret, pin_config.name orelse default_name) = Input_GPIO{ .pin = pin },
                             .output => @field(ret, pin_config.name orelse default_name) = Output_GPIO{ .pin = pin },
-                            .analog => @field(ret, pin_config.name orelse default_name) = Analog{},
+                            .analog => @field(ret, pin_config.name orelse default_name) = Analog{ .pin = pin },
                             .alternate_function => @field(ret, pin_config.name orelse default_name) = AlternateFunction{},
                             .digital_io => @field(ret, pin_config.name orelse default_name) = Digital_IO_Pin{ .pin = pin },
                         }
@@ -454,5 +454,23 @@ test "GPIO v2 changes only the mode of its own pin" {
         const gpio: GPIO_Pin = .{ .pin = pin, .port = @fromBackingInt(0) };
         gpio.write_field(&port.MODER, @backingInt(MODER.Output));
         try std.testing.expectEqual(~(@as(u32, 0b10) << @intCast(2 * index)), port.MODER.raw);
+    }
+}
+
+test "every mode gives a pin, with a name and without" {
+    // Only compiled: `apply` writes to the registers of the chip.
+    inline for (.{ null, "sensor" }) |name| {
+        const config: GlobalConfiguration = .{ .GPIOA = .{
+            .PIN0 = .{ .name = name, .mode = .{ .analog = .{} } },
+            .PIN1 = .{ .mode = .{ .input = .{ .resistor = .Floating } } },
+            .PIN2 = .{ .mode = .{ .output = .{ .resistor = .Floating, .o_type = .PushPull } } },
+            .PIN3 = .{ .mode = .{ .alternate_function = .{ .afr = .AF1 } } },
+            .PIN4 = .{ .mode = .{ .digital_io = .{} } },
+        } };
+        std.mem.doNotOptimizeAway(&struct {
+            fn call() Pins(config) {
+                return config.apply();
+            }
+        }.call);
     }
 }

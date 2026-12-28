@@ -212,6 +212,10 @@ fn add_hal_tests(
         \\pub const hal = struct {
         \\    pub fn get_sys_clk() u32 { return 48_000_000; }
         \\    pub fn get_systick_clk() u32 { return 48_000_000; }
+        \\    pub const rcc = struct {
+        \\        pub const Peripherals = enum { GPIOA };
+        \\        pub fn enable_clock(_: Peripherals) void {}
+        \\    };
         \\};
     ) });
     chip.addImport("microzig", shim);
