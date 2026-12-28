@@ -1653,21 +1653,26 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run.step);
     }
 
-    const c6_system_tests = b.addTest(.{
-        .name = "c6-system",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/hal/test_system_c6.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    c6_system_tests.root_module.addImport("microzig", b.createModule(.{
-        .root_source_file = b.path("src/hal/test_system_c6_microzig.zig"),
-    }));
-    c6_system_tests.root_module.addImport("shared-registers", b.createModule(.{
-        .root_source_file = b.path("src/shared_registers.zig"),
-    }));
-    test_step.dependOn(&b.addRunArtifact(c6_system_tests).step);
+    for ([_]struct { name: []const u8, root: []const u8, microzig: []const u8 }{
+        .{ .name = "c6-system", .root = "src/hal/test_system_c6.zig", .microzig = "src/hal/test_system_c6_microzig.zig" },
+        .{ .name = "h2-system", .root = "src/hal/test_system_h2.zig", .microzig = "src/hal/test_system_h2_microzig.zig" },
+    }) |system| {
+        const system_tests = b.addTest(.{
+            .name = system.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(system.root),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        system_tests.root_module.addImport("microzig", b.createModule(.{
+            .root_source_file = b.path(system.microzig),
+        }));
+        system_tests.root_module.addImport("shared-registers", b.createModule(.{
+            .root_source_file = b.path("src/shared_registers.zig"),
+        }));
+        test_step.dependOn(&b.addRunArtifact(system_tests).step);
+    }
 
     const gdma_tests = b.addTest(.{
         .root_module = b.createModule(.{

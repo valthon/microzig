@@ -722,11 +722,10 @@ bootloader aborts in `regi2c_enable_block()` when it finds the modem block
 gated or held in reset. MicroZig's C6 startup therefore resets the block but
 leaves its clock on, so a reset over USB Serial/JTAG boots again. `restart()`
 also enables MODEM_APB and the analog I²C master clock, in case the
-application turned them off. The H2 needs none of this. Its MicroZig startup
-leaves the modem clock and reset state alone, and the ESP-IDF v6.1.1 H2
-bootloader enables the analog I²C master before using it. The H2 IDF restart
-path pulses `PCR_MODEM_CONF` without the C6 modem syscon and lpcon reset
-sequence.
+application turned them off. The ESP-IDF v6.1.1 H2 bootloader enables the
+analog I²C master before using it, so the H2 boots either way. A core reset
+does not stop the H2's radio, though, so its startup resets the modem through
+`PCR_MODEM_CONF`, as ESP-IDF does before a restart.
 
 On an ESP32-H2, `hal.system.restart()` masks interrupts and calls the ROM's
 `esp_rom_software_reset_system()`, which ESP-IDF v6.1.1 uses in

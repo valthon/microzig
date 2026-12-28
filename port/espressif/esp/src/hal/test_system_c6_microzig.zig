@@ -60,7 +60,7 @@ const PcrRegisters = struct {
 
 /// Holds only the clock enable (bit 0) and the reset (bit 1). The other fields of the register are
 /// not modelled, and the hardware places the two bits elsewhere in `TSENS_CLK_CONF`.
-fn Register(comptime clock_enable: []const u8, comptime reset: []const u8) type {
+pub fn Register(comptime clock_enable: []const u8, comptime reset: []const u8) type {
     return struct {
         var stored: u2 = 0b01;
         var reset_with_clock = false;
