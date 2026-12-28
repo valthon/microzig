@@ -38,6 +38,7 @@ pub fn build(b: *std.Build) void {
         // The serial loader, and an image that runs behind it.
         .{ .target = wio_e5_loader, .name = "WioE5_Loader", .file = "src/wio_e5/loader/main.zig", .optimize = .small },
         .{ .target = stm32.boards.wio_e5_dev_serial, .name = "WioE5_Serial_Blinky", .file = "src/blinky.zig" },
+        .{ .target = stm32.boards.wio_e5_dev_serial, .name = "WioE5_LoRa", .file = "src/wio_e5/lora.zig" },
         .{ .target = stm32.chips.STM32F103C8, .name = "STM32F1xx_blink", .file = "src/blinky.zig" },
         .{ .target = stm32.chips.STM32F100RB, .name = "STM32F1xx_semihost", .file = "src/semihosting.zig" }, //QEMU target: stm32vldiscovery
         .{ .target = stm32.chips.STM32F103C8, .name = "STM32F1xx_adc", .file = "src/stm32f1xx/adc.zig" },

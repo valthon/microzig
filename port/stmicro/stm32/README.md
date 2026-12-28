@@ -22,7 +22,7 @@ openocd -f interface/cmsis-dap.cfg -c "transport select swd" -f target/stm32wlx.
 
 The self-test reports on the USB serial port at 115200 baud and then takes one-letter commands;
 `?` lists them. Many programs assert DTR when they open the port, which resets the board like the button
-RST. Fit the antenna before running anything that transmits; these examples do not.
+RST. Fit the antenna before running anything that transmits; the self-test does not.
 
 The [design doc](../../../docs/design/stm32wle5.md) has the pins and the clock setup.
 
@@ -48,6 +48,13 @@ installation does not depend on that write: it verifies the flash and the option
 installed.`
 
 The [loader's design](../../../docs/design/stm32wle5-serial-loader.md) says what it expects from an image.
+
+### LoRa
+
+`board.Radio` sends and receives LoRa packets. `WioE5_LoRa`, an image for the serial loader, prints each packet
+it receives at 915.0 MHz, SF7, 125 kHz, and sends one at the lowest power when button K1 is pressed. Fit the
+antenna first. That channel is for the United States; the [radio's design](../../../docs/design/sx126x-lora.md)
+has the rules there.
 
 ## stm32 boards that renode supports:
 

@@ -10,6 +10,7 @@ pub const flash = @import("STM32WLE/flash.zig");
 pub const i2c = @import("common/i2c_v2.zig");
 pub const pins = @import("common/pins_v2.zig");
 pub const rcc = @import("STM32WLE/rcc.zig");
+pub const subghz = @import("STM32WLE/subghz.zig");
 pub const systick = @import("common/systick.zig");
 pub const systick_timer = @import("common/systick_timer.zig");
 pub const time = @import("STM32WLE/time.zig");
