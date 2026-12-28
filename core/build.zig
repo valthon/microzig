@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) !void {
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
-    const test_step = b.step("test", "Run unit tests and check Cortex-M memory exports");
+    const test_step = b.step("test", "Run unit tests and check the code generated for some CPUs");
     test_step.dependOn(&run_unit_tests.step);
     for ([_][]const u8{ "stack_bounds", "priority_word" }) |name| {
         const tests = b.addTest(.{
@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(mpu_tests).step);
 
     add_memory_checks(b, test_step);
+    add_critical_section_check(b, test_step);
 
     const hid_configs = b.addWriteFiles();
     const invalid_options = [_]struct { change: []const u8, diagnostic: []const u8 }{
@@ -167,6 +168,55 @@ fn add_memory_checks(b: *std.Build, test_step: *std.Build.Step) void {
         emit.addFileArg(obj.getEmittedLlvmBc());
         emit.addArg("-o");
         check.addFileArg(emit.addOutputFileArg(b.fmt("{s}-memory.o", .{cpu.name})));
+    }
+    test_step.dependOn(&check.step);
+}
+
+/// Compiles the interrupt mask and barrier functions of each CPU family into a function that reads memory.
+fn add_critical_section_check(b: *std.Build, test_step: *std.Build.Step) void {
+    const check = b.addRunArtifact(b.addExecutable(.{
+        .name = "check-critical-section",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_critical_section.zig"),
+            .target = b.graph.host,
+        }),
+    }));
+    const cpu = std.Target;
+    const families = [_]struct { arch: std.Target.Cpu.Arch, model: *const std.Target.Cpu.Model, source: []const u8 }{
+        .{ .arch = .riscv32, .model = &cpu.riscv.cpu.generic_rv32, .source = "../modules/riscv32-common/src/riscv32_common.zig" },
+        .{ .arch = .thumb, .model = &cpu.arm.cpu.cortex_m0plus, .source = "src/cpus/cortex_m.zig" },
+        .{ .arch = .thumb, .model = &cpu.arm.cpu.cortex_m4, .source = "src/cpus/cortex_m.zig" },
+    };
+    for (families) |family| {
+        const target = b.resolveTargetQuery(.{
+            .cpu_arch = family.arch,
+            .cpu_model = .{ .explicit = family.model },
+            .os_tag = .freestanding,
+        });
+        const name = b.fmt("{s}-{s}", .{ @tagName(family.arch), family.model.name });
+        const object = b.addObject(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/programs/critical_section.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .omit_frame_pointer = true,
+                .imports = &.{.{
+                    .name = "cpu",
+                    .module = b.createModule(.{
+                        .root_source_file = b.path(family.source),
+                        .target = target,
+                        .optimize = .ReleaseFast,
+                        // The functions under test use nothing of it.
+                        .imports = &.{.{ .name = "microzig", .module = b.createModule(.{
+                            .root_source_file = b.addWriteFiles().add("microzig.zig", ""),
+                        }) }},
+                    }),
+                }},
+            }),
+            .use_llvm = true,
+        });
+        check.addFileArg(object.getEmittedAsm());
     }
     test_step.dependOn(&check.step);
 }

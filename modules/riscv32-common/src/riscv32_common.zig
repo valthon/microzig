@@ -53,7 +53,7 @@ pub fn wfi() void {
 }
 
 pub fn fence() void {
-    asm volatile ("fence");
+    asm volatile ("fence" ::: .{ .memory = true });
 }
 
 // NOTE: Contains all CSRs (Control Status Registers) from the riscv manual and should follow their
@@ -440,12 +440,12 @@ pub const csr = struct {
                     asm volatile ("csrwi " ++ ident ++ ", %[bits]"
                         :
                         : [bits] "i" (bits),
-                    );
+                        : .{ .memory = true });
                 } else {
                     asm volatile ("csrw " ++ ident ++ ", %[bits]"
                         :
                         : [bits] "r" (bits),
-                    );
+                        : .{ .memory = true });
                 }
             }
 
@@ -472,12 +472,12 @@ pub const csr = struct {
                     asm volatile ("csrsi " ++ ident ++ ", %[bits]"
                         :
                         : [bits] "i" (bits),
-                    );
+                        : .{ .memory = true });
                 } else {
                     asm volatile ("csrs " ++ ident ++ ", %[bits]"
                         :
                         : [bits] "r" (bits),
-                    );
+                        : .{ .memory = true });
                 }
             }
 
@@ -490,12 +490,12 @@ pub const csr = struct {
                     asm volatile ("csrci " ++ ident ++ ", %[bits]"
                         :
                         : [bits] "i" (bits),
-                    );
+                        : .{ .memory = true });
                 } else {
                     asm volatile ("csrc " ++ ident ++ ", %[bits]"
                         :
                         : [bits] "r" (bits),
-                    );
+                        : .{ .memory = true });
                 }
             }
 
@@ -507,7 +507,7 @@ pub const csr = struct {
                 return asm volatile ("csrrs %[value], " ++ ident ++ ", %[bits]"
                     : [value] "=r" (-> u32),
                     : [bits] "r" (bits),
-                );
+                    : .{ .memory = true });
             }
 
             pub inline fn read_set(fields: anytype) T {
@@ -518,7 +518,7 @@ pub const csr = struct {
                 return asm volatile ("csrrc %[value], " ++ ident ++ ", %[bits]"
                     : [value] "=r" (-> u32),
                     : [bits] "r" (bits),
-                );
+                    : .{ .memory = true });
             }
 
             pub inline fn read_clear(fields: anytype) T {
