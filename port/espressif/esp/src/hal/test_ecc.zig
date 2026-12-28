@@ -3,6 +3,7 @@
 //! a root here can import together.
 test {
     _ = @import("ecc.zig");
+    _ = @import("ecc/policy.zig");
     _ = @import("radio/ble/smp_p256.zig");
     _ = @import("radio/ble/controller_p256.zig");
 }

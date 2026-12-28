@@ -218,6 +218,21 @@
             } },
         },
     } },
+    // ESP32-H2 TRM v1.2 §5.3.1 Table 5.3-1 and Register 5.13 (EFUSE_RD_REPEAT_DATA0_REG, 0x0030),
+    // EFUSE_ECC_FORCE_CONST_TIME: "permanently turn on ECC const-time mode". The bit position
+    // is ESP-IDF v6.1.1 soc/esp32h2/register/soc/efuse_reg.h (EFUSE_ECC_FORCE_CONST_TIME_S 29)
+    // and esp_efuse_table.csv (BLOCK0 bit 61). The SVD names the bit RPT4_RESERVED0_1, so this
+    // overlay names it at the EFUSE base 0x600B0800 plus 0x30.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-H2",
+        .name = "EFUSE_REPEAT_DATA0",
+        .base_address = 0x600b0830,
+        .registers = .{
+            .{ .name = "RD_REPEAT_DATA0", .offset_bytes = 0, .size_bits = 32, .access = .read_only, .fields = .{
+                .{ .name = "ECC_FORCE_CONST_TIME", .offset_bits = 29, .size_bits = 1 },
+            } },
+        },
+    } },
     // ESP32-H2 TRM v1.2 Register 7.72 (PCR_SEC_CONF_REG) and §7.2.4.3.
     .{ .add_enum_and_apply = .{
         .parent = "types.peripherals.PCR",

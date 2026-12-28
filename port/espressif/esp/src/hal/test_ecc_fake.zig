@@ -9,9 +9,15 @@ const Std = std.crypto.ecc.P256;
 pub const Chip = enum { c6, h2 };
 
 pub const interrupt = struct {
+    /// Critical sections entered and not yet left.
+    pub var depth: u32 = 0;
+
     pub fn enter_critical_section() struct {
-        pub fn leave(_: @This()) void {}
+        pub fn leave(_: @This()) void {
+            depth -= 1;
+        }
     } {
+        depth += 1;
         return .{};
     }
 };
@@ -47,6 +53,9 @@ pub const ecc_test = struct {
         zero_at_power_down: bool = false,
         /// Clock off, reset asserted and memory powered down.
         powered_down: bool = true,
+        /// Mode 3 with K = 1 stores 2·P, as the ESP32-C6 engine does (`hal/ecc.zig`,
+        /// `multiply_mode`).
+        doubles_one: bool = false,
     };
 
     pub var model: State = .{};
@@ -135,7 +144,9 @@ fn start(work_mode: u2, security_mode: u1) void {
     var valid = state.reject_on_start != index;
     if (Std.fromSerializedAffineCoordinates(bytes_of(1), bytes_of(2), .big)) |point| {
         if (work_mode == 3) {
-            if (point.mulPublic(bytes_of(0), .big)) |product| {
+            const one = @as([31]u8, @splat(0)) ++ .{1};
+            const k = if (state.doubles_one and std.mem.eql(u8, &bytes_of(0), &one)) @as([31]u8, @splat(0)) ++ .{2} else bytes_of(0);
+            if (point.mulPublic(k, .big)) |product| {
                 const a = product.affineCoordinates();
                 var y = a.y.toBytes(.big);
                 if (state.corrupt_on_start == index) y[31] ^= 1;

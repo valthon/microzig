@@ -1406,6 +1406,33 @@ pub fn build(b: *std.Build) void {
     empty_selection.expect_errors = .{ .contains = "hal.radio.radios requires one selected radio" };
     test_step.dependOn(&empty_selection.step);
 
+    // Each option set `hal.ecc` refuses must fail to compile with its message, the whole line
+    // (docs/design/esp-ecc-blinding.md, Secret policy, Failures name the revision).
+    const ecc_policy = b.createModule(.{ .root_source_file = b.path("src/hal/ecc/policy.zig") });
+    for ([_]struct { name: []const u8, chip: []const u8, options: []const u8, message: []const u8 }{
+        .{ .name = "blinded-unacknowledged", .chip = "esp32_h2", .options = ".secret_policy = .blinded", .message = "hal.ecc.secret_policy = .blinded leaves the default secret P-256 policy: set hal.ecc.secret_policy_not_default = true to acknowledge it (docs/design/esp-ecc-blinding.md, Secret policy)" },
+        .{ .name = "secure-only-unacknowledged", .chip = "esp32_h2", .options = ".secret_policy = .secure_only", .message = "hal.ecc.secret_policy = .secure_only leaves the default secret P-256 policy: set hal.ecc.secret_policy_not_default = true to acknowledge it (docs/design/esp-ecc-blinding.md, Secret policy)" },
+        .{ .name = "none-unacknowledged", .chip = "esp32_c6", .options = ".secret_policy = .none", .message = "hal.ecc.secret_policy = .none leaves the default secret P-256 policy: set hal.ecc.secret_policy_not_default = true to acknowledge it (docs/design/esp-ecc-blinding.md, Secret policy)" },
+        .{ .name = "acknowledgement-without-value", .chip = "esp32_h2", .options = ".secret_policy_not_default = true", .message = "hal.ecc.secret_policy_not_default = true with no hal.ecc.secret_policy: name the value it acknowledges, or remove it" },
+        .{ .name = "c6-secure-only", .chip = "esp32_c6", .options = ".secret_policy = .secure_only, .secret_policy_not_default = true", .message = "hal.ecc.secret_policy = .secure_only needs the ECC security mode, which the ESP32-C6 does not have (C6 TRM v1.2 §20.9 Register 20.5, SECURITY_MODE reserved)" },
+        .{ .name = "c6-blinded-secure", .chip = "esp32_c6", .options = ".secret_policy = .blinded_secure, .secret_policy_not_default = true", .message = "hal.ecc.secret_policy = .blinded_secure needs the ECC security mode, which the ESP32-C6 does not have (C6 TRM v1.2 §20.9 Register 20.5, SECURITY_MODE reserved)" },
+        .{ .name = "c3-any-policy", .chip = "esp32_c3", .options = ".secret_policy = .blinded, .secret_policy_not_default = true", .message = "ECC requires ESP32-C6 or ESP32-H2" },
+    }) |case| {
+        const object = b.addObject(.{
+            .name = b.fmt("ecc-policy-{s}", .{case.name}),
+            .root_module = b.createModule(.{
+                .root_source_file = selections.add(
+                    b.fmt("ecc-policy-{s}.zig", .{case.name}),
+                    b.fmt("comptime {{\n    @import(\"policy\").validate(.{s}, .{{ {s} }});\n}}\n", .{ case.chip, case.options }),
+                ),
+                .target = b.graph.host,
+            }),
+        });
+        object.root_module.addImport("policy", ecc_policy);
+        object.expect_errors = .{ .contains = case.message };
+        test_step.dependOn(&object.step);
+    }
+
     const nvs_crash_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/nvs_crash_test.zig"),

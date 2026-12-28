@@ -8,16 +8,21 @@
 //! resistance claim. `multiply_blinded` is the secret-scalar entry
 //! (docs/design/esp-ecc-blinding.md): the engine never receives the scalar.
 //! `multiply_blinded_security_mode` is the same request with the H2's security mode set in both
-//! calls, for the KAT image's measurement of that configuration only. `multiply_secure_only`
-//! is the one-call request in that mode, the engine given the scalar, for the same image.
+//! calls, and `multiply_secure_only` the one-call request in that mode, the engine given the
+//! scalar. `multiply_secret` is the entry every secret consumer calls: it runs the application's
+//! `microzig_options.hal.ecc.secret_policy`, or the chip's default (docs/design/esp-ecc-blinding.md,
+//! Secret policy).
 const std = @import("std");
 const microzig = @import("microzig");
 const p256_ct = @import("p256_ct");
 const system = @import("system.zig");
 const owner = @import("ecc/owner.zig");
+const policy = @import("ecc/policy.zig");
+const log = @import("ecc/log.zig").scoped(.ecc);
 const chip = @import("compatibility.zig").chip;
+const efuse = if (chip == .esp32_h2) @import("efuse_h2.zig") else struct {};
 comptime {
-    if (chip != .esp32_c6 and chip != .esp32_h2) @compileError("ECC requires ESP32-C6 or ESP32-H2");
+    if (chip != .esp32_c6 and chip != .esp32_h2) @compileError(policy.no_ecc_message);
 }
 const ECC = microzig.chip.peripherals.ECC;
 const CPU = microzig.chip.peripherals.ECC_CPU;
@@ -64,7 +69,7 @@ fn canonical(comptime curve: Curve, point: Point(curve)) bool {
 /// False for noncanonical coordinates and off-curve points. Hardware faults are errors.
 pub fn verify(comptime curve: Curve, point: Point(curve)) Error!bool {
     if (!canonical(curve, point)) return false;
-    return (try calculate(curve, point, null, false)).valid;
+    return calculate(curve, &point, null, false, null);
 }
 
 /// Scalar is unsigned big endian, 1 <= scalar < group order. Uses hardware
@@ -100,8 +105,9 @@ pub const Rng = p256_ct.Rng;
 /// the accelerator is owned. One owner hold covers both calls; operand memory is zeroed before
 /// the engine is reset and powered down, on every path that wrote it. `out` is written only on
 /// success. Once the request has ended, on every return, the stack below this frame is scrubbed
-/// (`scrub_engine_stack`).
-pub fn multiply_blinded(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) BlindedError!void {
+/// (`scrub_engine_stack`). Never inlined, as the other scrubbed entries: the scrub's frame is
+/// this function's own, and no other work of the caller's (a policy resolve, a log line) shares it.
+pub noinline fn multiply_blinded(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) BlindedError!void {
     var engine: BlindedEngine(false) = .{};
     const result = p256_ct.Blinded(BlindedEngine(false)).run(&engine, scalar, point, rng, out);
     scrub_engine_stack();
@@ -114,9 +120,9 @@ pub fn multiply_blinded(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, o
 /// (ESP-IDF v6.1.1 esp32h2/include/hal/ecc_ll.h, `ecc_ll_enable_constant_time_point_mul`, which
 /// sets it at revision 102 and later); an earlier H2 returns `UnsupportedRevision` before
 /// anything is drawn or written. The C6 has no such mode (C6 TRM v1.2 §20.9 Register 20.5,
-/// reserved). No image binds it: the KAT image measures it against `multiply_blinded`
-/// (docs/design/esp-ecc-blinding.md, decision 2).
-pub fn multiply_blinded_security_mode(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) (BlindedError || error{UnsupportedRevision})!void {
+/// reserved). `multiply_secret` runs it under `blinded_secure`; the KAT image measures it against
+/// `multiply_blinded` (docs/design/esp-ecc-blinding.md, decision 2).
+pub noinline fn multiply_blinded_security_mode(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) (BlindedError || error{UnsupportedRevision})!void {
     if (comptime chip != .esp32_h2) @compileError("the ECC security mode is the ESP32-H2's (H2 TRM v1.2 §20.4.3)");
     try require_h2_security_mode();
     var engine: BlindedEngine(true) = .{};
@@ -130,9 +136,9 @@ pub fn multiply_blinded_security_mode(scalar: *const [32]u8, point: *const [64]u
 /// request's only timing protection, and nothing is drawn (docs/design/esp-ecc-blinding.md,
 /// Secret policy, `secure_only`). The scalar check, the owner hold, the release and the scrub
 /// are `multiply_blinded`'s. ESP32-H2 at wafer revision 1.2 and later only; an earlier H2 returns
-/// `UnsupportedRevision` before anything is written. No image binds it: the KAT image qualifies
-/// it.
-pub fn multiply_secure_only(scalar: *const [32]u8, point: *const [64]u8, out: *[64]u8) (BlindedError || error{UnsupportedRevision})!void {
+/// `UnsupportedRevision` before anything is written. `multiply_secret` runs it under
+/// `secure_only`, the ESP32-H2's default from revision 1.2; the KAT image qualifies it.
+pub noinline fn multiply_secure_only(scalar: *const [32]u8, point: *const [64]u8, out: *[64]u8) (BlindedError || error{UnsupportedRevision})!void {
     if (comptime chip != .esp32_h2) @compileError("the ECC security mode is the ESP32-H2's (H2 TRM v1.2 §20.4.3)");
     try require_h2_security_mode();
     var engine: BlindedEngine(true) = .{};
@@ -141,17 +147,183 @@ pub fn multiply_secure_only(scalar: *const [32]u8, point: *const [64]u8, out: *[
     return result;
 }
 
+pub const SecretPolicy = policy.SecretPolicy;
+pub const SecretOptions = policy.Options;
+pub const SecretError = BlindedError || error{UnsupportedRevision};
+
+/// The image's `microzig_options.hal.ecc`. A host-test root without options builds the default.
+pub const secret_options: SecretOptions = blk: {
+    if (!@hasDecl(microzig, "options")) break :blk .{};
+    const hal_options = microzig.options.hal;
+    break :blk if (@hasField(@TypeOf(hal_options), "ecc")) hal_options.ecc else .{};
+};
+
+comptime {
+    policy.validate(chip, secret_options);
+}
+
+/// out = scalar·point on P-256 for a secret scalar, by the image's policy: `multiply_blinded`
+/// under `blinded`, `multiply_blinded_security_mode` under `blinded_secure`,
+/// `multiply_secure_only` under `secure_only`, and one plain engine call under `none`. The
+/// default is `blinded` on the ESP32-C6, chosen at compile time, and on the ESP32-H2 the value
+/// `resolved_default` chooses on first use. Arguments and buffers are `multiply_blinded`'s; under
+/// the one-call values `rng` is never called. An explicit `secure_only` or `blinded_secure` on an
+/// H2 before wafer revision 1.2 returns `UnsupportedRevision` before anything is written, logged
+/// once per boot. On an H2 whose `EFUSE_ECC_FORCE_CONST_TIME` is burned the first call logs which
+/// value the policy runs as.
+pub fn multiply_secret(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) SecretError!void {
+    return secret_request(secret_options.secret_policy, scalar, point, rng, out);
+}
+
+/// The default's value on this board. The ESP32-C6's is `blinded`. On the ESP32-H2 the first
+/// call of any consumer, this one or `multiply_secret`'s, reads the wafer revision and
+/// `EFUSE_ECC_FORCE_CONST_TIME` and chooses `secure_only` at revision 1.2 or later (with the eFuse
+/// state the measured row records, `policy.h2_default`) and `blinded` on every other board; it
+/// reads and stores the value under a critical section, so racing first uses store one value,
+/// and the use that stored it logs it once, after leaving the critical section. Never changes
+/// after. Writes no engine register. Never inlined: the request calls it before, and outside, the
+/// frame its engine calls are scrubbed below.
+pub noinline fn resolved_default() SecretPolicy {
+    if (comptime chip != .esp32_h2) return .blinded;
+    var revision: efuse.Revision = undefined;
+    var forced = false;
+    const stored, const value = blk: {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (secret_state.default) |value| break :blk .{ false, value };
+        revision = efuse.revision();
+        forced = efuse.ecc_force_const_time();
+        const value = policy.h2_default(revision.major, revision.minor, forced);
+        secret_state.default = value;
+        break :blk .{ true, value };
+    };
+    if (stored) log.info("secret P-256 policy: the default on ESP32-H2 v{d}.{d}, ECC_FORCE_CONST_TIME {s}: {t} chosen", .{
+        revision.major, revision.minor, burned_text(forced), value,
+    });
+    return value;
+}
+
+/// The value the image's secret requests run: the explicit policy, or the default's.
+pub fn image_policy() SecretPolicy {
+    return secret_options.secret_policy orelse resolved_default();
+}
+
+/// Whether `EFUSE_ECC_FORCE_CONST_TIME` is burned, which only the ESP32-H2 has (`efuse_h2.zig`).
+pub fn force_const_time() bool {
+    return if (comptime chip == .esp32_h2) efuse.ecc_force_const_time() else false;
+}
+
+/// The warning a consumer that runs `none` logs at start, in text true of the chip
+/// (docs/design/esp-ecc-blinding.md, `none`).
+pub const none_warning = if (chip == .esp32_c6)
+    "secret P-256 runs with no timing protection: the ESP32-C6 engine's time follows the scalar " ++
+        "(F1, bench #17: scalar_two t1 = -964.12 at 256 pairs, threshold 4.5)"
+else
+    "secret P-256 runs with no timing protection: the ESP32-H2 plain engine's latency is not " ++
+        "documented (H2 TRM v1.2 §20.4.3), and F1's control found it following the scalar on v1.2";
+
+/// The once-per-boot state of the secret path.
+const secret_state = struct {
+    var default: ?SecretPolicy = null;
+    var force_const_time_noted = false;
+    var revision_logged = false;
+};
+
+fn burned_text(forced: bool) []const u8 {
+    return if (forced) "burned" else "not burned";
+}
+
+/// True the first time it is called for `flag` since boot.
+fn first_time(flag: *bool) bool {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    const first = !flag.*;
+    flag.* = true;
+    return first;
+}
+
+/// Whether a request of policy `value` can run on this board: false only for `blinded_secure`
+/// and `secure_only` on an ESP32-H2 before wafer revision 1.2, which return
+/// `UnsupportedRevision` (`require_h2_security_mode`). Reads the eFuse; writes no engine register.
+pub fn can_run(value: SecretPolicy) bool {
+    if (comptime chip != .esp32_h2) return true;
+    if (value != .blinded_secure and value != .secure_only) return true;
+    require_h2_security_mode() catch return false;
+    return true;
+}
+
+fn secret_request(comptime explicit: ?SecretPolicy, scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) SecretError!void {
+    if (comptime explicit) |value| {
+        note_force_const_time(value);
+        return run_secret(value, scalar, point, rng, out);
+    }
+    if (comptime chip != .esp32_h2) return multiply_blinded(scalar, point, rng, out);
+    const value = resolved_default();
+    note_force_const_time(value);
+    return switch (value) {
+        .secure_only => run_secret(.secure_only, scalar, point, rng, out),
+        else => run_secret(.blinded, scalar, point, rng, out),
+    };
+}
+
+fn run_secret(comptime value: SecretPolicy, scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) SecretError!void {
+    return switch (value) {
+        .blinded => multiply_blinded(scalar, point, rng, out),
+        .blinded_secure => logged_revision(value, multiply_blinded_security_mode(scalar, point, rng, out)),
+        .secure_only => logged_revision(value, multiply_secure_only(scalar, point, out)),
+        .none => multiply_none(scalar, point, out),
+    };
+}
+
+/// On the ESP32-H2, once per boot: a burned `EFUSE_ECC_FORCE_CONST_TIME` and what `value` runs as.
+/// Nothing where `value` cannot run on this board: the revision line names what happens there.
+/// Never inlined, as `resolved_default`.
+noinline fn note_force_const_time(value: SecretPolicy) void {
+    if (comptime chip != .esp32_h2) return;
+    if (!can_run(value)) return;
+    if (!first_time(&secret_state.force_const_time_noted)) return;
+    if (!efuse.ecc_force_const_time()) return;
+    log.info("ECC_FORCE_CONST_TIME is burned: every engine call runs in the security mode, so secret P-256 policy {t} runs as {t}", .{
+        value, policy.runs_as(value, true),
+    });
+}
+
+fn logged_revision(comptime value: SecretPolicy, result: SecretError!void) SecretError!void {
+    result catch |err| {
+        if (err == error.UnsupportedRevision and first_time(&secret_state.revision_logged)) {
+            const revision = efuse.revision();
+            log.err("secret P-256 policy {t} needs ESP32-H2 v1.2 or later; this chip is v{d}.{d}: the BLE SMP and the controller hooks fail (CryptoFailed), OpenThread runs blinded", .{
+                value, revision.major, revision.minor,
+            });
+        }
+        return err;
+    };
+}
+
+/// The `none` path: out = scalar·point in one plain engine call (`SECURITY_MODE = 0`), the engine
+/// given the scalar, with the scalar check, hold, release and scrubs of `multiply_secure_only`. No
+/// timing protection (docs/design/esp-ecc-blinding.md, `none`). On the ESP32-C6, whose engine
+/// returns 2·P for a scalar of one, `p256_ct.Direct` selects the point itself in constant time.
+noinline fn multiply_none(scalar: *const [32]u8, point: *const [64]u8, out: *[64]u8) BlindedError!void {
+    var engine: BlindedEngine(false) = .{};
+    const result = p256_ct.Direct(BlindedEngine(false)).run(&engine, scalar, point, out);
+    scrub_engine_stack();
+    return result;
+}
+
 /// Bytes `scrub_engine_stack` overwrites below its caller's frame. It must cover the deepest
-/// engine call chain below the frame `multiply_blinded` or `multiply_secure_only` runs in (its
-/// own, or its caller's when it is inlined): `BlindedEngine.multiply` and `run`, or
-/// `read_operand`, under `Blinded.run` or `Direct.run` when that is not inlined, its frame
-/// included. `p256_ct`'s own scrub does not cover them: `run` calls it before `begin`. No host
-/// gate measures it. `examples/espressif/esp/scripts/check_engine_scrub.py` checks it in the
-/// listing of every image a bench package carries that links this function: the scrub a leaf
-/// whose frame is exactly this size, at least one engine call reached from its caller, and the
-/// deepest engine chain no deeper, whether the caller makes the engine calls itself or through
-/// `p256_ct`'s `blinded.*` functions, whose frames on the way count. Any other image, a change to
-/// those functions or a new optimize mode bound runs that script on its own listing.
+/// engine call chain below the frame of `multiply_blinded`, `multiply_blinded_security_mode`,
+/// `multiply_secure_only` or the `none` path, each its own since none is inlined, so no other
+/// `hal.ecc` work (the default's resolve, a log line, a public request) shares it:
+/// `BlindedEngine.multiply` and `run`, or `read_operand`, under `Blinded.run` or `Direct.run`
+/// when that is not inlined, its frame included. `p256_ct`'s own scrub does not cover them: `run`
+/// calls it before `begin`. No host gate measures it.
+/// `examples/espressif/esp/scripts/check_engine_scrub.py` checks it in the listing of every image
+/// a bench package carries that links this function: the scrub a leaf whose frame is exactly this
+/// size, at least one engine call reached from its caller, and the deepest engine chain no
+/// deeper, whether the caller makes the engine calls itself or through `p256_ct`'s `blinded.*`
+/// functions, whose frames on the way count. Any other image, a change to those functions or a
+/// new optimize mode bound runs that script on its own listing.
 const engine_scrub_bytes = 512;
 
 /// Overwrites the stack below the caller's frame, where the engine calls' frames were: `run`
@@ -174,6 +346,9 @@ fn BlindedEngine(comptime secure: bool) type {
         timed_out: bool = false,
 
         const Self = @This();
+
+        /// The C6 calculates twice the point for a scalar of one (`multiply_mode`).
+        pub const doubles_one = chip == .esp32_c6;
 
         pub fn begin(_: *Self) error{Busy}!void {
             try owner.acquire();
@@ -211,13 +386,10 @@ inline fn multiply_mode(comptime curve: Curve, scalar: [curve.byte_length()]u8, 
     if (!canonical(curve, point)) return error.InvalidPoint;
     // The C6 calculates twice the point for a scalar of one and reports no error.
     if (chip == .esp32_c6 and std.mem.allEqual(u8, scalar[0 .. scalar.len - 1], 0) and scalar[scalar.len - 1] == 1)
-        return if ((try calculate(curve, point, null, false)).valid) point else error.InvalidPoint;
-    const result = try calculate(curve, point, scalar, secure);
-    if (!result.valid) return error.InvalidPoint;
-    return result.point;
-}
-fn Result(comptime curve: Curve) type {
-    return struct { valid: bool, point: Point(curve) };
+        return if (try calculate(curve, &point, null, false, null)) point else error.InvalidPoint;
+    var product: Point(curve) = undefined;
+    if (!try calculate(curve, &point, &scalar, secure, &product)) return error.InvalidPoint;
+    return product;
 }
 // Only this driver touches ECC, ECC_MEM and their PCR clock/reset/power
 // registers (ECC_CONF, ECC_PD_CTRL), so ownership of the accelerator needs no
@@ -228,7 +400,12 @@ fn Result(comptime curve: Curve) type {
 // the CPU's interrupt mask. A P-256 multiply therefore does not delay the
 // radio controller's interrupts; a preempting task that also calls this
 // driver receives error.Busy instead of waiting.
-fn calculate(comptime curve: Curve, point: Point(curve), scalar: ?[curve.byte_length()]u8, comptime secure: bool) Error!Result(curve) {
+//
+// True when the hardware's point verification passed; then, given a scalar, `product` holds the
+// product. Every operand goes by pointer and no point is copied: ReleaseSmall turns a by-value
+// struct or array copy into a byte-wise `memcpy` call, on the C6 the ROM's, an unnamed call that
+// `check_engine_scrub.py` cannot bound in any frame it reads.
+fn calculate(comptime curve: Curve, point: *const Point(curve), scalar: ?*const [curve.byte_length()]u8, comptime secure: bool, product: ?*Point(curve)) Error!bool {
     try owner.acquire();
     defer owner.release();
     power_up();
@@ -239,17 +416,15 @@ fn calculate(comptime curve: Curve, point: Point(curve), scalar: ?[curve.byte_le
         power_down();
     }
     const zero: [curve.byte_length()]u8 = @splat(0);
-    const coordinates: [2 * curve.byte_length()]u8 = point.x ++ point.y;
-    const valid = run(curve, if (scalar != null) 3 else 2, &coordinates, if (scalar) |*k| k else &zero, secure) catch |err| {
+    const valid = run(curve, if (scalar != null) 3 else 2, &point.x, &point.y, scalar orelse &zero, secure) catch |err| {
         timed_out = true;
         return err;
     };
-    var result: Result(curve) = .{ .valid = valid, .point = point };
-    if (valid and scalar != null) {
-        read_operand(curve, "PX", &result.point.x);
-        read_operand(curve, "PY", &result.point.y);
-    }
-    return result;
+    if (valid and scalar != null) if (product) |out| {
+        read_operand(curve, "PX", &out.x);
+        read_operand(curve, "PY", &out.y);
+    };
+    return valid;
 }
 
 /// Clock on, operand memory powered, reset pulsed. The caller owns the engine.
@@ -322,21 +497,18 @@ pub fn q_residue_words() error{Busy}!u32 {
 /// One P-256 verify-then-multiply (mode 3, C6 and H2 TRM v1.2 §20.4.2.3) on an owned, powered
 /// engine. A null point keeps PX and PY, where the previous call left its result.
 fn run_mode3(point: ?*const [64]u8, k: *const [32]u8, comptime secure: bool) error{Timeout}!bool {
-    return run(.p256, 3, point, k, secure);
+    return run(.p256, 3, if (point) |p| p[0..32] else null, if (point) |p| p[32..64] else null, k, secure);
 }
 
-/// Writes the operands, starts `work_mode` and polls for completion; true when the hardware's
-/// point verification passed. CALC_DONE is cleared before the start and after the completion,
-/// and its interrupt stays disabled. Never inlined, as `read_operand`: the operand words' stack
+/// Writes the operands (the point's coordinates `x` and `y`, both or neither), starts `work_mode`
+/// and polls for completion; true when the hardware's point verification passed. CALC_DONE is
+/// cleared before the start and after the completion, and its interrupt stays disabled. Never inlined, as `read_operand`: the operand words' stack
 /// temporaries stay in its own frame, below the blinded request's, where the scrub reaches them.
-noinline fn run(comptime curve: Curve, work_mode: u2, point: ?*const [2 * curve.byte_length()]u8, k: *const [curve.byte_length()]u8, comptime secure: bool) error{Timeout}!bool {
-    const len = comptime curve.byte_length();
+noinline fn run(comptime curve: Curve, work_mode: u2, x: ?*const [curve.byte_length()]u8, y: ?*const [curve.byte_length()]u8, k: *const [curve.byte_length()]u8, comptime secure: bool) error{Timeout}!bool {
     ECC.MULT_INT_ENA.write(.{ .CALC_DONE_INT_ENA = 0 });
     ECC.MULT_INT_CLR.write(.{ .CALC_DONE_INT_CLR = 1 });
-    if (point) |p| {
-        write_operand(curve, "PX", p[0..len]);
-        write_operand(curve, "PY", p[len..]);
-    }
+    if (x) |px| write_operand(curve, "PX", px);
+    if (y) |py| write_operand(curve, "PY", py);
     write_operand(curve, "K", k);
     ECC.MULT_CONF.write(.{
         .KEY_LENGTH = @backingInt(curve),
@@ -667,4 +839,262 @@ test "an RNG failure and an owned engine leave the engine untouched" {
     try testing.expectError(error.Busy, multiply_blinded(&test_scalar, &point, random.rng(), &out));
     try testing.expectEqual(0, fake.model.register_writes);
     try testing.expectEqual(1, scrub_hook.calls);
+}
+
+const captured = if (@import("builtin").is_test) @import("ecc/log.zig").captured else struct {};
+
+/// Forgets the default's choice and the once-per-boot lines, as a reboot would.
+fn reset_secret_state() void {
+    secret_state.default = null;
+    secret_state.force_const_time_noted = false;
+    secret_state.revision_logged = false;
+    captured.reset();
+}
+
+/// Sets the H2 board the fake eFuse reports.
+fn set_h2_board(major: u2, minor: u3, burned: bool) void {
+    microzig.chip.peripherals.EFUSE.RD_MAC_SYS_3.set(major, minor);
+    microzig.chip.peripherals.EFUSE_REPEAT_DATA0.RD_REPEAT_DATA0.set(burned);
+}
+
+/// One request through the policy `explicit` (null: the default) on the fake engine, with an RNG
+/// whose draws the caller can count.
+fn secret_run(comptime explicit: ?SecretPolicy, scalar: *const [32]u8, random: *CounterRng, out: *[64]u8) SecretError!void {
+    const point = encode(Std.basePoint);
+    fake.reset();
+    scrub_hook.reset();
+    return secret_request(explicit, scalar, &point, random.rng(), out);
+}
+
+/// What the fake engine saw: two calls without `k` (the blinded values) or one given `k`, each in
+/// `mode`; the product k·G; the release and the scrub.
+fn expect_path(two_calls: bool, mode: u1, random: *const CounterRng, out: *const [64]u8) !void {
+    const expected = encode(try Std.basePoint.mul(test_scalar, .big));
+    try testing.expectEqualSlices(u8, &expected, out);
+    try expect_scrubbed_after_release();
+    try testing.expect(fake.model.zero_at_reset);
+    try testing.expect(!owner.is_owned());
+    if (two_calls) {
+        try testing.expectEqual(2, fake.model.starts);
+        try testing.expectEqualSlices(u1, &.{ mode, mode }, fake.model.start_security_modes[0..2]);
+        for (fake.model.start_scalars[0..2]) |k| try testing.expect(!std.mem.eql(u8, &k, &test_scalar));
+        try testing.expect(random.next != 0x11);
+    } else {
+        try testing.expectEqual(1, fake.model.starts);
+        try testing.expectEqual(mode, fake.model.start_security_modes[0]);
+        try testing.expectEqualSlices(u8, &test_scalar, &fake.model.start_scalars[0]);
+        // The one-call values never call the RNG.
+        try testing.expectEqual(0x11, random.next);
+    }
+}
+
+test "multiply_secret: each explicit policy runs its own path" {
+    reset_secret_state();
+    if (comptime chip == .esp32_h2) set_h2_board(1, 2, false);
+    defer if (comptime chip == .esp32_h2) set_h2_board(0, 0, false);
+    var out: [64]u8 = undefined;
+    var random: CounterRng = .{};
+    try secret_run(.blinded, &test_scalar, &random, &out);
+    try expect_path(true, 0, &random, &out);
+    random = .{};
+    try secret_run(.none, &test_scalar, &random, &out);
+    try expect_path(false, 0, &random, &out);
+    try testing.expectEqual(0, try q_residue_words());
+    if (comptime chip == .esp32_h2) {
+        random = .{};
+        try secret_run(.blinded_secure, &test_scalar, &random, &out);
+        try expect_path(true, 1, &random, &out);
+        random = .{};
+        try secret_run(.secure_only, &test_scalar, &random, &out);
+        try expect_path(false, 1, &random, &out);
+    }
+    try testing.expectEqual(0, captured.count);
+}
+
+test "multiply_secret under none: the scalar check and Busy write nothing, and 1·P is P" {
+    reset_secret_state();
+    var out: [64]u8 = @splat(0xaa);
+    var random: CounterRng = .{};
+    const zero: [32]u8 = @splat(0);
+    try testing.expectError(error.InvalidScalar, secret_run(.none, &zero, &random, &out));
+    try testing.expectEqual(0, fake.model.register_writes);
+    try testing.expect(std.mem.allEqual(u8, &out, 0xaa));
+
+    const point = encode(Std.basePoint);
+    fake.reset();
+    {
+        try owner.acquire();
+        defer owner.release();
+        try testing.expectError(error.Busy, secret_request(.none, &test_scalar, &point, random.rng(), &out));
+        try testing.expectEqual(0, fake.model.register_writes);
+    }
+
+    // The C6 engine doubles for a scalar of one; the path returns the point.
+    const one: [32]u8 = @as([31]u8, @splat(0)) ++ .{1};
+    const two: [32]u8 = @as([31]u8, @splat(0)) ++ .{2};
+    fake.reset();
+    fake.model.doubles_one = chip == .esp32_c6;
+    try secret_request(.none, &one, &point, random.rng(), &out);
+    try testing.expectEqualSlices(u8, &point, &out);
+    try testing.expectEqualSlices(u8, &one, &fake.model.start_scalars[0]);
+    fake.reset();
+    fake.model.doubles_one = chip == .esp32_c6;
+    try secret_request(.none, &two, &point, random.rng(), &out);
+    try testing.expectEqualSlices(u8, &encode(Std.basePoint.dbl()), &out);
+}
+
+test "the ESP32-C6 default is blinded, chosen at compile time with no log line" {
+    if (comptime chip != .esp32_c6) return error.SkipZigTest;
+    reset_secret_state();
+    try testing.expectEqual(.blinded, resolved_default());
+    var out: [64]u8 = undefined;
+    var random: CounterRng = .{};
+    try secret_run(null, &test_scalar, &random, &out);
+    try expect_path(true, 0, &random, &out);
+    try testing.expectEqual(0, captured.count);
+}
+
+test "the ESP32-H2 default is chosen once on first use from the board and logged once" {
+    if (comptime chip != .esp32_h2) return error.SkipZigTest;
+    defer set_h2_board(0, 0, false);
+    const efuse_register = microzig.chip.peripherals.EFUSE_REPEAT_DATA0.RD_REPEAT_DATA0;
+    var out: [64]u8 = undefined;
+    var random: CounterRng = .{};
+
+    // Before 1.2: blinded, and a later board change does not change it.
+    reset_secret_state();
+    set_h2_board(1, 1, false);
+    try secret_run(null, &test_scalar, &random, &out);
+    try expect_path(true, 0, &random, &out);
+    try testing.expectEqual(1, captured.matching(.info, "secret P-256 policy: the default on ESP32-H2 v1.1, ECC_FORCE_CONST_TIME not burned: blinded chosen"));
+    set_h2_board(1, 2, false);
+    random = .{};
+    try secret_run(null, &test_scalar, &random, &out);
+    try expect_path(true, 0, &random, &out);
+    try testing.expectEqual(.blinded, resolved_default());
+    try testing.expectEqual(1, captured.count);
+
+    // From 1.2: secure_only, chosen by `resolved_default` before any request, inside a
+    // critical section, and the request runs it.
+    reset_secret_state();
+    set_h2_board(1, 2, false);
+    try testing.expectEqual(.secure_only, resolved_default());
+    try testing.expect(!efuse_register.read_unguarded());
+    try testing.expectEqual(0, microzig.interrupt.depth);
+    try testing.expectEqual(1, captured.matching(.info, "the default on ESP32-H2 v1.2, ECC_FORCE_CONST_TIME not burned: secure_only chosen"));
+    random = .{};
+    try secret_run(null, &test_scalar, &random, &out);
+    try expect_path(false, 1, &random, &out);
+    try testing.expectEqual(.secure_only, image_policy());
+    try testing.expectEqual(1, captured.count);
+
+    reset_secret_state();
+    set_h2_board(0, 1, false);
+    try testing.expectEqual(.blinded, resolved_default());
+    reset_secret_state();
+    set_h2_board(2, 0, false);
+    try testing.expectEqual(.secure_only, resolved_default());
+}
+
+/// That `lines` lines were captured, each written with no critical section open.
+fn expect_unmasked(lines: usize) !void {
+    try testing.expectEqual(lines, captured.count);
+    for (captured.all()) |line| try testing.expectEqual(0, line.depth);
+}
+
+test "every once-per-boot line of the secret path is written with interrupts unmasked" {
+    if (comptime chip != .esp32_h2) return error.SkipZigTest;
+    defer set_h2_board(0, 0, false);
+    var out: [64]u8 = undefined;
+    var random: CounterRng = .{};
+
+    // The default's line, on first use through `resolved_default` and through a request.
+    reset_secret_state();
+    set_h2_board(1, 2, false);
+    try testing.expectEqual(.secure_only, resolved_default());
+    try expect_unmasked(1);
+    reset_secret_state();
+    set_h2_board(1, 1, false);
+    try secret_run(null, &test_scalar, &random, &out);
+    try expect_unmasked(1);
+
+    // The burned eFuse's line, after the default's.
+    reset_secret_state();
+    set_h2_board(1, 1, true);
+    random = .{};
+    try secret_run(null, &test_scalar, &random, &out);
+    try expect_unmasked(2);
+
+    // The revision line.
+    reset_secret_state();
+    set_h2_board(1, 1, false);
+    random = .{};
+    try testing.expectError(error.UnsupportedRevision, secret_run(.secure_only, &test_scalar, &random, &out));
+    try expect_unmasked(1);
+}
+
+test "an explicit security-mode policy on an H2 before 1.2 fails before any write, logged once" {
+    if (comptime chip != .esp32_h2) return error.SkipZigTest;
+    defer set_h2_board(0, 0, false);
+    const one_call = [_]bool{ false, true };
+    inline for (.{ SecretPolicy.blinded_secure, SecretPolicy.secure_only }, one_call) |value, _| {
+        reset_secret_state();
+        set_h2_board(1, 1, false);
+        for (0..2) |_| {
+            var out: [64]u8 = @splat(0xaa);
+            var random: CounterRng = .{};
+            try testing.expectError(error.UnsupportedRevision, secret_run(value, &test_scalar, &random, &out));
+            try testing.expectEqual(0, fake.model.register_writes);
+            try testing.expectEqual(0x11, random.next);
+            try testing.expect(std.mem.allEqual(u8, &out, 0xaa));
+        }
+        try testing.expectEqual(1, captured.count);
+        try testing.expectEqual(1, captured.matching(.err, "secret P-256 policy " ++ @tagName(value) ++
+            " needs ESP32-H2 v1.2 or later; this chip is v1.1: the BLE SMP and the controller hooks fail (CryptoFailed), OpenThread runs blinded"));
+    }
+}
+
+test "a burned ECC_FORCE_CONST_TIME is logged once, with the value the policy runs as" {
+    if (comptime chip != .esp32_h2) return error.SkipZigTest;
+    defer set_h2_board(0, 0, false);
+    var out: [64]u8 = undefined;
+    var random: CounterRng = .{};
+    reset_secret_state();
+    set_h2_board(1, 2, true);
+    try secret_run(.blinded, &test_scalar, &random, &out);
+    try secret_run(.blinded, &test_scalar, &random, &out);
+    try testing.expectEqual(1, captured.count);
+    try testing.expectEqual(1, captured.matching(.info, "ECC_FORCE_CONST_TIME is burned: every engine call runs in the security mode, so secret P-256 policy blinded runs as blinded_secure"));
+    reset_secret_state();
+    try secret_run(.none, &test_scalar, &random, &out);
+    try testing.expectEqual(1, captured.matching(.info, "policy none runs as secure_only"));
+    reset_secret_state();
+    set_h2_board(1, 2, false);
+    try secret_run(.blinded, &test_scalar, &random, &out);
+    try testing.expectEqual(0, captured.count);
+}
+
+test "a burned ECC_FORCE_CONST_TIME is not noted for a value the board cannot run" {
+    if (comptime chip != .esp32_h2) return error.SkipZigTest;
+    defer set_h2_board(0, 0, false);
+    inline for (.{ SecretPolicy.blinded_secure, SecretPolicy.secure_only }) |value| {
+        reset_secret_state();
+        set_h2_board(1, 1, true);
+        var out: [64]u8 = undefined;
+        var random: CounterRng = .{};
+        try testing.expectError(error.UnsupportedRevision, secret_run(value, &test_scalar, &random, &out));
+        try testing.expectEqual(1, captured.count);
+        try testing.expectEqual(0, captured.matching(.info, "ECC_FORCE_CONST_TIME is burned"));
+        try testing.expectEqual(1, captured.matching(.err, "needs ESP32-H2 v1.2 or later"));
+    }
+    // The values that run below 1.2 are still noted.
+    reset_secret_state();
+    set_h2_board(1, 1, true);
+    var out: [64]u8 = undefined;
+    var random: CounterRng = .{};
+    try secret_run(.blinded, &test_scalar, &random, &out);
+    try testing.expectEqual(1, captured.matching(.info, "policy blinded runs as blinded_secure"));
+    try testing.expect(can_run(.blinded) and can_run(.none));
+    set_h2_board(1, 2, false);
+    try testing.expect(can_run(.secure_only) and can_run(.blinded_secure));
 }

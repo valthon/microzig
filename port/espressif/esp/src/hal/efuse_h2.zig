@@ -1,4 +1,13 @@
-const EFUSE = @import("microzig").chip.peripherals.EFUSE;
+const peripherals = @import("microzig").chip.peripherals;
+const EFUSE = peripherals.EFUSE;
+
+/// True when `EFUSE_ECC_FORCE_CONST_TIME` is burned: the ECC engine then runs every point
+/// multiplication in its security mode (ESP32-H2 TRM v1.2 §5.3.1 Table 5.3-1, Register 5.13
+/// EFUSE_RD_REPEAT_DATA0_REG; the bit is 29, ESP-IDF v6.1.1 soc/esp32h2/register/soc/efuse_reg.h,
+/// `patches/esp32_h2.zon`). Nothing in the HAL burns it.
+pub fn ecc_force_const_time() bool {
+    return peripherals.EFUSE_REPEAT_DATA0.RD_REPEAT_DATA0.read().ECC_FORCE_CONST_TIME == 1;
+}
 
 pub const Revision = struct {
     major: u2,

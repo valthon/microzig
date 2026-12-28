@@ -1454,10 +1454,12 @@ pub fn run(comptime mode: Mode, comptime print: anytype, line: *const fn () ?[]c
 /// Every part of the mode and its verdict.
 fn measure(comptime mode: Mode, comptime print: anytype, checks: *Checks) void {
     const revision = adapter.chip_revision();
-    print("ESPECC build_key chip={s} optimize={s} revision={d} (v{d}.{d}) mode=feasibility_{s} configs={s} pairs={d} g3_pairs={d} f2_pairs={d} time_limit_s={d}\r\n", .{
-        @tagName(hal.compatibility.chip), @tagName(@import("builtin").mode), revision, revision / 100, revision % 100,
-        @tagName(mode),                   config_names,                      pairs,    rules.g3_pairs, rules.f2_pairs,
-        limit_us / std.time.us_per_s,
+    // The eFuse state a secret entry records beside the revision (docs/design/esp-ecc-blinding.md,
+    // Record and lookup); the C6 has no such eFuse and prints false.
+    print("ESPECC build_key chip={s} optimize={s} revision={d} (v{d}.{d}) ecc_force_const_time={} mode=feasibility_{s} configs={s} pairs={d} g3_pairs={d} f2_pairs={d} time_limit_s={d}\r\n", .{
+        @tagName(hal.compatibility.chip), @tagName(@import("builtin").mode), revision,     revision / 100, revision % 100,
+        hal.ecc.force_const_time(),       @tagName(mode),                    config_names, pairs,          rules.g3_pairs,
+        rules.f2_pairs,                   limit_us / std.time.us_per_s,
     });
     cycles.start();
     secrets = @splat(.{});
