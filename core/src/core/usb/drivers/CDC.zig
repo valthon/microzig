@@ -390,8 +390,10 @@ pub const Runtime = struct {
             if (self.line_coding.bit_rate.native() == touch_bit_rate) self.close_record.touches +%= 1;
             try self.retire(.closed);
         } else if (self.phase == .initial and self.device.retire_by_detach) {
-            // This attachment began after the previous session's detach, so the pre-DTR
-            // stream is already this session's own.
+            // Initial began with this configuration: after the previous session's detach,
+            // or, on a controller that retired that session in place, after a
+            // SET_CONFIGURATION, whose configuration retirement emptied the endpoints. The
+            // pre-DTR stream is already this session's own.
             self.dtr = true;
             self.phase = .open;
         } else {
@@ -879,6 +881,40 @@ test "a controller that retires by detach keeps the first session's stream and d
     try std.testing.expectEqual(1, dev.retire_calls);
     try std.testing.expectEqual(usb.DeviceInterface.Lifetime.detached, dev.interface.lifetime);
     try std.testing.expectEqual(CDC.Phase.fault, cdc.session().phase);
+}
+
+test "a controller that can retire by detach but retires a fall in place retires the rise from Closed" {
+    const desc = test_descriptor(64);
+    var storage = test_alloc(64);
+    var dev: TestDevice = .{ .max_packet_size = 64 };
+    dev.interface.retire_by_detach = true;
+    var cdc: CDC = undefined;
+    dev.start(&cdc, &desc, &storage);
+    try set_bit_rate(&cdc, touch_bit_rate);
+    try set_line_state(&cdc, 1);
+    try std.testing.expectEqual(0, dev.retire_calls);
+
+    // The fall retires in place and is a close, a touch at this rate.
+    try set_line_state(&cdc, 0);
+    try std.testing.expectEqual(2, dev.retire_calls);
+    try std.testing.expectEqual(CDC.Phase.closed, cdc.session().phase);
+    try std.testing.expectEqual(Closes{ .count = 1, .touches = 1 }, cdc.closes());
+    const closed = cdc.session().generation;
+
+    // The rise from Closed is a session edge like any other: an old packet the HAL
+    // holds is retired by it.
+    var bytes: [16]u8 = undefined;
+    dev.listens = 0;
+    dev.out = "old held by HAL";
+    try set_line_state(&cdc, 1);
+    try std.testing.expectEqual(4, dev.retire_calls);
+    try std.testing.expectEqual(desc.ep_out.endpoint, dev.retired[2]);
+    try std.testing.expectEqual(desc.ep_in.endpoint, dev.retired[3]);
+    try std.testing.expectEqual(CDC.Phase.open, cdc.session().phase);
+    try std.testing.expect(cdc.session().generation != closed);
+    dev.send_out(&cdc, "B");
+    try std.testing.expectEqual(0, cdc.read(&bytes));
+    try std.testing.expectEqualStrings("B", bytes[0..cdc.read(&bytes)]);
 }
 
 test "a retirement that loses the configuration leaves no data eligible" {
