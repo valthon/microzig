@@ -15,6 +15,7 @@ const radio = @import("../radio.zig");
 const rtos = @import("../rtos.zig");
 const osi = @import("osi.zig");
 const chip = @import("ble/esp32_c6.zig");
+const coex_chip = @import("coex_chip.zig");
 const analog = @import("../analog/esp32_c6.zig");
 const p = microzig.chip.peripherals;
 const cs_enter = microzig.interrupt.enter_critical_section;
@@ -1229,8 +1230,8 @@ fn timer4_request_inactive() linksection(".iram1.esp154") bool {
 }
 
 fn verify_timer4_arm(park: Portable.PeerPark) void {
-    const settings: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af440);
-    const latency: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af444);
+    const settings: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(coex_chip.values.timer(4));
+    const latency: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(coex_chip.values.timer(4) + 4);
     if (settings.read() & 0x3fff_ffff != timer4_settings or latency.read() & 0x00ff_ffff != 0)
         fatal.panic("shared radio BLE timer 4 configuration readback failed");
     for (0..64) |_| {
@@ -1247,8 +1248,7 @@ pub fn controller_owner() ?*Controller {
     return active;
 }
 
-// The pinned C6 archive converts 5000 us at XTAL 40 MHz / 50 to 4000 ticks.
-pub const timer4_settings: u32 = 0x2f00_0fa0;
+pub const timer4_settings: u32 = coex_chip.values.timer4_settings;
 
 pub const Timer4Sample = struct {
     enable: u32,
@@ -1262,7 +1262,7 @@ pub const Timer4Sample = struct {
 };
 
 pub fn sample_timer4() linksection(".iram1.esp154") Timer4Sample {
-    const words: *volatile [4]microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af440);
+    const words: *volatile [4]microzig.mmio.Mmio(u32) = @ptrFromInt(coex_chip.values.timer(4));
     return .{ .enable = words[2].read(), .cancel = words[3].read() };
 }
 
@@ -1277,7 +1277,7 @@ pub fn bench_arm_timer4() struct { clock: u32, gate: u32, settings: u32, latency
     hw.timer_enable(4);
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
     const first = sample_timer4();
-    const words: *volatile [4]microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af440);
+    const words: *volatile [4]microzig.mmio.Mmio(u32) = @ptrFromInt(coex_chip.values.timer(4));
     return .{
         .clock = p.MODEM_LPCON.COEX_LP_CLK_CONF.raw,
         .gate = p.MODEM_LPCON.CLK_CONF.raw,

@@ -3,11 +3,15 @@
 pub const Latches = struct { raw: u13, tx_reason: u5, now: u64 };
 
 /// K's run budget, from the admission clock read to the return of `retire`:
-/// ceil8(1.25 x 26 + t_read) us. 26 us is the longest K recorded over both
-/// branches (hook launched and bypassed) with the instruction cache on and
-/// off; 1.25 is the stated margin; t_read is one SYSTIMER clock read, about
-/// 2.1 us measured with the cache on and off.
-pub const k_budget_us = 40;
+/// ceil8(1.25 x 26 x 160 / f + t_read) us, for a slowest CPU clock of f MHz.
+/// 26 us is the longest K recorded at 160 MHz over both branches (hook
+/// launched and bypassed) with the instruction cache on and off; 1.25 is the
+/// stated margin; t_read is one SYSTIMER clock read, about 2.1 us measured
+/// with the cache on and off.
+pub fn longest_run_us(comptime slowest_cpu_mhz: comptime_int) u32 {
+    const run: f64 = 1.25 * 26.0 * 160.0 / @as(f64, slowest_cpu_mhz) + 2.1;
+    return @intFromFloat(@ceil(run / 8) * 8);
+}
 
 pub const Admission = union(enum) { run: u64, refuse, fault };
 
@@ -146,6 +150,7 @@ test "K must retire its DMA and reread the new producer after the hook" {
 }
 
 test "K is admitted against the STOP cutoff only" {
+    const k_budget_us = longest_run_us(160);
     const testing = @import("std").testing;
     // K entry 20 us before and 20 us after the settled frame's terminal.
     const terminal: u64 = 50_000;

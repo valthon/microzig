@@ -22,6 +22,7 @@ const log = std.log.scoped(.esp_radio_osi);
 
 const coex_enabled = radio.coex_enabled;
 const coex = @import("coex.zig");
+const coex_chip = @import("coex_chip.zig");
 const callback_context = @import("callback_context.zig");
 const phy_modems = @import("phy_modems.zig");
 const blob_osi = @import("blob_osi.zig");
@@ -1706,13 +1707,12 @@ fn retire_frequency_hop() bool {
     // hardware timeout with a bounded SYSTIMER fallback for a stalled
     // modem counter (ESP32-C6 TRM, System Timer, Counter Read).
     // IDF rv_utils_get_cycle_count uses PCCR on C6, where mcycle traps.
-    const readiness: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600a00cc);
     const counter: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600ad000);
     const started = counter.read();
     const clock = @import("ieee802154_coex.zig").public_ticks;
     const systimer_start = clock() catch null;
     for (0..4096) |_| {
-        if (readiness.read() & 0x100 != 0) return true;
+        if (coex_chip.hop_ended()) return true;
         if (counter.read() -% started > 1000) break;
         const first = systimer_start orelse break;
         const now = clock() catch break;
@@ -1720,7 +1720,7 @@ fn retire_frequency_hop() bool {
     }
     freq_module_resetn();
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
-    return readiness.read() & 0x100 != 0;
+    return coex_chip.hop_ended();
 }
 
 inline fn frequency_hop_wait_expired(start: u52, now: u52) bool {

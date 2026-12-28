@@ -38,6 +38,7 @@ pub const deadline_alarm: systimer.Alarm = if (@hasDecl(@import("root"), "ieee80
 else
     .alarm2;
 const coex = @import("../ieee802154_coex.zig");
+const coex_chip = @import("../coex_chip.zig");
 const pair_enabled = variant.pair;
 const bench_diagnostics = pair_enabled and coex.bench_diagnostics;
 const root = @import("root");
@@ -605,7 +606,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 @truncate(@as(i64, @bitCast(self.bench_terminal -% now)))
             else
                 null;
-            const deadline = switch (recovery.admit(now, stop_cutoff, self.clock_fault, recovery.k_budget_us)) {
+            const deadline = switch (recovery.admit(now, stop_cutoff, self.clock_fault, coex_chip.values.k_budget_us)) {
                 .run => |deadline| deadline,
                 .refuse => {
                     mac.COEX_PTI.modify_one("CLOSE_RF_SEL", @truncate(saved >> 8));

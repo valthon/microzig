@@ -4,6 +4,7 @@ const systimer = @import("../systimer.zig");
 const std = @import("std");
 const c = @import("esp-wifi-driver");
 const fatal = @import("fatal.zig");
+const chip = @import("coex_chip.zig");
 
 pub const PtiScene = enum(c.ieee802154_coex_event_t) {
     middle = c.IEEE802154_MIDDLE,
@@ -390,7 +391,7 @@ pub noinline fn report_park_diagnostics() void {
     };
     if (samples[0]) |sample| std.log.err("COEX park {f}", .{sample});
     if (samples[2]) |ticks| std.log.err("COEX park overrun late_us={d} count={d} max_us={d}", .{ saturated_us(ticks), samples[3].count, saturated_us(samples[3].max_ticks) });
-    if (trace) if (samples[1]) |sample| std.log.info("COEX BTBB reg=0x600a08fc before=0x{x} after=0x{x} blob_field=0xc800", .{ sample.before, sample.after });
+    if (trace) if (samples[1]) |sample| std.log.info("COEX BTBB reg=0x600a08fc before=0x{x} after=0x{x} blob_field=0x{x}", .{ sample.before, sample.after, chip.values.btbb_field.expected });
 }
 
 // u32 shares the image's existing integer formatter.

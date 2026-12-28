@@ -65,7 +65,9 @@ pub const Occupancy = struct {
     tx_dma_live: bool,
     tx_credit: ?u8,
 };
-pub const k_budget_us = @import("portable_coex_recovery.zig").k_budget_us;
+/// The chip values of a shared radio image, for the coexistence benches.
+pub const coex_chip = @import("../coex_chip.zig");
+pub const k_budget_us = coex_chip.values.k_budget_us;
 pub const rx_hold_us = core.rx_hold_us;
 /// The shared reset bench's owed stimulus wait record.
 pub const OwedWait = core.OwedWait;
