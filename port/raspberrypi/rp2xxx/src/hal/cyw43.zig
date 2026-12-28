@@ -43,6 +43,7 @@ pub fn init() !void {
         .io_pin = pico2w_config.io_pin,
         .clk_pin = pico2w_config.clk_pin,
     });
+    errdefer state.pio_spi.deinit();
     state.spi = state.pio_spi.cyw43_spi();
 
     // Initialize power pin

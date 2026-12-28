@@ -227,7 +227,8 @@ external resistor of at most 8.2 kΩ, because a PIO program cannot switch the pa
   `assembler/version_tests.zig`.
 - Locking and bookkeeping: `loads removals clears and claims each hold one resource lock` in
   `common.zig`. Release after a failed start: `failed initialization releases instruction memory`
-  in the same file.
+  in the same file. Release after a failed CYW43 transport init: `a failed init releases its state
+  machine and instruction memory` in `cyw43_pio_spi.zig`.
 - Write-1-to-clear and alias writes: the tests in `registers.zig`.
 - Scratch setup followed by FIFO output: `scratch initialization followed by FIFO output sends the
   command word` in `exec.zig`.
@@ -244,5 +245,3 @@ external resistor of at most 8.2 kΩ, because a PIO program cannot switch the pa
 
 - GPIO 30, 31 and 40 to 47 and the Debug version check are untested on hardware.
 - No test has both cores contending for the resource lock.
-- `cyw43_pio_spi.zig:init` does not release its state machine when a later step fails, unlike
-  `cyw43439_pio_spi.zig:init` ([#247](https://github.com/valthon/microzig/issues/247)).

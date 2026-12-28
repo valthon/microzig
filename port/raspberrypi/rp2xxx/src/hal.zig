@@ -215,6 +215,7 @@ pub fn get_board_id() [8]u8 {
 
 test "hal tests" {
     _ = drivers;
+    _ = cyw49_pio_spi;
     _ = pio;
     _ = i2c;
     _ = uart;

@@ -1,5 +1,6 @@
 //! CYW43 3-wire SPI driver build on PIO
 //! Code based on embassy cyw43-pio driver https://github.com/embassy-rs/embassy/tree/main/cyw43-pio (last commit: d41eeea)
+const std = @import("std");
 const microzig = @import("microzig");
 const hal = @import("../hal.zig");
 
@@ -43,7 +44,8 @@ pub const CYW43_PIO_SPI_Config = struct {
 };
 
 pub fn init(config: CYW43_PIO_SPI_Config) !CYW43_PIO_SPI {
-    const sm = try config.pio.claim_unused_state_machine();
+    // Everything that can fail comes first: a failed init must not take the pins from their user.
+    const sm, const offset = try claim_and_start(config.pio, config.io_pin, config.clk_pin);
 
     // Chip select pin setup
     config.cs_pin.set_function(.sio);
@@ -55,9 +57,6 @@ pub fn init(config: CYW43_PIO_SPI_Config) !CYW43_PIO_SPI {
     config.io_pin.set_output_disabled(false);
     config.io_pin.set_pull(.disabled);
     config.io_pin.set_schmitt_trigger_enabled(true);
-
-    try config.pio.set_input_sync_bypass(config.io_pin);
-
     config.io_pin.set_drive_strength(.@"12mA");
     config.io_pin.set_slew_rate(.fast);
 
@@ -66,29 +65,6 @@ pub fn init(config: CYW43_PIO_SPI_Config) !CYW43_PIO_SPI {
     config.clk_pin.set_output_disabled(false);
     config.clk_pin.set_drive_strength(.@"12mA");
     config.clk_pin.set_slew_rate(.fast);
-
-    const offset = try config.pio.sm_load_and_start_program(sm, cyw43spi_program, .{
-        // Default max value from pico-sdk 62.5Mhz
-        .clkdiv = .from_float(2.0),
-        .pin_mappings = .{
-            .out = .single(config.io_pin),
-            .set = .single(config.io_pin),
-            .side_set = .single(config.clk_pin),
-            .in_base = config.io_pin,
-        },
-        .shift = .{
-            .out_shiftdir = .left,
-            .in_shiftdir = .left,
-            .autopull = true,
-            .autopush = true,
-        },
-    });
-
-    try config.pio.sm_set_pindir(sm, config.clk_pin, 1, .out);
-    try config.pio.sm_set_pindir(sm, config.io_pin, 1, .out);
-
-    try config.pio.sm_set_pin(sm, config.clk_pin, 1, 0);
-    try config.pio.sm_set_pin(sm, config.io_pin, 1, 0);
 
     return .{
         .pio = config.pio,
@@ -100,6 +76,48 @@ pub fn init(config: CYW43_PIO_SPI_Config) !CYW43_PIO_SPI {
     };
 }
 
+/// On an error, the state machines, instruction memory and input synchronizers of `pio` are as
+/// before the call.
+/// `pio` is generic so that a host test can fail each step.
+fn claim_and_start(pio: anytype, io_pin: hal.gpio.Pin, clk_pin: hal.gpio.Pin) !struct { hal.pio.StateMachine, u5 } {
+    const sm = try pio.claim_unused_state_machine();
+    errdefer pio.unclaim(sm);
+
+    const offset = try pio.sm_load_and_start_program(sm, cyw43spi_program, hal.pio.LoadAndStartProgramOptions{
+        // Default max value from pico-sdk 62.5Mhz
+        .clkdiv = .from_float(2.0),
+        .pin_mappings = .{
+            .out = .single(io_pin),
+            .set = .single(io_pin),
+            .side_set = .single(clk_pin),
+            .in_base = io_pin,
+        },
+        .shift = .{
+            .out_shiftdir = .left,
+            .in_shiftdir = .left,
+            .autopull = true,
+            .autopush = true,
+        },
+    });
+    errdefer unload(pio, sm, offset);
+
+    try pio.sm_set_pindir(sm, clk_pin, 1, .out);
+    try pio.sm_set_pindir(sm, io_pin, 1, .out);
+
+    try pio.sm_set_pin(sm, clk_pin, 1, 0);
+    try pio.sm_set_pin(sm, io_pin, 1, 0);
+
+    // Shared by all state machines, so set it only when nothing can fail any more.
+    try pio.set_input_sync_bypass(io_pin);
+
+    return .{ sm, offset };
+}
+
+fn unload(pio: anytype, sm: hal.pio.StateMachine, offset: u5) void {
+    pio.sm_set_enabled(sm, false);
+    pio.remove_program(cyw43spi_program, offset) catch @panic("gSPI program reservation lost");
+}
+
 pub const CYW43_PIO_SPI = struct {
     const Self = @This();
 
@@ -109,6 +127,17 @@ pub const CYW43_PIO_SPI = struct {
     cs_pin: hal.gpio.Pin,
     io_pin: hal.gpio.Pin,
     clk_pin: hal.gpio.Pin,
+
+    /// Release the state machine and the program, restore the input synchronizer and clear the IRQ
+    /// flag that the program sets. The pins keep their configuration.
+    pub fn deinit(self: *Self) void {
+        unload(self.pio, self.sm, self.offset);
+        const io_index: u5 = @intCast(@backingInt(self.io_pin) - self.pio.get_gpio_base());
+        self.pio.set_input_sync_bypass_mask(@as(u32, 1) << io_index, false);
+        self.pio.clear_irq_flags(1 << 0);
+        self.pio.unclaim(self.sm);
+        self.* = undefined;
+    }
 
     pub fn spi_read_blocking(self: *Self, cmd: u32, buffer: []u32) u32 {
         self.cs_pin.put(0);
@@ -255,3 +284,81 @@ pub const CYW43_PIO_SPI = struct {
         return cyw43spi.spi_write_blocking(buffer);
     }
 };
+
+test "a failed init releases its state machine and instruction memory" {
+    if (!@import("i2c-test-options").use_fake_registers) return error.SkipZigTest;
+    const Test_PIO = struct {
+        const sm: hal.pio.StateMachine = .sm2;
+        const offset = 7;
+
+        /// Fallible calls left before the one that fails.
+        steps: usize,
+        claimed: bool = false,
+        loaded: bool = false,
+        running: bool = false,
+        bypassed: bool = false,
+
+        fn step(self: *@This()) !void {
+            if (self.steps == 0) return error.Injected;
+            self.steps -= 1;
+        }
+
+        fn claim_unused_state_machine(self: *@This()) !hal.pio.StateMachine {
+            try self.step();
+            self.claimed = true;
+            return sm;
+        }
+
+        fn unclaim(self: *@This(), released: hal.pio.StateMachine) void {
+            std.debug.assert(released == sm and self.claimed and !self.running);
+            self.claimed = false;
+        }
+
+        fn set_input_sync_bypass(self: *@This(), _: hal.gpio.Pin) !void {
+            try self.step();
+            self.bypassed = true;
+        }
+
+        fn sm_load_and_start_program(self: *@This(), _: hal.pio.StateMachine, _: hal.pio.Program, _: hal.pio.LoadAndStartProgramOptions) !u5 {
+            try self.step();
+            self.loaded = true;
+            self.running = true;
+            return offset;
+        }
+
+        fn remove_program(self: *@This(), _: hal.pio.Program, released: u5) !void {
+            std.debug.assert(released == offset and self.loaded and !self.running);
+            self.loaded = false;
+        }
+
+        fn sm_set_enabled(self: *@This(), _: hal.pio.StateMachine, enabled: bool) void {
+            self.running = enabled;
+        }
+
+        fn sm_set_pindir(self: *@This(), _: hal.pio.StateMachine, _: hal.gpio.Pin, _: u5, _: hal.gpio.Direction) !void {
+            try self.step();
+        }
+
+        fn sm_set_pin(self: *@This(), _: hal.pio.StateMachine, _: hal.gpio.Pin, _: u5, _: u1) !void {
+            try self.step();
+        }
+    };
+
+    var failures: usize = 0;
+    while (true) : (failures += 1) {
+        var pio: Test_PIO = .{ .steps = failures };
+        const sm, const offset = claim_and_start(&pio, hal.gpio.num(24), hal.gpio.num(29)) catch |err| {
+            try std.testing.expectEqual(error.Injected, err);
+            try std.testing.expect(!pio.claimed);
+            try std.testing.expect(!pio.loaded);
+            try std.testing.expect(!pio.bypassed);
+            continue;
+        };
+        try std.testing.expectEqual(Test_PIO.sm, sm);
+        try std.testing.expectEqual(Test_PIO.offset, offset);
+        try std.testing.expect(pio.claimed and pio.loaded and pio.running and pio.bypassed);
+        break;
+    }
+    // Every fallible call failed once.
+    try std.testing.expectEqual(7, failures);
+}
