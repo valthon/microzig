@@ -69,9 +69,15 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run platform agnostic unit tests");
     const test_microzig = b.createModule(.{
         .root_source_file = b.path("src/hal/test_microzig.zig"),
-        .imports = &.{.{ .name = "drivers", .module = b.createModule(.{
-            .root_source_file = b.path("../../../drivers/src/root.zig"),
-        }) }},
+        .imports = &.{
+            .{ .name = "core", .module = b.createModule(.{
+                .root_source_file = b.path("../../../core/src/microzig.zig"),
+                .target = b.graph.host,
+            }) },
+            .{ .name = "drivers", .module = b.createModule(.{
+                .root_source_file = b.path("../../../drivers/src/root.zig"),
+            }) },
+        },
     });
     for ([_][]const u8{
         "src/hal/tests.zig",

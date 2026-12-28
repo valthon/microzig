@@ -314,7 +314,7 @@ pub const DeviceInterface = struct {
     }
 
     /// Halt an open data endpoint owned by the calling class, after configuration init.
-    /// The host clears the halt. Serialize this call with foreground poll.
+    /// The host clears the halt. Serialize this call with the port's poll.
     /// Returns NotOpen during configuration init, for EP0, or for a closed endpoint, and
     /// NotSupported for an isochronous endpoint or a port without `ep_set_stall`.
     pub fn ep_halt(self: *@This(), ep: types.Endpoint) (StallError || error{NotOpen})!void {
@@ -381,13 +381,14 @@ pub const Options = struct {
     /// Serial number string. Leave it empty for none, or with `runtime_serial`.
     serial: []const u8 = "",
     /// Returns the serial number's descriptor, for one known only at run time, such as a chip ID.
-    /// Called from foreground poll. The data must never change once returned.
+    /// Called from the port's poll. The data must never change once returned.
     runtime_serial: ?*const fn () descriptor.String = null,
     /// Largest packet length the hardware supports. Must be a power of 2 and at least 8.
     device_capabilities: DeviceCapabilities,
-    /// Called from foreground poll when the bus enters suspend. Do not reenter the controller.
+    /// Called from the port's poll, which may run in an interrupt handler, when the bus enters suspend. Do not
+    /// reenter the controller.
     on_suspend: ?*const fn () void = null,
-    /// Called from foreground poll when the bus resumes. Do not reenter the controller.
+    /// Called from the port's poll, as `on_suspend`, when the bus resumes. Do not reenter the controller.
     on_resume: ?*const fn () void = null,
 };
 
@@ -809,7 +810,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             return self.suspend_phase != .awake;
         }
 
-        /// Start a device-initiated remote wakeup. Serialize this call with foreground poll.
+        /// Start a device-initiated remote wakeup. Serialize this call with the port's poll.
         pub fn remote_wakeup(self: *@This(), device_itf: *DeviceInterface) RemoteWakeupError!void {
             assert(!self.in_suspend_callback);
             if (self.suspend_phase == .awake) return error.NotSuspended;

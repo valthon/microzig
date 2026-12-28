@@ -17,7 +17,7 @@ Playground Express, which boots through its UF2 bootloader.
 This doc covers what later drivers build on: the chip definition, startup, clocks, time, GPIO, internal flash
 and the memory layout of UF2 boards. Peripheral drivers that share a state machine with an ISR or with DMA get
 their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one for each group of
-[devices on the board](#drivers-for-the-devices). USB has none yet.
+[devices on the board](#drivers-for-the-devices). So does [USB](samd21-usb.md).
 
 ## Code map
 
@@ -44,6 +44,7 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
   [external interrupts](samd21-eic.md).
 - `port/microchip/samd21/src/hal/infrared.zig`: the infrared LED and receiver, described in
   [infrared](samd21-infrared.md).
+- `port/microchip/samd21/src/hal/usb.zig`: the USB device controller, described in [USB](samd21-usb.md).
 - `port/microchip/samd21/build.zig`: the chip and board targets, with the memory each may use.
 - `port/microchip/samd21/src/hal/atomic.zig`: the atomic library calls the compiler emits, since
   ARMv6-M has no exclusive access instructions. Portable drivers use them.
@@ -436,6 +437,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | rings in `hal/dmac.zig` ([DMAC](samd21-dmac.md#rings)) | audio in both directions; `dma_self_test` covers them | nothing |
 | `hal/pdm_microphone.zig` ([audio](samd21-audio.md)) | the microphone | the rings, and `hal/dac_audio.zig` for the tone in the self-test |
 | `hal/dac_audio.zig` ([audio](samd21-audio.md)) | the speaker and its amplifier | the rings, portable `sample_queue`, and `hal/adc.zig` for the self-test only |
+| `hal/usb.zig` ([USB](samd21-usb.md)) | USB, as a device | nothing |
 
 These examples show the devices at work on the board:
 
@@ -550,7 +552,7 @@ self-test (`spi_flash_self_test`, record magic `FL21`) prefers the last blank se
 - CircuitPython `ports/atmel-samd` (MIT): saves the locked `FINE` value in flash on boards without a
   crystal. `Config.fine` is where such a value goes. Reading it back needs to know that the host has
   been sending frames, since the lock bits mean nothing in this mode (DS 17.6.7.2.2), so that belongs
-  to the USB driver.
+  to the USB driver. That does not need it: hosts [enumerate the device](samd21-usb.md#clock-pads-and-start) without.
 - `atsamd-rs` (MIT or Apache-2.0): typed clock ownership. Here the generator is a parameter, as
   in the other ports of this tree.
 

@@ -32,6 +32,8 @@ test {
     _ = @import("pdm_decimator.zig");
     _ = @import("pdm_microphone_tests.zig");
     _ = @import("dac_audio_tests.zig");
+    _ = @import("usb.zig");
+    _ = @import("usb_tests.zig");
 }
 
 const Fake = struct {
