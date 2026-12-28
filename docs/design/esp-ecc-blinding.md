@@ -1105,14 +1105,15 @@ the plan the rest of the implementation's evidence follows.
 
   Pass order. A pair's two timed passes run back to back. Both sides' inputs and delay keys come
   first, then the warm-up pass, an untimed pass of the same call on fresh inputs, as the last thing
-  before the first timed pass, so that each timed pass follows a pass of its own call whichever
-  side is timed first. The samples are kept, streamed into the moments and added to F3's Prepare
-  figure only after the second (`rules.run_pairs`; its host tests log a fake series' calls and
-  fail unless each pair runs its prepare, one warm-up, its two passes and its record, in that
-  order, and unless a failed warm-up ends the series before the pair's passes). The base series,
-  the control steps and the A/A steps all take this order, as do F1, F2 and the F2 control (F,
-  below). The rules above, the threshold, the 16-cycle bound, the crop and the pair count are
-  unchanged: only where the series' bookkeeping runs has moved.
+  before the first timed pass, so that each timed pass follows a pass of its own call whichever side
+  is timed first. The samples are kept, streamed into the moments and added to F3's Prepare figure
+  only after the second (`rules.run_pairs`; its host tests log a fake series' calls and fail unless
+  each pair runs its prepare, one warm-up, its two passes and its record, in that order, and unless
+  a failed warm-up ends the series before the pair's passes). The base series, the control steps and
+  the A/A steps all take this order, as do F1, F2 and the F2 control (F, below), and the one-call
+  configurations' F1, each path of a pair as its own timed pair (`rules.TwoPaths`; Secret policy,
+  Qualification per value). The rules above, the threshold, the 16-cycle bound, the crop and the
+  pair count are unchanged: only where the series' bookkeeping runs has moved.
 
   Why the first order was wrong. It streamed each sample as it was taken, so the moment update of
   the first sample, soft-float `Sides.add`, ran between the pair's two passes. Bench #23 ran, on the
@@ -1276,7 +1277,8 @@ the plan the rest of the implementation's evidence follows.
   bind. Its one input is the abort line; it stops at its time limit (210 minutes per configuration)
   and rests as the feasibility images do. In order:
   - G2 and G3 with their controls and A/A steps, as in `main`: they time the software core, which no
-    configuration changes, so they run once.
+    configuration changes, so they run once. Each configuration's verdict needs only the gates of
+    the core entries its path calls (Secret policy, Qualification per value, Gates per path).
   - F2 over the five classes at F2's pair count (`f2_pairs`, which F2's control needs, in place of
     the CC310's 256) in each configuration. The `_secure` image takes each pair's inputs in both
     configurations, blinding alone and blinding with `SECURITY_MODE = 1` in both calls (decision
@@ -1284,7 +1286,11 @@ the plan the rest of the implementation's evidence follows.
     one sitting on the same inputs.
   - F2's control in each configuration, one sweep after the other.
   - F3 in each configuration: each sample's inputs in software and in every configuration, in a
-    random order.
+    random order. Per operation and configuration the image prints `ESPECC cost <operation>
+    config=<config> n=<samples> path_mean_us=<us> path_max_us=<us> software_mean_us=<us>
+    software_max_us=<us> cheaper=<bool>`, where `path_` is the configuration's own path, the
+    one-call request under `secure_only`, and an `f3_path_cheaper_<config>` check; `main` prints
+    the same line with `config=blinded`.
   - The secret holds: per configuration, random scalars on the fixed point through
     `mbedtls_ecp_mul`, each blinded request reporting a fault once computed so that the dispatcher
     recomputes it in software with the caller's RNG, timed as one hold, as the public
@@ -1296,24 +1302,25 @@ the plan the rest of the implementation's evidence follows.
     not cover a secret muladd term's hold, whose software retry is the whole muladd, which is not
     measured (Timing budget).
 
-  A configuration qualifies when the gates pass (F0 on the chip), every compared result matches,
-  the provider saw no fault but the injected ones, every part ran to its end, every F2 class
-  passes both orders (the point class among them), its control detects within the target, and
-  blinding is faster than software in every F3 operation. A t at or over 4.5 stands until its cause
-  is found. The point class (the CC310's, with the second order) decides whether the key may take
-  secret points; a key whose point class fails binds no secret entry and goes to David with its
-  numbers, and no masking is added before he has them (Secret point). Per class the image prints:
+  A configuration qualifies when the gates of its path pass (Gates per path; all of F0 on the chip
+  for the blinded values), every compared result matches, the provider saw no fault but the injected
+  ones, every part ran to its end, every F2 class passes both orders (the point class among them),
+  its control detects within the target, and blinding is faster than software in every F3 operation.
+  A t at or over 4.5 stands until its cause is found. The point class (the CC310's, with the second
+  order) decides whether the key may take secret points; a key whose point class fails binds no
+  secret entry and goes to David with its numbers, and no masking is added before he has them
+  (Secret point). Per class the image prints:
 
   ```
   ESPECC whole_ttest_provider <class> config=<blinded|blinded_secure|secure_only> n=<pairs> t1=<t> t2=<t> inner_t=<t> fixed_max_cycles=<c> random_max_cycles=<c> software_checked=<n> passes=<bool>
   ```
 
-  where `config` is one of the image's `ecc_configs`, and per configuration `ESPECC qualify secret
-  config=<…> qualifies=<bool> gates=<bool> t_under_threshold=<bool> point_class=<bool>
-  control_detected=<bool> faster=<bool> complete=<bool> max_run_us=<us> max_retry_hold_us=<us>
-  secret_max_us=<us> revision=<rev>`, with its own `secret_qualifies_<config>` check. A one-call
-  configuration (`secure_only`) adds the parts of Secret policy, Qualification per value, and their
-  lines:
+  where `config` is one of the image's `ecc_configs`, and per configuration, with `gates` the
+  verdict of that configuration's gates (Gates per path), `ESPECC qualify secret config=<…>
+  qualifies=<bool> gates=<bool> t_under_threshold=<bool> point_class=<bool> control_detected=<bool>
+  faster=<bool> complete=<bool> max_run_us=<us> max_retry_hold_us=<us> secret_max_us=<us>
+  revision=<rev>`, with its own `secret_qualifies_<config>` check. A one-call configuration
+  (`secure_only`) adds the parts of Secret policy, Qualification per value, and their lines:
 
   ```
   ESPECC f1 <class> n=<pairs> t1=<t> t2=<t> fixed_max_cycles=<c> random_max_cycles=<c> detects=<bool>
@@ -1864,8 +1871,8 @@ The §5 amendment below admits `secure_only`, and only `secure_only`.
 
 Bench #24 is the H2 `secure_only` qualification: F1 on the path with its control, F2, F3 and the
 Q-window wipe on the ESP32-H2-Zero. G3 times Prepare, which the `secure_only` path never calls, so
-its result does not reach that configuration's verdict (Qualification per value, Gates per path).
-Its results are in Values; it makes the H2 v1.2 row of Default per chip a measured one.
+its result does not reach that configuration's verdict (Qualification per value, Gates per
+path).
 
 #### §5 amendment (decided)
 
@@ -1958,8 +1965,7 @@ steps (each value's verdict taking the gates its path runs, Gates per path), F2 
 F3, the holds with the injected fault, the same 4.5 threshold, the same pair counts and the same
 abort, time-limit and resting rules. Its configurations are a build-option list (`ecc_configs`), so
 one image can carry any subset of the values a chip can run, interleaved in one sitting. `none` is
-not qualified: F1's plain-engine control is its measurement, on the C6 and on the H2 v1.2 (`none`).
-The
+not qualified: on the C6, F1 is its measurement; on the H2 nothing has measured it (`none`). The
 one-call values add two parts:
 
 - **F1 on the policy's path.** F1's classes, 256 pairs each, timed on the one-call path with
@@ -1971,23 +1977,53 @@ one-call values add two parts:
   whichever path and side is first. Pass: every class of the secure path under 4.5 in both orders,
   and the plain engine showing at least one class at or over 4.5 (else the harness cannot see a
   known leak). This is the test that blinding made unnecessary for the blinded values and that
-  `secure_only` rests on. The control assumes that the H2's plain engine leaks. The H2 TRM v1.2
-  §20.4.3 promises constant latency only with the security mode and says nothing of the plain
-  engine's latency; on the ESP32-H2 v1.2 the control detected (bench #24), and each new chip or
-  revision measures it again. If the H2's plain engine shows no class at or over 4.5 at 256 pairs,
-  or the board has `EFUSE_ECC_FORCE_CONST_TIME` burned (then the "plain" engine runs in the security
-  mode too), the control fails and `secure_only` cannot qualify on that board: the rule fails safe.
-  What to do then (more pairs, or a control that injects a known delay as F2's does) is David's.
+  `secure_only` rests on. The control assumes that the H2's plain engine leaks. That is not
+  measured: F1 has run only on the C6 (bench #17), and no H2 F1 has run. The H2 TRM v1.2 §20.4.3
+  promises constant latency only with the security mode and says nothing of the plain engine's
+  latency. If the H2's plain engine shows no class at or over 4.5 at 256 pairs, or the board has
+  `EFUSE_ECC_FORCE_CONST_TIME` burned (then the "plain" engine runs in the security mode too), the
+  control fails and `secure_only` cannot qualify on that board: the rule fails safe. What to do then
+  (more pairs, or a control that injects a known delay as F2's does) is David's.
 - **Q-window wipe after the policy's path.** The wipe check run after one `secure_only` request, on
   the H2: the count of nonzero Q words after the release must be zero. The H2's mode 3 writes the
   Jacobian result there (H2 TRM v1.2 §20.4.2.3); under `secure_only` that is `k·P` itself, not a
   blinded intermediate.
 
-A `secure_only` configuration qualifies when everything a blinded configuration needs passes and
-both added parts pass. The image refuses to run a configuration the chip or revision cannot run: it
-prints the configuration as unavailable and fails, before any of its parts (Evidence, Qualification,
-per key, for the lines). Planned: the image's `build_key` line also prints the board's
-`force_const_time` (Register 5.13), and an entry records it (Record and lookup).
+A `secure_only` configuration qualifies when everything a blinded configuration needs passes, but
+for the gates of Prepare (Gates per path), and both added parts pass. The image refuses to run a
+configuration the chip or revision cannot run: it prints the configuration as unavailable and fails,
+before any of its parts (Evidence, Qualification, per key, for the lines). Planned: the image's
+`build_key` line also prints the board's `force_const_time` (Register 5.13), and an entry records it
+(Record and lookup).
+
+#### Gates per path
+
+A configuration's verdict needs the gates of the core entries its path calls, and no others. What
+each path calls is read from the code, not from a run: `multiply_blinded` and
+`multiply_blinded_security_mode` run `p256_ct.Blinded.run`, which calls `scalar_check` and, in its
+draw, `blind_prepare`; `multiply_secure_only` runs `p256_ct.Direct.run`, which calls `scalar_check`
+and the stack scrub and no other entry of the core (`modules/p256-ct/src/blinded.zig`). Every
+path's product, and every peer point, goes through the bridge's curve check, `on_curve`
+(`modules/openthread/src/ecp_checks.zig`; the BLE SMP adapter makes the same check).
+
+| Gate | Interval or object | Paths that call it | Required for |
+| --- | --- | --- | --- |
+| G1 (host) | every entry of the core, from its callers' root: `blind_prepare` under the draw, `scalar_check` under both `g1_multiply_blinded` and `g1_multiply_direct`, `on_curve` and `equal32` under the checks (the callers list in `modules/p256-ct/build.zig`) | every path | every value; per commit on the host, never part of the on-chip verdict |
+| G2, curve-check series, and G2's control | `on_curve`, fixed against random points; the control shows the counter sees one branch on `k` in a counted interval, which the curve-check series relies on as the Prepare series do | every path | every value |
+| G2, Prepare series | `blind_prepare`, fixed against random `k` and fixed against random `r` | `blinded`, `blinded_secure` | the values whose path draws: `blinded`, `blinded_secure` |
+| G3 with its control and A/A steps | `blind_prepare` timed in cycles | `blinded`, `blinded_secure` | the same; not `secure_only`, whose path never calls it |
+
+`scalar_check` has no on-chip gate on any path: G1 is its gate, as it is on the blinded values.
+The qualify image still runs G3 on a `secure_only`-only image, since it measures the same software
+core whichever configurations follow, but there its checks print as `ESPECC gate_not_required
+<check>=<bool>` lines and count toward no verdict; in an image with a value that draws they are
+checks (`ecc_feasibility_rules.zig`, `Config.prepares` and `Verdict.gates_needs`). A host test
+fails if `secure_only`'s verdict depends on G3 or if a blinded value's stops depending on it.
+
+An image that runs `secure_only` and links `multiply_blinded` for OpenThread (How an application
+picks a value) runs the blinded path too, so that path's own entry, a `blinded` record entry,
+still needs G2's Prepare series and G3 on that chip, revision and optimize mode, as any `blinded`
+entry does. The `secure_only` entry's verdict covers the `Direct` path alone.
 
 ### `none`
 

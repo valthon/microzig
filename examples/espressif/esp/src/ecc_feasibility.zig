@@ -25,9 +25,14 @@
 //!   configuration (`rules.configs`) F2 and its control, F3, and the secret holds, a blinded
 //!   request that reports a fault once computed so that software recomputes it, timed as one
 //!   hold; each configuration's `ESPECC qualify secret` line gives the `secret_max_us` a record
-//!   entry would carry. `openthread_ecc_qualify_secure`, an H2 image built with
-//!   `ecc_security_mode`, measures blinding alone and blinding with the H2's `SECURITY_MODE`,
-//!   interleaved pair by pair on the same inputs; no other image sets the security mode.
+//!   entry would carry. The configurations are the image's `ecc_configs` build option
+//!   (`rules.parse_configs`), interleaved pair by pair on the same inputs:
+//!   `openthread_ecc_qualify_secure`, an H2 image, measures blinding alone and blinding with the
+//!   H2's `SECURITY_MODE`; `openthread_ecc_qualify_secure_only`, also the H2's, the one-call
+//!   request in that mode, given the scalar, for which the run adds F1 on its path beside the
+//!   plain engine and the Q-window wipe check after it, before F2. No other image sets the
+//!   security mode. A configuration the chip's revision cannot run fails the run before its
+//!   parts.
 //! G1, the listing gate, is a host gate: `zig build test` in `modules/p256-ct`.
 //! Its one input is the console's abort line (`rules.abort_command`); it also stops at the mode's
 //! `rules.time_limit_us`. Either ends the run where it is, as completion does. Every line goes
@@ -43,7 +48,6 @@ const kat = @import("ecc_kat.zig");
 const adapter = @import("ecc_provider.zig");
 const cycles = @import("cycle_counter.zig");
 const root = @import("root");
-const options = @import("thread_crypto_options");
 const c = ot.c;
 const provider = ot.crypto_provider;
 const hal = microzig.hal;
@@ -53,26 +57,27 @@ const csr = microzig.cpu.csr;
 const Ts = rules.Ts;
 const pairs = rules.pairs;
 const Mode = rules.Mode;
-const Config = rules.Config;
 
-/// The configurations this image measures, in `rules.Config` order, so that a configuration's
-/// tag is its index.
-const configs = rules.configs(options.ecc_security_mode);
-comptime {
-    for (configs, 0..) |setting, at| std.debug.assert(@backingInt(setting) == at);
-}
+/// The configurations this image measures, in its `ecc_configs` order; `at` below is a position
+/// in it.
+const configs = adapter.configs;
+/// Whether the image measures a one-call configuration, which adds F1 and the Q-window check.
+const one_call = for (configs) |setting| {
+    if (setting.one_call()) break true;
+} else false;
 const config_names = names: {
     var text: []const u8 = "";
     for (configs, 0..) |setting, at| text = text ++ (if (at == 0) "" else ",") ++ @tagName(setting);
     break :names text;
 };
 
-/// The configuration the blinded path runs in, set between calls, never inside one.
-var config: Config = .blinded;
+/// The position of the configuration the secret path runs in, set between calls, never inside
+/// one.
+var config_at: usize = 0;
 
-fn use(setting: Config) void {
-    config = setting;
-    if (comptime options.ecc_security_mode) adapter.security_mode = setting == .blinded_secure;
+fn use(at: usize) void {
+    config_at = at;
+    if (@TypeOf(adapter.config) != void) adapter.config = configs[at];
 }
 
 /// Each configuration's part of the qualification; F2, its control and F3 also fill the first
@@ -371,16 +376,30 @@ fn injected_cycles(delay: u32) rules.Injected {
     return .of(&with, &without);
 }
 
-fn gates(comptime print: anytype, verdict: *rules.Verdict, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256), prepare: *kat_rules.Figure) bool {
+/// The gates G2, then G3, each part's `_ran` set when it ran to its end. G3 runs only after G2
+/// has: an early end of G2 ends the gates.
+fn gates(comptime print: anytype, verdict: *rules.Verdict, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256), prepare: *kat_rules.Figure) void {
     defer cycles.start();
+    verdict.g2_ran = g2(print, verdict, prng, generator);
+    if (!verdict.g2_ran or stopped != null) return;
+    verdict.g3_ran = g3(print, verdict, prng, prepare);
+}
+
+/// G2: Prepare's series and the curve check's, and the control.
+fn g2(comptime print: anytype, verdict: *rules.Verdict, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256)) bool {
     const k = g2_series(print, .prepare, .k, prng, generator) orelse return false;
     const r = g2_series(print, .prepare, .r, prng, generator) orelse return false;
     const point = g2_series(print, .curve_check, .point, prng, generator) orelse return false;
-    verdict.g2 = k and r and point;
+    verdict.g2_prepare = k and r;
+    verdict.g2_curve = point;
     const control = g2_series(print, .prepare_branch, .k, prng, generator) orelse return false;
     verdict.g2_control_fails = !control;
     print("ESPECC g2_control prepare_branch identical={} fails={}\r\n", .{ control, !control });
+    return true;
+}
 
+/// G3: Prepare timed in cycles, its control sweep and A/A steps.
+fn g3(comptime print: anytype, verdict: *rules.Verdict, prng: *std.Random.DefaultPrng, prepare: *kat_rules.Figure) bool {
     const base = g3_series(.prepare, .class, 0, prng, prepare) orelse return false;
     const raw = base.sides.raw();
     const cropped = base.sides.cropped();
@@ -575,7 +594,7 @@ fn counted_run(out: *provider.Affine, scalar: *const provider.Scalar, point: *co
     const elapsed_us = now_us() - start_us;
     if (failure == null) {
         seen.secret_done += 1;
-        const figure = &secrets[@backingInt(config)].run_max_us;
+        const figure = &secrets[config_at].run_max_us;
         figure.* = @max(figure.*, elapsed_us);
     }
     return failure;
@@ -771,7 +790,7 @@ fn f2(comptime print: anytype, verdict: *rules.Verdict, groups: kat.Groups, prng
                 self.first_config = self.random.uintLessThan(usize, configs.len);
             }
             self.at = (self.first_config + step) % configs.len;
-            use(configs[self.at]);
+            use(self.at);
             return self.random.int(u1);
         }
 
@@ -906,7 +925,7 @@ fn f2_control_step(comptime print: anytype, groups: kat.Groups, prng: *std.Rando
 
 /// F2's control in configuration `at`: sets its `f2_control_detected`.
 fn f2_control(comptime print: anytype, groups: kat.Groups, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256), at: usize) bool {
-    use(configs[at]);
+    use(at);
     const Sweep = struct {
         groups: kat.Groups,
         prng: *std.Random.DefaultPrng,
@@ -917,7 +936,7 @@ fn f2_control(comptime print: anytype, groups: kat.Groups, prng: *std.Random.Def
                 self.failed.* = true;
                 return true;
             };
-            print("ESPECC whole_ttest_control scalar_one config={s} n={d} delay_cycles={d} t1={d:.2} t2={d:.2} detects={}\r\n", .{ @tagName(config), rules.f2_pairs, delay, ts.t1, ts.t2, ts.detects() });
+            print("ESPECC whole_ttest_control scalar_one config={s} n={d} delay_cycles={d} t1={d:.2} t2={d:.2} detects={}\r\n", .{ @tagName(configs[config_at]), rules.f2_pairs, delay, ts.t1, ts.t2, ts.detects() });
             return ts.detects();
         }
     };
@@ -941,12 +960,12 @@ fn f2_control(comptime print: anytype, groups: kat.Groups, prng: *std.Random.Def
 const cost_samples = 16;
 const cost_operations = [_]kat_rules.Operation{ .keygen, .peer_mul, .sign };
 
-/// One call of `operation` on the blinded path in configuration `setting` (route `whole`, the
-/// counted wrapper, which must see one secret request finish) or, with null, in software (route
-/// `steps`, no wrapper), in microseconds.
-fn cost_call(comptime print: anytype, comptime operation: kat_rules.Operation, setting: ?Config, groups: kat.Groups, in: *const kat.Inputs, bytes: *[65]u8) ?u64 {
+/// One call of `operation` on the secret path in the configuration at `setting` (route `whole`,
+/// the counted wrapper, which must see one secret request finish) or, with null, in software
+/// (route `steps`, no wrapper), in microseconds.
+fn cost_call(comptime print: anytype, comptime operation: kat_rules.Operation, setting: ?usize, groups: kat.Groups, in: *const kat.Inputs, bytes: *[65]u8) ?u64 {
     const blinded = setting != null;
-    if (setting) |s| use(s);
+    if (setting) |at| use(at);
     ot.set_ecp_route(if (blinded) .whole else .steps);
     adapter.kat_run = if (blinded) counted_run else null;
     defer ot.set_ecp_route(.whole);
@@ -962,7 +981,7 @@ fn cost_call(comptime print: anytype, comptime operation: kat_rules.Operation, s
     if (rc != 0 or seen.secret_requests != want or seen.secret_done != want or seen.public_requests != 0 or
         provider.counts(.p256).faults != faults_before or !out.encode(operation, groups.hardware, bytes))
     {
-        print("ESPECC cost {s} config={s}: rc={d} secret={d}/{d} public={d}\r\n", .{ @tagName(operation), if (setting) |s| @tagName(s) else "software", rc, seen.secret_done, seen.secret_requests, seen.public_requests });
+        print("ESPECC cost {s} config={s}: rc={d} secret={d}/{d} public={d}\r\n", .{ @tagName(operation), if (setting) |at| @tagName(configs[at]) else "software", rc, seen.secret_done, seen.secret_requests, seen.public_requests });
         return null;
     }
     return elapsed;
@@ -990,14 +1009,14 @@ fn f3(comptime print: anytype, verdict: *rules.Verdict, groups: kat.Groups, prng
             const first = prng.random().uintLessThan(usize, sides);
             for (0..sides) |step| {
                 const side = (first + step) % sides;
-                const setting: ?Config = if (side == 0) null else configs[side - 1];
+                const setting: ?usize = if (side == 0) null else side - 1;
                 const us = cost_call(print, operation, setting, groups, &in, &encoded[side]) orelse return false;
                 figures[side].add(us);
             }
             if (operation != .keygen) for (encoded[1..], configs) |*bytes, setting| {
                 // The first difference of the run is printed, so that the report keeps its room.
                 if (!std.mem.eql(u8, &encoded[0], bytes)) {
-                    if (verdict.results_match) print("ESPECC cost {s} config={s} sample {d}: blinded and software differ\r\n", .{ @tagName(operation), @tagName(setting), sample });
+                    if (verdict.results_match) print("ESPECC cost {s} config={s} sample {d}: the path and software differ\r\n", .{ @tagName(operation), @tagName(setting), sample });
                     verdict.results_match = false;
                 }
             };
@@ -1005,7 +1024,7 @@ fn f3(comptime print: anytype, verdict: *rules.Verdict, groups: kat.Groups, prng
         for (configs, 0..) |setting, at| {
             const ok = rules.cheaper(figures[at + 1], figures[0]);
             cheaper[at] = cheaper[at] and ok;
-            print("ESPECC cost {s} config={s} n={d} blinded_mean_us={d} blinded_max_us={d} software_mean_us={d} software_max_us={d} cheaper={}\r\n", .{
+            print("ESPECC cost {s} config={s} n={d} path_mean_us={d} path_max_us={d} software_mean_us={d} software_max_us={d} cheaper={}\r\n", .{
                 @tagName(operation), @tagName(setting), cost_samples, figures[at + 1].mean(), figures[at + 1].max, figures[0].mean(), figures[0].max, ok,
             });
         }
@@ -1053,7 +1072,7 @@ fn secret_hold(comptime print: anytype, groups: kat.Groups, term: *const Term, v
             seen.public_requests == 0;
         if (rc != 0 or !one_retry) {
             print("ESPECC qualify secret_hold config={s}: rc={d} secret={d}/{d} public={d} injected={d} faults={d} retries={d}\r\n", .{
-                @tagName(config),                  rc,                            seen.secret_done,                seen.secret_requests, seen.public_requests,
+                @tagName(configs[config_at]),      rc,                            seen.secret_done,                seen.secret_requests, seen.public_requests,
                 injected_faults - injected_before, after.faults -% before.faults, after.retries -% before.retries,
             });
             return null;
@@ -1061,10 +1080,10 @@ fn secret_hold(comptime print: anytype, groups: kat.Groups, term: *const Term, v
         // The first difference of the run is printed, so that the report keeps its room.
         const matched = verdict.results_match;
         if (!same_as_software(groups, term, &out, verdict) and matched)
-            print("ESPECC qualify secret_hold config={s}: the product differs from software's\r\n", .{@tagName(config)});
+            print("ESPECC qualify secret_hold config={s}: the product differs from software's\r\n", .{@tagName(configs[config_at])});
         if (root.entropy_calls == entropy_before) return elapsed;
         if (retaken) {
-            print("ESPECC qualify secret_hold config={s}: reseeded twice\r\n", .{@tagName(config)});
+            print("ESPECC qualify secret_hold config={s}: reseeded twice\r\n", .{@tagName(configs[config_at])});
             return null;
         }
         retaken = true;
@@ -1103,7 +1122,7 @@ fn holds(comptime print: anytype, verdict: *rules.Verdict, groups: kat.Groups, p
         const first = random.uintLessThan(usize, configs.len);
         for (0..configs.len) |step| {
             const at = (first + step) % configs.len;
-            use(configs[at]);
+            use(at);
             figures[at].add(secret_hold(print, groups, &term, verdict) orelse return false);
         }
     }
@@ -1114,7 +1133,7 @@ fn holds(comptime print: anytype, verdict: *rules.Verdict, groups: kat.Groups, p
     return true;
 }
 
-// ---- The C6's Q windows ----
+// ---- The Q windows ----
 
 /// The image's RNG as the driver's `Rng`.
 fn fill_random(_: *anyopaque, buf: []u8) error{RngFailed}!void {
@@ -1126,20 +1145,32 @@ fn fill_random(_: *anyopaque, buf: []u8) error{RngFailed}!void {
     }
 }
 
+/// The engine's reset pulse, as `hal.ecc`'s `pulse_reset`.
+fn q_control_reset() void {
+    if (comptime hal.compatibility.chip == .esp32_h2) {
+        const PCR = microzig.chip.peripherals.PCR;
+        PCR.ECC_CONF.modify_one("ECC_RST_EN", 1);
+        PCR.ECC_CONF.modify_one("ECC_RST_EN", 0);
+    } else hal.system.peripheral_reset(.{ .crypto_ecc = true });
+}
+
 /// The control of the wipe check: one mode-3 multiplication of G by 2, released as `hal.ecc`
 /// released the engine before it zeroed the C6's Q windows (K, PX and PY zeroed, then reset,
 /// memory power-down and clock off), so that the words mode 3 writes there stay for the next
-/// owner. It powers the engine up as `hal.ecc` does, reset pulse included. The run holds the
-/// node's scope, so nothing else uses the engine. The product, little-endian words of x then y,
-/// goes to `product`; true when the calculation finished.
+/// owner. It powers the engine up and down as `hal.ecc`'s `power_up` and `power_down` do on the
+/// chip, reset pulse included. The run holds the node's scope, so nothing else uses the engine.
+/// The product, little-endian words of x then y, goes to `product`; true when the calculation
+/// finished.
 fn q_control(generator: ecc.Point(.p256), product: *[16]u32) bool {
     const ECC = microzig.chip.peripherals.ECC;
     const CPU = microzig.chip.peripherals.ECC_CPU;
     const PCR = microzig.chip.peripherals.PCR;
+    const h2 = comptime hal.compatibility.chip == .esp32_h2;
     const suffixes = .{ "0", "1", "2", "3", "4", "5", "6", "7" };
-    hal.system.enable_clocks_and_release_reset(.{ .crypto_ecc = true });
+    if (h2) PCR.ECC_CONF.modify_one("ECC_CLK_EN", 1) else hal.system.enable_clocks_and_release_reset(.{ .crypto_ecc = true });
     PCR.ECC_PD_CTRL.modify(.{ .ECC_MEM_PD = 0, .ECC_MEM_FORCE_PD = 0 });
-    hal.system.peripheral_reset(.{ .crypto_ecc = true });
+    q_control_reset();
+    if (h2) PCR.ECDSA_CONF.modify_one("ECDSA_RST_EN", 0);
     // K = 2 and P = G, little-endian words as `hal.ecc` writes them; Q cleared, so that what the
     // count finds there is what this calculation wrote.
     inline for (suffixes, 0..) |w, i| {
@@ -1160,15 +1191,15 @@ fn q_control(generator: ecc.Point(.p256), product: *[16]u32) bool {
     }
     ECC.MULT_INT_CLR.write(.{ .CALC_DONE_INT_CLR = 1 });
     // A calculation that did not finish is stopped by the reset pulse.
-    if (!done) hal.system.peripheral_reset(.{ .crypto_ecc = true });
+    if (!done) q_control_reset();
     inline for (suffixes, 0..) |w, i| {
         product[i] = @field(CPU, "PX" ++ w).read().VALUE;
         product[8 + i] = @field(CPU, "PY" ++ w).read().VALUE;
     }
     inline for (.{ "K", "PX", "PY" }) |bank| inline for (suffixes) |w| @field(CPU, bank ++ w).write(.{ .VALUE = 0 });
-    hal.system.peripheral_reset_set(.{ .crypto_ecc = true });
+    if (h2) PCR.ECC_CONF.modify_one("ECC_RST_EN", 1) else hal.system.peripheral_reset_set(.{ .crypto_ecc = true });
     PCR.ECC_PD_CTRL.modify(.{ .ECC_MEM_PD = 1, .ECC_MEM_FORCE_PU = 0 });
-    hal.system.clocks_enable_clear(.{ .crypto_ecc = true });
+    if (h2) PCR.ECC_CONF.modify_one("ECC_CLK_EN", 0) else hal.system.clocks_enable_clear(.{ .crypto_ecc = true });
     return done;
 }
 
@@ -1222,6 +1253,153 @@ fn q_wipe(comptime print: anytype, verdict: *rules.Verdict, generator: ecc.Point
     return true;
 }
 
+/// The Q-window check after the one-call configuration at `at`: `q_wipe`'s counts after the
+/// earlier parts, after the control and after one `multiply`, then after one
+/// `multiply_secure_only` of G by 2, whose product must be `multiply`'s. Sets its
+/// `q_control_kept` and `q_wiped`.
+fn q_wipe_one_call(comptime print: anytype, generator: ecc.Point(.p256), at: usize) bool {
+    const secret = &secrets[at];
+    const before = residue(print) orelse return false;
+    var product: [16]u32 = undefined;
+    const control_done = q_control(generator, &product);
+    const control_nonzero = residue(print) orelse return false;
+    const two: [32]u8 = @as([31]u8, @splat(0)) ++ .{2};
+    const expected = ecc.multiply(.p256, two, generator) catch |err| {
+        print("ESPECC q_wipe config={s} multiply: {s}\r\n", .{ @tagName(configs[at]), @errorName(err) });
+        return false;
+    };
+    const after_multiply = residue(print) orelse return false;
+    var expected_words: [16]u32 = undefined;
+    for (0..8) |i| {
+        expected_words[i] = std.mem.readInt(u32, expected.x[28 - 4 * i ..][0..4], .big);
+        expected_words[8 + i] = std.mem.readInt(u32, expected.y[28 - 4 * i ..][0..4], .big);
+    }
+    const point = generator.x ++ generator.y;
+    var out: [64]u8 = undefined;
+    ecc.multiply_secure_only(&two, &point, &out) catch |err| {
+        print("ESPECC q_wipe config={s} multiply_secure_only: {s}\r\n", .{ @tagName(configs[at]), @errorName(err) });
+        return false;
+    };
+    const after_path = residue(print) orelse return false;
+    const product_ok = std.mem.eql(u32, &expected_words, &product) and std.mem.eql(u8, &out, &(expected.x ++ expected.y));
+    secret.q_control_kept = control_done and product_ok and control_nonzero != 0;
+    secret.q_wiped = before == 0 and after_multiply == 0 and after_path == 0;
+    print("ESPECC q_wipe config={s} before={d} control_nonzero={d} after_multiply={d} after_path={d} of={d} control_done={} product_ok={} kept={} wiped={}\r\n", .{
+        @tagName(configs[at]), before, control_nonzero, after_multiply, after_path, 24, control_done, product_ok, secret.q_control_kept, secret.q_wiped,
+    });
+    return true;
+}
+
+/// The samples of F1 on a one-call configuration's path; the plain engine's go to F1's own.
+var path_fixed: [pairs]u32 = undefined;
+var path_random: [pairs]u32 = undefined;
+
+/// F1 on the one-call configuration at `at`: its path, `hal.ecc.multiply_secure_only`, timed in
+/// cycles over F1's classes and pair count, interleaved with the plain engine, `hal.ecc.multiply`,
+/// its control: each pair's inputs are taken by both in a random order, each with its two sides
+/// in a random order, and both products of a side must be equal. Each path's two sides are one
+/// timed pair (`rules.TwoPaths` over `rules.run_pairs`): one untimed call of that path on a fresh
+/// scalar and `peer`, then its two timed passes back to back, so that each timed pass follows a
+/// call of its own path whichever path and side is first. Every class of the path must pass both
+/// orders; the plain engine must detect in at least one. Sets its `f1` and `f1_control_detected`.
+fn f1_one_call(comptime print: anytype, verdict: *rules.Verdict, prng: *std.Random.DefaultPrng, generator: ecc.Point(.p256), at: usize) bool {
+    const Ops = struct {
+        random: std.Random,
+        generator: ecc.Point(.p256),
+        class: rules.Class,
+        at: usize,
+        verdict: *rules.Verdict,
+        scalars: [2][32]u8 = undefined,
+        points: [2][64]u8 = undefined,
+        /// By path, then side.
+        products: [2][2][64]u8 = undefined,
+
+        fn wipe(self: *@This()) void {
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.scalars));
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.products));
+        }
+
+        /// The call `path` times, for the timed passes and the warm-up alike: 1 the
+        /// configuration's path, 0 the plain engine. False when it failed, printed.
+        fn call(self: *const @This(), path: u1, scalar: *const [32]u8, point: *const [64]u8, out: *[64]u8) bool {
+            if (path == 1) {
+                ecc.multiply_secure_only(scalar, point, out) catch |err| {
+                    print("ESPECC f1 {s} config={s}: {s}\r\n", .{ rules.class_name(.engine, self.class), @tagName(configs[self.at]), @errorName(err) });
+                    return false;
+                };
+            } else {
+                const product = ecc.multiply(.p256, scalar.*, .{ .x = point[0..32].*, .y = point[32..].* }) catch |err| {
+                    print("ESPECC f1 {s}: {s}\r\n", .{ rules.class_name(.engine, self.class), @errorName(err) });
+                    return false;
+                };
+                out.* = product.x ++ product.y;
+            }
+            return true;
+        }
+
+        pub fn draw(self: *@This(), _: usize) bool {
+            if (stopping()) return false;
+            self.scalars = .{ rules.fixed_scalar(.engine, self.class) orelse kat_rules.scalar(self.random), kat_rules.scalar(self.random) };
+            self.points = .{ peer, peer };
+            if (self.class == .point) self.points[1] = random_point(self.random, self.generator) orelse return false;
+            return true;
+        }
+
+        pub fn warm_up(self: *@This(), path: u1) bool {
+            var scalar = kat_rules.scalar(self.random);
+            defer std.crypto.secureZero(u8, &scalar);
+            var out: [64]u8 = undefined;
+            defer std.crypto.secureZero(u8, &out);
+            return self.call(path, &scalar, &peer, &out);
+        }
+
+        pub fn pass(self: *@This(), path: u1, side: u1) ?u32 {
+            const start = cycles.read();
+            if (!self.call(path, &self.scalars[side], &self.points[side], &self.products[path][side])) return null;
+            return cycles.read() -% start;
+        }
+
+        pub fn record(self: *@This(), path: u1, i: usize, samples: [2]u32, last: bool) bool {
+            if (path == 1) {
+                path_fixed[i] = samples[0];
+                path_random[i] = samples[1];
+            } else {
+                fixed_side[i] = samples[0];
+                random_side[i] = samples[1];
+            }
+            if (!last) return true;
+            if (!std.mem.eql(u8, std.mem.asBytes(&self.products[0]), std.mem.asBytes(&self.products[1]))) {
+                if (self.verdict.results_match) print("ESPECC f1 {s} config={s} pair {d}: the path's product differs from the plain engine's\r\n", .{ rules.class_name(.engine, self.class), @tagName(configs[self.at]), i });
+                self.verdict.results_match = false;
+            }
+            self.wipe();
+            return true;
+        }
+    };
+    const secret = &secrets[at];
+    var every_class = true;
+    var control_detects = false;
+    for (std.enums.values(rules.Class)) |class| {
+        var ops: Ops = .{ .random = prng.random(), .generator = generator, .class = class, .at = at, .verdict = verdict };
+        defer ops.wipe();
+        var engine: rules.TwoPaths(Ops) = .{ .ops = &ops, .random = prng.random() };
+        if (!rules.run_pairs(u32, &engine, 2 * pairs)) return false;
+        const plain = Ts.of(&fixed_side, &random_side);
+        const secure = Ts.of(&path_fixed, &path_random);
+        control_detects = control_detects or plain.detects();
+        every_class = every_class and secure.passes();
+        print("ESPECC f1 {s} n={d} {f} {f} fixed_max_cycles={d} random_max_cycles={d} detects={}\r\n", .{
+            rules.class_name(.engine, class), pairs, plain.fields("")[0], plain.fields("")[1], max_of(&fixed_side), max_of(&random_side), plain.detects(),
+        });
+        print("ESPECC f1 {s} config={s} n={d} {f} {f} fixed_max_cycles={d} random_max_cycles={d} passes={}\r\n", .{
+            rules.class_name(.engine, class), @tagName(configs[at]), pairs, secure.fields("")[0], secure.fields("")[1], max_of(&path_fixed), max_of(&path_random), secure.passes(),
+        });
+    }
+    secret.f1 = every_class;
+    secret.f1_control_detected = control_detects;
+    return true;
+}
+
 // ---- The run ----
 
 /// The run's checks: each prints its `SELFTEST` line and is counted.
@@ -1252,7 +1430,7 @@ pub fn run(comptime mode: Mode, comptime print: anytype, line: *const fn () ?[]c
         const chip = hal.compatibility.chip;
         if (chip != .esp32_c6 and chip != .esp32_h2) @compileError("the secret qualification runs on the ESP32-C6 and ESP32-H2");
         if (mode != .qualify and chip != .esp32_c6) @compileError("the feasibility modes are the ESP32-C6's (docs/design/esp-ecc-blinding.md, F)");
-        if (mode != .qualify and configs.len != 1) @compileError("only the qualification measures the security mode");
+        if (mode != .qualify and (configs.len != 1 or configs[0] != .blinded)) @compileError("only the qualification measures configurations other than blinding alone");
     }
     read_line = line;
     run_start_us = now_us();
@@ -1284,7 +1462,7 @@ fn measure(comptime mode: Mode, comptime print: anytype, checks: *Checks) void {
     cycles.start();
     secrets = @splat(.{});
     injected_faults = 0;
-    defer use(.blinded);
+    defer use(0);
     defer adapter.kat_run = null;
     defer ot.set_ecp_route(.whole);
 
@@ -1319,9 +1497,9 @@ fn measure(comptime mode: Mode, comptime print: anytype, checks: *Checks) void {
         .main => {
             var prepare: kat_rules.Figure = .{};
             part = .gates;
-            verdict.gates_ran = gates(print, &verdict, &prng, generator, &prepare);
+            gates(print, &verdict, &prng, generator, &prepare);
             if (checks.ended(print)) return;
-            gate_checks(print, checks, verdict);
+            gate_checks(mode, print, checks, verdict);
             part = .f1;
             verdict.f1_ran = f1(print, &verdict, &prng, generator);
             if (checks.ended(print)) return;
@@ -1357,11 +1535,35 @@ fn measure(comptime mode: Mode, comptime print: anytype, checks: *Checks) void {
             checks.check(print, "f2_control_detected", verdict.f2_control_detected);
         },
         .qualify => {
+            // A configuration the chip's revision cannot run fails the run before its parts: the
+            // security mode needs an H2 at revision 1.2 or later (ESP-IDF v6.1.1
+            // esp32h2/include/hal/ecc_ll.h, `ESP_CHIP_REV_ABOVE(…, 102)`; ESP32-H2 Errata v1.4
+            // §3.12, ECC-11400), which `hal.ecc` also refuses.
+            var available = true;
+            inline for (configs) |setting| if (setting.security_mode() and revision < 102) {
+                print("ESPECC qualify config={s} unavailable revision={d} (the security mode needs 102 or later)\r\n", .{ @tagName(setting), revision });
+                available = false;
+            };
+            checks.check(print, "configs_available", available);
+            if (!available) return;
             var prepare: kat_rules.Figure = .{};
             part = .gates;
-            verdict.gates_ran = gates(print, &verdict, &prng, generator, &prepare);
+            gates(print, &verdict, &prng, generator, &prepare);
             if (checks.ended(print)) return;
-            gate_checks(print, checks, verdict);
+            gate_checks(mode, print, checks, verdict);
+            if (comptime one_call) inline for (configs, 0..) |setting, at| if (comptime setting.one_call()) {
+                part = .f1;
+                secrets[at].f1_ran = f1_one_call(print, &verdict, &prng, generator, at);
+                if (checks.ended(print)) return;
+                checks.check(print, "f1_ran_" ++ @tagName(setting), secrets[at].f1_ran);
+                checks.check(print, "f1_under_threshold_" ++ @tagName(setting), secrets[at].f1);
+                checks.check(print, "f1_control_detected_" ++ @tagName(setting), secrets[at].f1_control_detected);
+                part = .q_wipe;
+                secrets[at].q_wipe_ran = q_wipe_one_call(print, generator, at);
+                checks.check(print, "q_wipe_ran_" ++ @tagName(setting), secrets[at].q_wipe_ran);
+                checks.check(print, "q_control_kept_" ++ @tagName(setting), secrets[at].q_control_kept);
+                checks.check(print, "q_wiped_" ++ @tagName(setting), secrets[at].q_wiped);
+            };
             // Every secret multiplication on the whole route, where `run` enters the wrapper.
             ot.set_ecp_route(.whole);
             part = .f2;
@@ -1386,7 +1588,7 @@ fn measure(comptime mode: Mode, comptime print: anytype, checks: *Checks) void {
             if (checks.ended(print)) return;
             for (&secrets) |*secret| secret.f3_ran = f3_ran;
             checks.check(print, "f3_ran", f3_ran);
-            inline for (configs, 0..) |setting, at| checks.check(print, "f3_blinded_cheaper_" ++ @tagName(setting), secrets[at].f3);
+            inline for (configs, 0..) |setting, at| checks.check(print, "f3_path_cheaper_" ++ @tagName(setting), secrets[at].f3);
             ot.set_ecp_route(.whole);
             part = .secret_hold;
             const holds_ran = holds(print, &verdict, groups, &prng);
@@ -1408,17 +1610,21 @@ fn measure(comptime mode: Mode, comptime print: anytype, checks: *Checks) void {
             verdict.f2, verdict.f2_control_detected, verdict.results_match, verdict.no_faults, verdict.complete(mode), verdict.passes(mode),
         }),
         .qualify => {
+            // The run's part every configuration needs; each adds the gates of its own path.
             const shared = verdict.passes(mode);
             print("ESPECC feasibility mode=qualify f0_on_chip={} results_match={} no_faults={} injected_faults={d} complete={} passes={} (G1 is the host gate)\r\n", .{
                 verdict.f0_on_chip(), verdict.results_match, verdict.no_faults, injected_faults, verdict.complete(mode), shared,
             });
             inline for (configs, 0..) |setting, at| {
                 const secret = secrets[at];
-                const qualifies = secret.qualifies(shared);
+                const qualifies = secret.qualifies(verdict.qualify_shared(setting), setting);
                 print("ESPECC qualify secret config={s} qualifies={} gates={} t_under_threshold={} point_class={} control_detected={} faster={} complete={} max_run_us={d} max_retry_hold_us={d} secret_max_us={d} revision={d}\r\n", .{
-                    @tagName(setting),          qualifies, verdict.f0_on_chip(), secret.f2,         secret.point,
-                    secret.f2_control_detected, secret.f3, secret.complete(),    secret.run_max_us, secret.retry_max_us,
+                    @tagName(setting),          qualifies, verdict.gates_pass(setting), secret.f2,         secret.point,
+                    secret.f2_control_detected, secret.f3, secret.complete(setting),    secret.run_max_us, secret.retry_max_us,
                     secret.secret_max_us(),     revision,
+                });
+                if (comptime setting.one_call()) print("ESPECC qualify secret config={s} f1_under_threshold={} f1_control_detected={} q_control_kept={} q_wiped={}\r\n", .{
+                    @tagName(setting), secret.f1, secret.f1_control_detected, secret.q_control_kept, secret.q_wiped,
                 });
                 checks.check(print, "secret_qualifies_" ++ @tagName(setting), qualifies);
             }
@@ -1426,13 +1632,32 @@ fn measure(comptime mode: Mode, comptime print: anytype, checks: *Checks) void {
     }
 }
 
-/// The checks of G2 and G3, in `main` and `qualify`.
-fn gate_checks(comptime print: anytype, checks: *Checks, verdict: rules.Verdict) void {
-    checks.check(print, "gates_ran", verdict.gates_ran);
-    checks.check(print, "g2_counts_identical", verdict.g2);
+/// Whether the image measures a configuration whose path calls `blind_prepare`
+/// (`rules.Config.prepares`), whose gates G3 and G2's Prepare series are.
+const prepares = for (configs) |setting| {
+    if (setting.prepares()) break true;
+} else false;
+
+/// The checks of G2 and G3, in `main` and `qualify`. The gates of `blind_prepare` count as checks
+/// only where a path the image measures calls it: in `main`, and in a `qualify` image with a
+/// configuration that `prepares`. Otherwise they print as `ESPECC gate_not_required` lines, a
+/// measurement of the core that no configuration's verdict depends on.
+fn gate_checks(comptime mode: Mode, comptime print: anytype, checks: *Checks, verdict: rules.Verdict) void {
+    checks.check(print, "g2_ran", verdict.g2_ran);
+    checks.check(print, "g2_curve_counts_identical", verdict.g2_curve);
     checks.check(print, "g2_control_fails", verdict.g2_control_fails);
-    checks.check(print, "g3_under_threshold", verdict.g3);
-    checks.check(print, "g3_aa_passes", verdict.g3_aa_passes);
-    checks.check(print, "g3_control_detected", verdict.g3_control_detected);
-    checks.check(print, "g3_control_cropped_detected", verdict.g3_control_cropped_detected);
+    const prepare_checks = .{
+        .{ "g2_prepare_counts_identical", verdict.g2_prepare },
+        .{ "g3_ran", verdict.g3_ran },
+        .{ "g3_under_threshold", verdict.g3 },
+        .{ "g3_aa_passes", verdict.g3_aa_passes },
+        .{ "g3_control_detected", verdict.g3_control_detected },
+        .{ "g3_control_cropped_detected", verdict.g3_control_cropped_detected },
+    };
+    inline for (prepare_checks) |entry| {
+        if (mode != .qualify or prepares)
+            checks.check(print, entry[0], entry[1])
+        else
+            print("ESPECC gate_not_required " ++ entry[0] ++ "={} (no configuration of this image calls blind_prepare)\r\n", .{entry[1]});
+    }
 }

@@ -7,6 +7,7 @@
 const microzig = @import("microzig");
 const provider = @import("openthread").crypto_provider;
 const options = @import("thread_crypto_options");
+const rules = @import("ecc_feasibility_rules.zig");
 pub const whole = @import("ecc_multiply.zig");
 const ecc = microzig.hal.ecc;
 
@@ -44,16 +45,21 @@ pub fn chip_revision() u16 {
     };
 }
 
+/// The configurations of the image's `ecc_configs` build option (docs/design/esp-ecc-blinding.md,
+/// Secret policy); blinding alone in every image but the qualification images that name others.
+pub const configs = rules.parse_configs(options.ecc_configs);
+/// Whether the image may run a secret request in a configuration other than blinding alone.
+const selectable = configs.len != 1 or configs[0] != .blinded;
+
 comptime {
-    if (options.ecc_security_mode and (!options.kat or microzig.hal.compatibility.chip != .esp32_h2))
-        @compileError("the ECC security mode is a build option of the ESP32-H2 qualification image only");
+    if (selectable and (!options.kat or microzig.hal.compatibility.chip != .esp32_h2))
+        @compileError("configurations other than blinding alone are build options of the ESP32-H2 qualification images only");
 }
 
-/// The qualification image's configuration (docs/design/esp-ecc-blinding.md, decision 2), in an
-/// image built with `ecc_security_mode`: while true, `secret` requests go through
-/// `hal.ecc.multiply_blinded_security_mode`. Every other image has no such setting, and its
-/// blinded path never sets the security mode.
-pub var security_mode: if (options.ecc_security_mode) bool else void = if (options.ecc_security_mode) false else {};
+/// The qualification image's configuration, set between requests: `blinded_secure` goes through
+/// `hal.ecc.multiply_blinded_security_mode`, `secure_only` through `hal.ecc.multiply_secure_only`.
+/// Every other image has no such setting, and its secret path is `hal.ecc.multiply_blinded`.
+pub var config: if (selectable) rules.Config else void = if (selectable) configs[0] else {};
 
 const Engine = struct {
     pub const Point = ecc.Point(.p256);
@@ -65,7 +71,12 @@ const Engine = struct {
     pub const Rng = ecc.Rng;
 
     pub fn multiply_blinded(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) (ecc.BlindedError || error{UnsupportedRevision})!void {
-        if (comptime options.ecc_security_mode) if (security_mode) return ecc.multiply_blinded_security_mode(scalar, point, rng, out);
+        if (comptime selectable) switch (config) {
+            .blinded => {},
+            .blinded_secure => return ecc.multiply_blinded_security_mode(scalar, point, rng, out),
+            // Nothing is drawn: the engine is given the scalar.
+            .secure_only => return ecc.multiply_secure_only(scalar, point, out),
+        };
         return ecc.multiply_blinded(scalar, point, rng, out);
     }
 

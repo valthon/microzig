@@ -2511,10 +2511,12 @@ fn add_openthread_examples(
         .{ .name = "openthread_ecc_feasibility_f2", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true, .feasibility_f2 = true }, .targets = &.{.xiao_esp32_c6} },
         // The secret qualification of a key (docs/design/esp-ecc-blinding.md, Evidence,
         // Qualification, per key). The `_secure` image, the H2's only, also measures blinding with
-        // the ECC security mode, interleaved with blinding alone (decision 2): a build option of
-        // this image, not a shipped default.
+        // the ECC security mode, interleaved with blinding alone (decision 2); `_secure_only`,
+        // also the H2's, measures the security mode alone, one call given the scalar (Secret
+        // policy). Build options of these images, not shipped defaults.
         .{ .name = "openthread_ecc_qualify", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true, .feasibility_qualify = true }, .targets = &.{ .esp32_h2, .xiao_esp32_c6 } },
-        .{ .name = "openthread_ecc_qualify_secure", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true, .feasibility_qualify = true, .ecc_security_mode = true }, .targets = &.{.esp32_h2} },
+        .{ .name = "openthread_ecc_qualify_secure", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true, .feasibility_qualify = true, .ecc_configs = "blinded,blinded_secure" }, .targets = &.{.esp32_h2} },
+        .{ .name = "openthread_ecc_qualify_secure_only", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true, .feasibility_qualify = true, .ecc_configs = "secure_only" }, .targets = &.{.esp32_h2} },
     }) |example| {
         const name = example.name;
         const role = example.role;
@@ -2573,7 +2575,10 @@ const ThreadCrypto = struct {
     feasibility_f2: bool = false,
     /// The feasibility mode that qualifies a key's secret path.
     feasibility_qualify: bool = false,
-    ecc_security_mode: bool = false,
+    /// The qualification's configurations, comma-separated `ecc_feasibility_rules.Config`
+    /// names (docs/design/esp-ecc-blinding.md, Secret policy). Every other image runs
+    /// blinding alone.
+    ecc_configs: []const u8 = "blinded",
 };
 
 /// Binds an OpenThread image's ECC whole multiplication from the record
@@ -2599,7 +2604,7 @@ fn add_thread_crypto_options(
     options.addOption(bool, "feasibility", crypto.feasibility);
     options.addOption(bool, "feasibility_f2", crypto.feasibility_f2);
     options.addOption(bool, "feasibility_qualify", crypto.feasibility_qualify);
-    options.addOption(bool, "ecc_security_mode", crypto.ecc_security_mode);
+    options.addOption([]const u8, "ecc_configs", crypto.ecc_configs);
     options.addOption(?u32, "secret_max_us", binding.secret_max_us);
     options.addOption(?u32, "public_max_us", binding.public_max_us);
     options.addOption(?u16, "revision", binding.revision);

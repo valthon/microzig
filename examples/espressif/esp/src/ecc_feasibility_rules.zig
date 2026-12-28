@@ -18,19 +18,63 @@ pub const pairs = 256;
 
 /// The images: `main` runs G2, G3, F1, F3 and the Q-window wipe check; `f2` runs F2 and its
 /// control, which alone take longer than the rest (docs/design/esp-ecc-blinding.md, F);
-/// `qualify` is the secret qualification of a key: G2, G3, then per configuration F2, its
-/// control, F3 and the secret holds, and each configuration's `secret_max_us`
+/// `qualify` is the secret qualification of a key: G2, G3, F1 and the Q-window check on each
+/// one-call configuration's path, then per configuration F2, its control, F3 and the secret
+/// holds, and each configuration's `secret_max_us`
 /// (docs/design/esp-ecc-blinding.md, Evidence, Qualification, per key).
 pub const Mode = enum { main, f2, qualify };
 
-/// How the blinded path drives the engine: `blinded` alone, or `blinded_secure` with the H2's
-/// `SECURITY_MODE` set in both calls (decision 2; H2 TRM v1.2 §20.4.3).
-pub const Config = enum { blinded, blinded_secure };
+/// How a secret request drives the engine, the secret policies a qualification can measure
+/// (docs/design/esp-ecc-blinding.md, Secret policy): `blinded` alone, `blinded_secure` with the
+/// H2's `SECURITY_MODE` set in both calls (decision 2; H2 TRM v1.2 §20.4.3), or `secure_only`,
+/// one call in that mode given the scalar. `none` has no configuration: F1 is its measurement.
+pub const Config = enum {
+    blinded,
+    blinded_secure,
+    secure_only,
 
-/// The configurations a qualification image measures: both, interleaved pair by pair, in an H2
-/// image built with the security mode; blinding alone otherwise.
-pub fn configs(security_mode: bool) []const Config {
-    return if (security_mode) &.{ .blinded, .blinded_secure } else &.{.blinded};
+    /// The configuration sets the H2's security mode, which the C6 and an H2 before 1.2 lack.
+    pub fn security_mode(self: Config) bool {
+        return self != .blinded;
+    }
+
+    /// The engine is given the scalar in one call, unblinded: the qualification adds F1 and the
+    /// Q-window wipe on its path.
+    pub fn one_call(self: Config) bool {
+        return self == .secure_only;
+    }
+
+    /// The path calls `p256_ct.blind_prepare`, the interval Gate G3 times and G2's Prepare
+    /// series count. `hal.ecc.multiply_blinded` and `multiply_blinded_security_mode` run
+    /// `p256_ct.Blinded.run`, whose draw calls it; `multiply_secure_only` runs
+    /// `p256_ct.Direct.run`, which calls `scalar_check` and the scrub and nothing else of the
+    /// core (modules/p256-ct/src/blinded.zig). Every path's product goes through the bridge's
+    /// curve check, `on_curve`, which G2's point series counts. G1 is the host gate and covers
+    /// every path: its callers list names `blind_prepare` under the draw, and `scalar_check`
+    /// under both `g1_multiply_blinded` and `g1_multiply_direct` (modules/p256-ct/build.zig).
+    pub fn prepares(self: Config) bool {
+        return switch (self) {
+            .blinded, .blinded_secure => true,
+            .secure_only => false,
+        };
+    }
+};
+
+/// The configurations of an image's comma-separated `ecc_configs` build option, in its order,
+/// each named once; a qualification measures them interleaved pair by pair on the same inputs.
+pub fn parse_configs(comptime list: []const u8) []const Config {
+    comptime {
+        var parsed: []const Config = &.{};
+        var names = std.mem.splitScalar(u8, list, ',');
+        while (names.next()) |name| {
+            const setting = std.meta.stringToEnum(Config, name) orelse
+                @compileError("ecc_configs: no configuration named '" ++ name ++ "'");
+            for (parsed) |earlier| if (earlier == setting) @compileError("ecc_configs: '" ++ name ++ "' twice");
+            parsed = parsed ++ .{setting};
+        }
+        const result = parsed[0..parsed.len].*;
+        return &result;
+    }
 }
 
 /// Pairs of each G3 series. Set for bench #18 from a fit that took each control step's t to have
@@ -348,15 +392,15 @@ pub fn delay_key(keying: Keying, k: *const [32]u8, coin: u1) [32]u8 {
     return key;
 }
 
-/// The order of every series of timed pairs (G3's base, control and A/A series, F2 and its
-/// control; docs/design/esp-ecc-blinding.md, G3, Pass order). For pair `i`, `engine.prepare(i)`
-/// draws its inputs and gives the side timed first, or null to end the series; then
-/// `engine.warm_up()` runs the pass's call once on fresh inputs, untimed, or gives false to end
-/// the series; then the pair's two timed passes, `engine.pass(side)`, run back to back; then
-/// `engine.record(i, samples)` streams, stores or prints them, or gives false to end the series.
-/// Nothing runs between the two passes but the loop, so the second pass finds the cache as the
-/// first left it: on the ESP32-H2, streaming there sent the second pass cold (bench #23). The
-/// warm-up comes last before the first pass, so that each pass follows the same call whichever
+/// The order of every series of timed pairs (G3's base, control and A/A series, F1 and its one-call
+/// form through `TwoPaths`, F2 and its control; docs/design/esp-ecc-blinding.md, G3, Pass order).
+/// For pair `i`, `engine.prepare(i)` draws its inputs and gives the side timed first, or null to
+/// end the series; then `engine.warm_up()` runs the pass's call once on fresh inputs, untimed, or
+/// gives false to end the series; then the pair's two timed passes, `engine.pass(side)`, run back
+/// to back; then `engine.record(i, samples)` streams, stores or prints them, or gives false to end
+/// the series. Nothing runs between the two passes but the loop, so the second pass finds the cache
+/// as the first left it: on the ESP32-H2, streaming there sent the second pass cold (bench #23).
+/// The warm-up comes last before the first pass, so that each pass follows the same call whichever
 /// side is timed first. False when the series ended early.
 pub fn run_pairs(comptime Sample: type, engine: anytype, n: usize) bool {
     for (0..n) |i| {
@@ -367,6 +411,51 @@ pub fn run_pairs(comptime Sample: type, engine: anytype, n: usize) bool {
         if (!engine.record(i, samples)) return false;
     }
     return true;
+}
+
+/// `run_pairs`' engine for a series whose pairs are each taken by two paths, in a random order,
+/// each with its two sides in a random order: F1 on a one-call configuration, whose paths are the
+/// configuration's (1) and the plain engine (0). Step `j` is path step `j % 2` of pair `j / 2`, so
+/// a series of `n` pairs is `run_pairs` over `2 * n` steps. `ops` gives:
+/// - `draw(pair) bool`: the pair's inputs, before its first path step; false ends the series.
+/// - `warm_up(path) bool`: one untimed call of `path` on fresh inputs; false ends the series.
+/// - `pass(path, side) ?u32`: the timed call of `path` on `side`'s inputs; null ends the series.
+/// - `record(path, pair, samples, last) bool`: `path`'s two samples, by side; `last` after the
+///   pair's second path. False ends the series.
+/// Each path step is a timed pair of its own, with its own warm-up, so that each timed pass
+/// follows a call of its own path: the first a warm-up, the second the other side's timed pass,
+/// whichever path and side is first.
+pub fn TwoPaths(comptime Ops: type) type {
+    return struct {
+        ops: *Ops,
+        random: std.Random,
+        path_first: u1 = 0,
+        path: u1 = 0,
+        pair: usize = 0,
+
+        pub fn prepare(self: *@This(), j: usize) ?u1 {
+            const step: u1 = @intCast(j % 2);
+            self.pair = j / 2;
+            if (step == 0) {
+                if (!self.ops.draw(self.pair)) return null;
+                self.path_first = self.random.int(u1);
+            }
+            self.path = self.path_first ^ step;
+            return self.random.int(u1);
+        }
+
+        pub fn warm_up(self: *@This()) bool {
+            return self.ops.warm_up(self.path);
+        }
+
+        pub fn pass(self: *@This(), at: u1) ?u32 {
+            return self.ops.pass(self.path, at);
+        }
+
+        pub fn record(self: *@This(), j: usize, samples: [2]u32) bool {
+            return self.ops.record(self.path, self.pair, samples, j % 2 == 1);
+        }
+    };
 }
 
 /// The positive controls' delay: at least `delay` cycles of `Clock.read()` when bit 0 of `key` is
@@ -522,21 +611,24 @@ pub fn cheaper(blinded: Cost, software: Cost) bool {
 }
 
 /// The parts of a run, as a stop's line names them: `gates`, `f1`, `f3` and `q_wipe` in that
-/// order in `main`, `f2` and `f2_control` in `f2`; `gates`, `f2`, `f2_control`, `f3` and
-/// `secret_hold` in `qualify`.
+/// order in `main`, `f2` and `f2_control` in `f2`; `gates`, `f1` and `q_wipe` when a one-call
+/// configuration is measured, then `f2`, `f2_control`, `f3` and `secret_hold` in `qualify`.
 pub const Part = enum { gates, f1, f3, q_wipe, f2, f2_control, secret_hold };
 
 /// The parts of the feasibility verdict, each as the design's Pass states it.
 pub const Verdict = struct {
     /// Each part ran to its end: a part that ended early may have set some of its results.
-    gates_ran: bool = false,
+    g2_ran: bool = false,
+    g3_ran: bool = false,
     f1_ran: bool = false,
     f3_ran: bool = false,
     q_wipe_ran: bool = false,
     f2_ran: bool = false,
     f2_control_ran: bool = false,
-    /// G2: every series identical; G2's control: not identical.
-    g2: bool = false,
+    /// G2: every series identical, Prepare's (fixed against random `k`, and `r`) and the curve
+    /// check's (fixed against random points); G2's control: not identical.
+    g2_prepare: bool = false,
+    g2_curve: bool = false,
     g2_control_fails: bool = false,
     /// G3: t under the threshold in both orders, raw and cropped; its A/A steps: at least one
     /// ran and none detected; G3's control: each statistic detected at a step that added at most
@@ -563,34 +655,67 @@ pub const Verdict = struct {
     /// The fields a mode's pass needs, each true.
     pub fn needs(comptime mode: Mode) []const []const u8 {
         return switch (mode) {
-            .main => &.{
-                "gates_ran",           "f1_ran",                      "f3_ran",              "q_wipe_ran",
-                "g2",                  "g2_control_fails",            "g3",                  "g3_aa_passes",
-                "g3_control_detected", "g3_control_cropped_detected", "f1_shows_difference", "f3",
-                "results_match",       "q_control_kept",              "q_wiped",             "no_faults",
-            },
+            .main => gates_every ++ gates_prepare ++ @as([]const []const u8, &.{
+                "f1_ran",         "f3_ran",  "q_wipe_ran", "f1_shows_difference", "f3", "results_match",
+                "q_control_kept", "q_wiped", "no_faults",
+            }),
             .f2 => &.{ "f2_ran", "f2_control_ran", "f2", "f2_control_detected", "results_match", "no_faults" },
-            // The configurations' own parts are in `Secret`.
-            .qualify => &.{
-                "gates_ran",           "g2",                          "g2_control_fails", "g3",        "g3_aa_passes",
-                "g3_control_detected", "g3_control_cropped_detected", "results_match",    "no_faults",
-            },
+            // What every configuration needs of the run; the gates of its own path are
+            // `gates_needs`, and its own parts are in `Secret`.
+            .qualify => gates_every ++ @as([]const []const u8, &.{ "results_match", "no_faults" }),
         };
     }
 
-    /// Every part of the mode ran to its end.
+    /// The on-chip gates every path runs: G2's curve-check series, with G2's control, which shows
+    /// that the counter sees one secret-dependent branch in a counted interval.
+    const gates_every: []const []const u8 = &.{ "g2_ran", "g2_curve", "g2_control_fails" };
+    /// The on-chip gates of `blind_prepare`, which only a path that `Config.prepares` runs: G2's
+    /// Prepare series and G3, which times Prepare alone.
+    const gates_prepare: []const []const u8 = &.{
+        "g2_prepare", "g3_ran", "g3", "g3_aa_passes", "g3_control_detected", "g3_control_cropped_detected",
+    };
+
+    /// The on-chip gates `setting`'s path runs, each of which must pass for it to qualify
+    /// (docs/design/esp-ecc-blinding.md, Secret policy, Qualification per value).
+    pub fn gates_needs(setting: Config) []const []const u8 {
+        return if (setting.prepares()) gates_every ++ gates_prepare else gates_every;
+    }
+
+    /// The gates of `setting`'s path passed.
+    pub fn gates_pass(self: Verdict, setting: Config) bool {
+        for (gates_needs(setting)) |name| if (!self.field(name)) return false;
+        return true;
+    }
+
+    /// The run's part of `setting`'s qualification: what every configuration needs, and the
+    /// gates of its own path. A configuration whose path never calls `blind_prepare` does not
+    /// depend on G3, whatever G3 measured.
+    pub fn qualify_shared(self: Verdict, setting: Config) bool {
+        return self.passes(.qualify) and self.gates_pass(setting);
+    }
+
+    fn field(self: Verdict, name: []const u8) bool {
+        inline for (@typeInfo(Verdict).@"struct".field_names) |f| {
+            if (@TypeOf(@field(self, f)) == bool and std.mem.eql(u8, f, name)) return @field(self, f);
+        }
+        unreachable;
+    }
+
+    /// Every part of the mode ran to its end. In `qualify`, G3 is one of the gates of a path that
+    /// prepares (`gates_needs`), not a part every configuration needs.
     pub fn complete(self: Verdict, comptime mode: Mode) bool {
         return switch (mode) {
-            .main => self.gates_ran and self.f1_ran and self.f3_ran and self.q_wipe_ran,
+            .main => self.g2_ran and self.g3_ran and self.f1_ran and self.f3_ran and self.q_wipe_ran,
             .f2 => self.f2_ran and self.f2_control_ran,
-            .qualify => self.gates_ran,
+            .qualify => self.g2_ran,
         };
     }
 
-    /// The on-chip part of F0; G1 is the host gate of `p256-ct`'s `zig build test`.
+    /// The on-chip part of F0, every on-chip gate; G1 is the host gate of `p256-ct`'s `zig build
+    /// test`.
     pub fn f0_on_chip(self: Verdict) bool {
-        return self.gates_ran and self.g2 and self.g2_control_fails and self.g3 and self.g3_aa_passes and
-            self.g3_control_detected and self.g3_control_cropped_detected;
+        inline for (comptime gates_every ++ gates_prepare) |name| if (!@field(self, name)) return false;
+        return true;
     }
 
     /// The mode's part of feasibility: feasible when both modes pass on one board.
@@ -603,6 +728,8 @@ pub const Verdict = struct {
 /// One configuration's part of the secret qualification of a key.
 pub const Secret = struct {
     /// Each part ran to its end.
+    f1_ran: bool = false,
+    q_wipe_ran: bool = false,
     f2_ran: bool = false,
     f2_control_ran: bool = false,
     f3_ran: bool = false,
@@ -616,13 +743,32 @@ pub const Secret = struct {
     f2_control_detected: bool = false,
     /// F3: blinded means below software's for every operation.
     f3: bool = false,
+    /// A one-call configuration's F1: every class of its path under the threshold in both
+    /// orders, and the plain engine, its control, at or over it in at least one class.
+    f1: bool = false,
+    f1_control_detected: bool = false,
+    /// A one-call configuration's Q-window check: its control left words the count saw, and no
+    /// release of its path did.
+    q_control_kept: bool = false,
+    q_wiped: bool = false,
     /// The largest interval of one secret `run` on the blinded path, and the largest secret hold
     /// with an injected fault and its software retry, in microseconds.
     run_max_us: u64 = 0,
     retry_max_us: u64 = 0,
 
-    pub fn complete(self: Secret) bool {
-        return self.f2_ran and self.f2_control_ran and self.f3_ran and self.holds_ran;
+    /// The fields `setting`'s qualification needs, each true, besides both cost figures.
+    pub fn needs(setting: Config) []const []const u8 {
+        const blinded: []const []const u8 = &.{
+            "f2_ran", "f2_control_ran", "f3_ran", "holds_ran", "f2", "point", "f2_control_detected", "f3",
+        };
+        const one_call: []const []const u8 = &.{ "f1_ran", "q_wipe_ran", "f1", "f1_control_detected", "q_control_kept", "q_wiped" };
+        return if (setting.one_call()) blinded ++ one_call else blinded;
+    }
+
+    /// Every part of `setting`'s qualification ran to its end.
+    pub fn complete(self: Secret, setting: Config) bool {
+        const blinded = self.f2_ran and self.f2_control_ran and self.f3_ran and self.holds_ran;
+        return blinded and (!setting.one_call() or (self.f1_ran and self.q_wipe_ran));
     }
 
     /// What a record entry would carry, as `public_max_us` (`ecc_kat_rules.cost_us`): the larger
@@ -631,14 +777,24 @@ pub const Secret = struct {
         return kat_rules.cost_us(@max(self.run_max_us, self.retry_max_us));
     }
 
-    /// The key qualifies for secret requests in this configuration: `shared`, the run's own parts
-    /// (F0 on the chip, every compared result matching, no fault but the injected ones), passed;
-    /// every part of the configuration ran to its end; every class, the point class with them,
-    /// passed both orders; the control detected; blinding was faster than software; and both cost
-    /// figures were measured.
-    pub fn qualifies(self: Secret, shared: bool) bool {
-        return shared and self.complete() and self.f2 and self.point and self.f2_control_detected and
-            self.f3 and self.run_max_us != 0 and self.retry_max_us != 0;
+    /// The key qualifies for secret requests in `setting`: `shared`, the run's own parts (F0 on
+    /// the chip, every compared result matching, no fault but the injected ones), passed; every
+    /// part of the configuration ran to its end; every class, the point class with them, passed
+    /// both orders; the control detected; the path was faster than software; both cost figures
+    /// were measured; and for a one-call configuration, F1 on its path passed with its control
+    /// detecting, and the Q-window check passed with its control.
+    pub fn qualifies(self: Secret, shared: bool, setting: Config) bool {
+        if (!shared or self.run_max_us == 0 or self.retry_max_us == 0) return false;
+        inline for (@typeInfo(Secret).@"struct".field_names) |field| {
+            if (@TypeOf(@field(self, field)) == bool and !@field(self, field) and needed(setting, field)) return false;
+        }
+        return true;
+    }
+
+    /// Whether `setting`'s qualification needs the field `name`.
+    pub fn needed(setting: Config, name: []const u8) bool {
+        for (needs(setting)) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
     }
 };
 
@@ -855,14 +1011,61 @@ test "each mode passes only with every part it needs, each run to its end" {
     var partial: Verdict = .{};
     inline for (comptime Verdict.needs(.main)) |name| @field(partial, name) = true;
     try testing.expect(partial.f0_on_chip());
-    partial.gates_ran = false;
+    partial.g2_ran = false;
     try testing.expect(!partial.f0_on_chip());
-    partial.gates_ran = true;
+    partial.g2_ran = true;
+    partial.g3_ran = false;
+    try testing.expect(!partial.f0_on_chip());
+    partial.g3_ran = true;
     partial.g3_control_cropped_detected = false;
     try testing.expect(!partial.f0_on_chip());
     partial.g3_control_cropped_detected = true;
     partial.g3_aa_passes = false;
     try testing.expect(!partial.f0_on_chip());
+}
+
+test "each configuration's verdict needs the gates its path runs: G3 only where it prepares" {
+    // Every field of the run passing.
+    var all: Verdict = .{};
+    inline for (@typeInfo(Verdict).@"struct".field_names) |name| {
+        if (@TypeOf(@field(all, name)) == bool) @field(all, name) = true;
+    }
+    for (std.enums.values(Config)) |setting| try testing.expect(all.qualify_shared(setting));
+    // G3 and G2's Prepare series, each failing or not run alone: the paths that call
+    // `blind_prepare` lose their verdict, `secure_only`'s (`Direct`, no Prepare) keeps it.
+    const prepare_only = [_][]const u8{
+        "g2_prepare", "g3_ran", "g3", "g3_aa_passes", "g3_control_detected", "g3_control_cropped_detected",
+    };
+    inline for (prepare_only) |name| {
+        var missing = all;
+        @field(missing, name) = false;
+        try testing.expect(missing.qualify_shared(.secure_only));
+        try testing.expect(!missing.qualify_shared(.blinded));
+        try testing.expect(!missing.qualify_shared(.blinded_secure));
+        try testing.expect(!missing.f0_on_chip());
+        try testing.expect(missing.passes(.qualify));
+    }
+    // The gates every path runs, and the run's own parts, fail every configuration.
+    const every = [_][]const u8{ "g2_ran", "g2_curve", "g2_control_fails", "results_match", "no_faults" };
+    inline for (every) |name| {
+        var missing = all;
+        @field(missing, name) = false;
+        for (std.enums.values(Config)) |setting| try testing.expect(!missing.qualify_shared(setting));
+    }
+    // Nothing else of the run's verdict reaches a configuration's: F1, F2, F3 and the Q window
+    // of the run are `main`'s and `f2`'s; a configuration's own are in `Secret`.
+    inline for (@typeInfo(Verdict).@"struct".field_names) |name| {
+        if (@TypeOf(@field(all, name)) != bool) continue;
+        const listed = comptime for (prepare_only ++ every) |n| {
+            if (std.mem.eql(u8, n, name)) break true;
+        } else false;
+        if (listed) continue;
+        var missing = all;
+        @field(missing, name) = false;
+        for (std.enums.values(Config)) |setting| try testing.expect(missing.qualify_shared(setting));
+    }
+    try testing.expect(Config.blinded.prepares() and Config.blinded_secure.prepares());
+    try testing.expect(!Config.secure_only.prepares());
 }
 
 test "only the whole abort line or the time limit stops a run" {
@@ -882,9 +1085,14 @@ test "only the whole abort line or the time limit stops a run" {
     try testing.expectEqual(2 * time_limit_us(.qualify, 1), time_limit_us(.qualify, 2));
 }
 
-test "a qualification image measures the security mode only when built with it" {
-    try testing.expectEqualSlices(Config, &.{.blinded}, configs(false));
-    try testing.expectEqualSlices(Config, &.{ .blinded, .blinded_secure }, configs(true));
+test "an image's configurations are its ecc_configs list, in its order" {
+    try testing.expectEqualSlices(Config, &.{.blinded}, comptime parse_configs("blinded"));
+    try testing.expectEqualSlices(Config, &.{ .blinded, .blinded_secure }, comptime parse_configs("blinded,blinded_secure"));
+    try testing.expectEqualSlices(Config, &.{.secure_only}, comptime parse_configs("secure_only"));
+    try testing.expectEqualSlices(Config, &.{ .secure_only, .blinded, .blinded_secure }, comptime parse_configs("secure_only,blinded,blinded_secure"));
+    try testing.expect(!Config.blinded.security_mode());
+    try testing.expect(Config.blinded_secure.security_mode() and Config.secure_only.security_mode());
+    try testing.expect(Config.secure_only.one_call() and !Config.blinded.one_call() and !Config.blinded_secure.one_call());
 }
 
 test "a configuration qualifies only with every part, the point class and both costs" {
@@ -900,18 +1108,38 @@ test "a configuration qualifies only with every part, the point class and both c
         .run_max_us = 30_000,
         .retry_max_us = 250_000,
     };
-    try testing.expect(all.qualifies(true));
-    try testing.expect(!all.qualifies(false));
+    for ([_]Config{ .blinded, .blinded_secure }) |setting| {
+        try testing.expect(all.qualifies(true, setting));
+        try testing.expect(all.complete(setting));
+        try testing.expect(!all.qualifies(false, setting));
+    }
     try testing.expectEqual(250_001, all.secret_max_us());
-    inline for (@typeInfo(Secret).@"struct".field_names) |name| {
-        var missing = all;
-        @field(missing, name) = if (@TypeOf(@field(all, name)) == bool) false else 0;
-        try testing.expect(!missing.qualifies(true));
+    // Without the one-call parts the secure_only configuration does not qualify.
+    try testing.expect(!all.qualifies(true, .secure_only));
+    try testing.expect(!all.complete(.secure_only));
+    var one_call = all;
+    one_call.f1_ran = true;
+    one_call.q_wipe_ran = true;
+    one_call.f1 = true;
+    one_call.f1_control_detected = true;
+    one_call.q_control_kept = true;
+    one_call.q_wiped = true;
+    try testing.expect(one_call.qualifies(true, .secure_only));
+    try testing.expect(one_call.complete(.secure_only));
+    // Every field a configuration needs, cleared alone, keeps it from qualifying.
+    for (std.enums.values(Config)) |setting| {
+        const whole = if (setting.one_call()) one_call else all;
+        inline for (@typeInfo(Secret).@"struct".field_names) |name| {
+            var missing = whole;
+            @field(missing, name) = if (@TypeOf(@field(whole, name)) == bool) false else 0;
+            const needed = @TypeOf(@field(whole, name)) != bool or Secret.needed(setting, name);
+            try testing.expectEqual(!needed, missing.qualifies(true, setting));
+        }
     }
     // A failing point class alone keeps the key from secret points, whatever the rest says.
     var no_point = all;
     no_point.point = false;
-    try testing.expect(!no_point.qualifies(true));
+    try testing.expect(!no_point.qualifies(true, .blinded));
     // The run's interval decides when it is the larger.
     var slow_run = all;
     slow_run.run_max_us = 300_000;
@@ -1254,6 +1482,117 @@ test "a series of timed pairs ends at a failed prepare, warm-up, pass or record,
         var engine: CallLog = .{ .firsts = &firsts, .fail_record = 0 };
         try testing.expect(!run_pairs(u32, &engine, firsts.len));
         try testing.expectEqual(5, engine.len);
+    }
+}
+
+/// `TwoPaths`' ops for the tests, logging every call.
+const PathLog = struct {
+    const Call = union(enum) {
+        draw: usize,
+        warm_up: u1,
+        pass: struct { path: u1, side: u1 },
+        record: struct { path: u1, pair: usize, samples: [2]u32, last: bool },
+    };
+
+    calls: [256]Call = undefined,
+    len: usize = 0,
+    fail_draw: ?usize = null,
+    fail_warm_up: ?struct { pair: usize, path: u1 } = null,
+    pair: usize = 0,
+
+    fn log(self: *PathLog, call: Call) void {
+        self.calls[self.len] = call;
+        self.len += 1;
+    }
+
+    pub fn draw(self: *PathLog, pair: usize) bool {
+        self.log(.{ .draw = pair });
+        self.pair = pair;
+        return self.fail_draw != pair;
+    }
+
+    pub fn warm_up(self: *PathLog, path: u1) bool {
+        self.log(.{ .warm_up = path });
+        if (self.fail_warm_up) |at| if (at.pair == self.pair and at.path == path) return false;
+        return true;
+    }
+
+    pub fn pass(self: *PathLog, path: u1, at: u1) ?u32 {
+        self.log(.{ .pass = .{ .path = path, .side = at } });
+        // A sample that names its pair, path and side.
+        return @as(u32, @intCast(self.pair)) * 100 + @as(u32, path) * 10 + at;
+    }
+
+    pub fn record(self: *PathLog, path: u1, pair: usize, samples: [2]u32, last: bool) bool {
+        self.log(.{ .record = .{ .path = path, .pair = pair, .samples = samples, .last = last } });
+        return true;
+    }
+};
+
+test "each path of a two-path pair warms up before its passes, so each pass follows its own path's call" {
+    const n = 24;
+    var ops: PathLog = .{};
+    var prng = std.Random.DefaultPrng.init(0x6f6e_6563_616c_6c31);
+    var engine: TwoPaths(PathLog) = .{ .ops = &ops, .random = prng.random() };
+    try testing.expect(run_pairs(u32, &engine, 2 * n));
+    // Per pair: its draw, then per path a warm-up, two passes and a record.
+    try testing.expectEqual(9 * n, ops.len);
+    // Which path came first, and which side first on each path, over the series.
+    var path_orders: [2]bool = @splat(false);
+    var side_orders: [2][2]bool = @splat(@splat(false));
+    for (0..n) |pair| {
+        const calls = ops.calls[9 * pair ..][0..9];
+        try testing.expectEqual(PathLog.Call{ .draw = pair }, calls[0]);
+        const first_path = calls[1].warm_up;
+        path_orders[first_path] = true;
+        for (0..2) |step| {
+            const at = 1 + 4 * step;
+            const path = first_path ^ @as(u1, @intCast(step));
+            // The step's warm-up is its own path's, last before its first pass.
+            try testing.expectEqual(PathLog.Call{ .warm_up = path }, calls[at]);
+            const first_side = calls[at + 1].pass.side;
+            side_orders[path][first_side] = true;
+            try testing.expectEqual(PathLog.Call{ .pass = .{ .path = path, .side = first_side } }, calls[at + 1]);
+            // The second pass follows the first, of the same path, with nothing between.
+            try testing.expectEqual(PathLog.Call{ .pass = .{ .path = path, .side = first_side ^ 1 } }, calls[at + 2]);
+            const base: u32 = @as(u32, @intCast(pair)) * 100 + @as(u32, path) * 10;
+            try testing.expectEqual(PathLog.Call{ .record = .{ .path = path, .pair = pair, .samples = .{ base, base + 1 }, .last = step == 1 } }, calls[at + 3]);
+        }
+    }
+    // The order held under every path order and every side order on each path.
+    try testing.expect(path_orders[0] and path_orders[1]);
+    for (side_orders) |orders| try testing.expect(orders[0] and orders[1]);
+    // Every timed pass's predecessor is a call of its own path: a warm-up or a timed pass.
+    for (ops.calls[0..ops.len], 0..) |call, k| switch (call) {
+        .pass => |p| switch (ops.calls[k - 1]) {
+            .warm_up => |path| try testing.expectEqual(p.path, path),
+            .pass => |q| try testing.expect(q.path == p.path and q.side != p.side),
+            else => return error.TestUnexpectedResult,
+        },
+        else => {},
+    };
+}
+
+test "a two-path series ends at a failed draw or warm-up, before that step's passes" {
+    var prng = std.Random.DefaultPrng.init(1);
+    {
+        var ops: PathLog = .{ .fail_draw = 1 };
+        var engine: TwoPaths(PathLog) = .{ .ops = &ops, .random = prng.random() };
+        try testing.expect(!run_pairs(u32, &engine, 6));
+        try testing.expectEqual(10, ops.len);
+        try testing.expectEqual(PathLog.Call{ .draw = 1 }, ops.calls[9]);
+    }
+    // Pair 1's warm-up on either path fails: the series ends there, and none of that path's
+    // passes in the pair runs.
+    for ([_]u1{ 0, 1 }) |path| {
+        var ops: PathLog = .{ .fail_warm_up = .{ .pair = 1, .path = path } };
+        var engine: TwoPaths(PathLog) = .{ .ops = &ops, .random = prng.random() };
+        try testing.expect(!run_pairs(u32, &engine, 6));
+        try testing.expectEqual(PathLog.Call{ .warm_up = path }, ops.calls[ops.len - 1]);
+        for (ops.calls[9..ops.len]) |call| switch (call) {
+            .pass => |p| try testing.expect(p.path != path),
+            else => {},
+        };
     }
 }
 
