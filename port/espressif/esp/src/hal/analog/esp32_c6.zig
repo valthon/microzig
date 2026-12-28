@@ -29,7 +29,7 @@ pub fn enable() void {
         peripherals.PMU.RF_PWC.modify(.{ .XPD_PERIF_I2C = 1 });
         return;
     }
-    // system.init disables/resets MODEM_APB. Restore register access before
+    // system.init resets MODEM_APB and leaves it on. Make sure of access before
     // touching MODEM_LPCON, MODEM_SYSCON or the HP analog master.
     // C6 TRM v1.2 §8.5, register 8.61 (PCR_MODEM_APB_CONF).
     shared.modify(&peripherals.PCR.MODEM_APB_CONF, .{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });

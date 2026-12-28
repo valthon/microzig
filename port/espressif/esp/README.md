@@ -717,10 +717,12 @@ second-stage bootloader clears it, and a boot from ROM download mode has none.
 As in ESP-IDF, the UART drain before the reset is unbounded: a UART stalled
 by hardware flow control can hold `restart()` indefinitely.
 
-MicroZig's C6 startup gates and resets MODEM_APB. Restart restores its APB
-access and the analog I²C master clock used by the ESP-IDF v6.1 bootloader's
-`regi2c_enable_block()` check. See [issue #157](https://github.com/valthon/microzig/issues/157).
-The H2 is unaffected by the startup gating in #157. Its MicroZig startup
+`PCR_MODEM_APB_CONF` keeps its value across a core reset. The ESP-IDF
+bootloader aborts in `regi2c_enable_block()` when it finds the modem block
+gated or held in reset. MicroZig's C6 startup therefore resets the block but
+leaves its clock on, so a reset over USB Serial/JTAG boots again. `restart()`
+also enables MODEM_APB and the analog I²C master clock, in case the
+application turned them off. The H2 needs none of this. Its MicroZig startup
 leaves the modem clock and reset state alone, and the ESP-IDF v6.1.1 H2
 bootloader enables the analog I²C master before using it. The H2 IDF restart
 path pulses `PCR_MODEM_CONF` without the C6 modem syscon and lpcon reset
