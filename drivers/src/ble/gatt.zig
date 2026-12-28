@@ -1,5 +1,6 @@
 //! Single-connection, MTU-23 ATT server. Bluetooth Core Vol 3, Part F §3.4.
-//! GAP Device Name plus FFF0 / FFF1 (read, write, command) / FFF2 (notify).
+//! GAP Device Name plus FFF0 / FFF1 (read, write, command) / FFF2 (notify, and
+//! read once the app gives it a value).
 const std = @import("std");
 const wire = @import("protocol.zig");
 const read16 = wire.read16;
@@ -27,6 +28,17 @@ pub const Disclosure = struct {
         return .{ 1, self.request, @truncate(self.handle), @truncate(self.handle >> 8), code };
     }
 };
+/// Takes the writes to FFF1 instead of the server.
+pub const WriteHandler = struct {
+    context: ?*anyopaque,
+    /// Called on the host task for each write that the link's security permits,
+    /// with 0 to 20 bytes that are valid during the call only. It must not call
+    /// back into the host. Null accepts the write. Any other result is the ATT
+    /// error code for the peer: 0x80 to 0x9f for the app's own (Core v5.4 Vol 3
+    /// Part F §3.4.1.1). A write without response has no reply, so its error is
+    /// not sent.
+    write: *const fn (context: ?*anyopaque, value: []const u8) ?u8,
+};
 const types = [_]u16{ 0x2800, 0x2803, 0x2a00, 0x2800, 0x2803, 0xfff1, 0x2803, 0xfff2, 0x2902 };
 pub const Server = struct {
     name: [20]u8 = @splat(0),
@@ -35,6 +47,12 @@ pub const Server = struct {
     value_len: u8 = 0,
     subscribed: bool = false,
     counter: u32 = 0,
+    /// With a handler the server keeps no FFF1 value, and a read returns none.
+    write_handler: ?WriteHandler = null,
+    /// What FFF2 reads as and notifies. Null leaves it the counter, which has
+    /// no readable value.
+    notify_value: [20]u8 = @splat(0),
+    notify_len: ?u8 = null,
     permissions: [9]Permission = @splat(.open),
     encrypted: bool = false,
     authenticated: bool = false,
@@ -48,6 +66,12 @@ pub const Server = struct {
         @memcpy(self.name[0..name.len], name);
         self.name_len = @intCast(name.len);
         return self;
+    }
+    /// Give FFF2 this value in place of the counter. It stays across links.
+    pub fn set_notify_value(self: *Server, value: []const u8) wire.Error!void {
+        if (value.len > self.notify_value.len) return error.InvalidPacket;
+        @memcpy(self.notify_value[0..value.len], value);
+        self.notify_len = @intCast(value.len);
     }
     pub fn disconnected(self: *Server) void {
         self.subscribed = false;
@@ -84,12 +108,12 @@ pub const Server = struct {
                 out[0..5].* = .{ 0x0e, value_handle, 0, 0xf1, 0xff };
                 return out[0..5];
             },
-            value_handle => return self.value[0..self.value_len],
+            value_handle => return if (self.write_handler == null) self.value[0..self.value_len] else out[0..0],
             7 => {
-                out[0..5].* = .{ 0x10, notify_handle, 0, 0xf2, 0xff };
+                out[0..5].* = .{ if (self.notify_len == null) 0x10 else 0x12, notify_handle, 0, 0xf2, 0xff };
                 return out[0..5];
             },
-            notify_handle => return null,
+            notify_handle => return self.notify_value[0 .. self.notify_len orelse return null],
             cccd_handle => {
                 out[0..2].* = .{ @intFromBool(self.subscribed), 0 };
                 return out[0..2];
@@ -124,8 +148,12 @@ pub const Server = struct {
             if (self.permission_error(handle)) |code| return if (op == 0x52) out[0..0] else failure(out, op, handle, code);
             var code: u8 = 0;
             if (handle == value_handle) {
-                @memcpy(self.value[0 .. req.len - 3], req[3..]);
-                self.value_len = @intCast(req.len - 3);
+                if (self.write_handler) |handler| {
+                    code = handler.write(handler.context, req[3..]) orelse 0;
+                } else {
+                    @memcpy(self.value[0 .. req.len - 3], req[3..]);
+                    self.value_len = @intCast(req.len - 3);
+                }
             } else if (handle == cccd_handle) {
                 if (req.len != 5) code = 0x0d else if (read16(req[3..5]) > 1) code = 0x13 else {
                     self.subscribed = req[3] == 1;
@@ -230,11 +258,15 @@ pub const Server = struct {
         out[1] = @intCast(width);
         return out[0..len];
     }
-    pub fn notification(self: *Server) [7]u8 {
+    pub fn notification(self: *Server, out: *[mtu]u8) []const u8 {
+        out[0..3].* = .{ 0x1b, notify_handle, 0 };
+        if (self.notify_len) |len| {
+            @memcpy(out[3..][0..len], self.notify_value[0..len]);
+            return out[0 .. 3 + @as(usize, len)];
+        }
         self.counter +%= 1;
-        var out: [7]u8 = .{ 0x1b, notify_handle, 0, 0, 0, 0, 0 };
         std.mem.writeInt(u32, out[3..7], self.counter, .little);
-        return out;
+        return out[0..7];
     }
 };
 
@@ -260,6 +292,59 @@ test "ATT invalid requests do not modify values or subscription" {
     try std.testing.expectEqualSlices(u8, &.{ 1, 8, 1, 0, 1 }, server.respond(&.{ 8, 1, 0, 0, 0, 3, 0x28 }, &out));
     server.disconnected();
     try std.testing.expect(!server.subscribed);
+}
+
+test "ATT writes reach the app's handler only when permitted, and its error is the reply" {
+    const App = struct {
+        written: [20]u8 = undefined,
+        len: usize = 0,
+        calls: u32 = 0,
+        refuse: ?u8 = null,
+        fn write(context: ?*anyopaque, value: []const u8) ?u8 {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+            if (self.refuse) |code| return code;
+            @memcpy(self.written[0..value.len], value);
+            self.len = value.len;
+            return null;
+        }
+    };
+    var app: App = .{};
+    var s = try Server.init("app");
+    var out: [mtu]u8 = undefined;
+    // The value of before the handler is no longer readable.
+    try std.testing.expectEqualSlices(u8, &.{0x13}, s.respond(&.{ 0x12, 6, 0, 9 }, &out));
+    s.write_handler = .{ .context = &app, .write = App.write };
+    try std.testing.expectEqualSlices(u8, &.{0x0b}, s.respond(&.{ 0x0a, 6, 0 }, &out));
+    s.permissions[value_handle - 1] = .encrypted;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0x12, 6, 0, 0x0f }, s.respond(&.{ 0x12, 6, 0, 1 }, &out));
+    try std.testing.expectEqual(@as(usize, 0), s.respond(&.{ 0x52, 6, 0, 1 }, &out).len);
+    try std.testing.expectEqual(@as(u32, 0), app.calls);
+    s.encrypted = true;
+    try std.testing.expectEqualSlices(u8, &.{0x13}, s.respond(&.{ 0x12, 6, 0, 7, 8 }, &out));
+    try std.testing.expectEqualSlices(u8, &.{ 7, 8 }, app.written[0..app.len]);
+    // The server keeps nothing of it to read back.
+    try std.testing.expectEqualSlices(u8, &.{0x0b}, s.respond(&.{ 0x0a, 6, 0 }, &out));
+    app.refuse = 0x81;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0x12, 6, 0, 0x81 }, s.respond(&.{ 0x12, 6, 0, 9 }, &out));
+    try std.testing.expectEqual(@as(usize, 0), s.respond(&.{ 0x52, 6, 0, 9 }, &out).len);
+    try std.testing.expectEqual(@as(u32, 3), app.calls);
+}
+
+test "ATT FFF2 is the counter until the app gives it a readable value" {
+    var s = try Server.init("app");
+    var out: [mtu]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0x0a, 8, 0, 2 }, s.respond(&.{ 0x0a, 8, 0 }, &out));
+    try std.testing.expectEqualSlices(u8, &.{ 0x1b, 8, 0, 1, 0, 0, 0 }, s.notification(&out));
+    try s.set_notify_value(&.{ 0xaa, 0xbb });
+    try std.testing.expectEqualSlices(u8, &.{ 9, 7, 7, 0, 0x12, 8, 0, 0xf2, 0xff }, s.respond(&.{ 8, 7, 0, 9, 0, 3, 0x28 }, &out));
+    try std.testing.expectEqualSlices(u8, &.{ 0x0b, 0xaa, 0xbb }, s.respond(&.{ 0x0a, 8, 0 }, &out));
+    try std.testing.expectEqualSlices(u8, &.{ 0x1b, 8, 0, 0xaa, 0xbb }, s.notification(&out));
+    try std.testing.expectError(error.InvalidPacket, s.set_notify_value(&@as([21]u8, @splat(0))));
+    s.disconnected();
+    try std.testing.expectEqualSlices(u8, &.{ 0x0b, 0xaa, 0xbb }, s.respond(&.{ 0x0a, 8, 0 }, &out));
+    s.permissions[notify_handle - 1] = .encrypted;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0x0a, 8, 0, 0x0f }, s.respond(&.{ 0x0a, 8, 0 }, &out));
 }
 
 test "ATT encrypted and authenticated permissions cover reads, blob, by-type and writes" {

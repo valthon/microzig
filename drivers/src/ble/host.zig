@@ -987,7 +987,8 @@ pub const Host = struct {
         self.tick_security(current);
         const server = if (self.server) |*s| s else return;
         if (!self.notify_ready() or current - self.last_notify_ms < 1000 or !self.tx_room(false)) return;
-        try self.queue_frame(4, &server.notification(), .{ .permission = server.permissions[gatt.notify_handle - 1] }, false, 0);
+        var out: [gatt.mtu]u8 = undefined;
+        try self.queue_frame(4, server.notification(&out), .{ .permission = server.permissions[gatt.notify_handle - 1] }, false, 0);
         self.last_notify_ms = current;
         try self.flush();
     }
@@ -1006,7 +1007,8 @@ pub const Host = struct {
         }
         const server = &self.server.?;
         const ticket = self.new_ticket();
-        try self.queue_frame(4, &server.notification(), .{ .permission = server.permissions[gatt.notify_handle - 1] }, false, ticket);
+        var out: [gatt.mtu]u8 = undefined;
+        try self.queue_frame(4, server.notification(&out), .{ .permission = server.permissions[gatt.notify_handle - 1] }, false, ticket);
         defer self.remove_ticket(ticket);
         return self.wait_frame(ticket, epoch, deadline, true);
     }
@@ -2369,6 +2371,22 @@ test "notify sends one counter notification per call only while subscribed" {
     // The second call waits for the credit the first notification consumed.
     try std.testing.expect(try host.notify());
     try std.testing.expectEqualSlices(u8, &.{ 0x1b, 8, 0, 2, 0, 0, 0 }, fixture.captured[8..fixture.captured_len]);
+}
+test "notify and tick send the app's FFF2 value" {
+    var fixture: Fixture = .{ .capture_only = true };
+    var host = Host.init(fixture.transport());
+    try host.initialize();
+    try host.advertise("MZ-C6");
+    host.connection = 7;
+    host.server.?.subscribed = true;
+    try host.server.?.set_notify_value(&.{ 0xa1, 0xb2 });
+    try std.testing.expect(try host.notify());
+    try std.testing.expectEqualSlices(u8, &.{ 0x1b, 8, 0, 0xa1, 0xb2 }, fixture.captured[8..fixture.captured_len]);
+    try host.poll(1); // Number Of Completed Packets restores the single credit.
+    try host.server.?.set_notify_value(&.{0xc3});
+    fixture.clock_ms += 1000;
+    try host.tick();
+    try std.testing.expectEqualSlices(u8, &.{ 0x1b, 8, 0, 0xc3 }, fixture.captured[8..fixture.captured_len]);
 }
 test "notify applies the notified attribute's permission like tick" {
     for ([_]gatt.Permission{ .encrypted, .authenticated }) |permission| {
@@ -6110,7 +6128,8 @@ test "host: an expired ATT bearer drops queued notifications, responses and conf
 
     // Queue the tick notification and an explicit notification with no credit.
     try host.tick();
-    try host.queue_frame(4, &host.server.?.notification(), .{}, false, host.new_ticket());
+    var notification: [gatt.mtu]u8 = undefined;
+    try host.queue_frame(4, host.server.?.notification(&notification), .{}, false, host.new_ticket());
     try fixture.acl_response(&.{ 0x0a, gatt.value_handle, 0 }, false);
     try fixture.acl_response(&.{ 0x1d, 1, 0, 'x' }, false);
     try host.poll(0);
