@@ -12,7 +12,10 @@ pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
-    .interrupts = .{ .DMAC = .{ .c = dmac.interrupt } },
+    .interrupts = .{
+        .DMAC = .{ .c = dmac.interrupt },
+        .USB = self_test.usb_interrupt,
+    },
 };
 comptime {
     _ = microzig.export_startup();
@@ -121,7 +124,7 @@ const Outcome = enum(u32) {
 };
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "dma", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -522,6 +525,8 @@ fn send_byte(channel: dmac.Channel) bool {
 
 /// Stops a pair of channels while the SPI keeps both busy.
 fn stop_in_block(record: *Record, transmit: dmac.Channel, receive: dmac.Channel) Outcome {
+    const window = self_test.quiet();
+    defer window.end();
     // The input has no pin. DS does not give its level, but it is not this pattern.
     const source: [block]u8 = @splat(0);
     var memory: [block]u8 = undefined;
@@ -595,6 +600,8 @@ fn measure_beat(record: *Record, channel: dmac.Channel) void {
 }
 
 fn measure_level_trigger(record: *Record, channel: dmac.Channel) void {
+    const window = self_test.quiet();
+    defer window.end();
     const source: [block]u8 = @splat(1);
     var memory: [block]u8 = @splat(0);
     const destination: *volatile [block]u8 = &memory;

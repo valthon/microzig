@@ -15,6 +15,7 @@ pub const microzig_options: microzig.Options = .{
     .interrupts = .{
         .DMAC = .{ .c = hal.dmac.interrupt },
         .TC3 = .{ .c = Receiver.interrupt },
+        .USB = self_test.usb_interrupt,
     },
 };
 comptime {
@@ -123,7 +124,7 @@ fn ok(result: anytype) bool {
 }
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "infrared", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -152,6 +153,8 @@ pub fn main() void {
 const carrier_cycles = 1_400;
 
 fn has_carrier() bool {
+    const window = self_test.quiet();
+    defer window.end();
     const start = self_test.cycle_counter();
     while (self_test.cycles_since(start) < carrier_cycles) {
         if (board.ir_tx.read() != 0) return true;
@@ -161,6 +164,8 @@ fn has_carrier() bool {
 
 /// For three units, in which a frame that goes on would light it.
 fn is_dark() bool {
+    const window = self_test.quiet();
+    defer window.end();
     const start = self_test.cycle_counter();
     while (self_test.cycles_since(start) < 3 * unit_cycles) {
         if (board.ir_tx.read() != 0) return false;
@@ -258,6 +263,8 @@ fn makes_the_carrier() bool {
 }
 
 fn stops_in_a_mark() bool {
+    const window = self_test.quiet();
+    defer window.end();
     if (!send(frames[1])) return false;
     _ = wait_for_carrier() orelse return false;
     hal.time.sleep_us(2_000);
@@ -296,6 +303,8 @@ fn reports_a_bus_error() bool {
 
 /// The sensor answers to pulsed light, and the LED is near enough for it without an object.
 fn reads_the_proximity() bool {
+    const window = self_test.quiet();
+    defer window.end();
     if (!ok(hal.adc.init())) return false;
     record.proximity[0] = read_proximity();
     const start = self_test.cycle_counter();

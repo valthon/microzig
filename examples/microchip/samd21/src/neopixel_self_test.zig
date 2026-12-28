@@ -15,6 +15,7 @@ pub const microzig_options: microzig.Options = .{
     .interrupts = .{
         .DMAC = .{ .c = hal.dmac.interrupt },
         .SERCOM5 = .{ .c = Pad_UART.interrupt },
+        .USB = self_test.usb_interrupt,
     },
 };
 comptime {
@@ -164,7 +165,7 @@ fn note_error(code: u32) void {
 }
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "neopixel", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -259,6 +260,8 @@ var frame_failed = false;
 
 /// Writes a frame and reads all of its bits back from the pin.
 fn shows(seed: usize, interrupt: Interrupt) bool {
+    const window = self_test.quiet();
+    defer window.end();
     const colors = pattern(seed);
     if (!capture_frame(&colors, interrupt)) return false;
     const taken_back = port.PINCFG[board.neopixels.number].read().PMUXEN == 0;
@@ -429,6 +432,8 @@ fn fill(seed: usize) void {
 }
 
 fn shares_the_sercom() bool {
+    const window = self_test.quiet();
+    defer window.end();
     record.spi_init = code_of(Pad_SPI.init());
     if (record.spi_init != 0) return false;
     defer Pad_SPI.deinit();
@@ -480,6 +485,8 @@ fn cycles(comptime function: anytype, arguments: anytype) u32 {
 
 /// A UART holds the SERCOM until its `deinit`.
 fn leaves_the_sercom_to_a_uart() bool {
+    const window = self_test.quiet();
+    defer window.end();
     if (!ok(Pixels.write(&pattern(1)))) return false;
     const during_frame = Pad_UART.init();
     record.uart_init_during_frame = code_of(during_frame);

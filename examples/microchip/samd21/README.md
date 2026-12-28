@@ -98,6 +98,76 @@ The first four bytes name the test:
 - `MI21`: microphone
 - `US21`: USB
 
+### Self-test console
+
+While a self-test runs on the Circuit Playground Express, the board is a USB serial port at which the host can ask
+where the test is, and end it. The test does not wait for a host and gives the same result with and without one.
+
+Open the port with any terminal, or use the script `scripts/self_test_console.py`. The commands are lines:
+
+| Command | While the test runs | After its record is written |
+| --- | --- | --- |
+| `status` | answers `test=dma step=ring_beats console=windows state=running` | the same with `state=passed` or `state=failed` |
+| `abort` | ends the test | answers `nothing runs` |
+| `bootloader`, or opening the port at 1200 baud and closing it | ends the test | opens the drive without waiting for the blinks |
+
+A test that is ended this way leaves a [hang record](#hang-record) with its step and the text `aborted by host`, and
+the board opens the drive. `spi_flash_self_test` first puts back what it has changed, as after a hang.
+
+`console` in the answer is the mode of the test:
+
+- `windows`: the console pauses while the test times something, and a command waits until then. All tests but the two
+  below have this mode.
+- `off`: there is no console. `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
+  script](#usb-self-test). With `-Dself-test-clock=osc8m` no test has a console, because USB needs the other clock.
+
+Nothing answers if a test hangs with interrupts masked or in an interrupt handler. Then the watchdog ends it.
+
+Many of the tests take less than a second, so they are done before a host has opened the port. Only `audio_self_test`,
+`dma_self_test`, `microphone_self_test` and `touch_self_test` run for longer. The timed parts of a test can also make
+the host lose the enumeration, and it may then have no port for some seconds or until the board returns. If one of the
+short tests hangs after that, the host may be unable to abort it. The watchdog ends it after about 16 seconds.
+
+The script needs Python 3.8 or later and the package `pyserial` 3.5 or later, on Windows or Linux. Run it from
+`scripts`, before or after you load the image:
+
+```sh
+python self_test_console.py status
+python self_test_console.py watch
+python self_test_console.py abort --at ring_beats --drive E:/
+```
+
+`watch` asks for the status without a pause until the test is over, and exits with 0 if it has passed. A test has to pass
+with that as it does alone. `abort`, `bootloader` and `touch`, which is the close at 1200 baud, can wait for a step
+(`--at`), for the end of the test (`--done`) and for some seconds after that (`--after`).
+
+After each of these three the board leaves USB, but every test also does that by itself in the end. So the script asks
+what proves that the command did it:
+
+- the record of a test that was `aborted by host`, which it reads from the bootloader's drive if `--drive` has its path, or
+- a board that has left sooner than the blinks after a test allow, about 4 s if it passed and 0.8 s if it failed. The
+  script counts from the last request that was answered with `state=running`. A slow host only makes this proof harder.
+
+| Exit status | The script has shown |
+| --- | --- |
+| 0 | that the board has left because of the command. For `status` and `watch`, that all went as expected |
+| 1 | that something is wrong: the board stays, does not answer or answers something else, its record does not fit, or the test that `watch` followed has failed |
+| 2 | nothing, because `pyserial` is missing |
+| 3 | nothing, because the board has left and may have done so by itself. A line says why, and what would prove it |
+
+These cases always end with 3: `abort` after the end of a test, which leaves nothing to abort, and any of the three if
+the test was over at the first answer. Without `--drive` a panic at the moment of the command looks the same as the
+command. `python -m unittest test_self_test_console` runs the tests of the script's own logic.
+
+On a board, run each of these lines. `dma_self_test` lasts long enough for all of them. All but the last must exit with 0:
+
+| Case | Arguments, with `--drive` |
+| --- | --- |
+| while the test loops in the foreground | `abort`, `bootloader` and `touch`, each with `--at ring_beats` |
+| among masked sections and timed ones | `abort`, `bootloader` and `touch`, each with `--at ring_late` |
+| after the test | `bootloader` and `touch`, each with `--done` |
+| after the test, where nothing is left to end | `abort --done` exits with 3 |
+
 ## Startup self-test
 
 If timekeeping fails, the failure blink uses a software loop.
@@ -1098,7 +1168,8 @@ script. The remote wakeup is 0 not tried, 1 done, 2 `NotSuspended`, 3 `NotSuppor
 
 ### Hang record
 
-After a hang or a panic, or if the watchdog did not start, the row holds this 64-byte record instead:
+After a hang or a panic, if the host has ended the test, or if the watchdog did not start, the row holds this 64-byte
+record instead:
 
 | Offset | Field |
 | --- | --- |
@@ -1108,5 +1179,5 @@ After a hang or a panic, or if the watchdog did not start, the row holds this 64
 | 0x0C | Step, in the order of `Step` in the source file of that test, from 0 for startup |
 | 0x10 | PM.RCAUSE |
 | 0x14 | Return address of a panic, otherwise zero |
-| 0x18 | Start of the panic message, or `the watchdog does not run`, zero-filled. The flash chip's test puts a note before it |
+| 0x18 | Start of the panic message, `the watchdog does not run`, or `aborted by host`, zero-filled. The flash chip's test puts a note before it |
 | 0x3C | CRC-32/ISO-HDLC of bytes 0x00 through 0x3B |

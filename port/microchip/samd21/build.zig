@@ -79,15 +79,22 @@ pub fn build(b: *std.Build) void {
             }) },
         },
     });
+    const bootloader_request = b.createModule(.{
+        .root_source_file = b.path("../../../examples/shared/bootloader_request.zig"),
+    });
     for ([_][]const u8{
         "src/hal/tests.zig",
         "../../../examples/microchip/samd21/src/dfll_check.zig",
+        "../../../examples/microchip/samd21/src/console_commands.zig",
     }) |root| {
         const unit_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(root),
                 .target = b.graph.host,
-                .imports = &.{.{ .name = "microzig", .module = test_microzig }},
+                .imports = &.{
+                    .{ .name = "microzig", .module = test_microzig },
+                    .{ .name = "bootloader_request", .module = bootloader_request },
+                },
             }),
         });
         test_step.dependOn(&b.addRunArtifact(unit_tests).step);

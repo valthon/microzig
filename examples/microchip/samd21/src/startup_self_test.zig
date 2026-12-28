@@ -121,7 +121,7 @@ const Record = extern struct {
 };
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "startup", .magic = magic, .console = .off });
 }
 
 pub fn main() void {

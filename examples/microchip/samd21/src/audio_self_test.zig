@@ -13,7 +13,10 @@ pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
-    .interrupts = .{ .DMAC = .{ .c = dmac.interrupt } },
+    .interrupts = .{
+        .DMAC = .{ .c = dmac.interrupt },
+        .USB = self_test.usb_interrupt,
+    },
 };
 comptime {
     _ = microzig.export_startup();
@@ -153,7 +156,7 @@ fn ok(result: anytype) bool {
 }
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "audio", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -266,20 +269,30 @@ fn wait_for_end() bool {
     }
 }
 
+/// The console must not delay either end of the measured time.
+fn time_of_end(passed: *bool) u64 {
+    const window = self_test.quiet();
+    defer window.end();
+    if (!wait_for_end()) passed.* = false;
+    return hal.time.get_ticks();
+}
+
 fn has_the_rate() bool {
-    if (!wait_for_end()) return false;
     const halves = 100;
-    const start = hal.time.get_ticks();
-    for (0..halves) |_| {
+    var passed = true;
+    const start = time_of_end(&passed);
+    for (1..halves) |_| {
         if (!wait_for_end()) return false;
     }
-    record.half_cycles = @intCast((hal.time.get_ticks() - start) / halves);
+    record.half_cycles = @intCast((time_of_end(&passed) - start) / halves);
     // Both clocks are the same one.
-    return record.half_cycles >= half_cycles - 10 and record.half_cycles <= half_cycles + 10;
+    return passed and record.half_cycles >= half_cycles - 10 and record.half_cycles <= half_cycles + 10;
 }
 
 /// The handler takes the last samples at the fourth end. They begin at the fifth one and end at the sixth.
 fn flushes() bool {
+    const window = self_test.quiet();
+    defer window.end();
     if (!wait_for_end()) return false;
     const start = self_test.cycle_counter();
     if (!play(0) or !is(.Timeout, Output.flush(100)) or !ok(Output.flush(100_000))) return false;
@@ -300,6 +313,8 @@ fn measures_refill() bool {
 
 /// While three halves end.
 fn get_longest_gap() u32 {
+    const window = self_test.quiet();
+    defer window.end();
     const start = self_test.cycle_counter();
     var before = start;
     var longest: u32 = 0;
@@ -339,6 +354,8 @@ fn plays_during_flash_writes() bool {
 
 /// Two halves end in the masked time, and then the ring waits.
 fn counts_the_pause() bool {
+    const window = self_test.quiet();
+    defer window.end();
     if (!wait_for_end()) return false;
     const before = Output.status();
     {

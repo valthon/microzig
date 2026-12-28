@@ -4,6 +4,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const options = @import("self_test_options");
 const crash_report = @import("crash_report.zig");
+const usb_console = @import("usb_console.zig");
 const hal = microzig.hal;
 const systick = microzig.cpu.peripherals.systick;
 
@@ -23,19 +24,35 @@ pub const led: hal.gpio.Pin = .{ .port = .a, .number = 17 };
 /// Each test has this as its root `panic`, for a record of the message.
 pub const panic = std.debug.FullPanic(crash_report.panic);
 
+/// For `microzig_options.interrupts.USB` of each test whose console mode is not `.off`.
+pub const usb_interrupt = usb_console.interrupt;
+
+pub const Test = struct {
+    name: []const u8,
+    /// Starts the test's record.
+    magic: u32,
+    console: usb_console.Mode,
+};
+
 /// Each test calls this from its root `init`, which replaces the HAL's own, to catch a hang there as
-/// well. `magic` starts the test's record. Returns only if the previous run did not hang or panic.
-pub fn init(magic: u32) void {
-    if (crash_report.start(region, magic)) {
+/// well. Returns only if the previous run did not hang or panic. The console does not wait for a host.
+pub fn init(comptime config: Test) void {
+    if (crash_report.start(region, config.magic)) {
         if (returns_to_bootloader) microzig.board.reset_to_bootloader();
         show_crash();
     }
     hal.init();
+    if (config.console != .off) usb_console.start(config.name, config.console);
 }
+
+/// Keeps USB from the CPU until `end`, for a section that counts cycles or has a deadline. Only in a test with
+/// the console mode `.windows`. A command of the host waits for the end, so keep it well under a second.
+pub const quiet = usb_console.quiet;
 
 /// `step` is an enum value of the test. Its number goes into the record of a hang; 0 is the startup.
 /// Gives the test about 16 s until the next call.
 pub fn enter(step: anytype) void {
+    if (usb_console.is_used) usb_console.step.store(@tagName(step), .monotonic);
     crash_report.enter(@backingInt(step));
 }
 
@@ -57,6 +74,7 @@ pub fn finish(comptime Step: type, record: anytype, required: u32, time_works: b
     const bytes: *const [record_pages * hal.flash.page_size]u8 = @ptrCast(record);
     record.checksum = std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]);
     const passed = write(bytes) and record.fail == 0 and record.pass == required;
+    if (usb_console.is_used) usb_console.state.store(if (passed) .passed else .failed, .monotonic);
     blink(Step, passed, time_works);
 }
 
@@ -101,6 +119,7 @@ fn blink(comptime Step: type, passed: bool, time_works: bool) noreturn {
     while (true) : (blinks +|= 1) {
         // Open the drive that holds the record, so the next image needs no button press.
         if (returns_to_bootloader and blinks == 4) {
+            usb_console.stop();
             crash_report.stop();
             microzig.board.reset_to_bootloader();
         }

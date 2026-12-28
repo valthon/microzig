@@ -84,7 +84,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(example.file),
         });
 
-        if (example.uses_bootloader_request) fw.exe.root_module.addImport("bootloader_request", b.createModule(.{
+        // The self-tests use it in their console.
+        if (example.uses_bootloader_request or example.self_test) fw.exe.root_module.addImport("bootloader_request", b.createModule(.{
             .root_source_file = b.dependency("example_support", .{}).path("bootloader_request.zig"),
         }));
         if (example.self_test) fw.exe.root_module.addOptions("self_test_options", self_test_options);

@@ -130,6 +130,8 @@ const Counts = struct {
     }
 
     fn start_from(counts: *Counts, register: usize, direction: @FieldType(dmac.Stream, "direction")) !void {
+        const window = self_test.quiet();
+        defer window.end();
         const ring = counts.ring;
         counts.* = .{ .ring = ring, .expected = trigger_timer.count() };
         // Far from every value that the ring can store.
@@ -627,6 +629,8 @@ pub fn check_late(results: *Results) void {
 /// Lets the interrupt of one half come late, and returns whether the ring paused. `latency` is the time from
 /// the target to the return of `on_half`, as the last case had it.
 fn run_late(results: *Results, counts: *Counts, aim: Aim, latency: *i32) ?bool {
+    const window = self_test.quiet();
+    defer window.end();
     var before: Counts = undefined;
     var other_end: u32 = undefined;
     var unmasked: u32 = undefined;

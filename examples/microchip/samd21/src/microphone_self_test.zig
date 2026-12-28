@@ -14,7 +14,10 @@ pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
-    .interrupts = .{ .DMAC = .{ .c = dmac.interrupt } },
+    .interrupts = .{
+        .DMAC = .{ .c = dmac.interrupt },
+        .USB = self_test.usb_interrupt,
+    },
 };
 comptime {
     _ = microzig.export_startup();
@@ -170,7 +173,7 @@ fn ok(result: anytype) bool {
 }
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "microphone", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -238,14 +241,22 @@ fn read() bool {
     return !gap;
 }
 
+/// The console must not delay either end of the measured time.
+fn end_of_read(passed: *bool) u64 {
+    const window = self_test.quiet();
+    defer window.end();
+    if (!read()) passed.* = false;
+    return hal.time.get_ticks();
+}
+
 fn has_the_rate() bool {
     const halves = 64;
-    var passed = read();
-    const start = hal.time.get_ticks();
-    for (0..halves) |_| {
+    var passed = true;
+    const start = end_of_read(&passed);
+    for (1..halves) |_| {
         if (!read()) passed = false;
     }
-    const cycles: u32 = @truncate(hal.time.get_ticks() - start);
+    const cycles: u32 = @truncate(end_of_read(&passed) - start);
     record.half_cycles = cycles / halves;
     // Both clocks are the same one. But the bits decide which lines of the flash cache a `read` uses, and right after
     // the start they differ most from later ones. So the first `read` can take thousands of cycles more than the last.
@@ -258,6 +269,8 @@ fn measures_read() bool {
         if (!read()) return false;
         // A half lasts 15.02 ms, so the next one has ended by then.
         hal.time.sleep_ms(15);
+        const window = self_test.quiet();
+        defer window.end();
         const start = self_test.cycle_counter();
         const passed = read();
         const cycles = self_test.cycles_since(start);
@@ -345,6 +358,8 @@ fn goes_on_after_pauses() bool {
 }
 
 fn pause(us: u32) hal.pdm_microphone.ReadError!?PauseFault {
+    const window = self_test.quiet();
+    defer window.end();
     _ = try Microphone.read(&samples, 100_000);
     const before = Microphone.status();
     // `read` returned early in a half, so two of them end in this time.

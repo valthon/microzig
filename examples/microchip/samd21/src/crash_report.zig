@@ -119,6 +119,17 @@ pub fn panic(message: []const u8, return_address: ?usize) noreturn {
     microzig.cpu.interrupt.disable_interrupts();
     trace.panic_address = @intCast(return_address orelse @returnAddress());
     set_text(message);
+    reset();
+}
+
+/// Ends the test as a hang would, with `reason` as the text. `leave` runs before the reset.
+pub fn abort(reason: []const u8, leave: *const fn () void) noreturn {
+    set_text(reason);
+    leave();
+    reset();
+}
+
+fn reset() noreturn {
     microzig.cpu.dsb();
     // DS 18.6.2.4. Any value but the key resets at once.
     wdt.CLEAR.write_raw(0);

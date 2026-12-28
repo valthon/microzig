@@ -10,7 +10,10 @@ const DatagramDevice = microzig.drivers.base.DatagramDevice;
 
 pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
-pub const microzig_options: microzig.Options = .{ .hal = .{ .clock = self_test.clock } };
+pub const microzig_options: microzig.Options = .{
+    .hal = .{ .clock = self_test.clock },
+    .interrupts = .{ .USB = self_test.usb_interrupt },
+};
 comptime {
     _ = microzig.export_startup();
 }
@@ -133,7 +136,7 @@ fn LoopBack(comptime rate_hz: u32, comptime mode: spi.Mode, comptime dma_thresho
 }
 
 pub fn init() void {
-    self_test.init(magic);
+    self_test.init(.{ .name = "spi", .magic = magic, .console = .windows });
 }
 
 pub fn main() void {
@@ -301,6 +304,8 @@ fn measure_long_transfer(comptime Bus: type) u32 {
 }
 
 fn measure(comptime Bus: type, length: usize) u32 {
+    const window = self_test.quiet();
+    defer window.end();
     const start = hal.time.get_ticks();
     if (!ok(Bus.transceive(reference[0..length], buffer[0..length]))) return 0;
     return @truncate(hal.time.get_ticks() - start);
@@ -317,6 +322,8 @@ fn rates_fit() bool {
 }
 
 fn writes_two_blocks() bool {
+    const window = self_test.quiet();
+    defer window.end();
     const Bus = LoopBack(8_000_000, .mode0, spi.dma_threshold);
     if (!initialized(Bus)) return false;
     defer Bus.deinit();
