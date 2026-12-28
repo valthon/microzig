@@ -2,9 +2,11 @@
 //! F) that need no board: the two modes and their parts, the classes and their fixed scalars, the
 //! pair counts, Welch's t of the first and second order from streamed moments with its degenerate
 //! case, the cropped statistic, the gates' verdicts, the positive controls' delay and its keying,
-//! G3's A/A steps, the controls' delay sweeps and the pass. `build.zig` imports this file and its
-//! `test` step runs the tests below.
+//! G3's A/A steps, the controls' delay sweeps, the pass, and the secret qualification's
+//! configurations and verdict. `build.zig` imports this file and its `test` step runs the tests
+//! below.
 const std = @import("std");
+const kat_rules = @import("ecc_kat_rules.zig");
 const P256 = std.crypto.ecc.P256;
 
 /// |t| at or over this is a timing difference between the two sides (the CC310's threshold,
@@ -14,9 +16,22 @@ pub const threshold = 4.5;
 /// the calibration batch of G3's cropped statistic.
 pub const pairs = 256;
 
-/// The two images: `main` runs G2, G3, F1, F3 and the Q-window wipe check; `f2` runs F2 and its
-/// control, which alone take longer than the rest (docs/design/esp-ecc-blinding.md, F).
-pub const Mode = enum { main, f2 };
+/// The images: `main` runs G2, G3, F1, F3 and the Q-window wipe check; `f2` runs F2 and its
+/// control, which alone take longer than the rest (docs/design/esp-ecc-blinding.md, F);
+/// `qualify` is the secret qualification of a key: G2, G3, then per configuration F2, its
+/// control, F3 and the secret holds, and each configuration's `secret_max_us`
+/// (docs/design/esp-ecc-blinding.md, Evidence, Qualification, per key).
+pub const Mode = enum { main, f2, qualify };
+
+/// How the blinded path drives the engine: `blinded` alone, or `blinded_secure` with the H2's
+/// `SECURITY_MODE` set in both calls (decision 2; H2 TRM v1.2 §20.4.3).
+pub const Config = enum { blinded, blinded_secure };
+
+/// The configurations a qualification image measures: both, interleaved pair by pair, in an H2
+/// image built with the security mode; blinding alone otherwise.
+pub fn configs(security_mode: bool) []const Config {
+    return if (security_mode) &.{ .blinded, .blinded_secure } else &.{.blinded};
+}
 
 /// Pairs of each G3 series. Set for bench #18 from a fit that took each control step's t to have
 /// unit variance, which G3's noise does not give (docs/design/esp-ecc-blinding.md, G3, Pair
@@ -333,6 +348,27 @@ pub fn delay_key(keying: Keying, k: *const [32]u8, coin: u1) [32]u8 {
     return key;
 }
 
+/// The order of every series of timed pairs (G3's base, control and A/A series, F2 and its
+/// control; docs/design/esp-ecc-blinding.md, G3, Pass order). For pair `i`, `engine.prepare(i)`
+/// draws its inputs and gives the side timed first, or null to end the series; then
+/// `engine.warm_up()` runs the pass's call once on fresh inputs, untimed, or gives false to end
+/// the series; then the pair's two timed passes, `engine.pass(side)`, run back to back; then
+/// `engine.record(i, samples)` streams, stores or prints them, or gives false to end the series.
+/// Nothing runs between the two passes but the loop, so the second pass finds the cache as the
+/// first left it: on the ESP32-H2, streaming there sent the second pass cold (bench #23). The
+/// warm-up comes last before the first pass, so that each pass follows the same call whichever
+/// side is timed first. False when the series ended early.
+pub fn run_pairs(comptime Sample: type, engine: anytype, n: usize) bool {
+    for (0..n) |i| {
+        const first = engine.prepare(i) orelse return false;
+        if (!engine.warm_up()) return false;
+        var samples: [2]Sample = undefined;
+        for ([_]u1{ first, first ^ 1 }) |at| samples[at] = engine.pass(at) orelse return false;
+        if (!engine.record(i, samples)) return false;
+    }
+    return true;
+}
+
 /// The positive controls' delay: at least `delay` cycles of `Clock.read()` when bit 0 of `key` is
 /// set. Every call loads the key's last byte and branches on its bit 0, whatever the delay, so a
 /// delay of 0 still runs the load and the branch. `Clock.branch(bit)` is told the bit the branch
@@ -486,8 +522,9 @@ pub fn cheaper(blinded: Cost, software: Cost) bool {
 }
 
 /// The parts of a run, as a stop's line names them: `gates`, `f1`, `f3` and `q_wipe` in that
-/// order in `main`, `f2` and `f2_control` in `f2`.
-pub const Part = enum { gates, f1, f3, q_wipe, f2, f2_control };
+/// order in `main`, `f2` and `f2_control` in `f2`; `gates`, `f2`, `f2_control`, `f3` and
+/// `secret_hold` in `qualify`.
+pub const Part = enum { gates, f1, f3, q_wipe, f2, f2_control, secret_hold };
 
 /// The parts of the feasibility verdict, each as the design's Pass states it.
 pub const Verdict = struct {
@@ -533,6 +570,11 @@ pub const Verdict = struct {
                 "results_match",       "q_control_kept",              "q_wiped",             "no_faults",
             },
             .f2 => &.{ "f2_ran", "f2_control_ran", "f2", "f2_control_detected", "results_match", "no_faults" },
+            // The configurations' own parts are in `Secret`.
+            .qualify => &.{
+                "gates_ran",           "g2",                          "g2_control_fails", "g3",        "g3_aa_passes",
+                "g3_control_detected", "g3_control_cropped_detected", "results_match",    "no_faults",
+            },
         };
     }
 
@@ -541,6 +583,7 @@ pub const Verdict = struct {
         return switch (mode) {
             .main => self.gates_ran and self.f1_ran and self.f3_ran and self.q_wipe_ran,
             .f2 => self.f2_ran and self.f2_control_ran,
+            .qualify => self.gates_ran,
         };
     }
 
@@ -557,6 +600,48 @@ pub const Verdict = struct {
     }
 };
 
+/// One configuration's part of the secret qualification of a key.
+pub const Secret = struct {
+    /// Each part ran to its end.
+    f2_ran: bool = false,
+    f2_control_ran: bool = false,
+    f3_ran: bool = false,
+    holds_ran: bool = false,
+    /// F2: every class under the threshold in both orders.
+    f2: bool = false,
+    /// F2's point class under the threshold in both orders: whether the key may take a secret
+    /// point at all (docs/design/esp-ecc-blinding.md, Secret point).
+    point: bool = false,
+    /// F2's control within its target.
+    f2_control_detected: bool = false,
+    /// F3: blinded means below software's for every operation.
+    f3: bool = false,
+    /// The largest interval of one secret `run` on the blinded path, and the largest secret hold
+    /// with an injected fault and its software retry, in microseconds.
+    run_max_us: u64 = 0,
+    retry_max_us: u64 = 0,
+
+    pub fn complete(self: Secret) bool {
+        return self.f2_ran and self.f2_control_ran and self.f3_ran and self.holds_ran;
+    }
+
+    /// What a record entry would carry, as `public_max_us` (`ecc_kat_rules.cost_us`): the larger
+    /// figure, rounded up to a microsecond.
+    pub fn secret_max_us(self: Secret) u32 {
+        return kat_rules.cost_us(@max(self.run_max_us, self.retry_max_us));
+    }
+
+    /// The key qualifies for secret requests in this configuration: `shared`, the run's own parts
+    /// (F0 on the chip, every compared result matching, no fault but the injected ones), passed;
+    /// every part of the configuration ran to its end; every class, the point class with them,
+    /// passed both orders; the control detected; blinding was faster than software; and both cost
+    /// figures were measured.
+    pub fn qualifies(self: Secret, shared: bool) bool {
+        return shared and self.complete() and self.f2 and self.point and self.f2_control_detected and
+            self.f3 and self.run_max_us != 0 and self.retry_max_us != 0;
+    }
+};
+
 /// How a run ends before it completes: the operator's abort line on the console, or the
 /// wall-clock limit. Either ends it as completion does, in the idle loop that repeats the report
 /// with a ready line.
@@ -566,12 +651,14 @@ pub const Stop = enum { abort, time_limit };
 /// key included, is ignored.
 pub const abort_command = "abort";
 
-/// A mode's wall-clock limit from its start, in microseconds: well above its expected length
-/// (docs/design/esp-ecc-blinding.md, Evidence, F, Stop).
-pub fn time_limit_us(mode: Mode) u64 {
+/// A mode's wall-clock limit from its start, in microseconds, for `config_count`
+/// configurations: well above its expected length (docs/design/esp-ecc-blinding.md, Evidence, F,
+/// Stop). Only `qualify` measures more than one configuration.
+pub fn time_limit_us(mode: Mode, config_count: usize) u64 {
     const minutes: u64 = switch (mode) {
         .main => 75,
         .f2 => 120,
+        .qualify => 210 * @as(u64, config_count),
     };
     return minutes * 60 * std.time.us_per_s;
 }
@@ -779,8 +866,8 @@ test "each mode passes only with every part it needs, each run to its end" {
 }
 
 test "only the whole abort line or the time limit stops a run" {
-    inline for (comptime std.enums.values(Mode)) |mode| {
-        const limit = time_limit_us(mode);
+    inline for (comptime std.enums.values(Mode)) |mode| for (1..3) |config_count| {
+        const limit = time_limit_us(mode, config_count);
         try testing.expectEqual(Stop.abort, stop_for("abort", 0, limit).?);
         try testing.expectEqual(Stop.abort, stop_for("abort", limit, limit).?);
         for ([_][]const u8{ "", "a", "abor", "aborted", "abort now", "ABORT", "stats" }) |line| {
@@ -789,8 +876,46 @@ test "only the whole abort line or the time limit stops a run" {
         try testing.expect(stop_for(null, limit - 1, limit) == null);
         try testing.expectEqual(Stop.time_limit, stop_for(null, limit, limit).?);
         try testing.expectEqual(Stop.time_limit, stop_for("stats", limit, limit).?);
+    };
+    try testing.expect(time_limit_us(.f2, 1) > time_limit_us(.main, 1));
+    try testing.expect(time_limit_us(.qualify, 1) > time_limit_us(.f2, 1));
+    try testing.expectEqual(2 * time_limit_us(.qualify, 1), time_limit_us(.qualify, 2));
+}
+
+test "a qualification image measures the security mode only when built with it" {
+    try testing.expectEqualSlices(Config, &.{.blinded}, configs(false));
+    try testing.expectEqualSlices(Config, &.{ .blinded, .blinded_secure }, configs(true));
+}
+
+test "a configuration qualifies only with every part, the point class and both costs" {
+    const all: Secret = .{
+        .f2_ran = true,
+        .f2_control_ran = true,
+        .f3_ran = true,
+        .holds_ran = true,
+        .f2 = true,
+        .point = true,
+        .f2_control_detected = true,
+        .f3 = true,
+        .run_max_us = 30_000,
+        .retry_max_us = 250_000,
+    };
+    try testing.expect(all.qualifies(true));
+    try testing.expect(!all.qualifies(false));
+    try testing.expectEqual(250_001, all.secret_max_us());
+    inline for (@typeInfo(Secret).@"struct".field_names) |name| {
+        var missing = all;
+        @field(missing, name) = if (@TypeOf(@field(all, name)) == bool) false else 0;
+        try testing.expect(!missing.qualifies(true));
     }
-    try testing.expect(time_limit_us(.f2) > time_limit_us(.main));
+    // A failing point class alone keeps the key from secret points, whatever the rest says.
+    var no_point = all;
+    no_point.point = false;
+    try testing.expect(!no_point.qualifies(true));
+    // The run's interval decides when it is the larger.
+    var slow_run = all;
+    slow_run.run_max_us = 300_000;
+    try testing.expectEqual(300_001, slow_run.secret_max_us());
 }
 
 test "streamed moments give the two-pass t of both orders" {
@@ -1032,6 +1157,104 @@ test "G3's A/A step counts the control's branches and clock reads, its spins ind
     try testing.expectEqual(0xa4, key[31]);
     try testing.expectEqual(0xa5, delay_key(.coin, &k, 1)[31]);
     try testing.expectEqual(0xa5, delay_key(.class, &k, 0)[31]);
+}
+
+/// A series' engine for the tests that logs every call: what a timed gate's prepare, warm-up,
+/// pass and record would do on the chip.
+const CallLog = struct {
+    const Call = union(enum) { prepare: usize, warm_up, pass: u1, record: [2]u32 };
+
+    calls: [64]Call = undefined,
+    len: usize = 0,
+    firsts: []const u1,
+    /// The pair whose prepare, or whose pass on this side, gives null; or whose warm-up or record
+    /// gives false.
+    fail_prepare: ?usize = null,
+    fail_warm_up: ?usize = null,
+    fail_pass: ?struct { pair: usize, side: u1 } = null,
+    fail_record: ?usize = null,
+    pair: usize = 0,
+
+    fn log(self: *CallLog, call: Call) void {
+        self.calls[self.len] = call;
+        self.len += 1;
+    }
+
+    pub fn prepare(self: *CallLog, i: usize) ?u1 {
+        self.log(.{ .prepare = i });
+        self.pair = i;
+        if (self.fail_prepare == i) return null;
+        return self.firsts[i];
+    }
+
+    pub fn warm_up(self: *CallLog) bool {
+        self.log(.warm_up);
+        return self.fail_warm_up != self.pair;
+    }
+
+    pub fn pass(self: *CallLog, which: u1) ?u32 {
+        self.log(.{ .pass = which });
+        if (self.fail_pass) |at| if (at.pair == self.pair and at.side == which) return null;
+        // A sample that names its pair and side, so that the test sees where it was recorded.
+        return @as(u32, @intCast(self.pair)) * 10 + which;
+    }
+
+    pub fn record(self: *CallLog, i: usize, samples: [2]u32) bool {
+        std.debug.assert(i == self.pair);
+        self.log(.{ .record = samples });
+        return self.fail_record != i;
+    }
+};
+
+test "a timed pair's two passes run back to back after one warm-up, recorded only after the second" {
+    const firsts = [_]u1{ 1, 0, 1 };
+    var engine: CallLog = .{ .firsts = &firsts };
+    try testing.expect(run_pairs(u32, &engine, firsts.len));
+    try testing.expectEqual(5 * firsts.len, engine.len);
+    for (firsts, 0..) |first, i| {
+        const calls = engine.calls[5 * i ..][0..5];
+        try testing.expectEqual(CallLog.Call{ .prepare = i }, calls[0]);
+        // One untimed warm-up, the last call before the first pass, so that the first pass
+        // follows the pass's own call as the second does, whichever side is first.
+        try testing.expectEqual(CallLog.Call.warm_up, calls[1]);
+        // The two passes, in the pair's order, with nothing between them: no record, which is
+        // where the samples are streamed, no prepare and no second warm-up.
+        try testing.expectEqual(CallLog.Call{ .pass = first }, calls[2]);
+        try testing.expectEqual(CallLog.Call{ .pass = first ^ 1 }, calls[3]);
+        // Both samples, by side whatever the order they were taken in.
+        const pair: u32 = @intCast(i);
+        try testing.expectEqual(CallLog.Call{ .record = .{ pair * 10, pair * 10 + 1 } }, calls[4]);
+    }
+}
+
+test "a series of timed pairs ends at a failed prepare, warm-up, pass or record, recording no partial pair" {
+    const firsts = [_]u1{ 0, 1, 0 };
+    {
+        var engine: CallLog = .{ .firsts = &firsts, .fail_prepare = 1 };
+        try testing.expect(!run_pairs(u32, &engine, firsts.len));
+        try testing.expectEqual(6, engine.len);
+        try testing.expectEqual(CallLog.Call{ .prepare = 1 }, engine.calls[5]);
+    }
+    {
+        // Pair 1's warm-up fails: neither of its passes runs.
+        var engine: CallLog = .{ .firsts = &firsts, .fail_warm_up = 1 };
+        try testing.expect(!run_pairs(u32, &engine, firsts.len));
+        try testing.expectEqual(7, engine.len);
+        try testing.expectEqual(CallLog.Call.warm_up, engine.calls[6]);
+    }
+    {
+        // The second pass of pair 1 fails: its first sample is never recorded.
+        var engine: CallLog = .{ .firsts = &firsts, .fail_pass = .{ .pair = 1, .side = 0 } };
+        try testing.expect(!run_pairs(u32, &engine, firsts.len));
+        try testing.expectEqual(9, engine.len);
+        try testing.expectEqual(CallLog.Call{ .pass = 1 }, engine.calls[7]);
+        try testing.expectEqual(CallLog.Call{ .pass = 0 }, engine.calls[8]);
+    }
+    {
+        var engine: CallLog = .{ .firsts = &firsts, .fail_record = 0 };
+        try testing.expect(!run_pairs(u32, &engine, firsts.len));
+        try testing.expectEqual(5, engine.len);
+    }
 }
 
 test "F2's control passes at or below its target" {

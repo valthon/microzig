@@ -170,10 +170,11 @@ pub fn main() !void {
 /// the command line's buffer whole.
 var kat_report: [if (crypto_options.kat) cli.out.capacity - kat_header_max else 0]u8 = undefined;
 var kat_len: usize = 0;
-const feasibility_mode: ecc_feasibility_rules.Mode = if (crypto_options.feasibility_f2) .f2 else .main;
+const feasibility_mode: ecc_feasibility_rules.Mode = if (crypto_options.feasibility_qualify) .qualify else if (crypto_options.feasibility_f2) .f2 else .main;
 const kat_suite = if (!crypto_options.feasibility) "ecc_kat" else switch (feasibility_mode) {
     .main => "ecc_feasibility",
     .f2 => "ecc_feasibility_f2",
+    .qualify => "ecc_qualify",
 };
 const kat_header_max = console.report_header_max + kat_suite.len;
 

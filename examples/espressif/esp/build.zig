@@ -2492,7 +2492,12 @@ fn add_openthread_examples(
     const table = b.addWriteFiles().add("openthread_cli_partitions.bin", &partition_table_with("openthread", 0x5000, 0x100000));
     ecc_binding.check_record(&esp_whole_multiply_record);
     const Role = enum { ftd, mtd };
-    const OpenThreadExample = struct { name: []const u8, role: Role, crypto: ThreadCrypto = .{}, targets: []const TargetEnum };
+    const OpenThreadExample = struct {
+        name: []const u8,
+        role: Role,
+        crypto: ThreadCrypto = .{},
+        targets: []const TargetEnum,
+    };
     const all_targets: []const TargetEnum = &.{ .esp32_h2, .esp32_c6, .xiao_esp32_c6 };
     for ([_]OpenThreadExample{
         .{ .name = "openthread_cli_ftd", .role = .ftd, .targets = all_targets },
@@ -2504,6 +2509,12 @@ fn add_openthread_examples(
         // Evidence, F), which the design runs on the ESP32-C6 only: F2 has its own image.
         .{ .name = "openthread_ecc_feasibility", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true }, .targets = &.{.xiao_esp32_c6} },
         .{ .name = "openthread_ecc_feasibility_f2", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true, .feasibility_f2 = true }, .targets = &.{.xiao_esp32_c6} },
+        // The secret qualification of a key (docs/design/esp-ecc-blinding.md, Evidence,
+        // Qualification, per key). The `_secure` image, the H2's only, also measures blinding with
+        // the ECC security mode, interleaved with blinding alone (decision 2): a build option of
+        // this image, not a shipped default.
+        .{ .name = "openthread_ecc_qualify", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true, .feasibility_qualify = true }, .targets = &.{ .esp32_h2, .xiao_esp32_c6 } },
+        .{ .name = "openthread_ecc_qualify_secure", .role = .ftd, .crypto = .{ .kat = true, .feasibility = true, .feasibility_qualify = true, .ecc_security_mode = true }, .targets = &.{.esp32_h2} },
     }) |example| {
         const name = example.name;
         const role = example.role;
@@ -2560,6 +2571,9 @@ const ThreadCrypto = struct {
     feasibility: bool = false,
     /// The feasibility mode F2.
     feasibility_f2: bool = false,
+    /// The feasibility mode that qualifies a key's secret path.
+    feasibility_qualify: bool = false,
+    ecc_security_mode: bool = false,
 };
 
 /// Binds an OpenThread image's ECC whole multiplication from the record
@@ -2584,6 +2598,8 @@ fn add_thread_crypto_options(
     options.addOption(bool, "kat", crypto.kat);
     options.addOption(bool, "feasibility", crypto.feasibility);
     options.addOption(bool, "feasibility_f2", crypto.feasibility_f2);
+    options.addOption(bool, "feasibility_qualify", crypto.feasibility_qualify);
+    options.addOption(bool, "ecc_security_mode", crypto.ecc_security_mode);
     options.addOption(?u32, "secret_max_us", binding.secret_max_us);
     options.addOption(?u32, "public_max_us", binding.public_max_us);
     options.addOption(?u16, "revision", binding.revision);

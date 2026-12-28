@@ -44,6 +44,17 @@ pub fn chip_revision() u16 {
     };
 }
 
+comptime {
+    if (options.ecc_security_mode and (!options.kat or microzig.hal.compatibility.chip != .esp32_h2))
+        @compileError("the ECC security mode is a build option of the ESP32-H2 qualification image only");
+}
+
+/// The qualification image's configuration (docs/design/esp-ecc-blinding.md, decision 2), in an
+/// image built with `ecc_security_mode`: while true, `secret` requests go through
+/// `hal.ecc.multiply_blinded_security_mode`. Every other image has no such setting, and its
+/// blinded path never sets the security mode.
+pub var security_mode: if (options.ecc_security_mode) bool else void = if (options.ecc_security_mode) false else {};
+
 const Engine = struct {
     pub const Point = ecc.Point(.p256);
 
@@ -52,7 +63,11 @@ const Engine = struct {
     }
 
     pub const Rng = ecc.Rng;
-    pub const multiply_blinded = ecc.multiply_blinded;
+
+    pub fn multiply_blinded(scalar: *const [32]u8, point: *const [64]u8, rng: Rng, out: *[64]u8) (ecc.BlindedError || error{UnsupportedRevision})!void {
+        if (comptime options.ecc_security_mode) if (security_mode) return ecc.multiply_blinded_security_mode(scalar, point, rng, out);
+        return ecc.multiply_blinded(scalar, point, rng, out);
+    }
 
     pub const revision = chip_revision;
 };

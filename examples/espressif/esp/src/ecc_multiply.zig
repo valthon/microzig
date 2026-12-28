@@ -94,11 +94,13 @@ pub const BlindedOutcome = union(enum) {
 /// - `Busy`: another caller owns the accelerator, after the draw and before anything was
 ///   written. Software takes the request, as for a mode the image does not bind.
 /// - `Timeout`, `InvalidPoint`: a fault of the accelerator, as for `outcome_of`.
+/// - `UnsupportedRevision`: the H2 security-mode variant on a revision before 1.2, before
+///   anything was drawn; only the qualification image calls it. Software takes the request.
 pub fn blinded_outcome_of(err: anytype, status: c_int) BlindedOutcome {
     return switch (err) {
         error.InvalidScalar => .invalid_input,
         error.RngFailed => .{ .rng_failed = if (status != 0) status else ecp_random_failed },
-        error.Busy => .unavailable,
+        error.Busy, error.UnsupportedRevision => .unavailable,
         error.Timeout => .hardware_fault,
         error.InvalidPoint => .hardware_fault,
     };
@@ -181,7 +183,7 @@ const testing = std.testing;
 const Fake = struct {
     pub const Point = struct { x: [32]u8, y: [32]u8 };
     pub const Error = error{ Timeout, InvalidPoint, InvalidScalar, Busy };
-    pub const BlindedError = error{ InvalidScalar, RngFailed, Busy, InvalidPoint, Timeout };
+    pub const BlindedError = error{ InvalidScalar, RngFailed, Busy, InvalidPoint, Timeout, UnsupportedRevision };
     pub const Rng = struct { context: *anyopaque, fill: *const fn (*anyopaque, []u8) error{RngFailed}!void };
     var calls: u32 = 0;
     var answer: Error!Point = undefined;
@@ -370,6 +372,7 @@ test "every blinded engine error has its answer and leaves the output alone" {
     const cases = [_]struct { Fake.BlindedError, BlindedOutcome }{
         .{ error.InvalidScalar, .invalid_input },
         .{ error.Busy, .unavailable },
+        .{ error.UnsupportedRevision, .unavailable },
         .{ error.Timeout, .hardware_fault },
         .{ error.InvalidPoint, .hardware_fault },
     };

@@ -19,9 +19,13 @@ pub const Key = struct {
 };
 
 /// What one run measured under exactly its key, on one chip revision: `public_max_us` is the
-/// largest hold of a `public` request with its software retry, in microseconds, so never zero;
-/// `secret_max_us`, the same for a `secret` request on the blinded path, is null unless the key's
-/// secret qualification passed (its `qualify secret` line's `secret_max_us`).
+/// largest hold of a `public` request with its software retry, in microseconds, so never zero.
+/// `secret_max_us` is null unless the key's secret qualification passed, and is then its `qualify
+/// secret` line's `secret_max_us`: the largest secret `mbedtls_ecp_mul` that qualification
+/// measured on the blinded path, alone or as a hold with its software retry. It does not cover a
+/// secret muladd term, whose fault retry is the whole muladd in software (`ecp_provider.c`
+/// `dispatch_muladd`) and whose hold no run has measured (docs/design/esp-ecc-blinding.md, Timing
+/// budget).
 /// `revision` is the eFuse wafer version of the chip the run was on, as ESP-IDF numbers it,
 /// major * 100 + minor (`efuse_hal_chip_revision`). The KAT image prints both, in its
 /// `public_max_us` and `build_key` lines.

@@ -115,15 +115,22 @@ to a new file or to an existing one).
   call `multiply_blinded`; the debug-key comparison becomes a constant-time comparison.
 - `examples/espressif/esp/src/ecc_multiply.zig:Whole`, done: `run_blinded` beside `run`, the
   engine's blinded call with the request's RNG; `BlindedOutcome.rng_failed` carries the status; the
-  tally counts the blinded path's outcomes, `rng_failed` among them.
+  tally counts the blinded path's outcomes, `rng_failed` among them. `UnsupportedRevision`, which
+  only the security-mode variant returns, is `unavailable`.
 - `examples/espressif/esp/src/ecc_provider.zig`, done: `run`, `deployed_run` and `kat_run` take
   the `provider.Rng`; the adapter's RNG context keeps the C status (RNG contract); `deployed_run`
   sends a `secret` request to `blinded_run` where the binding holds a secret cost and the image is
-  not the KAT image (`serves_secret`).
+  not the KAT image (`serves_secret`). In an image built with `ecc_security_mode` (the H2
+  qualification image only; any other image refuses the option at compile time) `security_mode`
+  sends `blinded_run` to `multiply_blinded_security_mode` while it is set; no other image has the
+  setting.
 - `examples/espressif/esp/src/ecc_binding.zig:Entry`, done: gains `secret_max_us`, refused at zero
   and under Debug.
-- `examples/espressif/esp/src/ecc_kat.zig`, `ecc_kat_rules.zig` (existing), planned: the gates, the
-  feasibility mode and the secret qualification (Evidence).
+- `examples/espressif/esp/src/ecc_feasibility.zig`, `ecc_feasibility_rules.zig`, done: the gates
+  and the feasibility modes on the C6, and the `qualify` mode, the secret qualification of a key on
+  the C6 and the H2, built as `openthread_ecc_qualify` (both chips) and
+  `openthread_ecc_qualify_secure` (H2, with `ecc_security_mode`) (Evidence, Qualification, per
+  key). `ecc_kat.zig` keeps the public qualification and declines `secret` requests.
 
 ## Invariants
 
@@ -202,7 +209,7 @@ point of every secret request as secret, and the dispatcher classifies without r
 
 | Rule | How |
 | --- | --- |
-| When unmasked `P` is accepted | Only on a key whose whole-call qualification passes the point class: a fixed `P` against a fresh valid `P` per call, a fresh uniformly random scalar on both sides, 256 interleaved pairs, first-order Welch \|t\| < 4.5 and second-order (dudect's centred squares) \|t\| < 4.5 (Evidence) |
+| When unmasked `P` is accepted | Only on a key whose whole-call qualification passes the point class: a fixed `P` against a fresh valid `P` per call, a fresh uniformly random scalar on both sides, F2's interleaved pairs (`f2_pairs`, the count F2's control needs, in place of the CC310's 256), first-order Welch \|t\| < 4.5 and second-order (dudect's centred squares) \|t\| < 4.5 (Evidence) |
 | A key that fails it | Binds no secret entry: the key does not qualify for secret points (EC-JPAKE), and since the dispatcher cannot tell a secret point from a public one, there is no scalar-only service to fall back to silently. The numbers go to David |
 | Masking the point | Designed only after such a failure: an affine re-randomisation such as `r·(P + T) − r·T` with a random point `T`, which needs a constant-time point addition in `p256-ct` and a third accelerator call |
 | Checks on `P` | `p256-ct` only: the dispatcher's curve check through the bridge's `ecp_checks.valid_affine`, the SMP's peer check; never `hal.ecc`'s `canonical` or another variable-time check |
@@ -477,7 +484,7 @@ policy, not a fallback for an unqualified or failing RNG. SMP has no software pa
 | One accelerator call | not documented; measured | No TRM states a latency (C6 TRM v1.2 §20.4, H2 TRM v1.2 §20.4). H2 §20.4.3: constant latency per operation in the security mode, at the maximum runtime; ESP-IDF v6.1.1 `esp_ecc.c` says it "increases the time taken (by almost 50%)". |
 | Poll bound | the HAL's iteration bound per call, then `Timeout` | `ecc.zig:calculate`; two waits per request |
 | Prepare | not documented: the multiply instruction's latency is in neither TRM | measured by Gate G3 |
-| `secret_max_us` | the largest of the qualification's secret runs and secret holds with an injected fault and its software retry, rounded up to a microsecond | the same meaning as ESP's `public_max_us` (`ecc_kat.zig`, the `qualify public` line); a maximum over the sample on a randomized-latency engine, not a bound, as `public_max_us` is |
+| `secret_max_us` | the largest of the qualification's secret `mbedtls_ecp_mul` runs and holds with an injected fault and its software retry, rounded up to a microsecond. Not the largest hold of every secret request: a secret muladd term's fault retry is the whole muladd in Mbed TLS software (`ecp_provider.c` `dispatch_muladd`), slower than a software multiplication (on the ESP32-H2, bench #15's software `zkp_muladd` against its software `peer_mul`), and no qualification measures that hold | the same meaning as ESP's `public_max_us` (`ecc_kat.zig`, the `qualify public` line) for `mbedtls_ecp_mul`; a maximum over the sample on a randomized-latency engine, not a bound, as `public_max_us` is. The secret muladd hold is unmeasured; the bridge reads the cost only as present or absent (`microzig_ecp_has_multiply`) |
 
 ### Spec rules
 
@@ -514,7 +521,7 @@ row is done but `selftest_ecc.zig`'s, which is planned, and the EFR32MG24 row, w
 | `ecc_provider.zig` `run`, `deployed_run`, `kat_run`, `blinded_run` | `Rng` discarded; secret declined | `Rng` passed to `kat_run`; `blinded_run` serves a secret request on the blinded path with the request's `Rng`, wrapped with its status, done; `deployed_run` serves secret requests on the blinded path where the key's entry holds a secret cost and the image is not the KAT image, done | `rng_failed(status)` |
 | `ecc_multiply.zig` `Whole.run`, `outcome_of` | `!public` → `unavailable` | `Whole.run_blinded` beside `run`: the bound revision checked before any draw, then the engine's blinded call; `BlindedOutcome.rng_failed` carries the status; both switches exhaustive; `run`'s `Outcome`, which the tally counts, unchanged, done | `Busy` only before acceptance |
 | `ecc_binding.zig` `Entry`, `bind`, `record_error` | `{ chip, optimize, revision, public_max_us }`, one entry per key | adds `secret_max_us`; `record_error` refuses a zero secret cost and a secret cost under `.Debug`, done | one entry per key, one revision per entry, as today |
-| `ecc_kat.zig` | `adapter_secret_declined`; `secret qualifies=false reason=no_blinding` | becomes `adapter_secret_served` on a bound revision and `adapter_secret_declined_other_revision` otherwise; gates and feasibility mode in `ecc_feasibility.zig`, done for the C6; secret qualification | Evidence |
+| `ecc_kat.zig` | `adapter_secret_declined`; `secret qualifies=false reason=no_blinding` | keeps `adapter_secret_declined`: the KAT image's own path stays the public one it qualifies, and its binding holds a test cost; the line reads `reason=qualify_image`. The gates, the feasibility modes and the secret qualification are `ecc_feasibility.zig`'s, done | Evidence |
 | `selftest_ecc.zig` | known answers through `multiply` | adds `multiply_blinded` with a fixed test RNG and a failing RNG | — |
 | BLE SMP `smp_hardware.zig` | `ecc.multiply`, unblinded, `std.mem.eql` | `multiply_blinded` with `random`; constant-time debug-key test | all errors `CryptoFailed` |
 | H2 clocks | panics on change while owned | unchanged rule | — |
@@ -565,8 +572,10 @@ board-free rules in `ecc_feasibility_rules.zig`, built as `openthread_ecc_feasib
 everywhere and F2 in the one image, is bench #17 (XIAO ESP32-C6): its noise sets the pair counts
 below, and its Q-window probe found the C6 residue that release now zeroes. Bench #18 ran F2 at
 those counts and bench #19 the `main` mode under G3's A/A rules, both on XIAO ESP32-C6. The
-qualifications and the other host tests below are the plan the rest of the implementation's
-evidence follows.
+secret qualification exists as the KAT image's third mode, `qualify` (`openthread_ecc_qualify`
+for the XIAO ESP32-C6 and the ESP32-H2, `openthread_ecc_qualify_secure` for the ESP32-H2), and has
+not run on a board. The BLE SMP qualification and the host tests below still marked planned are
+the plan the rest of the implementation's evidence follows.
 
 - **Gate G1, disassembly (host, per commit).** Build an object with `-ffunction-sections` (each
   function in its own section, so every call is a relocation) from a root module at the image's
@@ -956,6 +965,91 @@ evidence follows.
     the 16-cycle bound, and both A/A steps passed. At those delays the A/A steps saw no cost on the
     control path beyond the injected delay, so Hypothesis 2 does not hold there. The delay's own
     branch under the control step's patterns stays unmeasured (What no A/A step sees, above).
+
+  Pass order. A pair's two timed passes run back to back. Both sides' inputs and delay keys come
+  first, then the warm-up pass, an untimed pass of the same call on fresh inputs, as the last thing
+  before the first timed pass, so that each timed pass follows a pass of its own call whichever
+  side is timed first. The samples are kept, streamed into the moments and added to F3's Prepare
+  figure only after the second (`rules.run_pairs`; its host tests log a fake series' calls and
+  fail unless each pair runs its prepare, one warm-up, its two passes and its record, in that
+  order, and unless a failed warm-up ends the series before the pair's passes). The base series,
+  the control steps and the A/A steps all take this order, as do F1, F2 and the F2 control (F,
+  below). The rules above, the threshold, the 16-cycle bound, the crop and the pair count are
+  unchanged: only where the series' bookkeeping runs has moved.
+
+  Why the first order was wrong. It streamed each sample as it was taken, so the moment update of
+  the first sample, soft-float `Sides.add`, ran between the pair's two passes. Bench #23 ran, on the
+  ESP32-H2-Zero (v1.2) of bench #20, a diagnostic image that times G3's base and control series in
+  several orders and cache settings, 1,024 pairs a series, two rounds each, and reads the cache's
+  miss counters on every pass. Its figures for the later samples (those after the 256 stored
+  pairs), with q16 the share within 16 cycles of the series' least count:
+  - G3's order (`as_is`, base): first passes q16 0.991 and 0.992, second passes 0.000 in both
+    rounds; a mean of 12,748 and 12,907 cycles above the least count, 516.7 and 516.5 misses per
+    pass.
+  - Streaming after the pair's second pass (`after_pair`, the order above): q16 0.988 in both
+    rounds, second passes 0.984; a mean of 91 cycles above the least count, 12.7 misses per pass.
+  - No streaming at all (`stored`): q16 0.663 and 0.656. Autoload off (`no_autoload`): q16 0.496
+    in both rounds, as `as_is`. Prepare's lines locked in the cache (`locked`): worse, a mean of
+    15,275 and 15,004 cycles above the least count.
+
+  The reading, inferred from those figures and not measured apart: the moment update between the
+  passes evicts Prepare from the H2's cache, so the second pass fetches it again. The spread was a
+  flaw of the measurement, not of the engine or of Prepare. Bench #23's own rules do not establish
+  that cause. They judge each series' later samples against its stored ones, and need the stored
+  samples at q16 0.90 or more (bench #20's H2 level) to have a reference. In G3's order the stored
+  samples reached only 0.676 and 0.695 (of the base series, only `cold`'s, every pass a miss,
+  reached 0.90), so the rules called `as_is` "no reference" in both rounds rather than spread.
+  Bench #20's spread was therefore not reproduced on the rules' terms; the rules that would
+  attribute a cause (R1 to R4) were not applied, and the figures above are their descriptive
+  output (R6). Two figures stay unexplained by this run: the base series' stored samples sit
+  between q16 0.26 and 0.79 in every warm order, and streaming after the pair gives a higher q16
+  (0.988) than no streaming at all (0.66).
+
+  The first of those bears on the crop. In `after_pair`, the order G3 now takes, the base series'
+  stored samples had q16 0.766 and 0.623 in its two rounds against 0.988 for its later samples.
+  G3's crop threshold is the 90th percentile of the first 256 pairs, which are those stored
+  samples, so with fewer than 90% of them within 16 cycles of the least count the threshold may
+  land in the spread region, above the samples it is meant to keep alone. Bench #23 did not print
+  a crop threshold, so whether it does on the H2 in the new order is open: a bench question for
+  the H2's run in the new order, which prints its `crop_cycles` beside the series' least sample.
+
+  F2 and its control take the same order (F, below), each pair after a warm-up pass:
+  - F2: each side has a counted pass and then its timed pass. The warm-up, one timed pass of a
+    fresh scalar in the pair's configuration, comes last before the first side's counted pass, so
+    that both sides' counted passes follow a timed pass, and each side's timed pass follows its
+    own counted pass. Without it the first side's counted pass followed the previous pair's
+    record and the pair's draws, and the second side's the first side's timed pass, so the inner
+    figure's cache state depended on the side order.
+  - F2 control: both sides' terms and a warm-up term of a fresh scalar are loaded before the pair,
+    and the warm-up term's timed pass, untimed, runs last before the first timed pass, so that
+    both timed passes follow a timed pass. Without it the first timed pass followed the previous
+    pair's record (two soft-float `Stream.add`s, the code bench #23 shows evicting Prepare on the
+    H2) and the second the first, a cold-or-warm term in the first timed side that F2's base
+    series did not have.
+
+  What this means for bench #20. Its runs measured G3 in the first order, and F2 and its control
+  in the order before these warm-ups. Each part's verdict on the XIAO ESP32-C6 `blinded`, inferred
+  from bench #20's figures and the orders' code, not measured in the new order:
+  - G3: stands, no rerun. The flaw shows as second passes above the least count. The C6's base
+    series had 16,639 of 16,640 samples on each side at its least count, 667,028 cycles
+    (`cropped_fixed_n=16639 cropped_random_n=16639`, the cropped sides' minimum and maximum both
+    667,028), and its control detected the first step, 4 cycles injected, in both statistics with
+    its A/A step passing. With at most one sample a side above the least count, the first order
+    cost the C6 no measurable sensitivity. The new order takes code out from between the passes
+    and adds none, so it cannot add noise there either.
+  - F2: stands, no rerun. Its gate is the provider t of the timed passes. In bench #20's order each
+    side's timed pass followed its own counted pass, as in the new order; what changed is what
+    precedes the counted passes, which feed only the printed inner t. Every class passed, with
+    |t1| at most 1.56 and |t2| at most 1.62.
+  - F2 control: needs a rerun in the new order, recommended before the C6's qualification is
+    carried to it. In bench #20's order each timed pass followed a `Stream.add` and a term load;
+    in the new order each follows a timed pass. That changes the noise both sides' samples carry,
+    in a direction bench #20 cannot tell. The control met its target only at the target: 2,048
+    cycles gave t1 2.87, 4,096 cycles 6.90.
+
+  On the ESP32-H2, its G3 control failure was measured in the first order, which bench #23 shows
+  leaves the H2's second passes cold; the H2's gates and its F2 controls need a run in the new
+  order. The next qualification on either chip runs in the new order.
 - **F, C6 feasibility image, first.** Modes of the ESP ECC KAT image for the ESP32-C6, before any
   binding work, in ReleaseSmall. Two images, because F2 at the pair count below takes longer than
   everything else together: `openthread_ecc_feasibility` (mode `main`: G2, G3, F1, F3 and the
@@ -963,7 +1057,8 @@ evidence follows.
   run on one board; feasibility needs both to pass.
   - F0: G1, G2 and G3 pass, with their positive controls failing as they must.
   - F1, the unblinded engine: `hal.ecc.multiply` timed in cycles, the CC310 classes against random
-    scalars on one point (scalar 2 in place of scalar 1), and the point class, 256 pairs each.
+    scalars on one point (scalar 2 in place of scalar 1), and the point class, 256 pairs each,
+    each pair after an untimed warm-up multiplication of a fresh scalar (G3, Pass order).
     Expected to fail; if every class passes, the harness cannot see a known variable latency and
     F2 proves nothing.
   - F2, the blinded prototype through the whole `mbedtls_ecp_mul` call with the image's deployed
@@ -973,10 +1068,14 @@ evidence follows.
     their products must be equal; both products of one pair in `f2_software_every` (16) are also
     compared with Mbed TLS software, which takes several times as long as both passes, so the timed
     pass's correctness is checked on every sample and against software on a sixteenth of them.
-    The moments stream, as G3's.
+    The moments stream, as G3's, and in G3's pass order: a warm-up pass before the pair's first
+    side, and the software check and the streaming after its second side (G3, Pass order).
   - F2 positive control: on the `scalar_one` class, whose fixed side always has the delay's bit
     set, a known `k`-dependent delay after the blinded call in the timed pass, swept by doubling,
-    `f2_pairs` pairs per step. It runs on one class because the delay is keyed on bit 0 of `k`: on
+    `f2_pairs` pairs per step. Both sides' terms and a warm-up term of a fresh scalar are loaded
+    before the pair, the warm-up term's timed pass runs untimed just before the pair's two timed
+    passes, which run back to back, and the samples are streamed after them (G3, Pass order). It
+    runs on one class because the delay is keyed on bit 0 of `k`: on
     `scalar_one` the fixed side (`k = 1`) always takes it and the random side about half the time,
     the same known difference at every step, while the fixed side of `scalar_n_minus_one` and
     `low_weight` never takes it. Target, set before bench #18 from bench #17's noise and the run
@@ -1032,21 +1131,53 @@ evidence follows.
     compared product matching and no provider fault or retry; each in one complete run of its
     image. A part that ended early, by a failed call or a stop, passes nothing, whatever it had
     set. Otherwise the work stops and goes to David with the t values and costs.
-- **Qualification, per key.** F0 and F2 with its control on each chip, revision and optimize mode
-  to bind. On the H2 at revision 1.2 or later both configurations, blinding with the security mode
-  and blinding alone, interleaved in one sitting with the same classes (decision 2). A t at or over
-  4.5 stands until its cause is found. The point class (the CC310's, with the second order)
-  decides whether the key may take secret points; a key whose point class fails binds no secret
-  entry and goes to David with its numbers (Secret point). Per class the KAT prints:
+- **Qualification, per key.** The `qualify` mode of the KAT image, built as
+  `openthread_ecc_qualify` (XIAO ESP32-C6 and ESP32-H2, blinding alone) and
+  `openthread_ecc_qualify_secure` (ESP32-H2 only, with the `ecc_security_mode` build option: a
+  build option of this image, not a shipped default), on each chip, revision and optimize mode to
+  bind. Its one input is the abort line; it stops at its time limit (210 minutes per configuration)
+  and rests as the feasibility images do. In order:
+  - G2 and G3 with their controls and A/A steps, as in `main`: they time the software core, which no
+    configuration changes, so they run once.
+  - F2 over the five classes at F2's pair count (`f2_pairs`, which F2's control needs, in place of
+    the CC310's 256) in each configuration. The `_secure` image takes each pair's inputs in both
+    configurations, blinding alone and blinding with `SECURITY_MODE = 1` in both calls (decision
+    2), in a random order, each with its two sides in a random order: the two are interleaved in
+    one sitting on the same inputs.
+  - F2's control in each configuration, one sweep after the other.
+  - F3 in each configuration: each sample's inputs in software and in every configuration, in a
+    random order.
+  - The secret holds: per configuration, random scalars on the fixed point through
+    `mbedtls_ecp_mul`, each blinded request reporting a fault once computed so that the dispatcher
+    recomputes it in software with the caller's RNG, timed as one hold, as the public
+    qualification's retry hold; the provider must count exactly the injected faults and retries,
+    and the product must equal software's.
+  - Per configuration, `secret_max_us` is computed as `public_max_us` is: the larger of the longest
+    secret `run` on the blinded path (every counted pass of F2, F3 and the holds) and the longest
+    hold, plus one microsecond. Every run and hold it measures is an `mbedtls_ecp_mul`: it does
+    not cover a secret muladd term's hold, whose software retry is the whole muladd, which is not
+    measured (Timing budget).
+
+  A configuration qualifies when the gates pass (F0 on the chip), every compared result matches,
+  the provider saw no fault but the injected ones, every part ran to its end, every F2 class
+  passes both orders (the point class among them), its control detects within the target, and
+  blinding is faster than software in every F3 operation. A t at or over 4.5 stands until its cause
+  is found. The point class (the CC310's, with the second order) decides whether the key may take
+  secret points; a key whose point class fails binds no secret entry and goes to David with its
+  numbers, and no masking is added before he has them (Secret point). Per class the image prints:
 
   ```
-  ESPECC whole_ttest_provider <class> config=<blinded|blinded_secure> n=<pairs> t1=<t> t2=<t> inner_t=<t> fixed_max_cycles=<c> random_max_cycles=<c> passes=<bool>
+  ESPECC whole_ttest_provider <class> config=<blinded|blinded_secure> n=<pairs> t1=<t> t2=<t> inner_t=<t> fixed_max_cycles=<c> random_max_cycles=<c> software_checked=<n> passes=<bool>
   ```
 
-  and `ESPECC qualify secret config=<…> qualifies=<bool> gates=<bool> t_under_threshold=<bool>
-  faster=<bool> secret_max_us=<us> revision=<rev>`. A passing key's entry is
+  and per configuration `ESPECC qualify secret config=<…> qualifies=<bool> gates=<bool>
+  t_under_threshold=<bool> point_class=<bool> control_detected=<bool> faster=<bool> complete=<bool>
+  max_run_us=<us> max_retry_hold_us=<us> secret_max_us=<us> revision=<rev>`, with its own
+  `secret_qualifies_<config>` check. A passing key's entry is
   `{ chip, optimize, revision, public_max_us, secret_max_us }` with a comment naming the board and
-  self-test. A change that can move the figures (Zig, Mbed TLS, OpenThread, the HAL, `p256-ct`,
+  self-test; the binding checks the revision at run time (`ecc_binding.zig`). On the H2 no secret
+  entry is recorded until David has chosen between the configurations from these numbers
+  (decision 2). A change that can move the figures (Zig, Mbed TLS, OpenThread, the HAL, `p256-ct`,
   the adapter, the dispatcher) reruns it in the same PR.
 - **BLE SMP qualification (decision 3).** `dh` through `Provider.start`/`step` timed in cycles: the
   five classes on the private key against random keys, and the point class on the peer key;

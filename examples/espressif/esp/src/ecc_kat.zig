@@ -579,7 +579,8 @@ fn qualification(comptime print: anytype, groups: Groups) bool {
     print("ESPECC qualify public qualifies={} max_run_us={d} max_retry_hold_us={d} public_max_us={d} revision={d}\r\n", .{
         qualifies, public_run_max_us, retry_us.max, rules.cost_us(@max(public_run_max_us, retry_us.max)), adapter.chip_revision(),
     });
-    print("ESPECC qualify secret qualifies=false reason=no_blinding\r\n", .{});
+    // The secret qualification is the `openthread_ecc_qualify` images' (`ecc_feasibility.zig`).
+    print("ESPECC qualify secret qualifies=false reason=qualify_image\r\n", .{});
     return true;
 }
 
