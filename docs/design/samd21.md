@@ -394,7 +394,7 @@ until the test overwrites it.
 | LIS3DH accelerometer | PA00, PA01, interrupt PA13 | SERCOM1 I2C, EIC |
 | 2 MB SPI flash | PA16, PA20, PA21, select PB22 | SERCOM3 SPI, DMAC |
 | Microphone (PDM) | clock PA10, data PA08 | I2S receive on a generator of its own, DMAC ring |
-| Speaker and its amplifier's shutdown | PA02, PA30 | DAC, DMAC paced by TC5 |
+| Speaker and its amplifier's shutdown | PA02, PA30 | DAC, DMAC ring paced by TC5 |
 | Infrared transmit, receive, proximity | PA23, PA12, PA04 | TCC0 carrier and TCC1 envelope with DMAC; EIC, event system and TC3; ADC |
 | Light sensor, thermistor | PA11, PA09 | ADC |
 | Capacitive touch pads | the seven pads other than A0 | PTC on a generator of its own |
@@ -434,7 +434,8 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
 | `drivers/src/storage/spi_nor.zig`, [below](#the-spi-flash) | the SPI flash; portable | nothing |
 | rings in `hal/dmac.zig` ([DMAC](samd21-dmac.md#rings)) | audio in both directions; `dma_self_test` covers them | nothing |
-| `hal/pdm_microphone.zig` ([audio](samd21-audio.md)) | the microphone | the rings |
+| `hal/pdm_microphone.zig` ([audio](samd21-audio.md)) | the microphone | the rings, and `hal/dac_audio.zig` for the tone in the self-test |
+| `hal/dac_audio.zig` ([audio](samd21-audio.md)) | the speaker and its amplifier | the rings, portable `sample_queue`, and `hal/adc.zig` for the self-test only |
 
 These examples show the devices at work on the board:
 
@@ -446,6 +447,7 @@ These examples show the devices at work on the board:
 | `motion` | sides, taps and falls, reported by the portable `LIS3DH` through its interrupt pin |
 | `touch` | seven touch keys, by the portable `TouchPad` |
 | `sound_level` | the microphone's level on the NeoPixels |
+| `tune` | a tune on the speaker |
 
 ### The SPI flash
 

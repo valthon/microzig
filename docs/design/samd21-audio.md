@@ -1,6 +1,6 @@
 # SAMD21 audio
 
-Covers: port/microchip/samd21/src/hal/pdm_microphone.zig, port/microchip/samd21/src/hal/pdm_decimator.zig, examples/microchip/samd21/src/microphone_self_test.zig, examples/microchip/samd21/src/sound_level.zig
+Covers: port/microchip/samd21/src/hal/pdm_microphone.zig, port/microchip/samd21/src/hal/pdm_decimator.zig, examples/microchip/samd21/src/microphone_self_test.zig, examples/microchip/samd21/src/sound_level.zig, port/microchip/samd21/src/hal/dac_audio.zig, examples/microchip/samd21/src/audio_self_test.zig, examples/microchip/samd21/src/tune.zig
 
 Citations are those of [`samd21.md`](samd21.md): "DS" is the data sheet DS40001882L, "ER" the silicon
 errata DS80000760M, both for device variant A. Times are at the nominal 48 MHz unless said otherwise.
@@ -10,6 +10,8 @@ errata DS80000760M, both for device variant A. Times are at the nominal 48 MHz u
 Drivers for sound share one shape. The DMAC runs without end through a buffer of two halves (a *ring* of
 [`hal.dmac`](samd21-dmac.md)), and the CPU works on the half that the hardware does not use.
 
+- `dac_audio.Output`: plays 16-bit mono samples through the DAC on pad A0 and the board's speaker. Samples
+  come from `drivers/src/audio/sample_queue.zig`.
 - `pdm_microphone.Microphone`: records the board's PDM microphone and gives 16-bit mono samples at 17 kHz.
 
 Nothing here decodes files, mixes, changes rates, or drives the I2S pins for other devices. There is no stereo
@@ -17,6 +19,10 @@ and no second microphone.
 
 ## Code map
 
+- `hal/dac_audio.zig:Output(options)`: `init`, `start`, `write`, `flush`, `stop`, `status`, `deinit`, as
+  the nRF52840's `pwm_audio.Output`. Options: `rate_hz`, `frames` per half, `queue_frames`, the amplifier's
+  enable pin as a `Digital_IO` with its active level or null, and `settle_ms`.
+- `hal/dac_audio.zig:Engine(Io, …)`: the output's state machine, which host tests run on a model.
 - `hal/pdm_microphone.zig:Microphone(options)`: `init`, `start`, `read(*[frames]i16, timeout)`, `stop`,
   `status`, `deinit`, and the comptime numbers `clocks_per_sample` and `rate_hz`, which is rounded. Options:
   clock generator, its divider, `frames` per half. The pins are fixed, since the board has no other choice.
@@ -27,11 +33,15 @@ and no second microphone.
 
 - **The sample rate is made by hardware.** How late an interrupt runs never shifts a sample. The microphone's
   rate comes from the I2S clock.
-- **A half belongs to the CPU from the interrupt that ends it until the next one.** The driver checks after
-  its work that this is still so. If not, it counts a late or lost half; it does not hide it. The microphone's
-  driver checks the count of ended halves.
+  The output's comes from TC5.
+- **A half belongs to the CPU while `on_half` runs.** The output fills it there, and the DMAC can't use it before
+  that is done. The microphone's `read` works on it later, until the next interrupt. It checks after its work, by
+  the count of ended halves, that this is still so. If not, it counts a lost half; it does not hide it.
 - **A half is longer than the longest time without interrupts.** Erasing a flash row masks them for up to
   6 ms (DS Table 37-45).
+  The output needs at least 7.5 ms per half at the fastest clock, checked at compile time.
+- **The amplifier is on only while the DAC holds a level or plays.** It is off before the
+  CPU writes to the DAC, and stays off if a step fails.
 - **Decimation runs in the foreground**, in `read`. It takes more than a millisecond per half, and a handler
   of that length would lose UART characters and infrared bits, since all handlers have one priority.
 - **The I2S is disabled when it is reset** (ER 1.10.5): a reset of the chip leaves it so, and `start` turns off
@@ -42,8 +52,105 @@ and no second microphone.
   silicon revision D. The data sheet and the errata do not mention it. To turn on, one write is enough.
 - **The CPU has to run once in every half.** A ring goes on by itself for one half, and then waits until the
   DMAC's handler has run ([rules](samd21-dmac.md#rules)). A longer time without interrupts makes a gap, and
-  the result after it says so.
-- **The ring stops before the I2S does**, as the rules of a ring ask.
+  the output's `pauses` or the microphone's next result says so.
+- **The ring stops before the I2S or TC5 does**, and starts before it, as the rules of a ring ask.
+
+## Output
+
+### Path
+
+    write -> SampleQueue -> on_half: take, offset -> ring half
+          -> DMAC, one beat per TC5 overflow -> DAC.DATA -> pin
+
+- TC5 runs in match-frequency mode, `CC0` = clocks per sample − 1. The DMAC's trigger is its overflow (0x1E,
+  DS 20.8.19), since `MC0` triggers only once (ER 1.17.3).
+- A half-word beat to `DAC.DATA` starts a conversion (DS 35.6.2.4). `CTRLB.LEFTADJ` takes the ten bits
+  from the top of the half-word, so a sample needs only its sign bit inverted: `sample ^ 0x8000`.
+- **The rounding error is carried on.** The DAC drops the lower six bits of a sample. The handler keeps them and
+  adds them to the next sample, so that the average is exact and most of the error of a sound moves to high
+  frequencies, which a small speaker plays weakly. Without this, the error of a quiet tone is a buzz at
+  multiples of its frequency. A sum above full scale stays there. While samples are zero the error does not change, so the DAC does not move.
+- The handler works in the ring itself and needs no other buffer, since the half is its own until it returns.
+- The other path, a timer event to `DAC.START` with `DATABUF` refilled at `EMPTY`, is what CircuitPython uses.
+  It uses the timer's overflow event, which can be spurious on revisions A to D (ER 1.17.1), and an event
+  channel. The time from overflow to conversion differs by at most the DMAC's wait for a beat, under a
+  microsecond.
+- The reference is the analog supply. `EOEN` drives pad A0.
+
+### Rate
+
+`clocks = round(48 MHz / rate)`. Exact for 8, 16, 32 and 48 kHz and within 60 ppm at 11.025 and 22.05 kHz, 400
+ppm at 44.1 kHz. An error above half a percent does not compile. 2816 clocks give the microphone's rate
+exactly, so a recording plays back at its own speed: `rate_hz` accepts `Microphone.rate_hz` through the option
+`clocks_per_sample` instead, from the constant of the same name.
+
+`frames` defaults to the smallest power of two that lasts 8 ms: 128 at 16 kHz, 512 at 48 kHz. Memory for the
+default at 16 kHz is 512 bytes of ring and 1024 bytes of queue (512 samples, 32 ms). A queue that is shorter
+than a half does not compile, and neither does a sample of less than 960 clocks, 50 kHz: the hand-over of a
+[ring](samd21-dmac.md#timing-budget) is tested up to that rate. The DAC itself could go to 350 ksps.
+
+### Phases
+
+| Phase | Hardware | Entered by | Left by | Owner of the transition |
+| --- | --- | --- | --- | --- |
+| `off` | DAC and TC5 off, amplifier off | reset, `deinit` | `init` | foreground |
+| `ready` | DAC holds mid-scale, timer stopped, amplifier off | `init`, `stop` | `start`, `deinit` | foreground |
+| `settling` | ring runs with silence, amplifier off, queue untouched | `start` | the settle time, inside `start` | foreground |
+| `playing` | ring runs, amplifier on | `start` | `stop`, a DMA error | foreground; the ISR for an error, by the `failed` flag |
+| `faulted` | ring stopped by an error, timer stopped by the ISR, amplifier as it was, DAC holds the last sample | ISR | `stop` | foreground |
+
+An error cannot switch the amplifier off itself: a `Digital_IO` may be an expander on a bus, and the ISR must
+not use one. The held level is silent.
+
+### Ownership
+
+| Field | Written by | Read by | Guard |
+| --- | --- | --- | --- |
+| queue head; queue tail and the value where a fade starts | foreground; ISR, and the foreground's `discard` while no ring runs | both | inside `SampleQueue` |
+| ring half | ISR, in `on_half`; foreground before the ring starts | DMAC | the ring arms the half's channel after `on_half` |
+| `released` | foreground, after the amplifier is on | ISR | aligned word, one writer |
+| `ended` counter, `pauses` counter, `failed` flag | ISR; foreground before the ring starts | foreground | aligned words, one writer |
+| `residue`: the rounding error of the last sample | ISR; foreground before the ring starts | ISR | none |
+| `CTRLA` of TC5 | foreground; ISR after an error | hardware | order: an error needs a beat, so none comes before the timer runs, and the foreground writes again only after the ring has stopped |
+| `phase` | foreground | foreground | none: `playing` with `failed` set is `faulted` |
+| `ring`, `dac_clock_open`, `underruns_before` | foreground | foreground | none |
+
+### Events × phases
+
+| Event | `off`, `ready` | `settling` | `playing` | `faulted` |
+| --- | --- | --- | --- | --- |
+| Half played | impossible | fill it with silence; count the half | `take` from the queue into it; count the half | impossible |
+| Queue runs dry | n/a | n/a | the samples fade to zero, which is mid-scale; one underrun per half | n/a |
+| The ring paused, since the handler was not done with one half when the other one ended | n/a | count `pauses` | the DAC holds the last sample until the handler has run, and the queue goes on where it was. No sample is lost, and at most the first one of a half is played twice. `pauses` counts it at the end of the half that began late. The hold is heard as a click | n/a |
+| DMA error | impossible | to `faulted`; `start` returns `BusError` with the amplifier off. After its last look at the flag it switches the amplifier on and succeeds, and the next call shows the error | to `faulted` | impossible |
+| Half played while `stop` stops the ring | n/a | n/a | `Ring.stop` discards it, in its own critical section | n/a |
+
+### Entry points × phases
+
+| Call | `off` | `ready` | `playing` | `faulted` |
+| --- | --- | --- | --- | --- |
+| `init` | runs; an error leaves everything off, except a DAC clock that does not stop | returns | `Busy` | `Busy` |
+| `write` | returns 0 | runs: queues ahead of `start` | runs, returns how many fitted, never waits | returns 0 |
+| `start` | `NotReady` | runs; `NoChannel`, `Timeout`, the error of a clock channel that is taken or the amplifier's error leave it in `ready` with the queue as it was, `BusError` in `faulted`. If the ring, the timer or the DAC does not answer after that either, nobody gets the ring again | `Busy` | `BusError` |
+| `flush(timeout)` | returns if the queue is empty, else `NotPlaying` | same | waits until the queue is empty and two more halves have ended, so that the last sample was heard; or `Timeout` | `BusError` |
+| `stop` | returns | returns | runs, drops what is queued. If the ring, the timer or the DAC does not answer, it returns `Timeout` and stays in its phase, so that another `stop` can try again | same |
+| `status` | runs | runs | runs | runs |
+| `deinit` | returns | runs, drops what is queued. If the DAC's clock does not stop, it returns `Timeout` in `off`, and the bus gate stays open (ER 1.5.1) | `Busy` | `Busy` |
+
+`settling` is not in the table: it exists only inside `start`. All calls belong to the foreground.
+
+### No pop
+
+1. `init`: amplifier off, its level before its direction, then the DAC on at mid-scale. The reset leaves the amplifier's pin pulled up
+   ([`samd21.md`](samd21.md)), so an image that never plays drives it low itself.
+2. `start`: the ring plays silence. After `settle_ms`, in which the coupling capacitor charges, the amplifier
+   goes on, and only then does the ISR take from the queue. The first sample follows one to two halves later.
+3. `stop`: amplifier off, `settle_ms`, ring off, then the timer, DAC back to mid-scale. It stays there, so the
+   next `start` meets a charged capacitor.
+4. `deinit`: the DAC goes off with the amplifier already off.
+
+If the amplifier cannot be switched, `start` ends in `ready` with that error. `stop` goes on and returns the
+error at the end.
 
 ## Microphone
 
@@ -175,27 +282,50 @@ high-pass has its corner at about 20 Hz, so the microphone's offset fades out in
 `read` must be called every 15 ms to lose nothing, and takes about 3 ms of that, so a consumer has about 12 ms
 per half. With interrupts masked it ends with `Timeout`.
 
+## Playing and recording together
+
+Both rings, their triggers and their clocks are independent, so the two drivers start and stop in any order. Together
+they use both rings of `hal.dmac`, and another `claim_ring` returns `NoChannel`. `start` and `stop` of the output
+wait for `settle_ms`, by default longer than a half of the microphone's ring, so a recording that runs meanwhile
+loses samples, and `read` reports that.
+
+CPU time is about 20 % for the microphone, and up to 2 % for the output at 16 kHz.
+
 ## Timing budget
 
 | Quantity | Value | Source | Used in |
 | --- | --- | --- | --- |
+| Conversion time of the DAC | 350 ksps, 2.9 µs | DS Table 37-33 | far below the shortest sample, 20 µs |
+| Sample period | 960 clocks or more, 20 µs | [triggers of a ring](samd21-dmac.md#timing-budget) | a shorter one does not compile |
+| DAC output range | 0.05 V to supply − 0.05 V | DS Table 37-32 | the loudest samples clip slightly |
+| DMA deadline, output | one sample period | one request is kept (DS 20.6.2.6) | priority level 2 |
 | DMA deadline, microphone | 29 µs | the serializer holds one word, and the next arrives in 32 bits | priority level 2 |
+| Refill of 128 samples (16 kHz) | 120 µs, and 155 µs when the queue is empty and the samples fade | 46 and 58 cycles per sample with the entry of the interrupt, counted from the instructions of a `ReleaseSmall` build without flash wait states | below two UART characters at 115200 baud (174 µs); the self-test measures both. After a pause one entry refills both halves |
+| Refill of 256 samples (22.05 kHz) and of 512 (48 kHz) | 245 to 310 µs, 490 to 620 µs | same | above that limit: a program that receives on a UART at 115200 baud stays at 16 kHz or below |
+| Interrupt delay allowed, output | one half less the refill | the ring would pause | 8 ms against 6 ms of a row erase. Two erases in a row are safe: the handler runs between them |
 | Interrupt delay allowed, microphone | one half, 15 ms | the ring would pause | 15 ms against 6 ms of a row erase |
 | `GCLK_I2S` | at most 13 MHz | DS Table 37-7 | 1.09 MHz |
 | Start-up of the microphone | 100 ms | CircuitPython's comment, 10 to 100 ms for this kind of part; assumption | seven dropped halves, 105 ms |
+| Settling of the speaker path | open | depends on the board's capacitor | `settle_ms`, default 50 |
 
 ## Errata
 
 | Item | Revisions | Handling |
 | --- | --- | --- |
+| 1.6.1 DAC `EMPTY` after standby | A to J | `DATABUF` is not used |
 | 1.10.1, 1.10.7 receiving with slots under 32 bits | A to J; B to D | 32-bit slots |
 | 1.10.2 I2S does not work | A | `init` returns `NotSupported` |
 | 1.10.3, 1.10.4 reset and client mode | B | client mode is not used. If the reset leaves a `SYNCBUSY` bit set, `start` returns `Timeout` |
 | 1.10.5 `CKEN0` stuck after a reset while enabled | B | `ENABLE` = 0 first |
 | 1.10.6 PDM2 | B | normal receive mode |
+| 1.17.1, 1.17.3 TC events, TC compare trigger | A to D; A to F | overflow as DMA trigger |
 
 ## Prior art
 
+- `port/nordic/nrf5x/src/hal/pwm_audio.zig` and its
+  [design](nrf52840-pwm-audio-touch.md):
+  the calls, the settle time before the amplifier, `released`, and the counters. Simpler here: the ring itself
+  pauses and goes on when a refill is late, so there is no `resyncing` and no sample is dropped.
 - `port/nordic/nrf5x/src/hal/pdm.zig`: a double buffer that a peripheral fills. There the peripheral
   decimates.
 - CircuitPython `PDMIn` and `AudioOut` for this chip: two linked descriptors in a circle, the clock limit and
@@ -206,6 +336,8 @@ per half. With interrupts masked it ends with `Timeout`.
 ## Shared patterns
 
 - [SAMD21 DMA controller](samd21-dmac.md): rings, priorities.
+- [SAMD21 infrared](samd21-infrared.md): the table of timers.
+- [Base driver interfaces](base-interfaces.md): `Digital_IO` for the amplifier.
 
 ## Evidence
 
@@ -233,11 +365,32 @@ be clamped.
 The loop-back cannot show the order of the bits in a word: transmitter and receiver use the same one, and it
 rests on DS 29.9.7.
 
-The test has passed on a Circuit Playground Express with silicon revision D.
+The last step plays a tone on the speaker and records it with the microphone, both on the same board, and compares
+the level at the tone's frequency with that beside it. It makes a short sound. This also covers the amplifier and
+both rings at once, and it shows whether the microphone's bits are valid at the rising edge of the clock, where the
+I2S samples (DS 29.6.6). That depends on how a board ties the microphone's select pin.
+
+The test has passed on a Circuit Playground Express with silicon revision D, so there the rising edge is right.
+
+### Output
+
+Host tests over a register and ring model: `start`, `stop` and `deinit` in every phase; the order of amplifier,
+DAC, timer and ring; an amplifier that cannot be switched; the rounding; a ring that pauses at any end; `flush` with the last
+sample in either half; an error in every phase, and an error or the end of a half at each access of `start`
+and `stop`; each step of `init`, `start` and `stop` failing; a DAC clock that does not stop.
+
+`audio_self_test` (magic `DA21`) runs on the board without wiring and with the amplifier off. It checks the DAC's
+level through the ADC's internal input ([`samd21-adc.md`](samd21-adc.md)) at rest, during a sound and after it;
+the time of many halves against SysTick; when `flush` returns; the time of a refill; that nothing pauses while
+the test erases and programs flash, and that one pause is counted after masked interrupts; `stop` and restart; and
+a restart while the other ring runs. It has passed on a Circuit Playground Express with silicon revision D.
+
+Unproven by it: how it sounds, the amplifier, the absence of a pop, and the frequency response. The example
+`tune` is for the ear. On the same board a listener heard the tune with some static, and nothing worse.
 
 ## Open questions
 
+- Board: the shortest settle time that avoids a pop.
 - Board: whether 100 ms is right for the start-up of the microphone.
-- Board: whether the microphone's bit is stable at the rising edge of the clock, where the I2S samples
-  (DS 29.6.6). It depends on how the board ties the microphone's select pin. Adafruit's library reads it in
-  the same mode.
+- A portable audio output interface over this driver and the nRF52840's: the calls match, and the first
+  consumer that has to run on both defines it.

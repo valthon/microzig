@@ -41,7 +41,7 @@ The port part knows only units, marks and spaces.
 | TCC1 | infrared envelope | an overflow is all it gives, so any timer would do. It shares TCC0's clock |
 | TC3 | infrared receiver | pulse and period capture. A TCC can do it too, but not on revision E (ER 1.16.14) |
 | TC4 | the application | PWM on PA23 or PB9, or with TC5 the one pair of 32 bits |
-| TC5 | audio pacing | left free for the speaker |
+| TC5 | audio pacing | left free for the speaker, [`samd21-audio.md`](samd21-audio.md) |
 | TCC2 | the application | PWM on the red LED (`TCC2/WO[1]` on PA17) |
 
 There is no PWM driver: the red LED is a GPIO in the examples. TC4 with TC5, TCC0 with TCC1, and TCC2 with TC3

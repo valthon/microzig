@@ -1,10 +1,11 @@
 //! Sends known bits through the I2S, the DMA ring and the filter of the microphone's driver, and listens to
-//! the microphone of the Circuit Playground Express. See README.md for the checks and the record. "DS" is
-//! DS40001882L.
+//! the microphone of the Circuit Playground Express, at the end while the speaker plays a tone. See README.md
+//! for the checks and the record. "DS" is DS40001882L.
 const std = @import("std");
 const microzig = @import("microzig");
 const self_test = @import("self_test.zig");
 const hal = microzig.hal;
+const board = microzig.board;
 const dmac = hal.dmac;
 const p = microzig.chip.peripherals;
 const i2s = p.I2S;
@@ -30,6 +31,7 @@ const Check = enum(u4) {
     loop_back,
     restart,
     microphone,
+    tone,
 };
 
 /// Where the test is, for the record of a hang.
@@ -45,6 +47,7 @@ const Step = enum(u32) {
     loop_back,
     restart,
     microphone,
+    tone,
     record,
     blink,
 };
@@ -57,11 +60,18 @@ const Microphone = hal.pdm_microphone.Microphone(.{ .generator = .GCLK3 });
 const frames = Microphone.frames;
 const half_cycles = Microphone.clocks_per_sample * frames;
 
+var speaker_enable: hal.drivers.Digital_IO = .{ .pin = board.speaker_enable };
+/// At the rate of the microphone, so that the tone is at the same place in each half of the recording.
+const Output = hal.dac_audio.Output(.{
+    .clocks_per_sample = Microphone.clocks_per_sample,
+    .amplifier = .{ .enable = speaker_enable.digital_io() },
+});
+
 const magic = 0x3132494d; // "MI21"
 
 const Record = extern struct {
     magic: u32 = magic,
-    version: u32 = 3,
+    version: u32 = 4,
     pass: u32 = 0,
     fail: u32 = 0,
     nominal_hz: u32 = hal.clocks.main_hz,
@@ -103,7 +113,15 @@ const Record = extern struct {
     pauses: u32 = 0,
     pause_bus_errors: u32 = 0,
     pause_faults: u32 = 0,
-    reserved: [18]u32 = @splat(0),
+    /// The speaker's output.
+    tone_start: u32 = @backingInt(Code.not_run),
+    /// Amplitudes in sixteenths of a sample's step: at the tone's frequency, and the largest one beside it.
+    tone_level: u32 = 0,
+    beside_level: u32 = 0,
+    /// Pauses of the output, and halves that were not filled with the tone.
+    tone_pauses: u32 = 0,
+    tone_underruns: u32 = 0,
+    reserved: [13]u32 = @splat(0),
     checksum: u32 = 0,
 
     comptime {
@@ -204,6 +222,8 @@ fn run() void {
     mark(.restart, flags.phase == .recording and restarts());
     enter(.microphone);
     mark(.microphone, hears_something());
+    enter(.tone);
+    mark(.tone, hears_tone());
     record.overruns += Microphone.status().overruns;
     _ = ok(Microphone.stop());
     _ = ok(Microphone.deinit());
@@ -499,4 +519,75 @@ fn hears_something() bool {
     // A data line that does not move gives zeros.
     return record.highest > record.lowest and
         record.highest < std.math.maxInt(i16) and record.lowest > std.math.minInt(i16);
+}
+
+/// The frequencies of the tone and beside it, in periods per half of the microphone. A half begins at the same
+/// place in each of them.
+const tone_bin = 16;
+const bins = [_]u32{ tone_bin, 12, 14, 18, 20 };
+
+const sine: [frames]i8 = blk: {
+    var table: [frames]i8 = undefined;
+    for (&table, 0..) |*value, i| value.* = @round(127.0 * @sin(2.0 * std.math.pi * @as(f64, i) / frames));
+    break :blk table;
+};
+
+fn hears_tone() bool {
+    if (!ok(Output.init())) return false;
+    defer _ = ok(Output.deinit());
+    var place: u32 = 0;
+    queue_tone(&place);
+    const started = Output.start();
+    record.tone_start = @backingInt(code_of(started));
+    const passed = ok(started) and records_tone(&place);
+    const status = Output.status();
+    record.tone_pauses = status.pauses;
+    record.tone_underruns = status.underruns;
+    return ok(Output.stop()) and passed and record.tone_pauses == 0 and record.tone_underruns == 0;
+}
+
+/// Fills the queue of the output. Its loudness is a quarter of full scale.
+fn queue_tone(place: *u32) void {
+    while (true) {
+        const sample = @as(i16, sine[place.* * tone_bin % frames]) * 64;
+        if (Output.write(&.{sample}) == 0) return;
+        place.* += 1;
+    }
+}
+
+fn records_tone(place: *u32) bool {
+    // While `start` waited, samples were lost. The tone comes some halves later.
+    for (0..10) |_| {
+        if (!ok(Microphone.read(&samples, 100_000))) return false;
+        queue_tone(place);
+    }
+    // Over all halves, so that a sound of another frequency adds up to little.
+    var sums: [bins.len][2]i64 = @splat(@splat(0));
+    for (0..16) |_| {
+        if (!read()) return false;
+        queue_tone(place);
+        for (&sums, bins) |*sum, bin| {
+            for (sum, [_]u32{ 0, frames / 4 }) |*part, shift| {
+                var product: i32 = 0;
+                for (samples, 0..) |sample, i| product += @as(i32, sample) * sine[(i * bin + shift) % frames];
+                part.* += product;
+            }
+        }
+    }
+    var powers: [bins.len]u64 = undefined;
+    for (&powers, sums) |*power, sum| {
+        const sin = @divTrunc(sum[0], 128);
+        const cos = @divTrunc(sum[1], 128);
+        power.* = @intCast(sin * sin + cos * cos);
+    }
+    const beside = std.mem.max(u64, powers[1..]);
+    record.tone_level = level_of(powers[0]);
+    record.beside_level = level_of(beside);
+    // Four times the amplitude. Noise alone gives that once in some thousand runs.
+    return powers[0] >= 16 * @max(beside, 1);
+}
+
+/// An amplitude of 1/16 gives a sum of 4096 / 16 * 127 / 2, which is 127 * 128.
+fn level_of(power: u64) u32 {
+    return @intCast(std.math.sqrt(power) / 127);
 }
