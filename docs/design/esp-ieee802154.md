@@ -831,8 +831,10 @@ An init row applies to the singleton as well as the handle: a second claim in D 
 Busy and cannot touch the incumbent. An installed D handle may stage settings, register
 the hook and drain. Unowned setters return
 InvalidState when typed, and leave state unchanged when void. An unowned query returns Disabled,
-no backlog, or a static/default value as appropriate. Initialize channel 11, ACK power 0 dBm,
-energy CCA threshold −75 dBm and idle receive policy true. Enable starts quiescent;
+no backlog, or a static/default value as appropriate. Initialize channel 11, TX and ACK power 20 dBm,
+energy CCA threshold −75 dBm and idle receive policy true. The power is the chip's maximum, which
+ESP-IDF v6.1.1 also starts every channel with
+([`esp_ieee802154_pib.c`](https://github.com/espressif/esp-idf/blob/v6.1.1/components/ieee802154/driver/esp_ieee802154_pib.c#L68-L70)). Enable starts quiescent;
 Receive, an explicit idle-policy start or the end of a TX arms RX. Report the effective quantized TX power
 and the committed CCA threshold. Keep the v5.5.1 C6 power conversion in the backend.
 Same-channel ordinary renewal keeps DMA and the active owner. A matching request after window
