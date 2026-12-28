@@ -2,6 +2,8 @@
 const c = @import("c");
 
 pub const is_rcp = false;
+/// A build option of a node. The tests run the adapter both ways.
+pub var has_csl = true;
 
 pub const adapter_from = microzig_radio_test_owner_from;
 pub const frame_counter = microzig_radio_test_owner_frame_counter;

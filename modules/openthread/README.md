@@ -61,6 +61,11 @@ disable Thread, IPv6, and the link before calling `node.deinit()`.
 A router holds up to 10 children; `max_children` changes that, and the settings store grows with
 it. Set `commissioner = true` on a device that admits joiners.
 
+`csl = false` leaves out coordinated sampled listening (CSL), the only user of the radio's timed
+operations, for a radio that does not offer them, such as an ESP32-C6 that shares its radio with
+Bluetooth LE. The node still reports Thread 1.4 and still serves sleepy children that poll for their
+data. It cannot be the parent of a child that listens on a CSL schedule, nor be such a child.
+
 A joiner discovers only networks that have its own PAN ID, unless that PAN ID is `0xffff`. A node
 that was part of a network keeps its PAN ID when Thread stops, so joining a network with another
 PAN ID by passphrase ends in `OT_ERROR_NOT_FOUND`. Before such a join, disable Thread and call
@@ -86,7 +91,8 @@ On a POSIX host, run `zig build test` with OpenThread assertions enabled and
 `zig build test -Doptimize=ReleaseFast` with them disabled. Run
 `zig build check` for the freestanding ReleaseSmall link checks.
 
-`src/radio_requirements.zig` lists what the radio adapter needs of a driver. A
+`src/radio_requirements.zig` lists what the radio adapter needs of a driver, with
+and without CSL. A
 port's host tests can check their driver against it, and can run the adapter
 over the driver with the `radio_adapter` module, which the package adds when
 `test_profile` is not zero. `port/espressif/esp` does both.

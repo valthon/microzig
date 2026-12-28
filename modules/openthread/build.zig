@@ -11,6 +11,7 @@ const Features = struct {
     cli: bool = false,
     max_children: u16 = 10,
     platform_printf: bool = false,
+    csl: bool = true,
 };
 
 pub fn build(b: *std.Build) void {
@@ -29,6 +30,7 @@ pub fn build(b: *std.Build) void {
         .cli = b.option(bool, "cli", "Include OpenThread's command line") orelse false,
         .max_children = b.option(u16, "max_children", "Children a router can hold (default: 10)") orelse 10,
         .platform_printf = b.option(bool, "platform_printf", "Use the image's snprintf and vsnprintf") orelse false,
+        .csl = b.option(bool, "csl", "Coordinated sampled listening, which needs a radio with timed operations (default: on)") orelse true,
     };
 
     const upstream = b.dependencyLazy("openthread", .{}) catch return;
@@ -52,6 +54,7 @@ pub fn build(b: *std.Build) void {
         if (features.multiple or features.cli or features.commissioner)
             @panic("RCP supports one instance and has no CLI or commissioner");
         if (features.platform_printf) @panic("the RCP uses its own formatter");
+        if (!features.csl) @panic("the RCP's host decides whether it uses CSL");
         configure_rcp(b, module, upstream, target, optimize);
         if (fixture_profile != 0) module.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", "1");
         return;
@@ -168,7 +171,11 @@ pub fn build(b: *std.Build) void {
         rcp_link.link_gc_sections = false;
         _ = rcp_link.getEmittedBin();
         check.dependOn(&rcp_link.step);
-        for ([_]Role{ .ftd, .mtd }) |check_role| for ([_]bool{ false, true }) |cli| {
+        for ([_]Role{ .ftd, .mtd }) |check_role| for ([_]struct { cli: bool, csl: bool }{
+            .{ .cli = false, .csl = true },
+            .{ .cli = true, .csl = true },
+            .{ .cli = true, .csl = false },
+        }) |variant| {
             const fixture = b.createModule(.{
                 .root_source_file = b.path("test/check.zig"),
                 .target = embedded,
@@ -180,15 +187,15 @@ pub fn build(b: *std.Build) void {
                 .target = embedded,
                 .optimize = .small,
             });
-            configure(b, ot, sources, embedded, .small, .{ .role = check_role, .commissioner = check_role == .ftd, .cli = cli });
+            configure(b, ot, sources, embedded, .small, .{ .role = check_role, .commissioner = check_role == .ftd, .cli = variant.cli, .csl = variant.csl });
             const check_options = b.addOptions();
-            check_options.addOption(bool, "cli", cli);
+            check_options.addOption(bool, "cli", variant.cli);
             fixture.addOptions("check_options", check_options);
             const microzig = add_test_microzig(b, ot, embedded, .small);
             fixture.addImport("openthread", ot);
             fixture.addImport("microzig", microzig);
             const exe = b.addExecutable(.{
-                .name = b.fmt("openthread-{t}-{t}{s}", .{ query.cpu_arch.?, check_role, if (cli) "-cli" else "" }),
+                .name = b.fmt("openthread-{t}-{t}{s}{s}", .{ query.cpu_arch.?, check_role, if (variant.cli) "-cli" else "", if (variant.csl) "" else "-no-csl" }),
                 .root_module = fixture,
             });
             exe.entry = .{ .symbol_name = "_start" };
@@ -263,6 +270,7 @@ fn configure(
         code.addCMacro("MBEDTLS_SSL_COOKIE_C", "1");
     }
     if (features.cli) code.addCMacro("MICROZIG_OPENTHREAD_CLI", "1");
+    code.addCMacro("MICROZIG_OPENTHREAD_CSL", if (features.csl) "1" else "0");
     code.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
     code.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
 
@@ -308,6 +316,7 @@ fn configure_platform(
     options.addOption(Role, "role", features.role);
     options.addOption(u16, "max_children", features.max_children);
     options.addOption(bool, "cli", features.cli);
+    options.addOption(bool, "csl", features.csl);
     options.addOption(bool, "sha256_block", features.sha256_block);
     options.addOption(bool, "p256_multiply", features.p256_multiply);
     module.addOptions("openthread_options", options);

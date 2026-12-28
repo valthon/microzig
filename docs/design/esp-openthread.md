@@ -938,7 +938,9 @@ grant listens for what remains of it, as ieee802154-enhanced.md table 2 says. Th
 its [load](esp-ieee802154-coex.md#hold-timing-budget) bound what a router can promise under Wi-Fi
 traffic; this design does not change them. The rules here for timed operations take effect in a coexistence image, at 160 MHz, once
 GAP-launch has passed in such images. Until then, and at any other clock, the driver does not offer
-them there, and `Node.init` refuses its radio (proposal 6, "Qualified CPU clock and build").
+them there, and `Node.init` refuses its radio (proposal 6, "Qualified CPU clock and build"), unless
+the node was built without CSL, the only user of timed operations
+([openthread.md](openthread.md#3-thread-14-from-the-start), "Without timed operations").
 
 **Parks and the association pause.** The coexistence doc's
 [shared reset transaction](esp-ieee802154-coex.md#shared-reset-transaction) parks the MAC and

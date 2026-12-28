@@ -73,7 +73,7 @@ pub const Adapter = struct {
     };
 
     pub fn init(self: *Adapter, radio: Radio, fatal: *const fn (FatalCause) noreturn) Radio.Error!void {
-        try requirements.check(radio);
+        try if (owner.has_csl) requirements.check(radio) else requirements.check_without_csl(radio);
         self.* = .{ .radio = radio, .fatal = fatal, .tx_frame = .{ .psdu = &self.tx_psdu } };
         self.shadow.sources = .initBuffer(&self.shadow.source_buffer);
         radio.set_notify(.{ .context = self, .call = WakeCallback.notify });
@@ -804,7 +804,8 @@ pub export fn otPlatRadioGetCaps(instance: Instance) c.otRadioCaps {
     const caps = adapter_from(instance).radio.capabilities();
     var result: c.otRadioCaps = c.OT_RADIO_CAPS_ACK_TIMEOUT |
         c.OT_RADIO_CAPS_CSMA_BACKOFF | c.OT_RADIO_CAPS_SLEEP_TO_TX | c.OT_RADIO_CAPS_TRANSMIT_SEC |
-        c.OT_RADIO_CAPS_TRANSMIT_TIMING | c.OT_RADIO_CAPS_RECEIVE_TIMING | c.OT_RADIO_CAPS_TRANSMIT_FRAME_POWER;
+        c.OT_RADIO_CAPS_TRANSMIT_FRAME_POWER;
+    if (owner.has_csl) result |= c.OT_RADIO_CAPS_TRANSMIT_TIMING | c.OT_RADIO_CAPS_RECEIVE_TIMING;
     if (owner.is_rcp) result |= c.OT_RADIO_CAPS_RX_ON_WHEN_IDLE;
     if (caps.energy_scan) result |= c.OT_RADIO_CAPS_ENERGY_SCAN;
     if (caps.alternate_short_address) result |= c.OT_RADIO_CAPS_ALT_SHORT_ADDR;
