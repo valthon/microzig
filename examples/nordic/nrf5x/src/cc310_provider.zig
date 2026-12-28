@@ -36,13 +36,17 @@ pub const steps: provider.Steps = .{
     .normalize_jac = normalize_jac,
 };
 
-/// The descriptor's whole multiplication: null when the image's binding holds no mode.
+/// The descriptor's whole multiplication: null when the image's binding holds no mode. The
+/// secret cost does not depend on the board, so it is fixed at build (`whole_multiply_binding.zig`
+/// refuses a zero cost in the record).
 pub const multiply: ?provider.Multiply = if (options.secret_max_us != null or options.public_max_us != null) .{
     .run = run,
-    .secret_max_us = options.secret_max_us,
+    .secret_max_us = if (options.secret_max_us != null) &secret_max_us else null,
     .public_max_us = options.public_max_us,
     .generator = false,
 } else null;
+
+const secret_max_us: u32 = options.secret_max_us orelse 0;
 
 pub fn bind_error(err: cc310.Error) provider.Failure {
     return switch (err) {

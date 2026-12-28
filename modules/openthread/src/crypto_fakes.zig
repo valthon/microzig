@@ -31,9 +31,10 @@ pub const steps: provider.Steps = .{
 };
 pub const multiply: provider.Multiply = .{ .run = multiply_point, .public_max_us = 1 };
 /// Both modes and no generator terms, as the CC310 descriptor binds them.
+const fake_cost: u32 = 1;
 pub const multiply_without_generator: provider.Multiply = .{
     .run = multiply_point,
-    .secret_max_us = 1,
+    .secret_max_us = &fake_cost,
     .public_max_us = 1,
     .generator = false,
 };

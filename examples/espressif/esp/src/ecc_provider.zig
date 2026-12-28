@@ -15,10 +15,13 @@ const ecc = microzig.hal.ecc;
 /// accelerator takes the generator like any other point.
 pub const multiply: ?provider.Multiply = if (options.secret_max_us != null or options.public_max_us != null) .{
     .run = run,
-    .secret_max_us = options.secret_max_us,
+    .secret_max_us = if (options.secret_max_us != null) &secret_max_us else null,
     .public_max_us = options.public_max_us,
     .generator = true,
 } else null;
+
+/// The binding's secret cost (`ecc_binding.zig` refuses a zero cost in the record).
+const secret_max_us: u32 = options.secret_max_us orelse 0;
 
 /// Every outcome of `deployed_run` since boot, by mode (`ecc_multiply.zig`).
 pub var tally: whole.Tally = .{};

@@ -28,7 +28,11 @@ pub const Steps = struct {
 
 pub const Multiply = struct {
     run: *const fn (*Affine, *const Scalar, *const Affine, Secrecy, Rng) ?Failure,
-    secret_max_us: ?u32 = null,
+    /// Non-null binds `secret` requests. The cost is read at run time: a provider whose cost
+    /// depends on the board sets it once at its start, before OpenThread's first request, and
+    /// never after; a provider whose cost is fixed at build points at a constant. The provider
+    /// refuses a zero cost where it makes the entry the cost comes from.
+    secret_max_us: ?*const u32 = null,
     public_max_us: ?u32 = null,
     /// False leaves every term by the group's generator object to the steps
     /// or software. The dispatcher recognises such a term by the address the

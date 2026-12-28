@@ -89,8 +89,10 @@ and the nRF52840 Product Specification v1.11,
 gating, HASH engine, PKA engine and Direct memory access (DMA). Register-level implementation
 sources beyond those manuals remain cited in the individual port designs.
 
-The image supplies one immutable `openthread_crypto` descriptor in its root, defaulting to the
-module's software provider when absent. It binds an associated streaming `Sha256` type, optional
+The image supplies one `openthread_crypto` descriptor in its root, defaulting to the
+module's software provider when absent. The descriptor is immutable for the image's lifetime
+except the secret whole-multiplication cost, which a provider whose cost depends on the board sets
+once at its start, before OpenThread's first request, and never after (`provider.Multiply`). It binds an associated streaming `Sha256` type, optional
 P-256 capabilities, and a fault policy. Every Mbed TLS context in the image uses this provider.
 There is no per-node crypto hook, alternate root hook family, or build-time choice between
 them. The build derives the ALT definitions from this one configuration. Its
@@ -315,7 +317,7 @@ lease/lock state stays in the HAL under ARCHITECTURE.md's hardware-owner excepti
 
 | Mutable resource | Writer / reader | Guard and lifetime |
 | --- | --- | --- |
-| Descriptor and policy | image configuration / all calls | immutable for image lifetime |
+| Descriptor and policy | image configuration / all calls | immutable for image lifetime, except the value `p256.multiply.secret_max_us` points at, which the provider writes once at its start, before OpenThread's first request (ESP: also its record status and path, [ESP ECC blinding](esp-ecc-blinding.md), Secret policy), and which is immutable after |
 | Hash state, checkpoint, sticky error | caller / same context's calls | one foreground caller per context; from init to free |
 | Result candidate and scalar bytes | dispatcher / conversion | stack, wiped before return; commit on success only |
 | Engine state and hash lease | HAL / adapter | HAL lock/generation rules; no module-global routing flags |

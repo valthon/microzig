@@ -10,8 +10,8 @@ comptime {
     if (selected.p256.multiply) |multiply| {
         if (multiply.secret_max_us == null and multiply.public_max_us == null)
             @compileError("OpenThread whole multiplication requires a supported secrecy mode");
-        if (multiply.secret_max_us == 0 or multiply.public_max_us == 0)
-            @compileError("OpenThread whole multiplication requires nonzero measured costs");
+        if (multiply.public_max_us == 0)
+            @compileError("OpenThread whole multiplication requires a nonzero measured public cost");
     }
     if ((options.crypto_steps or options.crypto_multiply) and (selected.fatal == null or selected.diagnostics == null))
         @compileError("OpenThread hardware providers require a fatal callback and diagnostics storage");
@@ -52,8 +52,9 @@ const takes_generator: c_int = 2;
 export fn microzig_ecp_has_multiply(is_public: c_int) c_int {
     const multiply = selected.p256.multiply orelse return 0;
     if (options.crypto_reference and route == .steps) return 0;
-    const cost = if (is_public != 0) multiply.public_max_us else multiply.secret_max_us;
-    if (cost == null) return 0;
+    // Whether a mode is bound, which no provider's start changes; never the secret cost's value.
+    const mode_bound = if (is_public != 0) multiply.public_max_us != null else multiply.secret_max_us != null;
+    if (!mode_bound) return 0;
     return bound | if (multiply.generator) takes_generator else 0;
 }
 
