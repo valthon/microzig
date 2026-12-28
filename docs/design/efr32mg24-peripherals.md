@@ -118,12 +118,16 @@ and discards until it sees the FIFO empty, and only then does the ISR accept
 bytes again. (RM §§20.3.2.1–3,
 20.3.2.9–14, 20.3.11, 21.3.2.1–3, 21.3.2.6–7, 21.3.2.15.)
 
+Route TX to its pin only while the transmitter is on, except in loopback, which samples the pin. A pin routed to a
+block with EN clear is low, and the other side receives an octet that nobody sent. Deinit leaves TX as an input with a
+pull-up: on a board without one the line can fall within a few bit times.
+
 | Event or call | Open behavior |
 | --- | --- |
 | RX IRQ | Service up to one FIFO depth using live RXDATAV/RXFL status for pops and per-frame bits for attribution. Account for overrun independently. At the end acknowledge the serviced RX flags using the IP's documented clear sequence, then recheck FIFO status and overrun. If RX data or unreported overrun remains, pend another service before leaving. Clear EUSART's latched RXFL even when the FIFO is empty. USART's level-driven RXDATAV follows FIFO occupancy. |
 | TX IRQ / write | Enqueue and enable feed in the same critical section, pending service if TX space is already visible. Refill at most one FIFO depth according to live TX space, disable feed when the ring empties, otherwise acknowledge the serviced flags and recheck space to repend if needed. Clear stale latched TXC before the first hardware write of a burst. |
 | `readv` / `writev` | Return zero for an empty vector. Read stops before a queued frame error if bytes have already been copied, and consumes and reports that error on the next read. A discontinuity found after bytes have been copied also ends the read with the short count and stays pending, and the next nonempty read reports it before any newer byte. Write returns a short count when space runs out after progress. With no progress, wait only for the first byte, error or space within the deadline. |
-| `flush` / `deinit` | Flush waits for ring empty and shifter idle. Timeout leaves the queue live. Deinit requires that same TX state, then masks local sources and the vector, disables the block, discards residual RX, clears pending and removes the IRQ pointer. On disable timeout keep sources masked and reject I/O. A subsequent deinit retries disable before removing routing or gating. |
+| `flush` / `deinit` | Flush waits for ring empty and shifter idle. Timeout leaves the queue live. Deinit requires that same TX state, then masks local sources and the vector, disables the block, discards residual RX, clears pending and removes the IRQ pointer. On disable timeout keep sources masked and reject I/O. The TX route is already off then. A subsequent deinit retries disable before removing the RX route or gating. |
 
 Only the ISR services hardware FIFOs while open. Publish the initialized handle
 before enabling IRQs. The ISR and foreground share rings and feed state under

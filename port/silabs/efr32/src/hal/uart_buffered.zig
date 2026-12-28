@@ -138,6 +138,7 @@ pub fn BufferedUart(comptime instance: Instance, comptime tx: hal.gpio.Pin, comp
                 reg.CMD.write(hal.register_value(&reg.CMD, .{ .TXEN = 1, .RXEN = 1 }));
                 if (!clocks.wait_bits(&reg.STATUS, &.{ "TXENS", "RXENS" }, true, limit)) return error.Timeout;
             } else try eusart.enable(reg, baud.divider, limit);
+            hal.write_alias_bits(&route.ROUTEEN, .set, &.{"TXPEN"});
 
             const cs = mz.interrupt.enter_critical_section();
             defer cs.leave();
@@ -159,7 +160,9 @@ pub fn BufferedUart(comptime instance: Instance, comptime tx: hal.gpio.Pin, comp
             rx.input();
             route.TXROUTE.write(hal.register_value(&route.TXROUTE, .{ .PORT = @backingInt(tx.port), .PIN = tx.index }));
             route.RXROUTE.write(hal.register_value(&route.RXROUTE, .{ .PORT = @backingInt(rx.port), .PIN = rx.index }));
-            route.ROUTEEN.write(hal.register_value(&route.ROUTEEN, .{ .TXPEN = 1, .RXPEN = @intFromBool(!loopback) }));
+            // A routed TX pin is low while EN is clear, which a receiver takes for an octet.
+            // Loopback needs the route before its receiver starts.
+            route.ROUTEEN.write(hal.register_value(&route.ROUTEEN, .{ .TXPEN = @intFromBool(loopback), .RXPEN = @intFromBool(!loopback) }));
         }
 
         fn disable_usart(limit: clocks.Deadline) error{Timeout}!void {
@@ -193,6 +196,7 @@ pub fn BufferedUart(comptime instance: Instance, comptime tx: hal.gpio.Pin, comp
 
             pub fn disable(_: Closing) error{Timeout}!void {
                 const limit = clocks.cpu_deadline(cleanup_budget_us);
+                hal.write_alias_bits(&route.ROUTEEN, .clear, &.{"TXPEN"});
                 if (legacy) {
                     try disable_usart(limit);
                 } else {
@@ -205,7 +209,8 @@ pub fn BufferedUart(comptime instance: Instance, comptime tx: hal.gpio.Pin, comp
 
             pub fn release(_: Closing) void {
                 route.ROUTEEN.write(hal.register_value(&route.ROUTEEN, .{}));
-                tx.disable();
+                // Without a pull-up the released line can fall, and a receiver sees a start bit.
+                tx.input_pull(.up);
                 rx.disable();
                 asm volatile ("dsb" ::: .{ .memory = true });
                 const cs = mz.interrupt.enter_critical_section();
