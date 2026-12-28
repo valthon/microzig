@@ -1332,12 +1332,20 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
             return error.Detached;
         }
 
-        /// Holds the SIE in reset with DMA off and the pull-up removed, as
-        /// `usbhs_hw_init` resets it, and masks and clears every interrupt
-        /// (CH32FV2x_V3x RM v2.5 §§22.2.1.1, 22.2.1.2, 22.2.1.8). No endpoint register
-        /// or DMA buffer is touched; `init` rebuilds them.
+        /// Resets the SIE and clears the FIFO and flags as `usbhs_hw_init` does, then
+        /// releases both with DMA off and the pull-up removed, and masks and clears every
+        /// interrupt (CH32FV2x_V3x RM v2.5 §§22.2.1.1, 22.2.1.2, 22.2.1.8). No endpoint
+        /// register or DMA buffer is touched; `init` rebuilds them.
+        ///
+        /// The SIE is not held in reset through the hold: PB6/PB7 switch to USBIO mode
+        /// only once RST_SIE is cleared (RM V2.2 §22.2.1.1), and at full speed a held
+        /// reset keeps the bus in J, so the host never sees the disconnect. This is WCH's
+        /// own disable (EVT SimulateCDC `USBHS_Device_Init(DISABLE)`: RST_SIE | CLR_ALL,
+        /// 10 µs, then zero). With DMA off the SIE writes no buffer during the hold.
         fn stop(self: *Self) void {
             PollRegs.USB_CTRL.write(.{ .RB_UC_RST_SIE = 1, .RB_UC_CLR_ALL = 1 });
+            wait_sie_reset();
+            PollRegs.USB_CTRL.raw = 0;
             PollRegs.USB_INT_EN.write(.{});
             clear_all_flags();
             self.ep0_owned = false;
@@ -1359,6 +1367,15 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
 
         // ---- HW init ---------------------------------------------------------
 
+        /// How long RST_SIE is held: 10 µs at 144 MHz, as WCH's EVT `Delay_Us(10)`.
+        fn wait_sie_reset() void {
+            // TODO: replace with timer delay
+            var i: u32 = 0;
+            while (i < 1440) : (i += 1) {
+                asm volatile ("nop");
+            }
+        }
+
         fn usbhs_hw_init() void {
             log.info("USBHS hw_init starting", .{});
 
@@ -1371,11 +1388,7 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                 .RB_UC_RST_SIE = 1,
                 .RB_UC_INT_BUSY = 1,
             });
-            // wait 10us, TODO: replace with timer delay
-            var i: u32 = 0;
-            while (i < 1440) : (i += 1) {
-                asm volatile ("nop");
-            }
+            wait_sie_reset();
 
             PollRegs.USB_CTRL.modify(.{
                 .RB_UC_RST_SIE = 0,
@@ -2849,12 +2862,9 @@ test "USBHS DTR fall with OUT and IN data pending detaches, holds the bus and re
     try std.testing.expectEqual(setups + 1, probe.setups);
     try hs_sentinel_check();
 
-    // SIE reset held, DMA off and the pull-up removed (RM v2.5 §22.2.1.1), with every
-    // interrupt masked (§22.2.1.2).
-    const ctrl = test_poll_regs.USB_CTRL.read();
-    try std.testing.expectEqual(1, ctrl.RB_UC_RST_SIE);
-    try std.testing.expectEqual(0, ctrl.RB_UC_DMA_EN);
-    try std.testing.expectEqual(0, ctrl.RB_UC_DEV_PU_EN);
+    // SIE reset and released, DMA off and the pull-up removed (RM v2.5 §22.2.1.1), with
+    // every interrupt masked (§22.2.1.2).
+    try std.testing.expectEqual(0, test_poll_regs.USB_CTRL.raw);
     try std.testing.expectEqual(0, test_poll_regs.USB_INT_EN.raw);
     // No EP0 reply or STALL inside the request either.
     try std.testing.expectEqual([2]u2{ RES_NAK, RES_NAK }, hs_sentinel.ep0);
@@ -2998,9 +3008,7 @@ test "USBHS refusal on an open idle data IN endpoint stops the function before r
     try std.testing.expect(serial.flush());
     try std.testing.expectEqual(usb.DeviceInterface.Lifetime.detached, dev.interface.lifetime);
     try std.testing.expectEqual(t.Phase.fault, serial.session().phase);
-    const ctrl = test_poll_regs.USB_CTRL.read();
-    try std.testing.expectEqual(1, ctrl.RB_UC_RST_SIE);
-    try std.testing.expectEqual(0, ctrl.RB_UC_DEV_PU_EN);
+    try std.testing.expectEqual(0, test_poll_regs.USB_CTRL.raw);
     try std.testing.expectEqual(0, test_poll_regs.USB_INT_EN.raw);
 
     // After the hold the fresh attachment retires the old configuration in core first.
@@ -3012,6 +3020,40 @@ test "USBHS refusal on an open idle data IN endpoint stops the function before r
     try std.testing.expect(dev.interface.live());
     hs_enumerate(&dev, &probe);
     try std.testing.expectEqual(t.Phase.initial, probe.serial().?.session().phase);
+}
+
+test "USBHS detach releases the SIE after its reset and keeps the pull-up off for the hold" {
+    const t = usb_detach.testing;
+    const Device = Polled(.{}, .{});
+    var dev: Device = undefined;
+    test_poll_regs.USB_INT_FG = .{};
+    dev.init();
+    var probe: t.Probe = .{};
+    hs_enumerate(&dev, &probe);
+    hs_setup(&dev, &probe, t.line_state(true));
+
+    usb_detach.test_now_us = 1000;
+    hs_setup_only(&dev, &probe, t.line_state(false));
+    try std.testing.expectEqual(usb.DeviceInterface.Lifetime.detached, dev.interface.lifetime);
+    // RST_SIE is cleared again, so PB6/PB7 are back in USBIO mode (RM V2.2 §22.2.1.1):
+    // held, it keeps a full-speed bus in J and the host sees no disconnect. DMA, the
+    // pull-up and CLR_ALL are off as well.
+    try std.testing.expectEqual(0, test_poll_regs.USB_CTRL.raw);
+    try std.testing.expectEqual(0, test_poll_regs.USB_INT_EN.raw);
+
+    // The released SIE does not shorten the hold.
+    usb_detach.test_now_us = 1000 + usb_detach.min_hold_us;
+    dev.poll(false, &probe);
+    try std.testing.expect(dev.detached != null);
+    try std.testing.expectEqual(0, test_poll_regs.USB_CTRL.raw);
+
+    usb_detach.test_now_us += 1;
+    dev.poll(false, &probe);
+    try std.testing.expect(dev.detached == null);
+    const fresh = test_poll_regs.USB_CTRL.read();
+    try std.testing.expectEqual(0, fresh.RB_UC_RST_SIE);
+    try std.testing.expectEqual(1, fresh.RB_UC_DEV_PU_EN);
+    try std.testing.expect(dev.interface.live());
 }
 
 test "USBHS data submission that finds a reset latched revokes the configuration without arming" {
