@@ -5,7 +5,7 @@
 //! conditional branch, predicated instruction, register-indirect jump, helper call, call outside
 //! this file or data-indexed memory access.
 //!
-//! The four entry points are `pub noinline`, so a caller built at the image's optimize mode calls
+//! The five entry points are `pub noinline`, so a caller built at the image's optimize mode calls
 //! them instead of compiling a copy of their bodies as its own code. Every other function is
 //! private. Each function takes pointers and returns a mask or nothing; each pointer parameter is
 //! `*L`, `*const L`, `*[32]u8` or `*const [32]u8`. G1's indexed-memory check assumes both.
@@ -325,6 +325,15 @@ pub noinline fn equal32(a: *const [32]u8, b: *const [32]u8) u32 {
     return zero_mask_u32(acc);
 }
 
+/// dst = src when k = 1, dst unchanged otherwise; k big-endian. Every byte of dst is read and
+/// written whatever k is.
+pub noinline fn copy_if_one(k: *const [32]u8, src: *const [32]u8, dst: *[32]u8) void {
+    var acc: u32 = k[31] ^ 1;
+    inline for (0..31) |i| acc |= k[i];
+    const mask: u8 = @truncate(zero_mask_u32(acc));
+    inline for (0..32) |i| dst[i] = (src[i] & mask) | (dst[i] & ~mask);
+}
+
 // Host tests: agreement with an integer reference and std's P-256 over the full 256-bit range, and
 // each condition failing alone.
 
@@ -522,6 +531,32 @@ test "equal32: equal strings, and a one-bit difference at every position" {
     const ones: [32]u8 = @splat(0xff);
     try testing.expectEqual(all_ones, equal32(&zero, &zero));
     try testing.expectEqual(@as(u32, 0), equal32(&zero, &ones));
+}
+
+test "copy_if_one copies for k = 1 only, a one-bit difference from 1 at every position" {
+    var prng = std.Random.DefaultPrng.init(0x01);
+    const rand = prng.random();
+    for (0..64) |_| {
+        var src: [32]u8 = undefined;
+        rand.bytes(&src);
+        var before: [32]u8 = undefined;
+        rand.bytes(&before);
+        var dst = before;
+        var k = be(1);
+        copy_if_one(&k, &src, &dst);
+        try testing.expectEqualSlices(u8, &src, &dst);
+        for (0..256) |bit| {
+            k[31 - bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+            dst = before;
+            copy_if_one(&k, &src, &dst);
+            try testing.expectEqualSlices(u8, &before, &dst);
+            k[31 - bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+        }
+        const other = be(pick(rand, n_value, 1));
+        dst = before;
+        copy_if_one(&other, &src, &dst);
+        try testing.expectEqualSlices(u8, if (std.mem.eql(u8, &other, &be(1))) &src else &before, &dst);
+    }
 }
 
 test "on_curve accepts curve points in Jacobian form and rejects their perturbations" {

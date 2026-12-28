@@ -53,6 +53,55 @@ export fn g1_multiply_blinded(k: *const [32]u8, point: *const [64]u8, out: *[64]
     return 0;
 }
 
+/// Validate, scrub, the one call and Release.
+export fn g1_multiply_direct(k: *const [32]u8, point: *const [64]u8, out: *[64]u8) i32 {
+    var engine: Engine = .{};
+    p256_ct.Direct(Engine).run(&engine, k, point, out) catch |e| return switch (e) {
+        error.InvalidScalar => 1,
+        error.RngFailed => 2,
+        error.Busy => 3,
+        error.InvalidPoint => 4,
+        error.Timeout => 5,
+    };
+    return 0;
+}
+
+/// The engine adapter of an engine that doubles the point for k = 1 (the ESP32-C6's).
+const DoublingEngine = struct {
+    inner: Engine = .{},
+
+    pub const doubles_one = true;
+
+    pub fn begin(self: *DoublingEngine) error{Busy}!void {
+        return self.inner.begin();
+    }
+
+    pub fn multiply(self: *DoublingEngine, k: *const [32]u8, point: ?*const [64]u8) error{ InvalidPoint, Timeout }!void {
+        return self.inner.multiply(k, point);
+    }
+
+    pub fn read(self: *DoublingEngine, out: *[64]u8) void {
+        self.inner.read(out);
+    }
+
+    pub fn end(self: *DoublingEngine) void {
+        self.inner.end();
+    }
+};
+
+/// Validate, scrub, the one call, the select of the point for k = 1, and Release.
+export fn g1_multiply_direct_one(k: *const [32]u8, point: *const [64]u8, out: *[64]u8) i32 {
+    var engine: DoublingEngine = .{};
+    p256_ct.Direct(DoublingEngine).run(&engine, k, point, out) catch |e| return switch (e) {
+        error.InvalidScalar => 1,
+        error.RngFailed => 2,
+        error.Busy => 3,
+        error.InvalidPoint => 4,
+        error.Timeout => 5,
+    };
+    return 0;
+}
+
 /// A peer key's curve check and a private key's range check, one verdict.
 export fn g1_peer_check(x: *const [32]u8, y: *const [32]u8, k: *const [32]u8) bool {
     var one: [32]u8 = @splat(0);

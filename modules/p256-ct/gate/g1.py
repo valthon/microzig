@@ -143,7 +143,7 @@ TARGETS = {
 # The features the listing tool decodes, those of the build: without them llvm-objdump prints
 # the Cortex-M33 target's VFP instructions as `<unknown>`.
 OBJDUMP_FLAGS = {'rv32': [], 'm4': ['--mattr=+vfp4d16sp'], 'm33': ['--mattr=+fp-armv8d16sp']}
-ENTRIES = 'blind_prepare,on_curve,scalar_check,equal32'
+ENTRIES = 'blind_prepare,on_curve,scalar_check,equal32,copy_if_one'
 # p256-ct's module options (build.zig, passed by add_g1 as --module-option NAME=VALUE) and the
 # flag each value builds with. A declared option not in this table fails the gate: G1 would build
 # something other than the declared module. `omit_frame_pointer` must be declared: left out, the
@@ -643,7 +643,7 @@ if args.controls:
         judge(f'split-header {args.target} (design ReleaseFast listing, doctored)', doctored,
               'fail:unparsed', design_args)
     thumb = arch == 'thumb'
-    inlinable = mutated('inlinable', [('ct.zig', 'pub noinline fn ', 'pub fn ', 4)])
+    inlinable = mutated('inlinable', [('ct.zig', 'pub noinline fn ', 'pub fn ', 5)])
     finished = mutated('finished_mask', [
         ('ct.zig', 'return barrier(0 -% (barrier(bit) & 1));', 'return barrier(0 -% (bit & 1));', 1),
         ('ct.zig', '    const v = barrier(x);\n', '    const v = x;\n', 1),

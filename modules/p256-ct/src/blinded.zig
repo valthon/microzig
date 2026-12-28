@@ -80,6 +80,36 @@ pub fn Blinded(comptime Engine: type) type {
     };
 }
 
+/// The one-call request over the same `Engine` contract: the engine receives k itself, so its own
+/// latency is the request's only timing protection (docs/design/esp-ecc-blinding.md, Secret
+/// policy, `secure_only` and `none`). The scalar check, the scrub and the hold are `Blinded`'s;
+/// nothing is drawn. An engine that returns 2·P for k = 1, as the ESP32-C6's does
+/// (`hal.ecc.multiply_mode`), declares `pub const doubles_one = true`; the request then returns
+/// the point itself for k = 1, selected by the core's `copy_if_one` after the read, so the
+/// sequence of calls and memory accesses is the same for every k.
+pub fn Direct(comptime Engine: type) type {
+    const doubles_one = @hasDecl(Engine, "doubles_one") and Engine.doubles_one;
+    return struct {
+        /// out = k·point. `point` is affine x ‖ y, big-endian, already validated by the caller.
+        /// `out` is written only on success. The stack below this frame is scrubbed once the
+        /// check of k has run, on every return, before `begin`.
+        pub fn run(engine: *Engine, k: *const [32]u8, point: *const [64]u8, out: *[64]u8) Error!void {
+            const valid = ct.scalar_check(k);
+            if (builtin.is_test) test_hook.checked_at = test_hook.next();
+            scrub_stack();
+            if (valid != all_ones) return error.InvalidScalar;
+            try engine.begin();
+            defer engine.end();
+            try engine.multiply(k, point);
+            engine.read(out);
+            if (doubles_one) {
+                ct.copy_if_one(k, point[0..32], out[0..32]);
+                ct.copy_if_one(k, point[32..64], out[32..64]);
+            }
+        }
+    };
+}
+
 const all_ones: u32 = 0xffff_ffff;
 
 /// `ct.on_curve`, then the scrub below this frame: for a point that is secret, such as a product
@@ -508,5 +538,125 @@ test "the scrubbed checks scrub once after the check and return its mask" {
         try testing.expectEqual(@as(u32, 1), test_hook.scrub_calls);
         try testing.expect(test_hook.checked_at != 0 and test_hook.scrubbed_at > test_hook.checked_at);
         try testing.expectEqual(before + 1, scrubbed_checks());
+    }
+}
+
+test "Direct: one call, given k and the point, product k·P, no draw" {
+    var keys = std.Random.DefaultPrng.init(21);
+    for (0..16) |_| {
+        var k: [32]u8 = undefined;
+        keys.random().bytes(&k);
+        k[0] &= 0x7f;
+        var pk: [32]u8 = undefined;
+        keys.random().bytes(&pk);
+        pk[0] &= 0x7f;
+        const point = try Std.basePoint.mulPublic(pk, .big);
+        const p_bytes = affine_bytes(point);
+        var engine = Fake{};
+        var out: [64]u8 = undefined;
+        test_hook.reset();
+        try Direct(Fake).run(&engine, &k, &p_bytes, &out);
+        try testing.expectEqual(@as(u32, 1), engine.calls);
+        try testing.expectEqual(k, engine.scalars[0]);
+        try testing.expectEqual(p_bytes, engine.points[0].?);
+        try testing.expectEqual(affine_bytes(try point.mulPublic(k, .big)), out);
+        try testing.expect(engine.ended);
+        try testing.expectEqual(@as(u32, 0), test_hook.prepares);
+    }
+}
+
+/// The fake engine with the ESP32-C6's answer to k = 1: twice the point.
+const DoublingFake = struct {
+    inner: Fake = .{},
+
+    pub const doubles_one = true;
+
+    pub fn begin(self: *DoublingFake) error{Busy}!void {
+        return self.inner.begin();
+    }
+
+    pub fn multiply(self: *DoublingFake, k: *const [32]u8, point: ?*const [64]u8) error{ InvalidPoint, Timeout }!void {
+        try self.inner.multiply(if (std.mem.eql(u8, k, &small(1))) &small(2) else k, point);
+        self.inner.scalars[self.inner.calls - 1] = k.*;
+    }
+
+    pub fn read(self: *DoublingFake, out: *[64]u8) void {
+        self.inner.read(out);
+    }
+
+    pub fn end(self: *DoublingFake) void {
+        self.inner.end();
+    }
+};
+
+test "Direct over an engine that doubles for k = 1 returns the point for k = 1 and k·P otherwise" {
+    const g = affine_bytes(Std.basePoint);
+    var keys = std.Random.DefaultPrng.init(31);
+    var ks: [8][32]u8 = undefined;
+    ks[0] = small(1);
+    ks[1] = small(2);
+    ks[2] = small(3);
+    ks[3] = std.mem.toBytes(std.mem.nativeToBig(u256, ct.n_value - 1));
+    for (ks[4..]) |*k| {
+        keys.random().bytes(k);
+        k[0] &= 0x7f;
+    }
+    for (ks) |k| {
+        var engine = DoublingFake{};
+        var out: [64]u8 = undefined;
+        try Direct(DoublingFake).run(&engine, &k, &g, &out);
+        try testing.expectEqual(@as(u32, 1), engine.inner.calls);
+        try testing.expectEqual(k, engine.inner.scalars[0]);
+        try testing.expectEqual(affine_bytes(try Std.basePoint.mulPublic(k, .big)), out);
+        try testing.expect(engine.inner.ended);
+    }
+    // Without the declaration the engine's own answer is returned: what the select corrects.
+    var plain = DoublingFake{};
+    var out: [64]u8 = undefined;
+    const Undeclared = struct {
+        d: *DoublingFake,
+        pub fn begin(self: *@This()) error{Busy}!void {
+            return self.d.begin();
+        }
+        pub fn multiply(self: *@This(), k: *const [32]u8, point: ?*const [64]u8) error{ InvalidPoint, Timeout }!void {
+            return self.d.multiply(k, point);
+        }
+        pub fn read(self: *@This(), o: *[64]u8) void {
+            self.d.read(o);
+        }
+        pub fn end(self: *@This()) void {
+            self.d.end();
+        }
+    };
+    var undeclared = Undeclared{ .d = &plain };
+    try Direct(Undeclared).run(&undeclared, &small(1), &g, &out);
+    try testing.expectEqual(affine_bytes(Std.basePoint.dbl()), out);
+}
+
+test "Direct: scrubbed once after the check and before begin, on every return" {
+    const g = affine_bytes(Std.basePoint);
+    const k = small(7);
+    const Case = struct { k: [32]u8, engine: Fake, result: Error!void, began: bool };
+    var cases = [_]Case{
+        .{ .k = k, .engine = .{}, .result = {}, .began = true },
+        .{ .k = small(0), .engine = .{}, .result = error.InvalidScalar, .began = false },
+        .{ .k = std.mem.toBytes(std.mem.nativeToBig(u256, ct.n_value)), .engine = .{}, .result = error.InvalidScalar, .began = false },
+        .{ .k = k, .engine = .{ .busy = true }, .result = error.Busy, .began = true },
+        .{ .k = k, .engine = .{ .fail_call = 0 }, .result = error.Timeout, .began = true },
+        .{ .k = k, .engine = .{ .fail_call = 0, .failure = error.InvalidPoint }, .result = error.InvalidPoint, .began = true },
+    };
+    for (&cases) |*c| {
+        var out: [64]u8 = @splat(0xa5);
+        test_hook.reset();
+        const result = Direct(Fake).run(&c.engine, &c.k, &g, &out);
+        try testing.expectEqual(c.result, result);
+        const h = test_hook;
+        try testing.expectEqual(@as(u32, 1), h.scrub_calls);
+        try testing.expect(h.checked_at != 0 and h.scrubbed_at > h.checked_at);
+        try testing.expectEqual(c.began, h.began_at != 0);
+        if (h.began_at != 0) try testing.expect(h.began_at > h.scrubbed_at);
+        // `end` runs after every successful `begin`, and only then.
+        try testing.expectEqual(c.engine.began, c.engine.ended);
+        if (result) |_| {} else |_| try testing.expectEqual(@as([64]u8, @splat(0xa5)), out);
     }
 }

@@ -12,7 +12,7 @@ pub const G1_Options = struct {
     /// Modules of the callers' own source, at the image's mode; each imports `p256_ct`.
     modules: []const struct { name: []const u8, file: std.Build.LazyPath } = &.{},
     /// The entry points the root reaches, comma-separated; each must be in the object as its
-    /// own function. Null for all four.
+    /// own function. Null for all five.
     entries: ?[]const u8 = null,
     /// `function=entry` pairs: each function of the root must call that entry point.
     callers: []const u8,
@@ -114,7 +114,8 @@ pub fn build(b: *std.Build) void {
         const step = add_g1(b, b, .{
             .target = t,
             .root = b.path("gate/callers.zig"),
-            .callers = "blinded.draw=blind_prepare,g1_multiply_blinded=scalar_check," ++
+            .callers = "blinded.draw=blind_prepare,g1_multiply_blinded=scalar_check,g1_multiply_direct=scalar_check," ++
+                "g1_multiply_direct_one=scalar_check,g1_multiply_direct_one=copy_if_one," ++
                 "g1_peer_check=on_curve,g1_peer_check=scalar_check,g1_equal=equal32",
             .scrub = "scrub_stack",
             .controls = true,

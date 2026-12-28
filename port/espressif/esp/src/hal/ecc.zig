@@ -8,7 +8,8 @@
 //! resistance claim. `multiply_blinded` is the secret-scalar entry
 //! (docs/design/esp-ecc-blinding.md): the engine never receives the scalar.
 //! `multiply_blinded_security_mode` is the same request with the H2's security mode set in both
-//! calls, for the KAT image's measurement of that configuration only.
+//! calls, for the KAT image's measurement of that configuration only. `multiply_secure_only`
+//! is the one-call request in that mode, the engine given the scalar, for the same image.
 const std = @import("std");
 const microzig = @import("microzig");
 const p256_ct = @import("p256_ct");
@@ -124,17 +125,33 @@ pub fn multiply_blinded_security_mode(scalar: *const [32]u8, point: *const [64]u
     return result;
 }
 
+/// out = scalar·point on P-256 in one call with `SECURITY_MODE` set and the engine given the
+/// scalar itself: the engine's constant latency (H2 TRM v1.2 §20.4.3, Register 20.5) is the
+/// request's only timing protection, and nothing is drawn (docs/design/esp-ecc-blinding.md,
+/// Secret policy, `secure_only`). The scalar check, the owner hold, the release and the scrub
+/// are `multiply_blinded`'s. ESP32-H2 at wafer revision 1.2 and later only; an earlier H2 returns
+/// `UnsupportedRevision` before anything is written. No image binds it: the KAT image qualifies
+/// it.
+pub fn multiply_secure_only(scalar: *const [32]u8, point: *const [64]u8, out: *[64]u8) (BlindedError || error{UnsupportedRevision})!void {
+    if (comptime chip != .esp32_h2) @compileError("the ECC security mode is the ESP32-H2's (H2 TRM v1.2 §20.4.3)");
+    try require_h2_security_mode();
+    var engine: BlindedEngine(true) = .{};
+    const result = p256_ct.Direct(BlindedEngine(true)).run(&engine, scalar, point, out);
+    scrub_engine_stack();
+    return result;
+}
+
 /// Bytes `scrub_engine_stack` overwrites below its caller's frame. It must cover the deepest
-/// engine call chain below the frame `multiply_blinded` runs in (its own, or its caller's when it
-/// is inlined): `BlindedEngine.multiply` and `run`, or `read_operand`, under `Blinded.run` when
-/// that is not inlined, `Blinded.run`'s frame included. `p256_ct`'s own scrub does not cover
-/// them: `Blinded.run` calls it before `begin`. No host gate measures it. `examples/espressif/esp/
-/// scripts/check_engine_scrub.py` checks it in the listing of every image a bench package carries
-/// that links this function: the scrub a leaf whose frame is exactly this size, at least one engine
-/// call reached from its caller, and the deepest engine chain no deeper, whether the caller makes
-/// the engine calls itself or through `p256_ct`'s `blinded.*` functions, whose frames on the way
-/// count. Any other image, a change to those functions or a new optimize mode bound runs that
-/// script on its own listing.
+/// engine call chain below the frame `multiply_blinded` or `multiply_secure_only` runs in (its
+/// own, or its caller's when it is inlined): `BlindedEngine.multiply` and `run`, or
+/// `read_operand`, under `Blinded.run` or `Direct.run` when that is not inlined, its frame
+/// included. `p256_ct`'s own scrub does not cover them: `run` calls it before `begin`. No host
+/// gate measures it. `examples/espressif/esp/scripts/check_engine_scrub.py` checks it in the
+/// listing of every image a bench package carries that links this function: the scrub a leaf
+/// whose frame is exactly this size, at least one engine call reached from its caller, and the
+/// deepest engine chain no deeper, whether the caller makes the engine calls itself or through
+/// `p256_ct`'s `blinded.*` functions, whose frames on the way count. Any other image, a change to
+/// those functions or a new optimize mode bound runs that script on its own listing.
 const engine_scrub_bytes = 512;
 
 /// Overwrites the stack below the caller's frame, where the engine calls' frames were: `run`
@@ -566,6 +583,70 @@ test "multiply_blinded sets no security mode; the security-mode variant sets it 
     try testing.expectEqual(0x11, watched.next);
     try testing.expectEqual(0, fake.model.register_writes);
     revision_register.set(0, 0);
+}
+
+test "multiply_secure_only: one call in the security mode, given k, then the blinded release" {
+    if (comptime chip != .esp32_h2) return;
+    const point = encode(Std.basePoint);
+    const expected = encode(try Std.basePoint.mul(test_scalar, .big));
+    const revision_register = microzig.chip.peripherals.EFUSE.RD_MAC_SYS_3;
+    defer revision_register.set(0, 0);
+    revision_register.set(1, 2);
+    fake.reset();
+    scrub_hook.reset();
+    var out: [64]u8 = undefined;
+    try multiply_secure_only(&test_scalar, &point, &out);
+    try expect_scrubbed_after_release();
+    try testing.expectEqualSlices(u8, &expected, &out);
+    try testing.expectEqual(1, fake.model.starts);
+    try testing.expectEqual(1, fake.model.start_security_modes[0]);
+    try testing.expectEqualSlices(u8, &test_scalar, &fake.model.start_scalars[0]);
+    try testing.expectEqual(1, fake.model.clock_enables);
+    try testing.expect(!fake.model.wrote_unpowered);
+    try testing.expect(!fake.model.wrote_while_running);
+    try testing.expect(fake.model.zero_at_reset);
+    try testing.expect(fake.model.zero_at_power_down);
+    try testing.expect(fake.model.powered_down);
+    try testing.expect(!owner.is_owned());
+    try testing.expectEqual(0, try q_residue_words());
+
+    // A timeout pulses reset before the zeroing; a failed verification still releases.
+    fake.reset();
+    fake.model.hang_on_start = 0;
+    scrub_hook.reset();
+    out = @splat(0xaa);
+    try testing.expectError(error.Timeout, multiply_secure_only(&test_scalar, &point, &out));
+    try expect_scrubbed_after_release();
+    try testing.expect(fake.model.reset_pulsed_while_running);
+    try testing.expect(fake.model.zero_at_reset);
+    try testing.expect(!owner.is_owned());
+    try testing.expect(std.mem.allEqual(u8, &out, 0xaa));
+    fake.reset();
+    fake.model.reject_on_start = 0;
+    try testing.expectError(error.InvalidPoint, multiply_secure_only(&test_scalar, &point, &out));
+    try testing.expect(fake.model.zero_at_reset);
+    try testing.expect(!owner.is_owned());
+
+    // A scalar out of range and an owned engine write no register.
+    const zero: [32]u8 = @splat(0);
+    fake.reset();
+    scrub_hook.reset();
+    try testing.expectError(error.InvalidScalar, multiply_secure_only(&zero, &point, &out));
+    try testing.expectEqual(0, fake.model.register_writes);
+    try testing.expectEqual(1, scrub_hook.calls);
+    fake.reset();
+    {
+        try owner.acquire();
+        defer owner.release();
+        try testing.expectError(error.Busy, multiply_secure_only(&test_scalar, &point, &out));
+        try testing.expectEqual(0, fake.model.register_writes);
+    }
+
+    // Before revision 1.2 the engine is untouched.
+    revision_register.set(1, 1);
+    fake.reset();
+    try testing.expectError(error.UnsupportedRevision, multiply_secure_only(&test_scalar, &point, &out));
+    try testing.expectEqual(0, fake.model.register_writes);
 }
 
 test "an RNG failure and an owned engine leave the engine untouched" {
