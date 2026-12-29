@@ -522,11 +522,9 @@ self-test (`spi_flash_self_test`, record magic `FL21`) prefers the last blank se
 - `startup_self_test` connects a channel that nothing uses, twice, then to another generator, before and after
   `disconnect`, and records how `CLKCTRL` read.
 - Every self-test runs under the watchdog. After a hang or a panic the next start stores the test and
-  the step it happened in and goes back to the bootloader. A reset leaves the watchdog's channel on generator 2.
-  The data sheet disagrees with itself on whether that clock is on (DS 8.3.1 and 14.8 against Tables 15-3
-  and 15-4), and a `CLKEN` that reads 0 does not settle it. So the tests connect the channel to generator 5
-  in either case. They lock the two, because startup step 6 would undo that. A test whose watchdog does not
-  start stores that and does not run.
+  the step it happened in and goes back to the bootloader. The tests start the [watchdog](samd21-watchdog.md) from
+  generator 5 and lock that, because startup step 6 would undo it. A test whose watchdog does not start stores that
+  and does not run.
 - The examples build the same test for the board target. There it also shows that the image runs
   behind the bootloader, with its vector table at `0x2000`, and `CURRENT.UF2` returns the record.
 - A run from reset cannot show the writes that restore a reset value. The example's README lists them.

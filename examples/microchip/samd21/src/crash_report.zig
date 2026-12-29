@@ -1,17 +1,23 @@
 //! Finds out where a self-test hangs or panics. The watchdog resets the hung image, and the next
-//! start stores the step that it hung in. Citations are to DS40001882L.
+//! start stores the step that it hung in.
 const std = @import("std");
 const microzig = @import("microzig");
 const options = @import("self_test_options");
 const hal = microzig.hal;
 const p = microzig.chip.peripherals;
-const wdt = p.WDT;
 
 /// In RAM that the linker leaves out. A watchdog reset keeps it, and the UF2 bootloader does not
 /// use it on its way to the image.
 const trace: *volatile Trace = @ptrFromInt(options.trace_address);
 
 const text_length = 36;
+
+/// The nominal 1 kHz gives each step about 16 s. The lock keeps the watchdog alive through the GCLK reset in
+/// `hal.init`, and until the next power-up. Generator 2 stays at 32 kHz for the SERCOM time-outs.
+const watchdog: hal.watchdog.Config = .{
+    .clock = .{ .generator = .GCLK5, .divider = 32, .lock = true },
+    .period = .@"16384",
+};
 
 const Trace = extern struct {
     magic: u32,
@@ -20,7 +26,10 @@ const Trace = extern struct {
     panic_address: u32,
     text: [text_length]u8,
 
+    /// The next watchdog reset is a hang.
     const valid = 0x4543_4152; // "RACE"
+    /// The run has ended itself, with any reset.
+    const ended = 0x4543_4153;
 
     comptime {
         std.debug.assert(@sizeOf(Trace) <= options.trace_size);
@@ -58,7 +67,7 @@ pub fn start(region: hal.flash.Region, test_magic: u32) bool {
     trace.step = 0;
     trace.panic_address = 0;
     set_text("");
-    start_watchdog() catch {
+    hal.watchdog.start(watchdog) catch {
         set_text("the watchdog does not run");
         store(region, reset_cause);
         return true;
@@ -69,49 +78,21 @@ pub fn start(region: hal.flash.Region, test_magic: u32) bool {
 
 /// Whether the previous run hung or panicked. Until `start`.
 pub fn crashed() bool {
-    return p.PM.RCAUSE.read().WDT != 0 and trace.magic == Trace.valid;
-}
-
-fn start_watchdog() hal.clocks.Error!void {
-    // DS 18.6.2.1 and 18.6.2.2. The period can be written only while the watchdog is off, and the user
-    // row can start it.
-    if (wdt.CTRL.read().ENABLE != 0) try enable(false);
-    try connect_clock();
-    wdt.CONFIG.write(.{ .PER = .@"16K", .WINDOW = .@"8" });
-    try enable(true);
-}
-
-/// Without a clock the write never synchronizes.
-fn enable(on: bool) error{Timeout}!void {
-    if (!sync()) return error.Timeout;
-    wdt.CTRL.write(.{ .ENABLE = @intFromBool(on), .WEN = 0, .ALWAYSON = 0 });
-    if (!sync() or wdt.CTRL.read().ENABLE != @intFromBool(on)) return error.Timeout;
-}
-
-/// 1 kHz gives each step about 16 s. A reset leaves the watchdog's channel on generator 2. The data sheet
-/// disagrees with itself on whether that clock is on: DS 8.3.1 and 14.8 say so, Tables 15-3 and 15-4 do
-/// not. CLKEN can read 0 then, which does not settle it: it also reads 0 while nothing uses the clock.
-/// Generator 2 stays at 32 kHz for the SERCOM time-outs.
-fn connect_clock() hal.clocks.Error!void {
-    try hal.clocks.configure_generator(.GCLK5, .OSCULP32K, 32);
-    hal.clocks.connect(.WDT, .GCLK5) catch |err| {
-        if (err != error.ChannelInUse) return err;
-        try hal.clocks.disconnect(.WDT);
-        try hal.clocks.connect(.WDT, .GCLK5);
+    return switch (trace.magic) {
+        Trace.valid => hal.reset.cause() == .watchdog,
+        Trace.ended => true,
+        else => false,
     };
-    // DS 15.6.3.4 and 15.8.1. The lock keeps both through the GCLK reset in `hal.init`, and until the
-    // next power-up. After any other reset the calls above change nothing and succeed.
-    p.GCLK.CLKCTRL.write(.{ .ID = .WDT, .GEN = .GCLK5, .CLKEN = 1, .WRTLOCK = 1 });
 }
 
 pub fn enter(step: u32) void {
     trace.step = step;
-    // DS 18.6.5. A write while the last one synchronizes would hold the bus.
-    if (sync()) wdt.CLEAR.write_raw(0xa5);
+    hal.watchdog.feed();
 }
 
 pub fn stop() void {
-    enable(false) catch {};
+    // If this fails, the reset into the bootloader that follows ends the watchdog.
+    hal.watchdog.stop() catch {};
     trace.magic = 0;
 }
 
@@ -119,21 +100,17 @@ pub fn panic(message: []const u8, return_address: ?usize) noreturn {
     microzig.cpu.interrupt.disable_interrupts();
     trace.panic_address = @intCast(return_address orelse @returnAddress());
     set_text(message);
-    reset();
+    trace.magic = Trace.ended;
+    hal.watchdog.reset();
 }
 
 /// Ends the test as a hang would, with `reason` as the text. `leave` runs before the reset.
 pub fn abort(reason: []const u8, leave: *const fn () void) noreturn {
     set_text(reason);
+    // The reset has another cause if the watchdog is off.
+    trace.magic = Trace.ended;
     leave();
-    reset();
-}
-
-fn reset() noreturn {
-    microzig.cpu.dsb();
-    // DS 18.6.2.4. Any value but the key resets at once.
-    wdt.CLEAR.write_raw(0);
-    while (true) {}
+    hal.watchdog.reset();
 }
 
 /// Puts `note` in front of the text that `start` stores if the previous run `crashed`. For what a test does about that
@@ -148,13 +125,6 @@ pub fn annotate(note: []const u8) void {
 
 fn set_text(text: []const u8) void {
     for (&trace.text, 0..) |*byte, i| byte.* = if (i < text.len) text[i] else 0;
-}
-
-fn sync() bool {
-    for (0..1_000_000) |_| {
-        if (wdt.STATUS.read().SYNCBUSY == 0) return true;
-    }
-    return false;
 }
 
 fn store(region: hal.flash.Region, reset_cause: u32) void {
