@@ -2,8 +2,8 @@
 
 Covers: port/microchip/samd21/src/hal/power.zig, port/microchip/samd21/src/hal/power_steps.zig, port/microchip/samd21/src/hal/rtc.zig, examples/microchip/samd21/src/rtc_self_test.zig
 
-Status: the RTC driver is built, without the end of a sleep. Sleep, its holds and the wake lines are design. Every number
-is cited, derived, chosen or measured, and says which.
+Status: built in part, see [the order of the work](#order-of-the-work). Every number is cited, derived, chosen or
+measured, and says which.
 
 Citations are those of [`samd21.md`](samd21.md): "DS" is the data sheet DS40001882L, "ER" the silicon errata
 DS80000760M, both for device variant A. "Measured" means on an ATSAMD21G18A revision D at room temperature: it shows
@@ -41,6 +41,8 @@ Built:
 
 - `hal/rtc.zig`: `init`, `get_time`, `set_time`, `is_set`, `set_alarm`, `clear_alarm`, `calibrate`, `interrupt`, and
   `stamp`, which `calibrate` uses. `hal/rtc_tests.zig` runs it against a model of the RTC.
+- `hal/rtc.zig` also has what `power` needs: `is_running`, `set_sleep_end`, `clear_sleep_end`, `has_sleep_end`,
+  `slowest_rate` and `is_early_compare`.
 - `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start, and `SLEEPPRM` ([Startup](#startup)).
 - `examples/microchip/samd21/src/rtc_self_test.zig` checks the driver on a board ([Evidence](#evidence)).
 
@@ -48,8 +50,6 @@ Planned:
 
 - `hal/power.zig`: `sleep`, `Slept`, `Hold`, `Holds`, `hold`, `release`.
 - `hal/power_steps.zig`: the order of the steps over a hardware type, so that it runs on the host against a model.
-- `hal/rtc.zig` gains `set_sleep_end` and `clear_sleep_end` for `power`. Until then the compare has only
-  the alarm and the refresh as its targets.
 - `hal/eic.zig` gains `attach_wake`, `hal/time.zig` an offset, and `hal/dmac.zig` a function that says whether any
   channel is enabled.
 - `hal/usb.zig`, `hal/uart.zig`, `hal/i2c.zig` with `hal/i2c_steps.zig`, `hal/dac_audio.zig` and `hal/infrared.zig`
