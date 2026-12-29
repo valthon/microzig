@@ -32,6 +32,8 @@ In `port/microchip/samd21/src/hal/dmac.zig`:
   the peripheral register, direction, beat size, trigger, priority and `on_half`, a callback that gets
   `Half`: `ended` with the half and whether the stream paused before its first beat, or `bus_error`.
 - `Ring.stop() error{Timeout}!void`: ends the ring and discards what is pending. Not from `on_half`.
+- `has_enabled_channel() bool`: whether the DMAC has work. The sleep of [`samd21-low-power.md`](samd21-low-power.md)
+  asks it.
 - `interrupt`: the DMAC handler.
 - `Controller(Io)`: the state machine of channels and rings. `Io` makes the register accesses, so that the
   host tests run it on a model.
@@ -135,6 +137,11 @@ request goes to `CHSTATUS.PEND` at once and its bit in `SWTRIGCTRL` stays 0, so 
 channel can't cancel it. A bit of 1 is a request that came while one was pending, and a write of 0 clears
 it (DS 20.8.8). `trigger` does not write such bits back. The hardware can take the request between the
 read and the write, in a critical section too, and the 1 would then be a request that nobody made.
+
+`has_enabled_channel` reads `ENABLE` of all 12 channels in one critical section, in any phase. It is true while a
+transfer waits for triggers or moves beats, for a ring from `start` to `stop`, and for a channel that did not stop. A
+channel that is claimed, or whose transfer has ended without anybody taking the result, does not count. Before the
+first claim it returns false and reads nothing, since startup leaves the controller off.
 
 `poll` returns the result that this call took. It belongs to the transfer that ended, even if `on_done`
 has already started the next one. `null` means that this call took nothing: the transfer still runs, or
@@ -498,6 +505,8 @@ the data sheet allows:
 
 - descriptor words and end addresses for each beat size and increment, and lengths 0, 1, 65535 and 65536;
 - claims until no channel is left, and after a release;
+- `has_enabled_channel` before the first claim, for every channel over a transfer, after a `stop` that failed, and for
+  each ring over its halves;
 - a completion that arrives before, inside and after `poll`, `stop` and `start` of the same and of another
   channel gives exactly one result and one `on_done`;
 - `on_done` that starts its own channel, from the handler and from `poll`;

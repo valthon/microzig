@@ -43,6 +43,7 @@ Built:
   `stamp`, which `calibrate` uses. `hal/rtc_tests.zig` runs it against a model of the RTC.
 - `hal/rtc.zig` also has what `power` needs: `is_running`, `set_sleep_end`, `clear_sleep_end`, `has_sleep_end`,
   `slowest_rate` and `is_early_compare`.
+- `hal/dmac.zig`: `has_enabled_channel`, for a standby that DMA has to prevent.
 - `hal/power.zig`: `sleep` with `.idle`, `Slept`, `Error`. `hal/power_steps.zig`: the order of its steps over a hardware
   type, which `hal/power_tests.zig` runs against a model.
 - `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start, and `SLEEPPRM` ([Startup](#startup)).
@@ -53,12 +54,6 @@ Planned:
 
 - `hal/power.zig` gains `.standby`, the wake by a pin and the holds: `Mode.standby`, which does not compile without them,
   `Hold`, `Holds`, `hold`, `release`, the reason `pin`, and the fields `lines` and `held_by` of `Slept`.
-- `hal/eic.zig` gains `attach_wake`, `hal/time.zig` an offset, and `hal/dmac.zig` a function that says whether any
-  channel is enabled.
-- `hal/usb.zig`, `hal/uart.zig`, `hal/i2c.zig` with `hal/i2c_steps.zig`, `hal/dac_audio.zig` and `hal/infrared.zig`
-  call `hold` and `release` ([Holds](#holds)).
-- `hal/infrared.zig` also waits for less before it resets a TCC ([Errata](#errata)), and `hal/ptc.zig` no longer sets
-  `RUNSTDBY` ([What sleep does to the port](#what-sleep-does-to-the-port)).
 - `examples/microchip/samd21/src/sleep_self_test.zig` gains the steps for a standby.
 
 `rtc` uses `hal.reset.cause`. `power` reads one status bit of the watchdog and calls nothing of its driver
