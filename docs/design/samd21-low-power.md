@@ -2,7 +2,8 @@
 
 Covers: port/microchip/samd21/src/hal/power.zig, port/microchip/samd21/src/hal/power_steps.zig, port/microchip/samd21/src/hal/rtc.zig
 
-Status: design, nothing is implemented. Every number is cited, derived, chosen or measured, and says which.
+Status: the RTC driver is built, without the end of a sleep. Sleep, its holds and the wake lines are design. Every number
+is cited, derived, chosen or measured, and says which.
 
 Citations are those of [`samd21.md`](samd21.md): "DS" is the data sheet DS40001882L, "ER" the silicon errata
 DS80000760M, both for device variant A. "Measured" means on an ATSAMD21G18A revision D at room temperature: it shows
@@ -36,14 +37,20 @@ Not covered:
 
 ## Code map
 
+Built:
+
+- `hal/rtc.zig`: `init`, `get_time`, `set_time`, `is_set`, `set_alarm`, `clear_alarm`, `calibrate`, `interrupt`, and
+  `stamp`, which `calibrate` uses. `hal/rtc_tests.zig` runs it against a model of the RTC.
+- `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start ([Startup](#startup)).
+
 Planned:
 
 - `hal/power.zig`: `sleep`, `Slept`, `Hold`, `Holds`, `hold`, `release`.
 - `hal/power_steps.zig`: the order of the steps over a hardware type, so that it runs on the host against a model.
-- `hal/rtc.zig`: `init`, `get_time`, `set_time`, `is_set`, `set_alarm`, `clear_alarm`, `calibrate`, `interrupt`, and
-  for `power` alone `stamp`, `set_sleep_end`, `clear_sleep_end`.
+- `hal/rtc.zig` gains `set_sleep_end` and `clear_sleep_end` for `power`. Until then the compare has only
+  the alarm and the refresh as its targets.
 - `hal/eic.zig` gains `attach_wake`, `hal/time.zig` an offset, and `hal/dmac.zig` a function that says whether any
-  channel is enabled. `hal.init` changes in two places ([Startup](#startup)).
+  channel is enabled. `hal.init` writes another `SLEEPPRM` ([Startup](#startup)).
 - `hal/usb.zig`, `hal/uart.zig`, `hal/i2c.zig` with `hal/i2c_steps.zig`, `hal/dac_audio.zig` and `hal/infrared.zig`
   call `hold` and `release` ([Holds](#holds)).
 - `hal/infrared.zig` also waits for less before it resets a TCC ([Errata](#errata)), and `hal/ptc.zig` no longer sets
@@ -648,8 +655,11 @@ A program keeps the watchdog fed in one of two ways:
 ### Spec rules
 
 The host tests run `power_steps`, `rtc` and the EIC's state machine against models, as the other drivers of the port do.
+The tests of the rows on `SYNCBUSY`, the match, the age of a count, the disabled RTC, the counter kept or not, the count
+across resets, `mark` and the alarm exist in `hal/rtc_tests.zig`, except for what they say about a sleep. The others are
+planned.
 
-| Rule | Source | Planned test |
+| Rule | Source | Test |
 | --- | --- | --- |
 | A pending interrupt ends WFI with `PRIMASK` set | DS 16.6.2.8.2 | an interrupt raised at every step is never slept over |
 | `TICKINT` off and nothing pending at standby | ER 1.5.7 | wrap at every step: the model rejects a standby with either, and `hal.time` counts each wrap once |
@@ -723,9 +733,17 @@ ER 1.14.2 and DS 22.5.1 do not fit together: the data sheet says that flash ente
 
 ## Evidence
 
-There is no code yet, so no property of the driver is proven. The hardware properties that are marked as measured above
-have been measured one by one with register code. Planned on the Circuit Playground Express, with USB as the only
-connection:
+The hardware properties that are marked as measured above have been measured one by one with register code. No code of
+`power` exists.
+
+**RTC on the host.** The model of the RTC in `hal/rtc_tests.zig` fails a test at each access that would hold the bus or
+that the hardware would discard. It raises the RTC's interrupt, other callers and resets at every access. A reset takes
+`INTFLAG` and `INTENSET`, or keeps them. A count is four ticks old, and in the tests around a wrap, an alarm and a stamp
+also of other ages up to a whole synchronization. The tests cover the count across wraps, how `mark` follows it, the
+alarm around its moment, the calibration at both ends of the oscillator's range, each condition of a valid record, and a
+clock that stops. `hal/tests.zig` covers the RTC's clock in startup.
+
+**Sleep.** Planned on the Circuit Playground Express, with USB as the only connection:
 
 **Proof of a standby.** Around one sleep the image reads three counters: the RTC, SysTick, and TC4 on generator 0
 without `RUNSTDBY`.

@@ -48,8 +48,11 @@ pub fn run(io: anytype, comptime config: clock.Config, comptime systick: bool) E
     }
     io.set_main_source(.osc8m);
     if (!io.wait(.handoff_sync)) return error.HandoffTimeout;
+    const rtc_has_clock = io.rtc_has_clock();
     io.reset_gclk();
     if (!io.wait(.gclk_reset)) return error.GclkResetTimeout;
+    // In every image, so that the date outlives one that does not use the RTC.
+    if (rtc_has_clock) io.reconnect_rtc();
     // DS 16.6.2.4. No APB clock may run faster than the CPU.
     if (io.set_bus_divider(.cpu) and !io.wait(.cpu_ready)) return error.BusDividerTimeout;
     var apb_changed = false;

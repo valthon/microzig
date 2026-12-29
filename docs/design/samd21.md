@@ -45,6 +45,7 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
   [external interrupts](samd21-eic.md).
 - `port/microchip/samd21/src/hal/watchdog.zig`, `hal/reset.zig`: the watchdog, why the chip last reset, and a reset
   on request, described in [watchdog and reset cause](samd21-watchdog.md).
+- `port/microchip/samd21/src/hal/rtc.zig`: the date and an alarm, described in [low power and RTC](samd21-low-power.md).
 - `port/microchip/samd21/src/hal/infrared.zig`: the infrared LED and receiver, described in
   [infrared](samd21-infrared.md).
 - `port/microchip/samd21/src/hal/usb.zig`: the USB device controller, described in [USB](samd21-usb.md).
@@ -172,7 +173,7 @@ instance's name.
 | 3 | Set `NVMCTRL.CTRLB`: `MANW`, and the larger of the current and the new wait states | ER 1.11.2; DS Table 37-42 |
 | 4 | OSC8M: `ENABLE` set, `ONDEMAND` clear, `PRESC` divide by 1 for `.osc8m` and by 8 (the reset value) otherwise, calibration and range unchanged; wait `OSC8MRDY` | The next steps move the CPU to it; it resets to a divider of 8 (DS 17.8.9) |
 | 5 | Wait for any inherited GCLK synchronization. If generator 0 runs from the DFLL: wait `DFLLRDY`, write `DFLLCTRL` as `ENABLE` and `ONDEMAND`, wait `DFLLRDY`. Then write generator 0 to OSC8M; wait `SYNCBUSY` | DS 15.6.2.6. After a reset this changes nothing |
-| 6 | `GCLK.CTRL.SWRST`; wait for `SWRST` and `SYNCBUSY` to clear | Stops generators and peripheral clocks an earlier image left on (DS 15.6.2.2). The record of connected channels is cleared with them |
+| 6 | `GCLK.CTRL.SWRST`; wait for `SWRST` and `SYNCBUSY` to clear | Stops generators and peripheral clocks an earlier image left on (DS 15.6.2.2). The record of connected channels is cleared with them. A running RTC gets its channel back at once ([why](samd21-low-power.md#startup)) |
 | 7 | Set `PM.CPUSEL` to divide by one, then each `APBxSEL`. Write only a divider that differs, clear CKRDY before the write and wait for it after. After a reset this changes nothing | One rate for CPU, AHB and APB. No APB clock may run faster than the CPU (DS 16.6.2.4), and DS 16.6.2.5 promises CKRDY only for a change |
 | 8 | Start the DFLL, or stop it, for the selected clock (below) | |
 | 9 | For a DFLL clock: set OSC8M's `ONDEMAND`; write generator 0's `GENDIV` then `GENCTRL`, one 32-bit write each; wait `SYNCBUSY` after each | DS 15.6.2.1; the changeover is free of glitches (15.6.2.6). With `ONDEMAND` set, OSC8M is disabled while no peripheral requests it (DS 14.6, 17.8.9) |
@@ -289,6 +290,7 @@ board needs time to run in standby, where SysTick stops.
 | `clocks.enable_bus`, `disable_bus`, `connect`, `disconnect` | no, but for `watchdog.start` with a locked clock | yes | yes |
 | `clocks.configure_generator` | as above | yes, before connecting users | no |
 | `watchdog`, `reset` | yes; `watchdog.start` needs a locked clock | yes | [some](samd21-watchdog.md#entry-points--phases) |
+| `rtc` | no | yes | [all but `init` and `calibrate`](samd21-low-power.md#rtc) |
 | `gpio` | yes | yes | yes |
 | `flash` | no | yes | no |
 
@@ -439,6 +441,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/adc.zig` ([ADC](samd21-adc.md)) | light sensor, thermistor, proximity sensor, analog pads | nothing |
 | `hal/eic.zig` ([external interrupts](samd21-eic.md)) | the accelerometer's interrupt pin, buttons, infrared receiver | nothing |
 | `hal/watchdog.zig` ([watchdog](samd21-watchdog.md)) | a program that has to recover from a hang | nothing |
+| `hal/rtc.zig` ([RTC](samd21-low-power.md#rtc)) | a program that needs the date across resets, or an alarm | a USB host for `calibrate` |
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
