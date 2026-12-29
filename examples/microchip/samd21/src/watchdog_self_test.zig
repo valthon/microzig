@@ -2,9 +2,9 @@
 //! See README.md for the checks and the record, and docs/design/samd21-watchdog.md for the driver.
 const std = @import("std");
 const microzig = @import("microzig");
-const options = @import("self_test_options");
 const self_test = @import("self_test.zig");
 const crash_report = @import("crash_report.zig");
+const PlannedResets = @import("planned_resets.zig").PlannedResets;
 const usb_console = @import("usb_console.zig");
 const hal = microzig.hal;
 const watchdog = hal.watchdog;
@@ -116,55 +116,26 @@ var record: Record = .{};
 /// The step whose reset has started this run.
 var resumed: ?Step = null;
 
-const Progress = extern struct {
-    saved: Saved,
-    /// Written while the step waits for its reset, so apart from the checksum.
-    warned_cycles: u32,
-    waited_cycles: u32,
+const planned_resets = PlannedResets(Step, Record);
 
-    const Saved = extern struct {
-        magic: u32 = valid,
-        step: Step,
-        record: Record,
-        checksum: u32 = 0,
-
-        fn crc(saved: *const Saved) u32 {
-            return std.hash.Crc32.hash(std.mem.asBytes(saved)[0..@offsetOf(Saved, "checksum")]);
-        }
-    };
-
-    const valid = 0x474f_5250; // "PROG"
+/// Written while a step waits for its reset.
+const Waited = extern struct {
+    warned_cycles: u32 = 0,
+    waited_cycles: u32 = 0,
 
     comptime {
-        std.debug.assert(@sizeOf(Progress) <= options.progress_size);
+        std.debug.assert(@sizeOf(Waited) <= planned_resets.rest_size);
     }
 };
 
 /// In RAM that the linker leaves out.
-const progress: *volatile Progress = @ptrFromInt(options.progress_address);
-
-/// `step` is about to reset the chip.
-fn save(step: Step) void {
-    var saved: Progress.Saved = .{ .step = step, .record = record };
-    saved.checksum = saved.crc();
-    progress.saved = saved;
-    progress.warned_cycles = 0;
-    progress.waited_cycles = 0;
-}
-
-/// Takes the progress of the last run. After power-up the RAM holds anything.
-fn take_progress() void {
-    const saved = progress.saved;
-    progress.saved.magic = 0;
-    if (saved.magic != Progress.valid or saved.checksum != saved.crc()) return;
-    // The next start stores the hang or the panic instead.
-    if (crash_report.crashed()) return;
-    record = saved.record;
-    resumed = saved.step;
-}
+const progress: *volatile Waited = @ptrFromInt(planned_resets.rest_address);
 
 pub fn init() void {
-    take_progress();
+    if (planned_resets.take()) |last| {
+        record = last.record;
+        resumed = last.step;
+    }
     // `check_without_reset` starts the console.
     self_test.init(.{ .name = name, .magic = magic, .console = .off, .before_hal_init = start_before_init });
 }
@@ -197,7 +168,8 @@ pub fn main() void {
     while (next < resets.len) : (next += 1) {
         const step = resets[next];
         self_test.enter(step);
-        save(step);
+        planned_resets.save(step, record);
+        progress.* = .{};
         _ = note(wait_for_reset(step));
         // Only a watchdog that has failed gets here.
         crash_report.restart();
@@ -205,7 +177,7 @@ pub fn main() void {
         mark(check_of(next), false);
     }
     if (resumed == .request) check_before_init();
-    progress.saved.magic = 0;
+    planned_resets.forget();
     self_test.finish(Step, &record, self_test.all_checks(Check), true);
 }
 

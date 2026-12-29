@@ -13,7 +13,7 @@ const trace_size = 56;
 /// What `spi_flash_self_test` keeps across a reset: a sector and four words.
 const backup_size = 4096 + 16;
 const backup_address = trace_address - backup_size;
-/// What `watchdog_self_test` keeps across its resets.
+/// What a self-test with planned resets keeps across them.
 const progress_size = 256;
 const progress_address = trace_address - progress_size;
 
