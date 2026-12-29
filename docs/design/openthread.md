@@ -66,7 +66,7 @@ link metrics.
 
 **Without timed operations.** Only CSL uses timed transmit and receive (`sub_mac_csl_receiver.cpp`,
 `csl_tx_scheduler.cpp`). A radio shared with another protocol may be unable to promise them, as on the
-ESP32-C6 with Bluetooth LE or Wi-Fi ([esp-openthread.md](esp-openthread.md#12-coexistence-on-the-c6)).
+ESP32-H2 with Bluetooth LE ([esp-openthread.md](esp-openthread.md#12-coexistence-on-the-c6)).
 For such a radio the build option `csl` turns off both the CSL transmitter and the CSL receiver.
 `Node.init` then does not ask for the timed operations, and `otPlatRadioGetCaps` does not report them.
 Everything else stays required, and the node still reports 1.4. Its parent responses omit the CSL

@@ -102,8 +102,8 @@ makes no promise about them.
    common radio reference checks this for either start order, and each BLE start checks it again.
    The C6 check (`SOC_CLK_SEL` is the PLL) does not carry over: 64 MHz comes from the flash PLL, a
    different source. The first BLE start pins the clocks for the boot, because the controller is
-   told the CPU clock at init. Timed 802.15.4 operations stay unavailable in every coexistence
-   image, as on the C6. A software enhanced ACK keeps the H2's own budget (`ack_timing`), and an ACK
+   told the CPU clock at init. Timed 802.15.4 operations stay unavailable in the pair image, except to the launch bench:
+   their budgets have not been measured beside BLE on this chip. A software enhanced ACK keeps the H2's own budget (`ack_timing`), and an ACK
    that cannot meet it is not sent. The STOP after our own ACK has 128 µs from the sample that finds
    the ACK's end, and the settlement of that sample takes most of that time at 48 MHz. In every
    coexistence image STOP therefore precedes the settlement

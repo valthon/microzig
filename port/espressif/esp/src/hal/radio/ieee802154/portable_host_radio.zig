@@ -24,10 +24,14 @@ pub const HostRadio = struct {
     notify: ?Interface.Notify = null,
 
     pub fn init(self: *HostRadio, cpu_hz: ?u32) Interface.Error!void {
+        try self.init_image(image, cpu_hz);
+    }
+
+    pub fn init_image(self: *HostRadio, configuration: qualification.Image, cpu_hz: ?u32) Interface.Error!void {
         self.* = .{};
         try as_void(self.dispatch(.{ .init = true }));
         // As `Radio.init`.
-        if (comptime core.enhanced) self.mac.state.extension().timed.offered = image.offered(cpu_hz);
+        if (comptime core.enhanced) self.mac.state.extension().timed.offered = configuration.offered(cpu_hz);
     }
 
     pub fn interface(self: *HostRadio) Interface {

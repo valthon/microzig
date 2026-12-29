@@ -26,6 +26,26 @@ test "the driver declares what the OpenThread adapter requires" {
     try expect(radio.interface().capabilities().receive_after_transmit);
 }
 
+test "the OpenThread adapter accepts an enhanced ReleaseSmall C6 with coexistence at 160 MHz" {
+    if (!core.enhanced or host.qualified_cpu_hz == 96_000_000) return;
+    var radio: HostRadio = undefined;
+    for ([_]u32{ 80_000_000, 120_000_000, 160_000_000 }) |hz| {
+        try radio.init_image(.{ .is_h2 = false, .mode = .small, .coexistence = true }, hz);
+        const link = radio.interface();
+        const caps = link.capabilities();
+        const offered = hz == 160_000_000;
+        try expect_equal(offered, caps.transmit_timing);
+        try expect_equal(offered, caps.receive_timing);
+        try expect_equal(offered, link.vtable.receive_at != null);
+        try expect_equal(offered, link.vtable.tx_at_lead_us != null);
+        if (offered) {
+            try requirements.check(link);
+        } else {
+            try std.testing.expectError(error.Unsupported, requirements.check(link));
+        }
+    }
+}
+
 test "the declared lead leaves the launch stage its lead once the admission is over" {
     if (!core.enhanced) return;
     for ([_]u64{ enhanced_mac.timed_admission_us - 1, enhanced_mac.timed_admission_us }, [_]bool{ true, false }) |spent, waiting| {

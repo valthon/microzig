@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
     const h2_flash_test_table_offset = b.option(u32, "h2-flash-test-table-offset", "H2 override for the flash self-test partition-table offset");
     const station_ssid = b.option([]const u8, "wifi_ssid", "Wi-Fi station SSID for tcp_server and Wi-Fi self-tests");
     const wifi_ssid = station_ssid orelse "SSID";
-    const timed_pair_connected = b.option(bool, "timed_pair_connected", "Add a connected Wi-Fi or BLE load to timed pair self-tests") orelse false;
+    const timed_pair_connected = b.option(bool, "timed_pair_connected", "Add a connected Wi-Fi or BLE load to timed pair self-tests (ESP32-C6 only)") orelse false;
     const wifi_password = b.option([]const u8, "wifi_password", "Wi-Fi station passphrase for tcp_server and Wi-Fi self-tests") orelse "";
     // Names of hal.radio.wifi.AuthMethod; the station joins no AP weaker than this.
     const wifi_auth = b.option([]const u8, "wifi_auth", "Weakest AP auth the station accepts, a hal.radio.wifi.AuthMethod name (default: wpa2_personal with a passphrase, none without)") orelse
@@ -875,7 +875,7 @@ pub fn build(b: *std.Build) void {
         \\    },
         \\};
         \\comptime {
-        \\    if (radio.ieee802154_portable.timing_qualified) @compileError("the timed budgets are not shown to hold beside another radio");
+        \\    if (radio.ieee802154_portable.timing_qualified != selected.timed) @compileError("coexistence timing qualification");
         \\    _ = microzig.export_startup();
         \\}
         \\var controller: radio.bluetooth.Controller = .{};
@@ -907,13 +907,16 @@ pub fn build(b: *std.Build) void {
         \\    try link.receive(15);
         \\    const caps = link.capabilities();
         \\    if (caps.enhanced_ack != selected.enhanced) @panic("enhanced option");
-        \\    if (caps.transmit_timing or caps.receive_timing) @panic("timed operations beside another radio");
-        \\    if (selected.enhanced) {
+        \\    if (caps.transmit_timing != selected.timed or caps.receive_timing != selected.timed) @panic("coexistence timing capabilities");
+        \\    const beacon_request = [_]u8{ 0x03, 0x08, 0x00, 0xff, 0xff, 0xff, 0xff, 0x07 };
+        \\    if (selected.timed) {
+        \\        try link.receive_at(15, link.now_us() + 100_000, 2_000);
+        \\        try link.transmit(&.{ .bytes = &beacon_request, .channel = 15, .max_frame_retries = 0, .tx_at_us = link.now_us() + 200_000 });
+        \\    } else {
         \\        if (link.receive_at(15, link.now_us() + 100_000, 2_000)) |_| @panic("timed window") else |err| if (err != error.Unsupported) return err;
-        \\        const beacon_request = [_]u8{ 0x03, 0x08, 0x00, 0xff, 0xff, 0xff, 0xff, 0x07 };
         \\        if (link.transmit(&.{ .bytes = &beacon_request, .channel = 15, .max_frame_retries = 0, .tx_at_us = link.now_us() + 200_000 })) |_| @panic("timed transmit") else |err| if (err != error.Unsupported) return err;
-        \\        while (true) _ = link.poll();
         \\    }
+        \\    if (selected.enhanced) while (true) { _ = link.poll(); };
         \\}
     );
     const pair_target = esp.with_portable_ieee802154_coex(esp.chips.esp32_c6);
@@ -948,6 +951,7 @@ pub fn build(b: *std.Build) void {
         probe_options.addOption(bool, "wifi", selection.wifi);
         probe_options.addOption(bool, "ble", selection.ble);
         probe_options.addOption(bool, "enhanced", selection.enhanced);
+        probe_options.addOption(bool, "timed", selection.enhanced and mode == .small and !selection.h2 and !(selection.wifi and selection.ble));
         probe_options.addOption(usize, "heap_kib", selection.heap_kib);
         probe.exe.root_module.addOptions("probe_options", probe_options);
         probe.exe.getEmittedBin().addStepDependencies(pair_step);
@@ -1832,6 +1836,10 @@ pub fn build(b: *std.Build) void {
                 incompatible_selection = true;
                 continue;
             }
+            // The load beside a connection qualifies the C6. The H2 offers no timed
+            // operations beside BLE, and its SRAM does not hold the measuring image.
+            if (h2_pair and timed_pair_connected and std.mem.startsWith(u8, example.name, "selftest_ieee802154_timed_"))
+                continue;
             const wifi_pair = coex_peer == .wifi or coex_peer == .wifi_ble;
             const use_coex_wifi = wifi_pair and (is_coex_bench or coex_isolation == .contended or coex_isolation == .wifi_only);
             const use_coex_ble = (coex_peer == .ble or coex_peer == .wifi_ble) and
@@ -2589,8 +2597,8 @@ fn add_openthread_wifi_bench(
     }
 }
 
-/// A Thread node that a Bluetooth LE central commissions. It holds both radios, so it cannot offer CSL,
-/// which needs the radio at a set time.
+/// A Thread node that a Bluetooth LE central commissions. It leaves out CSL, which needs the radio
+/// at a set time: the H2 cannot promise that beside BLE.
 fn add_thread_ble_commissioning(
     b: *std.Build,
     mb: *MicroBuild,

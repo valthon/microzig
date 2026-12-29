@@ -75,8 +75,8 @@ zig build -Dexample=thread_ble_commissioning
 It is always built as ReleaseSmall. The settings partition is the one described under
 [Thread node](#thread-node), and the build writes `thread_ble_commissioning_partitions.bin` with it.
 OpenThread's command line is on USB Serial/JTAG as it is there, `memory` included. `factoryreset`
-forgets the network. The node does not offer CSL, because a radio that shares its antenna cannot
-promise to listen at a set time; a sleepy end device attaches to it and polls instead.
+forgets the network. The node does not offer CSL, because the ESP32-H2's radio cannot promise
+to listen at a set time beside Bluetooth LE; a sleepy end device attaches to it and polls instead.
 
 The node prints a line every five seconds:
 

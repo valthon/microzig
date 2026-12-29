@@ -62,7 +62,7 @@ A router holds up to 10 children; `max_children` changes that, and the settings 
 it. Set `commissioner = true` on a device that admits joiners.
 
 `csl = false` leaves out coordinated sampled listening (CSL), the only user of the radio's timed
-operations, for a radio that does not offer them, such as an ESP32-C6 that shares its radio with
+operations, for a radio that does not offer them, such as an ESP32-H2 that shares its radio with
 Bluetooth LE. The node still reports Thread 1.4 and still serves sleepy children that poll for their
 data. It cannot be the parent of a child that listens on a CSL schedule, nor be such a child.
 

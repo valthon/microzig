@@ -344,7 +344,7 @@ A service that the application itself registers with mDNS is the application's t
 | Route check | 5 s, and after each neighbour discovery message | design choice: OpenThread reports no change of its prefix table, and drops a silent router on its own timers | [routes](#9-routes) |
 | Gap between `process` calls | 100 ms at most | [openthread.md](openthread.md#5-timing-budget), a child's wait for polled data | the task's priority against lwIP and Wi-Fi |
 | Upstream DNS query | answered or cancelled by OpenThread's timer | `OPENTHREAD_CONFIG_DNSSD_QUERY_TIMEOUT` | `dns_upstream.zig` |
-| Timed 802.15.4 operations beside Wi-Fi | qualified before step 2 | [esp-openthread.md](esp-openthread.md), GAP-launch | `Node.init` refuses the radio otherwise |
+| Timed 802.15.4 operations beside Wi-Fi | enhanced C6 at 160 MHz in ReleaseSmall | [esp-openthread.md](esp-openthread.md), proposal 6 | `Node.init` requires timed TX and receive windows |
 
 ### 6. Memory budget
 
@@ -453,8 +453,8 @@ can advertise any number of routes. Of the others, a full table drops the least 
 Each is one pull request that stands on its own.
 
 1. **Shared radio.** The measurement image, OpenThread's constants in flash, and this document.
-2. **Timed operations beside Wi-Fi.** Close the conditions of GAP-launch for coexistence images, so that
-   `openthread.Node` starts there without the bench's exemption.
+2. **Timed operations beside Wi-Fi.** Start `openthread.Node` with the qualified coexistence radio
+   described in [ESP OpenThread](esp-openthread.md), proposal 6.
 3. **Routing.** The module with the Thread netif, neighbour discovery, routes and phases; the example.
    IPv6 both ways.
 4. **Services.** SRP advertising proxy, mDNS, DNS-SD with discovery proxy and upstream queries, border

@@ -8,8 +8,6 @@
 //! - `load <ms> <bytes>`: one echo request of that many bytes every so many ms. `load 0 0` ends it.
 //! - `counters wifi`: what happened since the last `counters wifi reset`.
 //! - `stats`, `memory`: as in `openthread_cli.zig`; `memory` includes the radio heap.
-//!
-//! The driver offers timed operations beside Wi-Fi only to a launch bench, so this image is one.
 const std = @import("std");
 const microzig = @import("microzig");
 const openthread = @import("openthread");
@@ -40,7 +38,6 @@ pub const std_options = microzig.std_options(.{
     .logFn = log,
 });
 pub const esp_ieee802154_portable: hal.radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
-pub const esp_ieee802154_launch_bench = true;
 pub const ieee802154_enhanced = true;
 pub const rng_sar_entropy = true;
 pub const microzig_options: microzig.Options = .{

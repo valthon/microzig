@@ -179,10 +179,12 @@ const Lifecycle = lifecycle.Adapter(Radio, struct {
     }
 });
 
+const radios = microzig.options.hal.radio.radios;
 const image: qualification.Image = .{
     .is_h2 = variant.is_h2,
     .mode = @import("builtin").mode,
     .coexistence = variant.pair,
+    .triple = variant.pair and radios.wifi and radios.ble,
     .fault_record = core.recording,
     .launch_bench = mac.launch_bench,
 };
@@ -239,7 +241,8 @@ pub const Radio = struct {
     /// Initialize this stationary handle and reserve the route. Enable
     /// acquires the PHY and maps the two interrupt sources. Timed TX and
     /// receive windows are offered only at the CPU clock they were measured
-    /// at, read here: 80 MHz or more on the C6, 96 MHz on the H2. The
+    /// at, read here: 80 MHz or more on a standalone C6, 160 MHz on a C6 shared
+    /// with Wi-Fi or BLE, 96 MHz on an H2 that is not shared. The
     /// application must not lower it until `deinit`.
     pub fn init(self: *Radio, allocator: std.mem.Allocator) InitError!void {
         // Require the linker layout that keeps the compiler's anonymous
