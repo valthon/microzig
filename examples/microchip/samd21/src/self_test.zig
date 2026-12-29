@@ -69,6 +69,11 @@ pub fn all_checks(comptime Check: type) u32 {
     return (1 << @typeInfo(Check).@"enum".field_names.len) - 1;
 }
 
+/// The largest value stands for all above it.
+pub fn narrow(comptime T: type, value: u64) T {
+    return std.math.cast(T, value) orelse std.math.maxInt(T);
+}
+
 /// Writes the record to the erased result row and blinks the result forever, or returns to the
 /// bootloader if the board has one. The record passes with exactly the `required` checks. `Step` has
 /// the steps `record` and `blink`.
