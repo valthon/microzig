@@ -10,8 +10,10 @@ SECTIONS
      * used by flash-resident WPA routines in the flash mapping. From
      * ieee80211_input.o on, the members place no code in RAM and no
      * RAM-resident section refers to their constants, so only
-     * flash-resident code reads them. */
-    *(EXCLUDE_FILE (*libnet80211.a:ieee80211_scan.o
+     * flash-resident code reads them. OpenThread runs from flash as a
+     * whole. */
+    *(EXCLUDE_FILE (*libopenthread-core.a:*
+                    *libnet80211.a:ieee80211_scan.o
                     *libnet80211.a:ieee80211_ioctl.o
                     *libnet80211.a:ieee80211_he.o
                     *libnet80211.a:ieee80211_hostap.o

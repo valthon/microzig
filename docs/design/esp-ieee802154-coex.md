@@ -2406,7 +2406,8 @@ The coexistence linker maps read-only data from the pinned Wi-Fi scan, ioctl,
 and designated management archive members to flash, along with the software
 AES tables used by the flash-resident WPA code. It also maps the constants of
 designated `libnet80211`, `libpp` and `libregulatory` members that place no code in RAM
-and whose constants no RAM-resident section refers to. Keep the remaining portable
+and whose constants no RAM-resident section refers to, and those of OpenThread's archive,
+which runs from flash as a whole. Keep the remaining portable
 constants and vendor IRQ sections resident. Debug coexistence builds retain
 symbols and use size optimization for the common code. The BLE-only pair HAL
 uses checked optimization. In Wi-Fi coexistence images the HAL also uses size

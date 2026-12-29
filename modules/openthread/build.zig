@@ -229,38 +229,56 @@ fn configure(
     if (features.multiple and freestanding) @panic("OpenThread multiple instances are supported on the host");
 
     configure_platform(b, module, sources.upstream, target, optimize, features);
-    module.addIncludePath(sources.tls.path("include"));
+    // Firmware gets the C and C++ code as an archive, so that a linker script can place it by name.
+    const code = if (freestanding) b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        // A library's module takes neither of these from the firmware that links it.
+        .strip = false,
+        .unwind_tables = .none,
+    }) else module;
+    if (freestanding) {
+        add_includes(b, code, sources.upstream);
+        code.linkLibrary(foundation_libc(b, target, optimize, features));
+        const library = b.addLibrary(.{ .name = "openthread-core", .root_module = code });
+        // The firmware's linker drops the functions and data that nothing uses.
+        library.link_function_sections = true;
+        library.link_data_sections = true;
+        module.linkLibrary(library);
+    }
+    code.addIncludePath(sources.tls.path("include"));
 
-    module.addCMacro("OPENTHREAD_CONFIG_FILE", "\"openthread-core-microzig-config.h\"");
-    module.addCMacro("MBEDTLS_CONFIG_FILE", "\"mbedtls-microzig-config.h\"");
-    module.addCMacro("OPENTHREAD_FTD", if (features.role == .ftd) "1" else "0");
-    module.addCMacro("OPENTHREAD_MTD", if (features.role == .mtd) "1" else "0");
-    module.addCMacro("OPENTHREAD_RADIO", "0");
-    module.addCMacro("OPENTHREAD_CONFIG_MULTIPLE_INSTANCE_ENABLE", if (features.multiple) "1" else "0");
-    module.addCMacro("OPENTHREAD_CONFIG_MLE_MAX_CHILDREN", b.fmt("{d}", .{features.max_children}));
-    module.addCMacro("OPENTHREAD_CONFIG_COMMISSIONER_ENABLE", if (features.commissioner) "1" else "0");
+    code.addCMacro("OPENTHREAD_CONFIG_FILE", "\"openthread-core-microzig-config.h\"");
+    code.addCMacro("MBEDTLS_CONFIG_FILE", "\"mbedtls-microzig-config.h\"");
+    code.addCMacro("OPENTHREAD_FTD", if (features.role == .ftd) "1" else "0");
+    code.addCMacro("OPENTHREAD_MTD", if (features.role == .mtd) "1" else "0");
+    code.addCMacro("OPENTHREAD_RADIO", "0");
+    code.addCMacro("OPENTHREAD_CONFIG_MULTIPLE_INSTANCE_ENABLE", if (features.multiple) "1" else "0");
+    code.addCMacro("OPENTHREAD_CONFIG_MLE_MAX_CHILDREN", b.fmt("{d}", .{features.max_children}));
+    code.addCMacro("OPENTHREAD_CONFIG_COMMISSIONER_ENABLE", if (features.commissioner) "1" else "0");
     if (features.commissioner) {
         // The commissioner is the DTLS server the joiner connects to.
-        module.addCMacro("MBEDTLS_SSL_SRV_C", "1");
-        module.addCMacro("MBEDTLS_SSL_COOKIE_C", "1");
+        code.addCMacro("MBEDTLS_SSL_SRV_C", "1");
+        code.addCMacro("MBEDTLS_SSL_COOKIE_C", "1");
     }
-    if (features.cli) module.addCMacro("MICROZIG_OPENTHREAD_CLI", "1");
-    module.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
-    module.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
+    if (features.cli) code.addCMacro("MICROZIG_OPENTHREAD_CLI", "1");
+    code.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
+    code.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
 
-    module.addCSourceFiles(.{ .root = sources.upstream.path("src/core"), .files = sources.core, .flags = cxx_flags });
-    module.addCSourceFile(.{ .file = b.path("src/shim.cpp"), .flags = cxx_flags });
+    code.addCSourceFiles(.{ .root = sources.upstream.path("src/core"), .files = sources.core, .flags = cxx_flags });
+    code.addCSourceFile(.{ .file = b.path("src/shim.cpp"), .flags = cxx_flags });
     if (features.cli) {
-        module.addCSourceFiles(.{ .root = sources.upstream.path("src/cli"), .files = sources.cli, .flags = cxx_flags });
-        module.addCSourceFile(.{ .file = b.path("src/cli.cpp"), .flags = cxx_flags });
+        code.addCSourceFiles(.{ .root = sources.upstream.path("src/cli"), .files = sources.cli, .flags = cxx_flags });
+        code.addCSourceFile(.{ .file = b.path("src/cli.cpp"), .flags = cxx_flags });
     }
-    add_abi(b, module, &.{});
+    add_abi(b, code, &.{});
     if (features.sha256_block) {
-        module.addCMacro("MBEDTLS_SHA256_PROCESS_ALT", "1");
-        module.addCSourceFile(.{ .file = b.path("src/sha256_alt.c"), .flags = tls_flags });
+        code.addCMacro("MBEDTLS_SHA256_PROCESS_ALT", "1");
+        code.addCSourceFile(.{ .file = b.path("src/sha256_alt.c"), .flags = tls_flags });
     }
     if (features.p256_multiply)
-        module.addCSourceFile(.{ .file = b.path("src/ecp_alt.c"), .flags = tls_flags });
+        code.addCSourceFile(.{ .file = b.path("src/ecp_alt.c"), .flags = tls_flags });
     for ([_][]const []const u8{ sources.crypto, sources.dtls }) |files| for (files) |file| {
         // A node runs nothing else while it computes EC-JPAKE, so its arithmetic is built for speed.
         const hot = optimize == .small and (std.mem.startsWith(u8, file, "bignum") or std.mem.startsWith(u8, file, "ecp"));
@@ -269,7 +287,7 @@ fn configure(
             &.{ "-include", b.root.joinString(b.allocator, "include/ecp-microzig-renames.h") catch @panic("out of memory") }
         else
             &.{};
-        module.addCSourceFile(.{
+        code.addCSourceFile(.{
             .file = sources.tls.path("library").path(b, file),
             .flags = std.mem.concat(b.allocator, []const u8, &.{ flags, ecp_flags }) catch @panic("out of memory"),
         });
@@ -302,18 +320,30 @@ fn configure_platform(
     if (freestanding) {
         // Nothing unwinds the firmware, and a linker script can place the tables in RAM.
         module.unwind_tables = .none;
-        const foundation = b.dependency("foundationlibc", .{
-            .target = target,
-            .optimize = optimize,
-            .single_threaded = true,
-            .printf = !features.platform_printf,
-        });
-        translate.addIncludePath(foundation.path("include"));
-        module.linkLibrary(foundation.artifact("foundation"));
+        translate.addIncludePath(b.dependency("foundationlibc", .{}).path("include"));
+        module.linkLibrary(foundation_libc(b, target, optimize, features));
     }
+    add_includes(b, module, upstream);
+}
+
+fn add_includes(b: *std.Build, module: *std.Build.Module, upstream: *std.Build.Dependency) void {
     module.addIncludePath(b.path("include"));
     for ([_][]const u8{ "include", "src", "src/include", "src/core" }) |path|
         module.addIncludePath(upstream.path(path));
+}
+
+fn foundation_libc(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    features: Features,
+) *std.Build.Step.Compile {
+    return b.dependency("foundationlibc", .{
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+        .printf = !features.platform_printf,
+    }).artifact("foundation");
 }
 
 fn translate_api(
