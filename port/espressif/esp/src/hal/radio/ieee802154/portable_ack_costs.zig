@@ -161,6 +161,10 @@ const launching = .{
     }),
 };
 
+/// Allowance for the slot check before listening: two clock reads of at most
+/// 3.4 µs, as measured on the H2, one flush and the TIMER0 stop with its clear.
+const slot_check_us = 32;
+
 /// Emulated cycles of the slowest section that launches nothing, a source match
 /// change, from its first sample to the unmask.
 const Quiet = struct {
@@ -466,6 +470,13 @@ test "a section that launches an untimed TX fits its limit" {
             // A second pass follows the whole wait of the first.
             const limit: u64 = if (cost.passes == 1) enhanced_mac.tx_section_us else around_us + enhanced_mac.tx_launch_steps_us + 2 * pass_us;
             try t.expect(margin_ns(chip, cost.whole) <= limit * us);
+            // A slot that falls due before the section listens again: the
+            // launch then has no arm to retire. The flush, the check's clock
+            // read, the TIMER0 stop and the watchdog's sample come between.
+            if (launcher == .slot) {
+                const before = if (chip.is_h2) quiet.h2.alone else quiet.c6.alone;
+                try t.expect(margin_ns(chip, before + cost.whole - cost.start) + slot_check_us * us <= limit * us);
+            }
         }
     }
 }

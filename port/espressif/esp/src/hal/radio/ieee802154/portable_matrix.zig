@@ -3191,7 +3191,88 @@ test "foreground settings handoff preserves a backoff slot consumed by its guard
     try std.testing.expectEqual(@as(usize, 0), scenario.mac.software_busy_slots);
 }
 
-test "the final STOP snapshot leaves the backoff compare for service" {
+test "a backoff slot that falls due while its arm retires launches CCA without another RX" {
+    for ([_]bool{ true, false }) |foreground| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.B);
+        const arm = scenario.mac.state.arm;
+        const slot = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
+        if (foreground) {
+            try scenario.step(.{ .setting = .{ .short = 2 } }, &.{
+                at(.stop, .stop_abort),
+                at(.snapshot, .{ .time = slot }),
+            });
+            // Published at once. The next RX arm programs it.
+            try std.testing.expectEqual(@as(u16, 2), scenario.mac.state.settings().filter.short);
+        } else {
+            try scenario.step(null, &.{
+                at(.read, .{ .quiescent = false }), reason(.read, .rx_abort, 7),
+                at(.stop, .stop_abort),             at(.snapshot, .{ .time = slot }),
+            });
+        }
+        try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
+        try std.testing.expectEqual(arm + 1, scenario.mac.state.arm);
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| try std.testing.expect(action != .arm_rx);
+        try std.testing.expectEqual(@as(usize, 0), scenario.mac.software_busy_slots);
+    }
+}
+
+test "a frame that owns RX is charged once before the next slot is checked" {
+    // Entropy 1 draws a later slot, 8 one that is due at once.
+    for ([_]u32{ 1, 8 }) |entropy| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(tx(&data, 11, true, 3), &.{at(.mask, .{ .entropy = entropy })});
+        if (scenario.ideal.phase() == .C) try scenario.step(null, &.{reason(.read, .tx_abort, 25)});
+        const busy = scenario.mac.state.tx.?.csma;
+        try std.testing.expectEqual(Phase.B, scenario.ideal.phase());
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd), latch(.read, .deadline) });
+        try std.testing.expectEqual(@as(usize, 1), scenario.mac.software_busy_slots);
+        try std.testing.expect(!std.meta.eql(busy, scenario.mac.state.tx.?.csma));
+        const charged = scenario.mac.state.tx.?.csma;
+        // The frame ends after the new slot, whose compare has not latched.
+        const slot = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
+        try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end), at(.clear, .{ .time = slot }) });
+        try std.testing.expectEqual(@as(usize, 1), scenario.mac.software_busy_slots);
+        try std.testing.expectEqualDeep(charged, scenario.mac.state.tx.?.csma);
+        try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
+        try std.testing.expectEqual(@as(usize, 1), scenario.ideal.ledger().len);
+    }
+}
+
+test "a backoff slot that falls due after the check waits for its own service" {
+    // At the earliest the compare latches before the new arm's stale clear,
+    // which must leave it.
+    var scenario: Scenario = .{};
+    try scenario.setup(.B);
+    const arm = scenario.mac.state.arm;
+    const slot = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
+    try scenario.step(null, &.{
+        at(.read, .{ .quiescent = false }),  reason(.read, .rx_abort, 7),
+        at(.stop, .stop_abort),              at(.after_stale_clear, .{ .time = slot - 1 }),
+        at(.stale_clear, .{ .time = slot }), latch(.stale_clear, .deadline),
+    });
+    try std.testing.expect(scenario.mac.latched.deadline);
+    try std.testing.expectEqual(Phase.B, scenario.ideal.phase());
+    try std.testing.expectEqual(arm + 1, scenario.mac.state.arm);
+    var starts: usize = 0;
+    for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| starts += @intFromBool(action == .arm_rx);
+    try std.testing.expectEqual(@as(usize, 1), starts);
+    try scenario.step(null, &.{at(.stop, .stop_abort)});
+    try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
+    var stops: usize = 0;
+    var launches: usize = 0;
+    for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| {
+        stops += @intFromBool(action == .stop);
+        launches += @intFromBool(action == .arm_tx);
+        try std.testing.expect(action != .arm_rx);
+    }
+    try std.testing.expectEqual(@as(usize, 1), stops);
+    try std.testing.expectEqual(@as(usize, 1), launches);
+    try std.testing.expectEqual(@as(usize, 0), scenario.mac.software_busy_slots);
+}
+
+test "a backoff compare latched in the final STOP snapshot launches in the same dispatch" {
     var scenario: Scenario = .{};
     try scenario.setup(.B);
     const slot = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
@@ -3200,7 +3281,8 @@ test "the final STOP snapshot leaves the backoff compare for service" {
         at(.snapshot, .{ .time = slot }),
         latch(.snapshot, .deadline),
     });
-    try std.testing.expect(scenario.mac.latched.deadline);
+    try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
+    try std.testing.expect(!scenario.mac.latched.deadline);
     try scenario.step(null, &.{});
     try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
 }

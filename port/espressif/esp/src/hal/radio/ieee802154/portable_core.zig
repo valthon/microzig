@@ -1458,7 +1458,7 @@ pub const State = struct {
         }
         if (self.backoff_exhausted) self.finish_tx(out, .channel_access_failure, null);
         if (self.tx) |tx| {
-            if (self.timers[@backingInt(Timer.continuation)].role == .slot)
+            if (self.timers[@backingInt(Timer.continuation)].role == .slot and !self.launch_due_slot(executor, out))
                 self.listen(executor, out, hold, .backoff, tx.config.channel);
             return;
         }
@@ -1475,6 +1475,21 @@ pub const State = struct {
         } else {
             self.phase = .I;
         }
+    }
+
+    /// Launch the CCA of a backoff slot that is already due. RX would only be
+    /// stopped again, which can take longer than the slot. False: listen.
+    fn launch_due_slot(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") bool {
+        // Record the slot before consuming it so its absolute target survives.
+        self.flush(executor, out);
+        // A clock fault published by the flush has already ended the TX.
+        if (self.phase == .D) return true;
+        const slot = self.timers[@backingInt(Timer.continuation)];
+        if (timing.compare_us(executor.clock(), slot.target) != null) return false;
+        self.timer_stop(out, .continuation);
+        self.now = executor.clock();
+        self.launch_tx(out);
+        return true;
     }
 
     /// The due window that may listen now: none while the association
@@ -2436,18 +2451,6 @@ pub const State = struct {
     fn start_tx(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
         self.sample_launch(executor);
         self.begin_attempt(out);
-        const slot = self.timers[@backingInt(Timer.continuation)];
-        if (slot.role == .slot and timing.compare_us(executor.clock(), slot.target) == null) {
-            // Admission already retired the old producer. Record the
-            // slot before consuming it so its absolute target survives.
-            self.flush(executor, out);
-            // A clock fault published by the flush has already ended the TX.
-            if (self.phase != .D) {
-                self.timer_stop(out, .continuation);
-                self.now = executor.clock();
-                self.launch_tx(out);
-            }
-        }
         self.resume_listening(executor, out);
     }
 
@@ -6151,6 +6154,50 @@ test "coex/rx_break_hold_backoff" {
     }
 }
 
+test "coex/rx_break_hold_due_slot" {
+    if (!parking_enabled) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    // The slot falls due while a break retires the arm, or between the hold
+    // compare and the restart that a foreground service left owed.
+    for ([_]bool{ false, true }) |owed| {
+        var state: State = .{ .installed = true, .phase = .I };
+        state.generations[0].idle = false;
+        var mac: TestMac = .{};
+        var event: ?Radio.Event = null;
+        const len = try state.stage_tx(&.{ 1, 8, 7, 0x34, 0x12, 1, 0 });
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = true, .max_backoffs = 4, .retries = 0 } }, &event));
+        try equal(Phase.B, state.phase);
+        mac.now = 10;
+        const slot = &state.timers[@backingInt(Timer.continuation)];
+        const starts = mac.rx_starts;
+        var stale: ?Compare = null;
+        if (owed) {
+            stale = try hold_break(&state, &mac);
+            var out: Actions = .{};
+            state.timer_stop(&out, .terminal);
+            state.flush(&mac, &out);
+            state.hold.restart_owed = true;
+            slot.target = mac.now;
+            state.resume_listening(&mac, &out);
+        } else {
+            slot.target = mac.now + 25;
+            mac.settlement_us = 25;
+            mac.service = .{ .bits = .{ .rx_abort = true }, .rx_reason = 7 };
+            state.dispatch_interrupt(&mac);
+        }
+        try equal(Phase.C, state.phase);
+        try equal(1, mac.tx_commands);
+        try equal(starts, mac.rx_starts);
+        try std.testing.expect(!state.hold.pending and !state.hold.restart_owed);
+        try equal(Role.cca_tx, hold_compare(&state).role.?);
+        if (stale) |compare| {
+            hold_fire(&state, &mac, mac.now, compare.generation);
+            try equal(Phase.C, state.phase);
+            try equal(1, mac.tx_commands);
+        }
+    }
+}
+
 test "coex/rx_break_hold_receive_after" {
     if (!enhanced or !parking_enabled) return error.SkipZigTest;
     const equal = std.testing.expectEqual;
@@ -9238,6 +9285,64 @@ test "a clock fault published while servicing a due CSMA slot ends the TX unlaun
     try std.testing.expect(state.tx == null);
     try std.testing.expectEqual(0, mac.tx_commands);
     try std.testing.expectEqual(.clock_stalled, state.dispatch(&mac, &.fault_pending, &event).fault.reason.?);
+}
+
+test "a clock fault at the slot check before listening ends the TX unlaunched" {
+    // The arm is retired and listening would restart. The clock fails in the
+    // flush, at the check, at the launch's own read or at its TIMER0 stop.
+    // Only a due slot gets past the check.
+    const Site = enum { none, flush, check, launch, timer_stop };
+    const Case = struct { site: Site, delay: u32 = 0 };
+    for ([_]Case{
+        .{ .site = .none },
+        .{ .site = .flush },
+        .{ .site = .check },
+        .{ .site = .launch },
+        .{ .site = .timer_stop },
+        .{ .site = .none, .delay = 5_000 },
+        .{ .site = .flush, .delay = 5_000 },
+        .{ .site = .check, .delay = 5_000 },
+    }) |case| {
+        var state: State = .{ .installed = true, .phase = .I };
+        state.generations[0].idle = false;
+        var mac: TestMac = .{};
+        var event: ?Radio.Event = null;
+        const len = try state.stage_tx(&.{ 1, 8, 7, 0x34, 0x12, 1, 0 });
+        const tx: Call = .{ .tx = .{ .len = len, .channel = 11, .cca = true, .max_backoffs = 4, .retries = 0 } };
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &tx, &event));
+        try std.testing.expectEqual(Role.slot, state.timers[@backingInt(Timer.continuation)].role.?);
+        var out: Actions = .{};
+        try std.testing.expectEqual(.retired, state.handoff(&mac, &out, .quiet));
+        try std.testing.expect(!mac.clock_fault);
+        // The flush fault meets a slot whose compare is still to be armed.
+        state.timer_arm(&out, .continuation, .slot, case.delay);
+        if (case.site != .flush) state.flush(&mac, &out);
+        switch (case.site) {
+            .none => mac.clock_reads_left = 100,
+            .flush => mac.clock_injection = .timer_arm,
+            .check => mac.clock_reads_left = 0,
+            .launch => mac.clock_reads_left = 1,
+            .timer_stop => mac.clock_injection = .timer_stop,
+        }
+        const starts = mac.rx_starts;
+        state.resume_listening(&mac, &out);
+        const reads_left = mac.clock_reads_left;
+        state.flush(&mac, &out);
+        if (case.site == .none) {
+            const due = case.delay == 0;
+            // The check's read and the launch's, so each fault above meets its own.
+            if (due) try std.testing.expectEqual(98, reads_left.?);
+            try std.testing.expectEqual(if (due) Phase.C else .B, state.phase);
+            try std.testing.expectEqual(@intFromBool(due), mac.tx_commands);
+            try std.testing.expectEqual(starts + @intFromBool(!due), mac.rx_starts);
+            continue;
+        }
+        try std.testing.expectEqual(Phase.D, state.phase);
+        try std.testing.expect(state.tx == null);
+        try std.testing.expectEqual(0, mac.tx_commands);
+        try std.testing.expectEqual(starts, mac.rx_starts);
+        try std.testing.expectEqual(.clock_stalled, state.dispatch(&mac, &.fault_pending, &event).fault.reason.?);
+    }
 }
 
 test "a clock fault published at admission aborts the call and returns its credits" {

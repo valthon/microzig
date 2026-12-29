@@ -361,7 +361,8 @@ producer whose STOP the park cutoff then prevents, or of a peer ACK wait whose
 watchdog expired. No later event retires that producer. Before returning
 `Busy`, the park therefore issues its STOP, bounded by the synchronous STOP
 budget instead of the park cutoff, and settles it as an ordinary service does:
-a retry or backoff continues and RX rearms. It also arms TIMER0 for a response
+a retry or backoff continues, a backoff CCA that is already due starts, and
+otherwise RX rearms. It also arms TIMER0 for a response
 window it recorded, at the window's original cutoff. The bench
 forces RX END between the preliminary and final guard and scores it
 separately from an ACK already in phase A. Both the local ACK flag and
@@ -1162,7 +1163,10 @@ No hold follows evidence that does not come from a live break of the
 current arm. This covers stale or retired-arm evidence, reason 7 in A, C,
 T, W, M or K (their cells are unchanged) and breaks found in the final
 STOP snapshot of Close. If no RX intent survives the retirement, the
-phase goes to I with no hold.
+phase goes to I with no hold. If the backoff slot is already due where the
+hold would start, or where an owed restart would listen, the CCA launches at
+once instead ([base driver](esp-ieee802154.md)). It drops the hold like any
+other producer.
 
 The hold belongs to the break, not to the operation around it. It also
 applies when the break ends a TX: a frame owns the B arm, the backoff is
@@ -1203,7 +1207,7 @@ The hold is a sub-state of R and B. It adds no public phase.
 | Phase | Hardware doing | Entered by | Left by | Transition owner |
 | --- | --- | --- | --- | --- |
 | R, holding | MAC quiet, TX/RX PTI IDLE, TIMER1 armed with `rx_hold`. A response window's TIMER0 cutoff stays armed | Live reason 7 break of the current R arm, or of a B arm whose exhausted backoff ends the TX in the same service, with RX intent surviving | Hold compare (restart at LOW), admitted TX, CCA or ED, Close, park, fault, or response expiry leaving no RX intent | Resolve |
-| B, holding | MAC quiet, TX/RX PTI IDLE, TIMER1 armed with `rx_hold`, TIMER0 backoff slot armed | Live reason 7 break of the B listening arm, unless the backoff is exhausted | Hold compare (restart at LOW under the backoff deadline), slot assessment, Close, park or fault | Resolve |
+| B, holding | MAC quiet, TX/RX PTI IDLE, TIMER1 armed with `rx_hold`, TIMER0 backoff slot armed | Live reason 7 break of the B listening arm, unless the backoff is exhausted | Hold compare (restart at LOW under the backoff deadline, or the CCA of a slot already due), slot assessment, Close, park or fault | Resolve |
 
 #### Hold ownership
 
@@ -1222,7 +1226,7 @@ is stale if the TIMER0 row retired the hold.
 
 | Event | R, holding | B, holding | Cleared |
 | --- | --- | --- | --- |
-| TIMER1 compare, role `rx_hold`, matching generation | Restart RX at LOW for the eligible request, response or idle intent, retuning first if the channel changed | Restart at LOW under the existing backoff deadline | Stop and clear the compare before RX_START (base rule) |
+| TIMER1 compare, role `rx_hold`, matching generation | Restart RX at LOW for the eligible request, response or idle intent, retuning first if the channel changed | Restart at LOW under the existing backoff deadline, or launch the CCA if its slot is already due | Stop and clear the compare before RX_START (base rule) |
 | TIMER1 compare with a stale generation | Stale | Stale | Clear and discard |
 | TIMER0 response cutoff | Apply base expiry and promotion. Keep the hold if RX intent survives. Otherwise retire the hold and enter I | Not applicable | Base |
 | TIMER0 backoff slot | Not applicable | Retire the hold, then run the base slot assessment. That producer arms its own terminal role. When it ends by itself, also with a TX terminal, its continuation listens again with no new hold. If a frame owns the arm at the slot instead, no producer starts, and a live reason 7 break that ends the frame owes a new hold: in B while the backoff has a slot left, in R after the terminal of an exhausted one | Stop and clear the hold compare before the assessment arms TIMER1 |

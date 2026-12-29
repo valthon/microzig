@@ -855,8 +855,12 @@ pub const Model = struct {
         }
         if (self.exhausted) self.tx_result(.channel_access_failure, null);
         if (self.sender) |sender| {
-            if (sender.slot == null) return;
-            self.start_rx(.backoff, sender.config.channel);
+            const slot = sender.slot orelse return;
+            if (@as(i64, @bitCast(self.now -% slot)) >= 0) {
+                // Stopping the compare takes its latch with it.
+                self.evidence.bits.remove(.deadline);
+                self.start_tx();
+            } else self.start_rx(.backoff, sender.config.channel);
         } else if (self.window) |window| {
             self.start_rx(.response, window.channel);
         } else if (self.request != null or (self.settings.idle and self.idle_started)) {
@@ -1875,6 +1879,9 @@ pub const Model = struct {
         const when = self.deadline;
         const generation = self.compare_generation[1];
         const watchdog_due = if (when) |deadline| self.due(deadline, sampled, .terminal) else false;
+        // TIMER0 is judged with the sample too, before the clear takes time.
+        const listening_over = if (self.window) |window| self.due(window.until, sampled, .continuation) else false;
+        const slot_due = if (self.sender) |tx| if (tx.slot) |slot| self.due(slot, sampled, .continuation) else false else false;
         const keep_arm = !closing and frame_reject_only(sampled);
         const receiving = if (guard) process.receiving and !keep_arm else self.air.receiving;
         const had_rx = receiving or self.armed == .A or
@@ -1964,8 +1971,8 @@ pub const Model = struct {
             return;
         }
         var response_close = false;
-        if (self.window) |window| {
-            if (self.due(window.until, sampled, .continuation)) {
+        if (self.window != null) {
+            if (listening_over) {
                 self.retire_window(true);
                 if (self.reception != null and !had_rx and self.armed == .R and
                     self.reception.?.origin == .response and !sealing)
@@ -1978,8 +1985,8 @@ pub const Model = struct {
         // A guard settles the slot against its own sample, before the clear.
         const settled_at = self.now;
         if (guard) self.now = sampled_at;
-        if (self.sender) |tx| if (tx.slot) |slot| {
-            if ((!sealing or guard) and self.compare_generation[0] == slot_generation and self.due(slot, sampled, .continuation)) {
+        if (self.sender) |tx| if (tx.slot != null) {
+            if ((!sealing or guard) and self.compare_generation[0] == slot_generation and slot_due) {
                 self.sender.?.slot = null;
                 if (guard) {
                     if (had_rx) {
@@ -2333,7 +2340,7 @@ pub const Model = struct {
                 self.random = if (self.entropy == 0) 1 else self.entropy;
                 if (request.csma_ca and request.max_csma_backoffs != 0) {
                     self.choose_slot();
-                    if (self.sender.?.slot.? == self.now) self.start_tx() else self.continue_rx();
+                    self.continue_rx();
                 } else self.start_tx();
             },
             .scan => |scan| {
