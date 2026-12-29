@@ -89,15 +89,14 @@ other bits belong to the same owner), whose owner serialises its own calls.
    first fold after boot seeds: `last` becomes `v` with no comparison, and a
    `seeded` flag records it. A later fold measures `d = v -% last` modulo 2^52. If `d < 2^51`
    the sample is current: `v < last` starts a new revolution, and `last` becomes `v`.
-   Otherwise the sample is older than `last`, taken before a preempting reader folded a newer
-   one: it belongs to its own revolution, the previous one when `v > last`, computed with
-   saturating subtraction so revolution 0 stays 0, and it leaves `last` and the revolution
-   unchanged. While `failed` is set (rule 6), the synthetic count is the only fold. A synthetic advance
+   Otherwise the sample is older than `last`. A preempted reader and a hardware counter loss
+   both produce older samples. The fold returns the last count and leaves `last` and the
+   revolution unchanged. While `failed` is set (rule 6), the synthetic count is the only fold. A synthetic advance
    (rule 6) that wraps `last` also starts a new revolution. `Unit.read_extended() u64` returns
    `revolution × 2^52 + v`, the panic-clock fallback returns the same form, and `hal.time`
    divides by `ticks_per_us`. With the read rate below, time since boot keeps increasing across a wrap, for 2^64
-   counter ticks (over 36,000 years at 16 MHz). `Unit.read` and `Unit.try_read` still return
-   the raw 52-bit count for callers that subtract modulo 2^52. `Unit.write` resets `last` to
+   counter ticks (over 36,000 years at 16 MHz). `Unit.read` and `Unit.read_resident` return
+   the low 52 bits of the folded count. `Unit.try_read` returns the raw hardware snapshot. `Unit.write` resets `last` to
    the loaded value, marks the state seeded, keeps the revolution and leaves `failed` as it is: a caller that loads
    unit 0 owns the meaning of the result.
 
@@ -107,13 +106,9 @@ other bits belong to the same owner), whose owner serialises its own calls.
    ([ESP scheduler invariant 10](esp-rtos.md#invariants)) once `hal.time` has been read once, so
    they need no further reader. An image
    without the RTOS must read `hal.time` at least once per window; one that reads less often
-   classifies the late sample as stale, and a stale sample never moves `last`. Its own value
-   can still be right (revolution 0, no wrap since the last fold), but the next wrap can then
-   go uncounted, so time since boot moves backward and a deadline made before the wrap can
-   stall; after that the timeline stays one revolution behind for good.
-   `hal.time.get_time_since_boot` states this requirement in its API comment.
-   The USB logger's elapsed-time arithmetic in the
-   48-bit microsecond domain (rule 6) sees the same low bits as before, so it is unchanged.
+   can classify a forward sample as stale, holding the clock at its last count. The clock can
+   also miss a revolution. `hal.time.get_time_since_boot` states this requirement in its API comment.
+   The USB logger measures elapsed time in the 48-bit microsecond domain (rule 6).
 
 ## Design tables
 
@@ -181,7 +176,7 @@ request clears VALUE_VALID while pending. A dropped request can leave it asserte
 | `Unit.apply(.disabled)` or `Unit.write` from another context | caller-owned (ownership table) | caller-owned |
 | light sleep while a reader is preempted | lost latch consumes a retry | same if the latch is lost or the count stays equal |
 | fatal diagnostics read the clock | bounded read until the first timeout, then advance the synthetic count (rule 6) | same |
-| a preempting reader folds a newer sample before this one folds | n/a | the older sample keeps its own revolution and does not move `last` (rule 9) |
+| a preempting reader folds a newer sample before this one folds | n/a | the older sample returns the folded count already recorded in `last` (rule 9) |
 
 ### Entry points
 
@@ -263,8 +258,8 @@ through a resident, non-panicking entry that uses `try_read` (rule 9).
   a stalled panic write still times out and an uninitialized SYSTIMER still allows a full panic message.
 - Rule 9: host tests fold samples across the 2^52 wrap through the real `State` and check the
   first fold seeds above 2^51 without a revolution, the extended count keeps increasing,
-  a late fold beyond the window at revolution 0 with no wrap in between returns its own time, that a stale sample folded after a newer one (on either side
-  of the wrap) returns its own revolution without moving `last`, that a synthetic advance
+  older samples clamp to the previous folded count, including across the wrap and across a
+  hardware repair, that a synthetic advance
   across the wrap carries, and that `hal.time`'s microseconds and the BLE and radio-timer
   millisecond clocks keep increasing across the wrap.
 - Rule 8: `systimer.zig:Counter.request`, `Counter.wait_valid` and

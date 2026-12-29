@@ -4,6 +4,8 @@ const SYSTIMER = microzig.chip.peripherals.SYSTIMER;
 const chip = @import("compatibility.zig").chip;
 const is_h2 = chip == .esp32_h2;
 
+const guard_enabled = @import("systimer_guard_config.zig").enabled;
+const guard = @import("systimer_guard.zig");
 const shared = @import("shared-registers");
 const snapshot = @import("systimer_read.zig");
 const system = @import("system.zig");
@@ -32,9 +34,18 @@ pub const Unit = enum(u1) {
         enabled,
     };
 
+    fn require_writable(comptime loading: bool, config: Config) void {
+        if (comptime !guard_enabled) return;
+        if (guard.owns_units() and (loading or config != .enabled))
+            @panic("the SYSTIMER guard owns both counters; with hal.systimer_guard = .off the application may write unit 0");
+    }
+
     // TODO: Not sure how this should be called.
     pub fn apply(self: Unit, config: Config) void {
         @import("primary_guard.zig").require_primary();
+        const cs = if (guard_enabled) microzig.interrupt.enter_critical_section() else {};
+        defer if (guard_enabled) cs.leave();
+        require_writable(false, config);
         if (chip == .esp32_s31) {
             @import("clocks/esp32_s31.zig").init_systimer();
         } else if (chip == .esp32_p4) {
@@ -97,26 +108,10 @@ pub const Unit = enum(u1) {
     /// Starts a new counter epoch. Serialize the load with all readers of this unit.
     pub fn write(self: Unit, value: u52) void {
         @import("primary_guard.zig").require_primary();
-        if (comptime timeline_test) {
-            read_states[@backingInt(self)].reset_last(microzig.interrupt, value);
-            return;
-        }
-        const LOAD: @TypeOf(&SYSTIMER.UNIT0_LOAD) = switch (self) {
-            .unit0 => &SYSTIMER.UNIT0_LOAD,
-            .unit1 => @ptrCast(&SYSTIMER.UNIT1_LOAD),
-        };
-        const LO: @TypeOf(&SYSTIMER.UNIT0_LOAD_LO) = switch (self) {
-            .unit0 => &SYSTIMER.UNIT0_LOAD_LO,
-            .unit1 => @ptrCast(&SYSTIMER.UNIT1_LOAD_LO),
-        };
-        const HI: @TypeOf(&SYSTIMER.UNIT0_LOAD_HI) = switch (self) {
-            .unit0 => &SYSTIMER.UNIT0_LOAD_HI,
-            .unit1 => @ptrCast(&SYSTIMER.UNIT1_LOAD_HI),
-        };
-
-        LO.write(.{ .TIMER_UNIT0_LOAD_LO = @truncate(value) });
-        HI.write(.{ .TIMER_UNIT0_LOAD_HI = @truncate(value >> 32) });
-        LOAD.write(.{ .TIMER_UNIT0_LOAD = 1 });
+        const cs = if (guard_enabled) microzig.interrupt.enter_critical_section() else {};
+        defer if (guard_enabled) cs.leave();
+        require_writable(true, .enabled);
+        if (comptime !timeline_test) @import("systimer_load.zig").load(self, value);
         read_states[@backingInt(self)].reset_last(microzig.interrupt, value);
     }
 
@@ -125,7 +120,7 @@ pub const Unit = enum(u1) {
     /// tick, so ticks polls suffice for a normally advancing counter.
     pub fn wait_ticks(self: Unit, start: u52, ticks: u32) error{Timeout}!void {
         @import("primary_guard.zig").require_primary();
-        return wait_until(self, start, ticks, try_read_serialized);
+        return wait_until(self, start, ticks, read_serialized_resident);
     }
 
     pub fn delay_ticks(self: Unit, ticks: u32) error{Timeout}!void {
@@ -148,13 +143,7 @@ pub const Unit = enum(u1) {
     /// compiler would copy from a flash constant.
     pub inline fn wait_ticks_resident(self: Unit, start: u52, ticks: u32) error{Timeout}!void {
         @import("primary_guard.zig").require_primary();
-        if (ticks == 0) return;
-        for (0..ticks) |_| {
-            var now: u52 = 0;
-            if (!self.read_serialized_resident(&now)) return error.Timeout;
-            if (now -% start >= ticks) return;
-        }
-        return error.Timeout;
+        return wait_until(self, start, ticks, read_serialized_resident);
     }
 
     /// `try_read` for code in RAM, inlined into the caller.
@@ -325,10 +314,12 @@ pub const TestTimeline = struct {
     }
 };
 
-fn wait_until(counter: anytype, start: u52, ticks: u32, comptime read: anytype) error{Timeout}!void {
+inline fn wait_until(counter: anytype, start: u52, ticks: u32, comptime read: anytype) error{Timeout}!void {
     if (ticks == 0) return;
     for (0..ticks) |_| {
-        if ((try read(counter)) -% start >= ticks) return;
+        var now: u52 = 0;
+        if (!read(counter, &now)) return error.Timeout;
+        if (snapshot.elapsed_at_least(start, now, ticks)) return;
     }
     return error.Timeout;
 }
@@ -339,17 +330,21 @@ test "counter wait times out without progress and accepts native rollover" {
         step: u52,
         reads: usize = 0,
 
-        fn try_read(self: *@This()) error{Timeout}!u52 {
+        fn read(self: *@This(), out: *u52) bool {
             self.reads += 1;
             self.value +%= self.step;
-            return self.value;
+            out.* = self.value;
+            return true;
         }
     };
     var stopped: Fake = .{ .value = 5, .step = 0 };
-    try std.testing.expectError(error.Timeout, wait_until(&stopped, 5, 4, Fake.try_read));
+    try std.testing.expectError(error.Timeout, wait_until(&stopped, 5, 4, Fake.read));
     try std.testing.expectEqual(4, stopped.reads);
+    var behind: Fake = .{ .value = 4, .step = 0 };
+    try std.testing.expectError(error.Timeout, wait_until(&behind, 5, 4, Fake.read));
+    try std.testing.expectEqual(4, behind.reads);
     var running: Fake = .{ .value = std.math.maxInt(u52), .step = 1 };
-    try wait_until(&running, running.value, 4, Fake.try_read);
+    try wait_until(&running, running.value, 4, Fake.read);
     try std.testing.expectEqual(3, running.value);
 }
 

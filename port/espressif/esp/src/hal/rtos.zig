@@ -22,6 +22,8 @@ pub const radio_fail_stop = blk: {
 
 const system = if (s31_fp) @import("system/esp32_s31.zig") else @import("system.zig");
 const systimer = @import("systimer.zig");
+const guard_enabled = @import("systimer_guard_config.zig").enabled;
+const guard = @import("systimer_guard.zig");
 
 const s31_fp = @hasDecl(microzig, "config") and !host_scheduler and @import("compatibility.zig").chip == .esp32_s31;
 
@@ -200,6 +202,7 @@ pub const RTOS_State = struct {
     current_ticks: u32 = 0,
     overflow_count: u32 = 0,
     last_tick_target: u52 = 0,
+    last_watchdog_move: if (guard_enabled) u32 else void = if (guard_enabled) 0 else {},
 
     just_switched_tasks_cooperatively: bool = false,
 
@@ -286,13 +289,21 @@ pub fn init() void {
     tick_counter.write(0);
     alarm.set_unit(tick_counter);
     alarm.set_mode(.target);
-    alarm.set_target(0);
-    alarm.set_period(alarm_period);
-    alarm.set_mode(.period);
+    if (comptime guard_enabled) {
+        systimer.Unit.unit0.apply(.enabled);
+        tick_counter.apply(.enabled);
+        rtos_state.last_tick_target = guard.start();
+        alarm.set_target(rtos_state.last_tick_target +% alarm_period);
+        microzig.cpu.interrupt.map(guard.source, rtos_options.interrupt);
+    } else {
+        alarm.set_target(0);
+        alarm.set_period(alarm_period);
+        alarm.set_mode(.period);
+    }
     alarm.clear_interrupt();
     alarm.set_enabled(true);
     alarm.set_interrupt_enabled(true);
-    tick_counter.apply(.enabled);
+    if (comptime !guard_enabled) tick_counter.apply(.enabled);
 
     microzig.cpu.interrupt.map(rtos_options.cpu_interrupt.source(), rtos_options.interrupt);
     microzig.cpu.interrupt.map(rtos_options.systimer_alarm.interrupt_source(), rtos_options.interrupt);
@@ -1183,7 +1194,11 @@ fn interrupt_handler_c(context: *SwitchContext) linksection(".ram_vectors") call
     if (comptime s31_fp) require_core0();
     assert_in_cs();
     const status: microzig.cpu.interrupt.Status = .init_resident();
-    const tick_serviced = status.is_set(rtos_options.systimer_alarm.interrupt_source()) and service_tick_alarm();
+    const tick_pending = status.is_set(rtos_options.systimer_alarm.interrupt_source());
+    const tick_serviced = if (comptime guard_enabled)
+        service_guarded_tick(tick_pending, status.is_set(guard.source) and guard.watchdog_pending())
+    else
+        tick_pending and service_tick_alarm();
 
     if (status.is_set(rtos_options.cpu_interrupt.source())) {
         set_dispatch_pending(false);
@@ -1241,10 +1256,37 @@ fn service_tick_alarm() linksection(".ram_text") bool {
     return service_ticks(counter);
 }
 
+noinline fn service_guarded_tick(tick_pending: bool, watchdog_pending: bool) linksection(".ram_text") bool {
+    if (!tick_pending and !watchdog_pending) return false;
+    const root = @import("root");
+    const bench = if (@hasDecl(root, "esp_systimer_guard_bench")) root.esp_systimer_guard_bench else null;
+    const started = if (@TypeOf(bench) != @TypeOf(null)) bench.cycles() else {};
+    defer if (@TypeOf(bench) != @TypeOf(null)) bench.service(started);
+    const alarm = rtos_options.systimer_alarm;
+    if (tick_pending) alarm.clear_interrupt();
+    if (watchdog_pending) guard.acknowledge();
+    const checked = guard.check();
+    const serviced = service_checked_ticks(checked);
+    @call(.always_inline, systimer.Alarm.set_target, .{ alarm, rtos_state.last_tick_target +% alarm_period });
+
+    const move_interval = @max(1, Duration.from_ms(8).to_ticks());
+    const now = rtos_state.current_ticks;
+    if (watchdog_pending or now -% rtos_state.last_watchdog_move >= move_interval) {
+        guard.arm_watchdog();
+        rtos_state.last_watchdog_move = now;
+    }
+    return serviced;
+}
+
+inline fn service_checked_ticks(checked: guard.Result) bool {
+    if (checked.unit1 == guard.missing_sample) @trap();
+    return service_ticks(@truncate(checked.unit1));
+}
+
 fn service_ticks(counter: u52) linksection(".ram_text") bool {
     assert_in_cs();
     const distance = counter -% rtos_state.last_tick_target;
-    if (distance < alarm_period) return false;
+    if (distance < alarm_period or distance >= 1 << 51) return false;
     const elapsed, const fraction = divide_tick_distance(distance);
     rtos_state.last_tick_target = counter -% fraction;
     const previous = now_ticks();
@@ -2830,6 +2872,47 @@ test "RTOS catches up latched ticks across counter and sleep-queue rollover" {
     TestScheduler.tick_at(anchor +% (6 * alarm_period));
     try TestTasks.check_ready_once(&later);
     try std.testing.expect(!TestScheduler.has_sleepers());
+}
+
+test "RTOS leaves sleepers parked when a pending alarm samples a counter behind its last tick" {
+    if (!host_test) return error.SkipZigTest;
+    var caller = TestTasks.task(TestTasks.high);
+    var sleeper = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    const anchor: u52 = 4 * alarm_period;
+    rtos_state.last_tick_target = anchor;
+    TestTasks.block(&sleeper, .{ .sleep = .from_ticks(1) });
+
+    // A pending alarm can reach the ISR after the counter has lost bits.
+    TestScheduler.tick_at(anchor - 1024);
+    try std.testing.expectEqual(0, rtos_state.current_ticks);
+    try std.testing.expectEqual(0, rtos_state.overflow_count);
+    try std.testing.expectEqual(anchor, rtos_state.last_tick_target);
+    try std.testing.expect(TestScheduler.has_sleepers());
+
+    TestScheduler.tick_at(anchor + alarm_period);
+    try std.testing.expectEqual(1, rtos_state.current_ticks);
+    try TestTasks.check_ready_once(&sleeper);
+}
+
+test "guarded tick service keeps time during repeated unit 0 snapshot failures" {
+    if (!host_test) return error.SkipZigTest;
+    var caller = TestTasks.task(TestTasks.high);
+    var sleeper = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    TestTasks.block(&sleeper, .{ .sleep = .from_ticks(3) });
+    const isr = TestScheduler.enter_isr();
+    defer isr.leave();
+    for (1..4) |tick| {
+        try std.testing.expect(service_checked_ticks(.{
+            .unit0 = guard.missing_sample,
+            .unit1 = @as(u52, @intCast(tick)) * alarm_period,
+            .conclusive = false,
+        }));
+        try std.testing.expectEqual(tick, rtos_state.current_ticks);
+        try std.testing.expectEqual(tick < 3, TestScheduler.has_sleepers());
+    }
+    try TestTasks.check_ready_once(&sleeper);
 }
 
 test "RTOS skips empty epochs when a tick gap spans multiple rollovers" {
@@ -4420,10 +4503,10 @@ test "RTOS task wakes pend dispatch until the outer critical section leaves" {
 
 const phy_priority: Priority = @fromBackingInt(@backingInt(Priority.highest) + 1);
 
-// Inline: RAM-placed callers must reach the panic handler directly.
+// Inline: the check runs in the caller's RAM, and only a failure leaves it.
 inline fn require_application_priority(priority: Priority) void {
     if (@backingInt(priority) > @backingInt(Priority.highest))
-        @panic("priority is reserved by the portable PHY scheduler");
+        fail("priority is reserved by the portable PHY scheduler");
 }
 
 pub fn reserve_phy_priority(task: *Task) void {
@@ -4547,7 +4630,8 @@ inline fn wait_budget(timeout: ResolvedTimeout, cutoff: anytype, ready: bool) Re
     if (@TypeOf(cutoff) == void or requested == .expired) return requested;
     const remaining = cutoff.remaining_ticks() catch return .expired;
     if (remaining == 0 and !ready) return .expired;
-    return @fromBackingInt(@intCast(@min(@backingInt(requested), remaining)));
+    const wait_slice = @max(1, Duration.from_ms(20).to_ticks());
+    return @fromBackingInt(@min(@backingInt(requested), remaining, wait_slice));
 }
 
 test "absolute wait enrollment recomputes the budget after each wake" {
@@ -4567,4 +4651,66 @@ test "absolute wait enrollment recomputes the budget after each wake" {
     try std.testing.expectEqual(@as(u64, 1), @backingInt(wait_budget(.never, Cutoff{ .ticks = 1 }, false)));
     try std.testing.expectEqual(RemainingWait.expired, wait_budget(.never, Cutoff{ .ticks = 0 }, false));
     try std.testing.expectEqual(RemainingWait.expired, wait_budget(.never, Cutoff{ .ticks = null }, true));
+}
+
+fn expect_park_wait_after_unit0_repair(comptime wait_on_mutex: bool) !void {
+    const Cutoff = @import("radio/coex_cutoff.zig").Cutoff;
+    const cutoff_ticks = 5;
+    const baseline: u52 = 2 * 3_600 * 16_000_000;
+    const lost_ticks: u52 = 3_600 * 16_000_000;
+    const Interleave = struct {
+        waiter: *Task,
+        cutoff: Cutoff = @fromBackingInt(baseline + cutoff_ticks * alarm_period),
+        first_sample: bool = true,
+
+        pub fn remaining_ticks(self: *@This()) TimeoutError!u32 {
+            const raw = baseline + TestScheduler.timer_ticks() -
+                (if (self.first_sample) lost_ticks else 0);
+            self.first_sample = false;
+            const now: Cutoff = @fromBackingInt(raw);
+            if (!now.before(self.cutoff)) return error.Timeout;
+            return @intCast((@backingInt(self.cutoff) -% raw) / alarm_period);
+        }
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            TestScheduler.advance(@intCast(action.sleep.to_ticks()));
+            TestTasks.run(self.waiter);
+        }
+    };
+
+    var caller = TestTasks.task(TestTasks.high);
+    var owner = TestTasks.task(.lowest);
+    var mutex: Mutex = .{};
+    var sem: Semaphore = .init(0, 1);
+    TestScheduler.init(&owner);
+    if (wait_on_mutex) mutex.lock();
+    TestTasks.ready(&caller);
+    TestTasks.run(&caller);
+
+    var interleave: Interleave = .{ .waiter = &caller };
+    TestScheduler.on_switch = .{ .context = &interleave, .run = Interleave.run };
+    defer TestScheduler.on_switch = null;
+
+    const result = if (wait_on_mutex)
+        lock_until(&mutex, .never, &interleave)
+    else
+        take_before(&sem, .never, &interleave);
+    try std.testing.expectError(error.Timeout, result);
+    const cs = enter_critical_section();
+    defer cs.leave();
+    const elapsed = now_ticks();
+    const latest = cutoff_ticks + @max(1, Duration.from_ms(20).to_ticks());
+    try std.testing.expect(elapsed >= cutoff_ticks);
+    try std.testing.expectEqual(@min(latest, elapsed), elapsed);
+}
+
+test "park_wait_rechecks_cutoff_after_unit0_repair (held mutex)" {
+    if (!host_test) return error.SkipZigTest;
+    try expect_park_wait_after_unit0_repair(true);
+}
+
+test "park_wait_rechecks_cutoff_after_unit0_repair (empty semaphore)" {
+    if (!host_test) return error.SkipZigTest;
+    try expect_park_wait_after_unit0_repair(false);
 }

@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
     const raw_test = b.option(bool, "raw_test", "Write and restore the final two SD blocks") orelse false;
     const p4_board = b.option(enum { v1_4, v1_5 }, "p4_board", "P4 board revision and console (default v1_5 USB)") orelse .v1_5;
     const p4_revision = b.option(enum { v1, v3 }, "p4_revision", "ESP32-P4 silicon family (default v3)") orelse .v3;
+    const systimer_guard_off = b.option(bool, "systimer_guard_off", "Disable the SYSTIMER guard in compile_wifi") orelse false;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
     const app_partition_size = b.option(u32, "app_partition_size", "App slot size in bytes for ESP image-boot images, from a custom partition table (default: the ESP-IDF single-app factory slot)");
     if (app_partition_size) |size| if (size == 0 or size % 0x1000 != 0)
@@ -371,6 +372,28 @@ pub fn build(b: *std.Build) void {
             })),
         });
         fixture.exe.expect_errors = .{ .contains = conflict.diagnostic };
+        test_step.dependOn(&fixture.exe.step);
+    }
+    const guard_conflicts = .{
+        .{ "c3", mb.ports.esp.chips.esp32_c3, "", "", "hal.systimer_guard .on requires ESP32-C6" },
+        .{ "h2", mb.ports.esp.chips.esp32_h2, "", "", "hal.systimer_guard .on requires ESP32-C6" },
+        .{ "no-rtos", mb.ports.esp.chips.esp32_c6, "", "", "hal.systimer_guard .on requires the RTOS" },
+        .{ "lp-companion", mb.ports.esp.chips.esp32_c6, "pub const lp_deep_companion = true;", ".rtos = .{ .enable = true }, .lp_companion_descriptor = .{},", "hal.systimer_guard .on conflicts with the LP core companion" },
+    };
+    inline for (guard_conflicts) |conflict| {
+        const fixture = mb.add_firmware(.{
+            .name = b.fmt("systimer-guard-{s}", .{conflict[0]}),
+            .target = conflict[1],
+            .optimize = .ReleaseSmall,
+            .root_source_file = s31_negative_sources.add(b.fmt("systimer-guard-{s}.zig", .{conflict[0]}), b.fmt(
+                \\const m = @import("microzig");
+                \\{s}
+                \\pub const microzig_options: m.Options = .{{ .hal = .{{ .systimer_guard = .on, {s} }} }};
+                \\comptime {{ m.export_startup(); }}
+                \\pub fn main() void {{}}
+            , .{ conflict[2], conflict[3] })),
+        });
+        fixture.exe.expect_errors = .{ .contains = conflict[4] };
         test_step.dependOn(&fixture.exe.step);
     }
     const s31_wrapped_entries = mb.add_firmware(.{
@@ -1060,9 +1083,10 @@ pub fn build(b: *std.Build) void {
         \\    if (portable.timing_qualified != probe.timed) @compileError("a standalone image offers timed operations with the opt-in, and with the fault record only to the launch bench");
         \\    _ = microzig.export_startup();
         \\}
-        \\// The Debug interrupt stack leaves less for a heap.
-        \\const heap_kib = if (@import("builtin").mode == .debug) 8 else 32;
-        \\var storage: [heap_kib * 1024]u8 = undefined;
+        \\// Use the remaining space above static RAM in Debug after reserving
+        \\// the 12 KiB boot stack. The guard also occupies RAM text on C6.
+        \\const debug = @import("builtin").mode == .debug;
+        \\var storage: [if (debug) 0 else 32 * 1024]u8 = undefined;
         \\var device: portable.Radio = .{};
         \\var woken: std.atomic.Value(bool) = .init(false);
         \\// Declared as the OpenThread adapter and the Zigbee owner declare theirs.
@@ -1080,7 +1104,7 @@ pub fn build(b: *std.Build) void {
         \\    flag.store(true, .release);
         \\}
         \\pub fn main() void {
-        \\    var heap = std.heap.FixedBufferAllocator.init(&storage);
+        \\    var heap = std.heap.FixedBufferAllocator.init(if (debug) microzig.Allocator.heap(12 * 1024) else &storage);
         \\    device.init(heap.allocator()) catch @panic("radio init");
         \\    var seed: [32]u8 = undefined;
         \\    device.entropy_fill(&seed) catch @panic("no entropy");
@@ -1437,6 +1461,8 @@ pub fn build(b: *std.Build) void {
         // Every C3 layout: the radio fail-stop's RAM placement check covers each one.
         .{ .name = "compile_wifi", .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{.esp32_c3} },
         .{ .name = "selftest_ieee802154_sec", .file = "src/selftest_ieee802154_sec.zig", .chips = &.{.esp32_c6}, .legacy_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_systimer_guard", .file = "src/selftest_systimer_guard.zig", .guard_tick_hz = 1000, .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_systimer_guard_1hz", .file = "src/selftest_systimer_guard.zig", .guard_tick_hz = 1, .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154", .file = "src/selftest_ieee802154.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_iface", .file = "src/selftest_ieee802154_iface.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_filter", .file = "src/selftest_ieee802154_filter.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
@@ -1944,6 +1970,8 @@ pub fn build(b: *std.Build) void {
             };
             const scheduler_image = (target_enum == .esp32_c3 or target_enum == .esp32_c6 or target_enum == .esp32_h2) and
                 std.mem.eql(u8, example.name, "selftest_rtos");
+            const guard_image = example.guard_tick_hz != null or
+                (target_enum.chip() == .esp32_c6 and std.mem.eql(u8, example.name, "compile_wifi") and !systimer_guard_off);
             const portable_image = target_enum == .esp32_c6 and std.mem.eql(u8, example.name, "selftest_ieee802154");
             const portable_clock_image = std.mem.eql(u8, example.name, "selftest_ieee802154_iface");
             const crypto_image = std.mem.eql(u8, example.name, "selftest_aes") or std.mem.eql(u8, example.name, "selftest_sha");
@@ -1958,7 +1986,7 @@ pub fn build(b: *std.Build) void {
             // A Debug bench checks the fail-stop and record roots alone: the
             // scheduler and vendor-table roots still lean on ReleaseSmall inlining.
             const debug_heap_fault = if (example.heap_fault) |fault| fault.debug else false;
-            if ((heap_fault_image or ble_ram_image or scheduler_image or portable_image or portable_clock_image or crypto_image or usj_product or usj_zero_image or coex_peer != null or c3_wifi_image) and optimize == .small) {
+            if ((heap_fault_image or ble_ram_image or scheduler_image or guard_image or portable_image or portable_clock_image or crypto_image or usj_product or usj_zero_image or coex_peer != null or c3_wifi_image) and optimize == .small) {
                 ram_placement_images += 1;
                 fw.exe.root_module.strip = false;
                 fw.exe.link_emit_relocs = true;
@@ -1972,6 +2000,12 @@ pub fn build(b: *std.Build) void {
                         check.addArg("--shared-heap");
                 }
                 if (portable_clock_image) check.addArg("--clock");
+                if (target_enum.chip() == .esp32_c6 and portable_clock_image) {
+                    const scheduler_check = b.addRunArtifact(ram_placement_checker);
+                    scheduler_check.addFileArg(fw.exe.getEmittedBin());
+                    ram_placement_step.dependOn(&scheduler_check.step);
+                    b.getInstallStep().dependOn(&scheduler_check.step);
+                }
                 if (crypto_image) check.addArg("--crypto");
                 if (usj_product or usj_zero_image) {
                     check.addArg("--usj");
@@ -2142,6 +2176,16 @@ pub fn build(b: *std.Build) void {
             if (std.mem.eql(u8, example.file, "src/selftest_sleep_c3_deep.zig"))
                 @TypeOf(esp).configure_c3_deep_image(fw.exe);
 
+            if (example.guard_tick_hz) |tick_hz| {
+                const options = b.addOptions();
+                options.addOption(u32, "tick_hz", tick_hz);
+                fw.exe.root_module.addOptions("systimer_guard_options", options);
+            }
+            if (std.mem.eql(u8, example.name, "compile_wifi")) {
+                const options = b.addOptions();
+                options.addOption(bool, "off", systimer_guard_off);
+                fw.exe.root_module.addOptions("systimer_guard_options", options);
+            }
             if (example.sleep_stage) |stage| {
                 const options = b.addOptions();
                 options.addOption(u8, "stage", stage);
@@ -2701,6 +2745,7 @@ const Example = struct {
     /// Also build the image-boot XIAO ESP32-C6 board target, sharing all example options.
     xiao_board: bool = false,
     sleep_stage: ?u8 = null,
+    guard_tick_hz: ?u32 = null,
     /// Receives `-Dexpected_mac` as module `c6_core_options`.
     mac_option: bool = false,
     /// Receives station credentials as module `wifi_options`.

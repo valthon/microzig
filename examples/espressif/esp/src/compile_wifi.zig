@@ -15,6 +15,7 @@ pub const microzig_options: microzig.Options = .{
     },
     .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
     .hal = .{
+        .systimer_guard = if (@import("systimer_guard_options").off) .off else .auto,
         .rtos = .{ .enable = true },
         .radio = .{ .wifi = .{
             .on_event = on_event,

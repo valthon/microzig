@@ -17,6 +17,10 @@ serial/jtag port is the USB-C connector itself.
 - [OpenThread command line](src/openthread_cli.zig): a [Thread node](#thread-node) on the esp32c6,
   the XIAO ESP32C6 and the esp32h2.
 
+- [SYSTIMER guard self-test](src/selftest_systimer_guard.zig) for ESP32-C6 and XIAO ESP32C6.
+  `zig build -Dexample=selftest_systimer_guard -Doptimize=ReleaseSmall` builds the 1 kHz and
+  1 Hz images. Each uses USB Serial/JTAG for its report and needs no peer or external wiring.
+
 ## Thread node
 
 `openthread_cli_ftd` can lead or route a network; `openthread_cli_mtd` is an end device that can

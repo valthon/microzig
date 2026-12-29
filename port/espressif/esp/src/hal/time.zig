@@ -24,9 +24,8 @@ pub fn init() void {
 /// Time since boot, extended across the 52-bit SYSTIMER wrap (about 8.9 years).
 /// The extension needs one read of this clock at least every 2^51 counter ticks
 /// (about 4.46 years). Once it has been read, RTOS images refresh it from the
-/// tick interrupt. An image
-/// without the RTOS must read it at least that often itself: after a longer gap
-/// the result can move backward at the next wrap. See
+/// tick interrupt. An image without the RTOS must read it at least that often.
+/// A longer gap can hold the clock at its last count or miss a revolution. See
 /// docs/design/esp-shared-registers.md, rule 9.
 pub fn get_time_since_boot() time.Absolute {
     @import("primary_guard.zig").require_primary();

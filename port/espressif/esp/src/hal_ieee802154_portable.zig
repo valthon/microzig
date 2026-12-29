@@ -35,6 +35,7 @@ pub const rtos = common.rtos;
 pub const spi = common.spi;
 pub const system = common.system;
 pub const systimer = common.systimer;
+pub const systimer_guard = common.systimer_guard;
 pub const timer = common.timer;
 pub const wdt = common.wdt;
 pub const time = common.time;

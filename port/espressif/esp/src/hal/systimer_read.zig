@@ -9,6 +9,12 @@ pub const poll_limit = 32;
 pub const reissue_limit = 3;
 pub const ticks_per_us: u52 = 16;
 
+/// A backwards sample cannot satisfy a deadline based on an earlier read.
+pub inline fn elapsed_at_least(start: u52, now: u52, ticks: u32) bool {
+    const distance = now -% start;
+    return distance < 1 << 51 and distance >= ticks;
+}
+
 /// IO issues UPDATE, polls VALUE_VALID, and supplies the two latched halves.
 /// C3 TRM v1.4 §10.5.1, C6 TRM v1.2 §13.5.1 and the ESP32-H2 SVD
 /// SYSTIMER.UNIT0_OP UPDATE and VALUE_VALID fields describe the handshake.
@@ -99,13 +105,12 @@ pub const State = struct {
         return (@as(u64, revolution) << 52) | value;
     }
 
-    inline fn fold(self: *State, value: u52) u64 {
+    pub inline fn fold(self: *State, value: u52) u64 {
         if (!self.seeded) {
             self.seeded = true;
         } else if (value -% self.last >= 1 << 51) {
-            // A preempting reader can fold a newer latch first.
-            const revolution = self.revolution -| @intFromBool(value > self.last);
-            return extended(revolution, value);
+            // A delayed reader and a counter loss both look like older samples.
+            return extended(self.revolution, self.last);
         } else {
             self.revolution +|= @intFromBool(value < self.last);
         }
@@ -171,8 +176,7 @@ pub const State = struct {
             defer cs.leave();
             if (self.failed) return @truncate(self.advance());
             if (valid) {
-                _ = self.fold(value);
-                return value;
+                return @truncate(self.fold(value));
             }
             self.failed = true;
         }

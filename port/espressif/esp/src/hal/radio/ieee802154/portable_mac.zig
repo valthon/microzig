@@ -734,6 +734,14 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             };
         }
 
+        pub const check_public_clock = if (@import("../../systimer_guard_config.zig").enabled) guarded_clock else {};
+
+        fn guarded_clock(_: *Self) linksection(".iram1.esp154") u64 {
+            const guard = @import("../../systimer_guard.zig");
+            const checked = guard.check();
+            return if (checked.conclusive) checked.unit0 else guard.missing_sample;
+        }
+
         pub inline fn read_clock_ticks(self: *Self) error{Timeout}!u52 {
             if (launch_probe) return @import("../../systimer_read.zig").try_read(ProbedCounter{ .latch = &self.launch_bench_state.probe.latch });
             return if (pair_enabled) coex.public_ticks() else microzig.hal.systimer.Unit.unit0.try_read_resident();
