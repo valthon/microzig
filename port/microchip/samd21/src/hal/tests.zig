@@ -1,5 +1,7 @@
 const std = @import("std");
 const startup = @import("startup.zig");
+const watchdog = @import("watchdog.zig");
+const watchdog_tests = @import("watchdog_tests.zig");
 
 test {
     _ = @import("clock_channels.zig");
@@ -34,6 +36,9 @@ test {
     _ = @import("dac_audio_tests.zig");
     _ = @import("usb.zig");
     _ = @import("usb_tests.zig");
+    _ = @import("reset.zig");
+    _ = @import("watchdog.zig");
+    _ = @import("watchdog_tests.zig");
 }
 
 const Fake = struct {
@@ -64,6 +69,9 @@ const Fake = struct {
     main_source: startup.MainSource = .osc8m,
     dfll: startup.Dfll = .off,
     failed_wait: ?startup.Wait = null,
+    /// One that was started before `hal.init`, and the step that takes so long that its warning comes.
+    watchdog: ?*watchdog_tests.Model = null,
+    long_step: usize = 0,
 
     const inherited: Fake = .{
         .masked = true,
@@ -90,10 +98,12 @@ const Fake = struct {
     fn record(model: *Fake, event: []const u8) void {
         model.events[model.count] = event;
         model.count += 1;
+        if (model.watchdog) |running| if (model.count == model.long_step) running.wait_cycles(warning_cycles);
     }
 
     pub fn mask_interrupts(model: *Fake) void {
         model.masked = true;
+        if (model.watchdog) |running| running.masked = true;
         model.record("mask");
     }
     pub fn stop_systick(model: *Fake) void {
@@ -113,10 +123,12 @@ const Fake = struct {
     }
     pub fn disable_nvic(model: *Fake) void {
         model.nvic_enabled = false;
+        if (model.watchdog) |running| running.disable_lines();
         model.record("disable NVIC");
     }
     pub fn clear_nvic(model: *Fake) void {
         model.nvic_pending = false;
+        if (model.watchdog) |running| running.clear_pending();
         model.record("clear NVIC");
     }
     pub fn install_vectors(model: *Fake) void {
@@ -213,6 +225,7 @@ const Fake = struct {
     }
     pub fn reset_gclk(model: *Fake) void {
         std.debug.assert(model.main_source == .osc8m);
+        if (model.watchdog) |running| running.reset_clocks();
         model.record("GCLK reset");
     }
     pub fn set_bus_divider(model: *Fake, comptime bus: startup.BusDivider) bool {
@@ -244,8 +257,14 @@ const Fake = struct {
         model.tick_running = true;
         model.record("start tick");
     }
+    pub fn enable_watchdog_line(model: *Fake) void {
+        std.debug.assert(model.masked and !model.nvic_enabled);
+        if (model.watchdog) |running| running.state.enable_line();
+        model.record("WDT line");
+    }
     pub fn enable_interrupts(model: *Fake) void {
         model.masked = false;
+        if (model.watchdog) |running| running.masked = false;
         model.record("unmask");
     }
 };
@@ -256,7 +275,7 @@ const reset_gclk = [_][]const u8{ "main OSC8M", "handoff_sync", "GCLK reset", "g
 const reset_dividers = [_][]const u8{ "cpu /1", "cpu_ready", "apba /1", "apbb /1", "apbc /1", "apb_ready" };
 const open_loop = [_][]const u8{ "DFLL open loop", "dfll_enable" };
 const calibrate = [_][]const u8{ "DFLL calibration", "dfll_value" };
-const select_dfll = [_][]const u8{ "OSC8M demand", "gen0 /1", "main_div", "main DFLL", "main_sync", "RWS 1", "clear NVIC", "start tick", "unmask" };
+const select_dfll = [_][]const u8{ "OSC8M demand", "gen0 /1", "main_div", "main DFLL", "main_sync", "RWS 1", "clear NVIC", "start tick", "WDT line", "unmask" };
 
 fn expect_trace(fake: Fake, expected: []const []const u8) !void {
     try std.testing.expectEqual(expected.len, fake.count);
@@ -276,14 +295,14 @@ test "reset startup in open loop, USB recovery and OSC8M modes" {
 
     var osc: Fake = .{};
     try startup.run(&osc, .{ .source = .osc8m }, false);
-    try expect_trace(osc, &(prefix ++ .{ "RWS 0", "OSC8M /1", "osc8m", "gclk_idle", "select/read gen0" } ++ reset_gclk ++ open_loop ++ .{ "DFLL off", "RWS 0", "clear NVIC", "unmask" }));
+    try expect_trace(osc, &(prefix ++ .{ "RWS 0", "OSC8M /1", "osc8m", "gclk_idle", "select/read gen0" } ++ reset_gclk ++ open_loop ++ .{ "DFLL off", "RWS 0", "clear NVIC", "WDT line", "unmask" }));
     try std.testing.expect(!osc.masked and !osc.tick_running and osc.osc_full_rate);
 }
 
 test "inherited startup clears exceptions and keeps the higher flash setting until handoff" {
     var model = Fake.inherited;
     try startup.run(&model, .{ .source = .osc8m }, true);
-    try expect_trace(model, &(prefix ++ .{ "RWS 3", "OSC8M /1", "osc8m", "gclk_idle", "select/read gen0" } ++ handoff ++ reset_gclk ++ reset_dividers ++ open_loop ++ .{ "DFLL off", "RWS 0", "clear NVIC", "start tick", "unmask" }));
+    try expect_trace(model, &(prefix ++ .{ "RWS 3", "OSC8M /1", "osc8m", "gclk_idle", "select/read gen0" } ++ handoff ++ reset_gclk ++ reset_dividers ++ open_loop ++ .{ "DFLL off", "RWS 0", "clear NVIC", "start tick", "WDT line", "unmask" }));
     try std.testing.expect(!model.masked and model.tick_running and !model.tick_pending);
 }
 
@@ -343,4 +362,72 @@ test "handoff restores inherited CPU, clock access and dividers" {
     try std.testing.expectEqual([4]u32{ 0x7f, 0x7f, 0x7f, 0x10000 }, model.gates);
     try std.testing.expectEqual([2]u32{ 0, 0 }, model.startup_pac_bits);
     try std.testing.expectEqual(@as([4]u3, @splat(0)), model.dividers);
+}
+
+var watched: *watchdog_tests.State = undefined;
+var calls: usize = 0;
+
+/// Until the window of `feeds_itself` opens, and a little longer.
+const warning_cycles = 130;
+
+fn feed_at_warning() void {
+    calls += 1;
+    watched.feed();
+}
+
+const feeds_itself: watchdog.Config = .{
+    .clock = .{ .generator = .GCLK5, .divider = 32, .lock = true },
+    .period = .@"512",
+    .closed_window = .@"128",
+    .early_warning = .{ .callback = feed_at_warning },
+};
+
+test "a locked watchdog with a callback goes on through startup, whenever its warning comes" {
+    var steps: Fake = .{};
+    try startup.run(&steps, .{}, true);
+    for (1..steps.count + 1) |long_step| {
+        var wdt: watchdog_tests.Model = .{ .has_nvic = true };
+        var state: watchdog_tests.State = undefined;
+        watchdog_tests.attach(&state, &wdt);
+        watched = &state;
+        calls = 0;
+        try state.start(feeds_itself);
+
+        var model: Fake = .{ .watchdog = &wdt, .long_step = long_step };
+        try startup.run(&model, .{}, true);
+        wdt.wait_cycles(2);
+        try std.testing.expectEqual(1, calls);
+
+        for (0..3) |_| wdt.wait_cycles(136);
+        try std.testing.expectEqual(4, calls);
+        try std.testing.expect(!wdt.timed_out and !wdt.reset_by_key);
+    }
+}
+
+test "startup does not enable the line of a watchdog without a callback" {
+    var wdt: watchdog_tests.Model = .{ .has_nvic = true };
+    var state: watchdog_tests.State = undefined;
+    watchdog_tests.attach(&state, &wdt);
+    try state.start(.{ .clock = feeds_itself.clock, .period = .@"512" });
+    var model: Fake = .{ .watchdog = &wdt };
+    try startup.run(&model, .{}, true);
+    try std.testing.expect(!wdt.line_enabled);
+}
+
+test "startup stops a watchdog that is not locked, and a start takes it back" {
+    var wdt: watchdog_tests.Model = .{};
+    var state: watchdog_tests.State = undefined;
+    watchdog_tests.attach(&state, &wdt);
+    const unlocked: watchdog.Config = .{ .clock = .{ .generator = .GCLK5, .divider = 32 }, .period = .@"512" };
+    try state.start(unlocked);
+    var model: Fake = .{ .watchdog = &wdt };
+    try startup.run(&model, .{}, true);
+    // The first one stays under way, because the watchdog has no clock.
+    state.feed();
+    state.feed();
+    wdt.wait_cycles(1000);
+    try std.testing.expect(!wdt.timed_out);
+    try state.start(unlocked);
+    wdt.wait_cycles(600);
+    try std.testing.expect(wdt.timed_out);
 }

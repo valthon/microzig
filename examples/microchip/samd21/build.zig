@@ -12,6 +12,9 @@ const trace_size = 56;
 /// What `spi_flash_self_test` keeps across a reset: a sector and four words.
 const backup_size = 4096 + 16;
 const backup_address = trace_address - backup_size;
+/// What `watchdog_self_test` keeps across its resets.
+const progress_size = 256;
+const progress_address = trace_address - progress_size;
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
@@ -30,6 +33,8 @@ pub fn build(b: *std.Build) void {
     self_test_options.addOption(usize, "trace_size", trace_size);
     self_test_options.addOption(usize, "backup_address", backup_address);
     self_test_options.addOption(usize, "backup_size", backup_size);
+    self_test_options.addOption(usize, "progress_address", progress_address);
+    self_test_options.addOption(usize, "progress_size", progress_size);
 
     const available_examples = [_]Example{
         .{ .target = chip, .name = "atsamd21g18-blinky", .file = "src/blinky.zig" },
@@ -62,6 +67,8 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-usb_cdc", .file = "src/usb_cdc.zig", .uses_bootloader_request = true },
         .{ .target = board, .name = "circuit_playground_express-usb_self_test", .file = "src/usb_self_test.zig", .self_test = true, .usb_dispatch = .foreground },
         .{ .target = board, .name = "circuit_playground_express-usb_self_test_interrupt", .file = "src/usb_self_test.zig", .self_test = true, .usb_dispatch = .interrupt },
+        .{ .target = board, .name = "circuit_playground_express-watchdog", .file = "src/watchdog.zig" },
+        .{ .target = board, .name = "circuit_playground_express-watchdog_self_test", .file = "src/watchdog_self_test.zig", .self_test = true, .ram_end = progress_address },
     };
 
     for (available_examples) |example| {

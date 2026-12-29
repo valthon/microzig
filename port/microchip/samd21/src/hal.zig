@@ -20,6 +20,8 @@ pub const pdm_decimator = @import("hal/pdm_decimator.zig");
 pub const pdm_microphone = @import("hal/pdm_microphone.zig");
 pub const dac_audio = @import("hal/dac_audio.zig");
 pub const usb = @import("hal/usb.zig");
+pub const watchdog = @import("hal/watchdog.zig");
+pub const reset = @import("hal/reset.zig");
 pub const drivers = @import("hal/drivers.zig");
 
 pub const HAL_Options = struct {
