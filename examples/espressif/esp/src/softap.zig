@@ -15,7 +15,8 @@ const usb_serial_jtag = hal.usb_serial_jtag;
 
 const options = @import("softap_options");
 const dhcp = @import("dhcp_server");
-const ProbeFailure = @import("coex_qualification.zig").NetworkFailure;
+const qualification = @import("coex_qualification.zig");
+const ProbeFailure = qualification.NetworkFailure;
 // Stations the access point admits (`max_connections`).
 const max_stations = 4;
 // A lease ends only by its holder's own message or by expiry, so a station that leaves without
@@ -239,6 +240,12 @@ fn start_coex_echo(ip: *const lwip.c.ip_addr_t) !void {
 fn coex_echo(_: ?*anyopaque, pcb: [*c]lwip.c.udp_pcb, packet: [*c]lwip.c.pbuf, address: [*c]const lwip.c.ip_addr_t, port: u16) callconv(.c) void {
     const c = lwip.c;
     defer _ = c.pbuf_free(packet);
+    if (packet.*.tot_len == qualification.load_datagram_len) {
+        // The station counts what does not come back.
+        const station = address.*;
+        _ = c.udp_sendto(pcb, packet, &station, port);
+        return;
+    }
     var probe: [4]u8 = undefined;
     if (packet.*.tot_len != probe.len or c.pbuf_copy_partial(packet, &probe, probe.len, 0) != probe.len or
         probe[0] != 'C' or probe[1] != 'Z' or probe[2] == 0) return;

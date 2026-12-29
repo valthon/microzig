@@ -380,6 +380,12 @@ fn neighbor_known(hop: *const c.ip4_addr_t) bool {
 fn receive_probe(_: ?*anyopaque, _: [*c]c.udp_pcb, packet: [*c]c.pbuf, _: [*c]const c.ip_addr_t, _: u16) callconv(.c) void {
     const received_us = now_us();
     defer _ = c.pbuf_free(packet);
+    if (irq_load and packet.*.tot_len == load_len) {
+        var number: u32 = undefined;
+        if (c.pbuf_copy_partial(packet, &number, @sizeOf(u32), 0) == @sizeOf(u32) and load_window.close(number))
+            load.replies +%= 1;
+        return;
+    }
     var bytes: [qualification.NetworkFailure.wire_len]u8 = undefined;
     const len = packet.*.tot_len;
     if (len > bytes.len or c.pbuf_copy_partial(packet, &bytes, len, 0) != len) return;
@@ -389,6 +395,58 @@ fn receive_probe(_: ?*anyopaque, _: [*c]c.udp_pcb, packet: [*c]c.pbuf, _: [*c]co
     } else if (len == qualification.NetworkFailure.wire_len) {
         echo(bytes[2]).record_failure(bytes[0..len], .wifi);
     }
+}
+
+const irq_load = @hasDecl(pair_options, "irq_load") and pair_options.irq_load;
+const load_len = qualification.load_datagram_len;
+const Load = struct { sent: u32 = 0, refused: u32 = 0, replies: u32 = 0 };
+/// Under the TCP/IP core lock.
+var load: Load = .{};
+var load_window: qualification.LoadWindow = .{};
+
+/// One datagram for the interrupt load bench.
+pub fn send_load() void {
+    c.LOCK_TCPIP_CORE();
+    defer c.UNLOCK_TCPIP_CORE();
+    const number = load_window.open(now_us()) orelse {
+        load.refused +%= 1;
+        return;
+    };
+    const packet = c.pbuf_alloc(c.PBUF_TRANSPORT, load_len, c.PBUF_RAM) orelse {
+        _ = load_window.close(number);
+        load.refused +%= 1;
+        return;
+    };
+    defer _ = c.pbuf_free(packet);
+    const payload = @as([*]u8, @ptrCast(packet.*.payload.?))[0..load_len];
+    @memset(payload, 0x5a);
+    @memcpy(payload[0..@sizeOf(u32)], std.mem.asBytes(&number));
+    if (c.udp_send(socket, packet) == c.ERR_OK) {
+        load.sent +%= 1;
+    } else {
+        _ = load_window.close(number);
+        load.refused +%= 1;
+    }
+}
+
+pub fn load_counts() Load {
+    c.LOCK_TCPIP_CORE();
+    defer c.UNLOCK_TCPIP_CORE();
+    return load;
+}
+
+pub fn reset_load() void {
+    c.LOCK_TCPIP_CORE();
+    defer c.UNLOCK_TCPIP_CORE();
+    load = .{};
+    load_window.clear();
+}
+
+/// Give up the datagrams that timed out and return how many are still on their way.
+pub fn load_outstanding() usize {
+    c.LOCK_TCPIP_CORE();
+    defer c.UNLOCK_TCPIP_CORE();
+    return load_window.outstanding(now_us());
 }
 
 pub fn probe_completion(run: u8, seq: u8) ?qualification.Receipt {

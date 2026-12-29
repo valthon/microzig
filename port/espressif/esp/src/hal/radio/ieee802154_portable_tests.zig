@@ -14,6 +14,7 @@ test {
     _ = @import("ieee802154/portable_launch_costs.zig");
     _ = @import("ieee802154/portable_launch_waits.zig");
     _ = @import("ieee802154/portable_coex_recovery.zig");
+    _ = @import("ieee802154/portable_irq_load.zig");
     _ = @import("ieee802154/portable_matrix.zig");
     _ = @import("ieee802154/portable_qualification.zig");
     _ = @import("ieee802154/portable_rx_control.zig");

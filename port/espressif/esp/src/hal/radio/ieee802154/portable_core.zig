@@ -1520,6 +1520,12 @@ pub const State = struct {
             self.timers[@backingInt(Timer.terminal)].role == .rx_hold;
     }
 
+    /// The generation of a running RX break hold's compare.
+    pub inline fn rx_hold_generation(self: *const State) ?u32 {
+        const compare = &self.timers[@backingInt(Timer.terminal)];
+        return if (compare.role == .rx_hold) compare.generation else null;
+    }
+
     /// The two TIMER1 roles that are not terminal waits.
     inline fn is_hold(role: ?Role) bool {
         return role == .rx_hold or role == .scan_hold;
@@ -5828,6 +5834,7 @@ fn hold_break(state: *State, mac: *TestMac) !Compare {
     state.dispatch_interrupt(mac);
     const compare = hold_compare(state);
     try std.testing.expectEqual(Role.rx_hold, compare.role.?);
+    try std.testing.expectEqual(compare.generation, state.rx_hold_generation().?);
     // The hold runs from the clock sample at the end of break service.
     try std.testing.expectEqual(mac.now + rx_hold_us, compare.target);
     try std.testing.expectEqual(starts, mac.rx_starts);

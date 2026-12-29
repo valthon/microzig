@@ -178,6 +178,80 @@ pub fn report_failure(err: anyerror) void {
 pub const Receipt = struct { at: ?u64 };
 pub const ProbeTerminal = union(enum) { receipt: Receipt, failure: NetworkFailure };
 
+/// The UDP payload of the interrupt load bench, which the soft-AP peer echoes.
+/// No probe has this length.
+pub const load_datagram_len = 1000;
+
+/// The load datagrams on their way, each with its own number and timeout.
+pub const LoadWindow = struct {
+    pub const timeout_us = 100_000;
+    const Slot = struct { number: u32, sent_at: u64 };
+
+    slots: [32]?Slot = @splat(null),
+    /// It never starts again, so an echo from an earlier phase matches nothing.
+    next: u32 = 0,
+
+    /// Reserve a place and return the datagram's number, or null when none is free.
+    pub fn open(self: *LoadWindow, now: u64) ?u32 {
+        for (&self.slots) |*slot| if (slot.* == null) {
+            const number = self.next;
+            slot.* = .{ .number = number, .sent_at = now };
+            self.next +%= 1;
+            return number;
+        };
+        return null;
+    }
+
+    /// Free the datagram's place. False for a second echo or one after the timeout.
+    pub fn close(self: *LoadWindow, number: u32) bool {
+        for (&self.slots) |*slot| if (slot.*) |held| if (held.number == number) {
+            slot.* = null;
+            return true;
+        };
+        return false;
+    }
+
+    /// Give up the datagrams that timed out and return how many are still on their way.
+    pub fn outstanding(self: *LoadWindow, now: u64) usize {
+        var count: usize = 0;
+        for (&self.slots) |*slot| if (slot.*) |held| {
+            if (now -% held.sent_at >= timeout_us) slot.* = null else count += 1;
+        };
+        return count;
+    }
+
+    pub fn clear(self: *LoadWindow) void {
+        self.slots = @splat(null);
+    }
+};
+
+test "a lost load datagram gives its place back while others are echoed" {
+    var load: LoadWindow = .{};
+    for (0..6) |i| try std.testing.expectEqual(@as(?u32, @intCast(i)), load.open(1_000));
+    // Five of the six are lost. The rest of the traffic goes on.
+    try std.testing.expect(load.close(0));
+    var now: u64 = 1_000;
+    while (now < 1_000 + LoadWindow.timeout_us - 5_000) : (now += 5_000) {
+        const number = load.open(now).?;
+        try std.testing.expectEqual(@as(usize, 6), load.outstanding(now));
+        try std.testing.expect(load.close(number));
+    }
+    try std.testing.expectEqual(@as(usize, 0), load.outstanding(1_000 + LoadWindow.timeout_us));
+}
+
+test "one echo counts for each load datagram" {
+    var load: LoadWindow = .{};
+    const first = load.open(0).?;
+    _ = load.open(0).?;
+    try std.testing.expect(load.close(first));
+    try std.testing.expect(!load.close(first));
+    try std.testing.expectEqual(@as(usize, 1), load.outstanding(0));
+    // The next phase does not know the datagrams of this one.
+    load.clear();
+    try std.testing.expectEqual(@as(?u32, 2), load.open(0));
+    try std.testing.expect(!load.close(1));
+}
+
 pub const NetworkFailure = enum(u8) {
     udp_echo_send = 1,
     ble_echo_write,
