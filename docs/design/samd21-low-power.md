@@ -41,7 +41,7 @@ Built:
 
 - `hal/rtc.zig`: `init`, `get_time`, `set_time`, `is_set`, `set_alarm`, `clear_alarm`, `calibrate`, `interrupt`, and
   `stamp`, which `calibrate` uses. `hal/rtc_tests.zig` runs it against a model of the RTC.
-- `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start ([Startup](#startup)).
+- `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start, and `SLEEPPRM` ([Startup](#startup)).
 - `examples/microchip/samd21/src/rtc_self_test.zig` checks the driver on a board ([Evidence](#evidence)).
 
 Planned:
@@ -51,7 +51,7 @@ Planned:
 - `hal/rtc.zig` gains `set_sleep_end` and `clear_sleep_end` for `power`. Until then the compare has only
   the alarm and the refresh as its targets.
 - `hal/eic.zig` gains `attach_wake`, `hal/time.zig` an offset, and `hal/dmac.zig` a function that says whether any
-  channel is enabled. `hal.init` writes another `SLEEPPRM` ([Startup](#startup)).
+  channel is enabled.
 - `hal/usb.zig`, `hal/uart.zig`, `hal/i2c.zig` with `hal/i2c_steps.zig`, `hal/dac_audio.zig` and `hal/infrared.zig`
   call `hold` and `release` ([Holds](#holds)).
 - `hal/infrared.zig` also waits for less before it resets a TCC ([Errata](#errata)), and `hal/ptc.zig` no longer sets
@@ -396,10 +396,11 @@ each edge by up to four periods, about 0.12 ms, in active mode too, and spoils t
 
 ### Startup
 
-- Steps 3 and 10 of [`samd21.md`](samd21.md) write `NVMCTRL.CTRLB` whole, with `SLEEPPRM` = `WAKEONACCESS` (0). Both
-  write `DISABLED` (3) instead. This covers ER 1.14.2 for A to C and is the first workaround of ER 1.5.8 for all.
+- Steps 3 and 10 of [`samd21.md`](samd21.md) write `NVMCTRL.CTRLB` whole, both with `SLEEPPRM` = `DISABLED` (3) on every
+  revision. This covers ER 1.14.2 for A to C and is the first workaround of ER 1.5.8 for all.
   Measured, standbys with the WFI in flash and this setting alone resume right, at four alignments of the WFI. It also
-  covers an image that uses WFI without this driver.
+  covers an image that uses WFI without this driver. What it costs in current is not measured. ER 1.14.2 names 20 µA on
+  average, and only for its own revisions.
 - Step 6 resets the generic clock controller and so takes the clock from a running RTC. Before the reset, startup looks
   whether the RTC's channel is on with generator 2, and that with OSCULP32K undivided. If so it connects the channel again
   right after the reset and notes that in `kept`. The counter stands still in between: measured, about 9 ticks or
@@ -656,31 +657,30 @@ A program keeps the watchdog fed in one of two ways:
 ### Spec rules
 
 The host tests run `power_steps`, `rtc` and the EIC's state machine against models, as the other drivers of the port do.
-The tests of the rows on `SYNCBUSY`, the match, the age of a count, the disabled RTC, the counter kept or not, the count
-across resets, `mark` and the alarm exist in `hal/rtc_tests.zig`, except for what they say about a sleep. The others are
-planned.
+Each row names the file in `hal/` that has its tests. A test without a file is planned.
 
 | Rule | Source | Test |
 | --- | --- | --- |
 | A pending interrupt ends WFI with `PRIMASK` set | DS 16.6.2.8.2 | an interrupt raised at every step is never slept over |
 | `TICKINT` off and nothing pending at standby | ER 1.5.7 | wrap at every step: the model rejects a standby with either, and `hal.time` counts each wrap once |
-| `SLEEPPRM` 3 | ER 1.5.8, 1.14.2 | startup writes 3 both times; the model rejects a standby with another value |
-| No access while `SYNCBUSY` | DS 19.6.8 | the model fails on any; also with a handler that reads or sets the alarm between any two accesses |
-| A match sets its flag one tick later, and only if the count reaches the value after the write | DS 19.6.3.1 | target at, before and after the count and across a wrap; match and handler between any two steps |
-| A count is up to one synchronization old, a flag is not | derived and measured, see [RTC](#rtc) | counts of several ages, from none to a whole synchronization: a reset at each quarter of a tick around a wrap keeps the right date unless the flag is gone; counts across a wrap, stamps and alarms are right |
-| `MODE`, `PRESCALER`, `MATCHCLR`, `EVCTRL` need a disabled RTC | DS 19.6.2.1 | order of the writes in `init`; none when it keeps the counter |
+| `SLEEPPRM` 3 | ER 1.5.8, 1.14.2 | `tests.zig`: startup writes 3 both times, after a reset and after another image. Planned: the model rejects a standby with another value |
+| No access while `SYNCBUSY` | DS 19.6.8 | `rtc_tests.zig`: the model fails on any; also with a handler that reads or sets the alarm between any two accesses |
+| A match sets its flag one tick later, and only if the count reaches the value after the write | DS 19.6.3.1 | `rtc_tests.zig`: target at, before and after the count and across a wrap; match and handler between any two steps |
+| A count is up to one synchronization old, a flag is not | derived and measured, see [RTC](#rtc) | `rtc_tests.zig`: counts of several ages, from none to a whole synchronization: a reset at each quarter of a tick around a wrap keeps the right date unless the flag is gone; counts across a wrap, stamps and alarms are right |
+| `MODE`, `PRESCALER`, `MATCHCLR`, `EVCTRL` need a disabled RTC | DS 19.6.2.1 | `rtc_tests.zig`: order of the writes in `init`; none when it keeps the counter |
 | `WAKEUP` needs `INTENSET` | DS 21.6.8 | for each wake line; both off while awake |
 | A level flag returns while the level lasts | DS 21.6.3 | step 14 turns the sense off before it clears the flag; an edge of another line at every access of steps 8 and 14 still gives its callback |
 | Time across a sleep never early | | a `Timeout`, a deadline and `sleep_us` against real time with the RTC at both ends of its range and the CPU clock at both of its own; many immediate returns; early wakes; a wrap at every step |
 | `until` in standby and idle | | reached on `hal.time` at both ends of the range, with a hold and a DMA channel that come and go in `arming`; an idle arms no compare if a SysTick wrap comes first |
 | No standby with a write to the watchdog on its way | measured, see [Watchdog](#watchdog) | the model rejects it, with a feed by a handler at every step. With `until` and the guard changing during the wait, and with a bit that never clears: idle, `held_by.watchdog`, and every call returns |
 | Holds count | | two instances of a driver, one turned off; two application holds, one released; each failing `init`, each second `deinit`, a USB restart that fails, an I2C call that is refused, an audio `deinit` with an error |
-| Counter kept or not | DS Table 16-2 | a valid record with each condition of the table broken in turn gives `unset` and an erased record; so does the next start |
-| Count across resets, whether or not they take `INTFLAG` and `INTENSET` | measured, see [Record](#record) | with a model that drops them at a reset and one that keeps them: a reset at every access of every call and of the handler, with a wrap or a refresh at every point: the date is right or unset. The time away from 0 to 2 wraps against each phase of `mark`, with and without another reset in between: right or unset below three quarters of a wrap |
-| `mark` follows the count | | after every call, with another one from a handler between any two accesses, and after an alarm that was cleared, the compare still moves `mark` in each quarter |
+| Counter kept or not | DS Table 16-2 | `rtc_tests.zig`: a valid record with each condition of the table broken in turn gives `unset` and an erased record; so does the next start |
+| Count across resets, whether or not they take `INTFLAG` and `INTENSET` | measured, see [Record](#record) | `rtc_tests.zig`, with a model that drops them at a reset and one that keeps them: a reset at every access of every call and of the handler, with a wrap or a refresh at every point: the date is right or unset. The time away from 0 to 2 wraps against each phase of `mark`, with and without another reset in between: right or unset below three quarters of a wrap |
+| `mark` follows the count | | `rtc_tests.zig`: after every call, with another one from a handler between any two accesses, and after an alarm that was cleared, the compare still moves `mark` in each quarter |
 | A refresh does not end a sleep | | a standby that is longer than a quarter of a wrap goes on after it; an alarm, a pin and `until` at the same moment still end it |
 | The synchronization bits of a TCC stick after a standby | ER 1.16.7 | `init` of the transmitter succeeds on a model with these bits set |
-| Alarm | | `calibrate` to a faster and a slower rate, and `set_time` to both sides of it, move the compare; a sleep that ends early leaves the alarm armed or arms it at the old end |
+| Alarm | | `rtc_tests.zig`: `calibrate` to a faster and a slower rate, and `set_time` to both sides of it, move the compare |
+| A sleep leaves the alarm | | one that ends early leaves it armed or arms it at the old end |
 
 ### Errata
 
@@ -852,4 +852,4 @@ It needs `hal.watchdog` and `hal.reset`. Each step is one pull request and updat
 | --- | --- | --- | --- |
 | How long a standby with `until` lasts without a calibration | the guaranteed time | never early, but at the nominal rate of the oscillator a sleep of 10 minutes takes 11.6, and at its slowest 14.9. A user who minds calibrates once over USB | the nominal rate: −14 to +28 % over the range of the oscillator, and every time-out that is open across a standby can end up to 14 % early |
 | Where the record lies | 64 bytes reserved in every image of the port | 0.2 % of the RAM, also for images without the RTC. The date survives such images and updates | a section that only images with the RTC have: no cost for the others, but any of them destroys the date, and its place moves with the image |
-| `SLEEPPRM` 3 on revisions that ER 1.14.2 does not name | yes, one setting for all | it covers both errata and needs no code in RAM, but can cost up to about 20 of 24 µA in standby, a large part of what a small battery gives | from revision D on, the function in RAM of ER 1.5.8 and the sleeping flash. Only a current measurement can show the gain |
+| `SLEEPPRM` 3 on revisions that ER 1.14.2 does not name | yes, one setting for all | it covers both errata and needs no code in RAM, but can cost up to about 20 of 24 µA in standby, a large part of what a small battery gives. That is from the errata and the data sheet; no current has been measured | from revision D on, the function in RAM of ER 1.5.8 and the sleeping flash. Only a current measurement can show the gain |
