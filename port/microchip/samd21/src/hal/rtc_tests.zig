@@ -211,7 +211,7 @@ pub const Model = struct {
         }
     }
 
-    fn wait_ms(model: *Model, duration: u64) void {
+    pub fn wait_ms(model: *Model, duration: u64) void {
         const end = model.now + duration * (cpu_hz / 1_000);
         while (model.now < end) {
             // The handlers have to run right after an event.

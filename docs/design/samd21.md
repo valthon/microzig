@@ -46,6 +46,7 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
 - `port/microchip/samd21/src/hal/watchdog.zig`, `hal/reset.zig`: the watchdog, why the chip last reset, and a reset
   on request, described in [watchdog and reset cause](samd21-watchdog.md).
 - `port/microchip/samd21/src/hal/rtc.zig`: the date and an alarm, described in [low power and RTC](samd21-low-power.md).
+- `port/microchip/samd21/src/hal/power.zig`: sleep until a time or an interrupt, described in the same document.
 - `port/microchip/samd21/src/hal/infrared.zig`: the infrared LED and receiver, described in
   [infrared](samd21-infrared.md).
 - `port/microchip/samd21/src/hal/usb.zig`: the USB device controller, described in [USB](samd21-usb.md).
@@ -291,6 +292,7 @@ board needs time to run in standby, where SysTick stops.
 | `clocks.configure_generator` | as above | yes, before connecting users | no |
 | `watchdog`, `reset` | yes; `watchdog.start` needs a locked clock | yes | [some](samd21-watchdog.md#entry-points--phases) |
 | `rtc` | no | yes | [all but `init` and `calibrate`](samd21-low-power.md#rtc) |
+| `power.sleep` | no | yes, with interrupts on | no: `NotForeground` |
 | `gpio` | yes | yes | yes |
 | `flash` | no | yes | no |
 
@@ -442,6 +444,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/eic.zig` ([external interrupts](samd21-eic.md)) | the accelerometer's interrupt pin, buttons, infrared receiver | nothing |
 | `hal/watchdog.zig` ([watchdog](samd21-watchdog.md)) | a program that has to recover from a hang | nothing |
 | `hal/rtc.zig` ([RTC](samd21-low-power.md#rtc)) | a program that needs the date across resets, or an alarm | a USB host for `calibrate` |
+| `hal/power.zig` ([low power](samd21-low-power.md)) | a program that waits for interrupts or for a time | `hal/rtc.zig` for a sleep until a time |
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |

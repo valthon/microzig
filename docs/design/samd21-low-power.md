@@ -43,13 +43,15 @@ Built:
   `stamp`, which `calibrate` uses. `hal/rtc_tests.zig` runs it against a model of the RTC.
 - `hal/rtc.zig` also has what `power` needs: `is_running`, `set_sleep_end`, `clear_sleep_end`, `has_sleep_end`,
   `slowest_rate` and `is_early_compare`.
+- `hal/power.zig`: `sleep` with `.idle`, `Slept`, `Error`. `hal/power_steps.zig`: the order of its steps over a hardware
+  type, which `hal/power_tests.zig` runs against a model.
 - `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start, and `SLEEPPRM` ([Startup](#startup)).
 - `examples/microchip/samd21/src/rtc_self_test.zig` checks the driver on a board ([Evidence](#evidence)).
 
 Planned:
 
-- `hal/power.zig`: `sleep`, `Slept`, `Hold`, `Holds`, `hold`, `release`.
-- `hal/power_steps.zig`: the order of the steps over a hardware type, so that it runs on the host against a model.
+- `hal/power.zig` gains `.standby`, the wake by a pin and the holds: `Mode.standby`, which does not compile without them,
+  `Hold`, `Holds`, `hold`, `release`, the reason `pin`, and the fields `lines` and `held_by` of `Slept`.
 - `hal/eic.zig` gains `attach_wake`, `hal/time.zig` an offset, and `hal/dmac.zig` a function that says whether any
   channel is enabled.
 - `hal/usb.zig`, `hal/uart.zig`, `hal/i2c.zig` with `hal/i2c_steps.zig`, `hal/dac_audio.zig` and `hal/infrared.zig`
@@ -60,6 +62,8 @@ Planned:
 
 `rtc` uses `hal.reset.cause`. `power` reads one status bit of the watchdog and calls nothing of its driver
 ([`samd21-watchdog.md`](samd21-watchdog.md)).
+
+The whole API of `power`, with the planned parts:
 
 ```zig
 pub const Mode = enum { idle, standby };
@@ -92,9 +96,10 @@ pub fn release(kind: Hold) void;
 ```
 
 `guard.ready()` says whether there is work. `sleep` calls it with interrupts masked before the WFI, and with interrupts
-on while it waits instead of sleeping. One call is one sleep and the caller loops: any interrupt but the ones
-that `sleep` arms for itself ends it. In idle, that includes the SysTick wrap every 262 ms. If several reasons apply,
-the first one in this order is given: `ready`, `pin`, `deadline`, `interrupt`.
+on while it waits instead of sleeping. One call is one sleep and the caller loops: any interrupt that comes while the
+CPU is stopped ends it, but not the ones that `sleep` arms for itself. A handler that runs before the CPU stops, or
+between two parts of the sleep, ends the call only through the guard. In idle, the SysTick wrap ends it every 262 ms. If
+several reasons apply, the first one in this order is given: `ready`, `pin`, `deadline`, `interrupt`.
 
 `Error` is `NotForeground` (called from a handler or with interrupts masked) or `RtcNotRunning` (`rtc.init` has not
 succeeded, or its clock does not answer). `.idle` without `until` needs no RTC; every other form does. With
@@ -183,7 +188,7 @@ The steps:
    `held_by.watchdog`, where the write can still arrive. The next call waits afresh.
 4. With `until`: if handlers have run past it by now, go back to step 2. Otherwise compute the
    [end](#time-across-a-standby) from a stamp and hand it to `set_sleep_end`. For idle, only if `until` comes before the
-   next SysTick wrap, which ends the sleep anyway; otherwise clear an end that an earlier round has set.
+   next SysTick wrap, which ends the sleep anyway. No end of an earlier round is left, since each round clears its own.
 5. For a standby: take the [stamp](#rtc) (*C0*, *E*), an RTC count and `hal.time`.
 
 **Deciding**, with interrupts masked.
@@ -208,7 +213,8 @@ The steps:
 12. After a standby: take the stamp (*C1*, *X*) and correct `hal.time`.
 13. Note what is pending: `interrupt` unless it is the compare alone, early for the sleep or for the
     [refresh](#record). That is, only the RTC's interrupt is pending, its only enabled flag that is set is `CMP0`,
-    `armed` is the end of the sleep or `refresh`, and the alarm is later.
+    `armed` is the end of the sleep or `refresh`, and the alarm is later. If nothing is pending, WFI has ended for
+    a reason that nobody knows, and that is an `interrupt` too.
 14. Note the flags of the wake lines in `lines` and switch the lines off.
 15. Clear the end of the sleep and unmask. The handlers run now, and the RTC's does a refresh that is due. Return `pin`
     if `lines` is not empty, `deadline` if `until` had passed in step 13, `interrupt` if step 13 noted it, and otherwise
@@ -261,9 +267,10 @@ The end of a sleep, in ticks after the count of the stamp of step 4, with *left*
 | idle | *left* × *slowest*, rounded down | SysTick runs, is more accurate, and decides. The compare is never late in real time, and `sleep` arms again for the rest |
 
 In idle at most 37 % of *left* remain after the first compare: 25,559 Hz against 38,011 Hz, with a CPU clock that is
-6.25 % slow. The next one has at most 37 % of that, until it is less than `min_idle`. With a CPU clock that is 2.1 %
-fast and an RTC near its slowest rate, `hal.time` can have passed `until` by up to 5.5 ms when the compare comes, 2.1 %
-of the one SysTick period that an armed idle lasts at most.
+6.25 % slow. The next one has at most 37 % of that, until it is less than `min_idle`. A count is some ticks old when it
+can be read, which brings each compare forward by as many. With a CPU clock that is 2.1 % fast and an RTC near its slowest
+rate, `hal.time` can have passed `until` by up to 5.5 ms when the compare comes, 2.1 % of the one SysTick period that an
+armed idle lasts at most.
 
 ### Ownership
 
@@ -661,7 +668,7 @@ Each row names the file in `hal/` that has its tests. A test without a file is p
 
 | Rule | Source | Test |
 | --- | --- | --- |
-| A pending interrupt ends WFI with `PRIMASK` set | DS 16.6.2.8.2 | an interrupt raised at every step is never slept over |
+| A pending interrupt ends WFI with `PRIMASK` set | DS 16.6.2.8.2 for Standby, measured in both modes | `power_tests.zig`: an interrupt raised at every access is never slept over |
 | `TICKINT` off and nothing pending at standby | ER 1.5.7 | wrap at every step: the model rejects a standby with either, and `hal.time` counts each wrap once |
 | `SLEEPPRM` 3 | ER 1.5.8, 1.14.2 | `tests.zig`: startup writes 3 both times, after a reset and after another image. Planned: the model rejects a standby with another value |
 | No access while `SYNCBUSY` | DS 19.6.8 | `rtc_tests.zig`: the model fails on any; also with a handler that reads or sets the alarm between any two accesses |
@@ -671,16 +678,17 @@ Each row names the file in `hal/` that has its tests. A test without a file is p
 | `WAKEUP` needs `INTENSET` | DS 21.6.8 | for each wake line; both off while awake |
 | A level flag returns while the level lasts | DS 21.6.3 | step 14 turns the sense off before it clears the flag; an edge of another line at every access of steps 8 and 14 still gives its callback |
 | Time across a sleep never early | | a `Timeout`, a deadline and `sleep_us` against real time with the RTC at both ends of its range and the CPU clock at both of its own; many immediate returns; early wakes; a wrap at every step |
-| `until` in standby and idle | | reached on `hal.time` at both ends of the range, with a hold and a DMA channel that come and go in `arming`; an idle arms no compare if a SysTick wrap comes first |
+| `until` in idle | | `power_tests.zig`: never early, and late by no more than [above](#time-across-a-standby), at both ends of the range; no compare if a SysTick wrap comes first, also if it comes in `arming` |
+| `until` in standby | | reached on `hal.time` at both ends of the range, with a hold and a DMA channel that come and go in `arming` |
 | No standby with a write to the watchdog on its way | measured, see [Watchdog](#watchdog) | the model rejects it, with a feed by a handler at every step. With `until` and the guard changing during the wait, and with a bit that never clears: idle, `held_by.watchdog`, and every call returns |
 | Holds count | | two instances of a driver, one turned off; two application holds, one released; each failing `init`, each second `deinit`, a USB restart that fails, an I2C call that is refused, an audio `deinit` with an error |
 | Counter kept or not | DS Table 16-2 | `rtc_tests.zig`: a valid record with each condition of the table broken in turn gives `unset` and an erased record; so does the next start |
 | Count across resets, whether or not they take `INTFLAG` and `INTENSET` | measured, see [Record](#record) | `rtc_tests.zig`, with a model that drops them at a reset and one that keeps them: a reset at every access of every call and of the handler, with a wrap or a refresh at every point: the date is right or unset. The time away from 0 to 2 wraps against each phase of `mark`, with and without another reset in between: right or unset below three quarters of a wrap |
 | `mark` follows the count | | `rtc_tests.zig`: after every call, with another one from a handler between any two accesses, and after an alarm that was cleared, the compare still moves `mark` in each quarter |
-| A refresh does not end a sleep | | a standby that is longer than a quarter of a wrap goes on after it; an alarm, a pin and `until` at the same moment still end it |
+| A refresh does not end a sleep | | `power_tests.zig`: an idle goes on after it. Planned: a standby that is longer than a quarter of a wrap goes on after it; an alarm, a pin and `until` at the same moment still end it |
 | The synchronization bits of a TCC stick after a standby | ER 1.16.7 | `init` of the transmitter succeeds on a model with these bits set |
 | Alarm | | `rtc_tests.zig`: `calibrate` to a faster and a slower rate, and `set_time` to both sides of it, move the compare |
-| A sleep leaves the alarm | | one that ends early leaves it armed or arms it at the old end |
+| A sleep leaves the alarm | | `power_tests.zig`: one that ends early leaves it armed or arms it at the old end |
 
 ### Errata
 
@@ -734,8 +742,7 @@ ER 1.14.2 and DS 22.5.1 do not fit together: the data sheet says that flash ente
 
 ## Evidence
 
-The hardware properties that are marked as measured above have been measured one by one with register code. No code of
-`power` exists.
+The hardware properties that are marked as measured above have been measured one by one with register code.
 
 **RTC on the host.** The model of the RTC in `hal/rtc_tests.zig` fails a test at each access that would hold the bus or
 that the hardware would discard. It raises the RTC's interrupt, other callers and resets at every access. A reset takes
@@ -743,6 +750,12 @@ that the hardware would discard. It raises the RTC's interrupt, other callers an
 also of other ages up to a whole synchronization. The tests cover the count across wraps, how `mark` follows it, the
 alarm around its moment, the calibration at both ends of the oscillator's range, each condition of a valid record, and a
 clock that stops. `hal/tests.zig` covers the RTC's clock in startup.
+
+**Sleep on the host.** `hal/power_tests.zig` runs the steps of `.idle` with the RTC driver on the same model, to which it
+adds SysTick and a WFI that ends as the data sheet says. At every access an interrupt comes, or the RTC loses its clock. The
+guard is asked in each phase, the masks are as before after every call, and `until` is tried against five rates of the
+RTC, next to the wrap of SysTick, together with the alarm, a refresh and an overflow, in the past and far beyond the
+counter.
 
 **RTC on a board.** `rtc_self_test` needs a Circuit Playground Express and no hand; the
 [README](../../examples/microchip/samd21/README.md#rtc-self-test) has its checks and its record. All checks have passed on
@@ -834,7 +847,7 @@ It needs `hal.watchdog` and `hal.reset`. Each step is one pull request and updat
 
 1. Built: RTC driver, its channel in startup, the reserved RAM, `rtc_self_test`. Useful alone. [`samd21.md`](samd21.md):
    startup step 6, the owners of generator 2, the memory layout with the last 8 bytes of RAM.
-2. `.idle` with guard and `until`; `SLEEPPRM` in startup. [`samd21.md`](samd21.md): steps 3 and 10, the owner of
+2. Built: `.idle` with guard and `until`; `SLEEPPRM` in startup. [`samd21.md`](samd21.md): steps 3 and 10, the owner of
    `CTRLB`, the row for ER 1.14.2.
 3. `.standby`: offset in `hal.time`, holds in the drivers, the look at the DMA channels, the wait before the reset of a
    TCC, touch without `RUNSTDBY`, wake lines in `eic`, `sleep_self_test`. The touch self-test runs before and after its

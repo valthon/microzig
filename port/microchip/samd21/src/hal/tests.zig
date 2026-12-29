@@ -41,6 +41,8 @@ test {
     _ = @import("watchdog_tests.zig");
     _ = @import("rtc.zig");
     _ = @import("rtc_tests.zig");
+    _ = @import("power_steps.zig");
+    _ = @import("power_tests.zig");
 }
 
 const Fake = struct {
