@@ -37,6 +37,23 @@ pub fn attach_event(comptime pin: Pin, level: Level) Error!void {
     try lines.attach(line_of(pin), pin, .{ .level = level }, null);
 }
 
+/// The level ends a sleep of `hal.power`, and does nothing while the chip is awake. The line needs no handler.
+/// While the pin has the level each sleep ends at once.
+pub fn attach_wake(comptime pin: Pin, level: Level) Error!void {
+    try lines.attach(line_of(pin), pin, .{ .wake = level }, null);
+}
+
+/// For `hal.power`, as `take_wake_lines`. Turns the lines of `attach_wake` on. Both with interrupts masked, and always as a
+/// pair.
+pub fn arm_wake_lines() void {
+    lines.arm_wake_lines();
+}
+
+/// Turns the lines off, and returns those whose level was there since `arm_wake_lines`.
+pub fn take_wake_lines() u16 {
+    return lines.take_wake_lines();
+}
+
 /// Afterwards the pin is a GPIO. Does nothing if the pin is not attached.
 pub fn detach(comptime pin: Pin) void {
     lines.detach(line_of(pin), pin);
@@ -92,6 +109,7 @@ pub const synchronization_timeout_us = 1_000;
 const Trigger = union(enum) {
     edge: Edge,
     level: Level,
+    wake: Level,
 
     fn sense(trigger: Trigger) Sense {
         return switch (trigger) {
@@ -100,7 +118,7 @@ const Trigger = union(enum) {
                 .falling => .falling,
                 .both => .both,
             },
-            .level => |level| switch (level) {
+            .level, .wake => |level| switch (level) {
                 .low => .low,
                 .high => .high,
             },
@@ -116,14 +134,19 @@ pub fn Lines(comptime Io: type) type {
 
         const Line = struct {
             pin: Pin,
-            /// Null for a line that gives events.
+            /// Null for a line that gives events or wakes.
             callback: ?Callback,
+            sense: Sense,
         };
 
         io: Io,
         ready: bool = false,
         /// Null while the line is free.
         table: [line_count]?Line = @splat(null),
+        /// A bit for each line that wakes, so that a sleep without one does not go through the table.
+        wake_lines: u16 = 0,
+        /// Whether the NVIC lets the block's interrupt through while no line wakes.
+        is_enabled: bool = false,
 
         pub fn attach(self: *Self, line: u4, pin: Pin, trigger: Trigger, callback: ?Callback) Error!void {
             const cs = self.io.enter_critical_section();
@@ -133,17 +156,18 @@ pub fn Lines(comptime Io: type) type {
                 try self.set_up();
                 self.ready = true;
             }
-            self.table[line] = .{ .pin = pin, .callback = callback };
+            self.table[line] = .{ .pin = pin, .callback = callback, .sense = trigger.sense() };
+            if (trigger == .wake) self.wake_lines |= @as(u16, 1) << line;
             self.io.connect_pin(pin);
-            self.io.set_sense(line, trigger.sense());
+            if (trigger != .wake) self.io.set_sense(line, trigger.sense());
             if (trigger == .level) {
                 self.io.set_event_output(line, true);
                 return;
             }
-            // The change of the sense can set the flag.
+            // The change of the sense can set the flag, also the last one of an earlier use.
             self.io.wait_for_detector();
             self.io.clear_flag(line);
-            self.io.enable_interrupt(line);
+            if (trigger == .edge) self.io.enable_interrupt(line);
         }
 
         fn set_up(self: *Self) clocks.Error!void {
@@ -180,6 +204,44 @@ pub fn Lines(comptime Io: type) type {
             self.io.disconnect_pin(pin);
             self.io.clear_flag(line);
             self.table[line] = null;
+            self.wake_lines &= ~(@as(u16, 1) << line);
+        }
+
+        pub fn arm_wake_lines(self: *Self) void {
+            var rest = self.wake_lines;
+            if (rest == 0) return;
+            while (rest != 0) : (rest &= rest - 1) {
+                const line: u4 = @intCast(@ctz(rest));
+                // From here on a flag is a level, and has to end the sleep. This includes the one that a level sets
+                // which is there already.
+                self.io.set_sense(line, self.table[line].?.sense);
+                self.io.set_wake(line, true);
+                self.io.enable_interrupt(line);
+            }
+            self.is_enabled = self.io.is_line_enabled();
+            self.io.set_line_enabled(true);
+        }
+
+        pub fn take_wake_lines(self: *Self) u16 {
+            const armed = self.wake_lines;
+            if (armed == 0) return 0;
+            const taken = self.io.pending() & armed;
+            var rest = armed;
+            while (rest != 0) : (rest &= rest - 1) {
+                const line: u4 = @intCast(@ctz(rest));
+                self.io.disable_interrupt(line);
+                self.io.set_wake(line, false);
+                self.io.set_sense(line, .none);
+            }
+            // A level can still be on its way through the detector.
+            self.io.wait_for_detector();
+            rest = armed;
+            while (rest != 0) : (rest &= rest - 1) self.io.clear_flag(@intCast(@ctz(rest)));
+            // The NVIC keeps the interrupt pending without the flag. One of another line has to stay.
+            self.io.clear_line_pending();
+            if (self.io.pending() != 0) self.io.set_line_pending();
+            self.io.set_line_enabled(self.is_enabled);
+            return taken;
         }
 
         /// One pass over the lines whose flag is set on entry, so that no line can hold the CPU.
@@ -238,6 +300,23 @@ const Registers = struct {
         if (comptime handler_installed()) microzig.interrupt.enable(.EIC);
     }
 
+    fn is_line_enabled(_: Registers) bool {
+        return microzig.cpu.interrupt.is_enabled(.EIC);
+    }
+
+    /// Unlike `microzig.interrupt.enable` this takes an image without the handler. Only with interrupts masked.
+    fn set_line_enabled(_: Registers, enabled: bool) void {
+        if (enabled) microzig.cpu.interrupt.enable(.EIC) else microzig.cpu.interrupt.disable(.EIC);
+    }
+
+    fn clear_line_pending(_: Registers) void {
+        microzig.cpu.interrupt.clear_pending(.EIC);
+    }
+
+    fn set_line_pending(_: Registers) void {
+        microzig.cpu.interrupt.set_pending(.EIC);
+    }
+
     fn connect_pin(_: Registers, pin: Pin) void {
         pin.set_function(.a);
         pin.set_input_enable(true);
@@ -257,6 +336,11 @@ const Registers = struct {
     fn set_event_output(_: Registers, line: u4, enabled: bool) void {
         const others = regs.EVCTRL.raw & ~mask(line);
         regs.EVCTRL.write_raw(if (enabled) others | mask(line) else others);
+    }
+
+    fn set_wake(_: Registers, line: u4, enabled: bool) void {
+        const others = regs.WAKEUP.raw & ~mask(line);
+        regs.WAKEUP.write_raw(if (enabled) others | mask(line) else others);
     }
 
     /// Four periods of the generic clock and three of the bus clock (DS Table 21-2). Both are the CPU

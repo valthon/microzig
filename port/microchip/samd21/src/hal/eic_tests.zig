@@ -23,8 +23,9 @@ const Model = struct {
     masked: bool = false,
     in_handler: bool = false,
     fault: Fault = .none,
-    /// The interrupt line in the NVIC.
+    /// The interrupt line in the NVIC. A flag makes it pending, and then it stays so without the flag.
     line_enabled: bool = false,
+    line_pending: bool = false,
     handler_runs: usize = 0,
 
     gate_open: bool = false,
@@ -37,6 +38,7 @@ const Model = struct {
     sense: [eic.line_count]eic.Sense = @splat(.none),
     events: u16 = 0,
     enables: u16 = 0,
+    wakes: u16 = 0,
     flags: u16 = 0,
     /// How often a flag changed from 0 to 1.
     flags_raised: usize = 0,
@@ -56,11 +58,20 @@ const Model = struct {
             if (model.flags & bit(@intCast(line)) == 0) model.flags_raised += 1;
             model.flags |= bit(@intCast(line));
         };
+        // DS 21.6.3. The flag comes back while the level lasts.
+        for (model.sense, 0..) |sense, line| {
+            const is_high = model.levels & bit(@intCast(line)) != 0;
+            const has_level = (sense == .high and is_high) or (sense == .low and !is_high);
+            if (has_level and model.enabled) model.flags |= bit(@intCast(line));
+        }
         model.run_handler();
     }
 
     fn run_handler(model: *Model) void {
-        while (model.line_enabled and !model.masked and !model.in_handler and model.flags & model.enables != 0) {
+        while (!model.in_handler) {
+            if (model.flags & model.enables != 0) model.line_pending = true;
+            if (!model.line_enabled or model.masked or !model.line_pending) return;
+            model.line_pending = false;
             model.in_handler = true;
             defer model.in_handler = false;
             model.handler_runs += 1;
@@ -82,7 +93,9 @@ const Model = struct {
         model.levels ^= bit(line);
         const is_high = model.levels & bit(line) != 0;
         const matches = switch (model.sense[line]) {
-            .none, .high, .low => false,
+            .none => false,
+            .high => is_high,
+            .low => !is_high,
             .rising => is_high,
             .falling => !is_high,
             .both => true,
@@ -147,6 +160,7 @@ const Model = struct {
         model.detected = @splat(null);
         model.events = 0;
         model.enables = 0;
+        model.wakes = 0;
         model.flags = 0;
         model.synchronized_at = if (model.fault == .stuck_after_reset) std.math.maxInt(u64) else model.now + 5;
     }
@@ -160,6 +174,32 @@ const Model = struct {
     pub fn enable_interrupt_line(model: *Model) void {
         model.access();
         model.line_enabled = true;
+    }
+
+    pub fn is_line_enabled(model: *Model) bool {
+        model.access();
+        return model.line_enabled;
+    }
+
+    pub fn set_line_enabled(model: *Model, enabled: bool) void {
+        model.access();
+        std.debug.assert(model.masked);
+        model.line_enabled = enabled;
+    }
+
+    pub fn clear_line_pending(model: *Model) void {
+        model.access();
+        model.line_pending = false;
+    }
+
+    pub fn set_line_pending(model: *Model) void {
+        model.access();
+        model.line_pending = true;
+    }
+
+    /// Whether a WFI would end.
+    fn is_awake(model: *const Model) bool {
+        return model.line_enabled and model.line_pending;
     }
 
     pub fn connect_pin(model: *Model, pin: Pin) void {
@@ -184,9 +224,18 @@ const Model = struct {
     pub fn set_sense(model: *Model, line: u4, sense: eic.Sense) void {
         model.register();
         std.debug.assert(model.masked);
-        // The detector takes its own change for an edge.
-        if (sense != .none) model.detected[line] = model.now + latency;
+        // The detector for edges takes its own change for one.
+        switch (sense) {
+            .none, .high, .low => {},
+            .rising, .falling, .both => model.detected[line] = model.now + latency,
+        }
         model.sense[line] = sense;
+    }
+
+    pub fn set_wake(model: *Model, line: u4, enabled: bool) void {
+        model.register();
+        std.debug.assert(model.masked);
+        if (enabled) model.wakes |= bit(line) else model.wakes &= ~bit(line);
     }
 
     pub fn set_event_output(model: *Model, line: u4, enabled: bool) void {
@@ -278,7 +327,7 @@ const Bench = struct {
         const line = comptime eic.pin_line(pin).?;
         try testing.expectEqual(null, bench.lines.table[line]);
         try testing.expectEqual(eic.Sense.none, bench.model.sense[line]);
-        const registers = bench.model.enables | bench.model.events | bench.model.flags;
+        const registers = bench.model.enables | bench.model.events | bench.model.flags | bench.model.wakes;
         try testing.expectEqual(0, registers >> line & 1);
         try testing.expect(!bench.model.is_muxed(pin));
         try testing.expect(!bench.model.masked);
@@ -361,6 +410,158 @@ test "a line that gives events has no interrupt" {
     try testing.expectError(error.Busy, bench.attach(a4, .both));
     bench.detach(a4);
     try bench.expect_free(a4);
+}
+
+const Sleep = struct {
+    /// A level or an edge comes to this line in the access with this number after the start.
+    at: ?struct { u64, u4 } = null,
+    /// Without a level the sleep ends after this.
+    length: usize = 100,
+};
+
+/// As `hal.power` does it. Returns the lines, and whether they would have ended the WFI.
+fn sleep(bench: *Bench, how: Sleep) struct { u16, bool } {
+    const cs = bench.model.enter_critical_section();
+    defer cs.leave();
+    if (how.at) |at| bench.model.edge_at = .{ bench.model.now + at[0], at[1] };
+    bench.lines.arm_wake_lines();
+    // DS 21.6.8 does not recommend one without the other.
+    std.debug.assert(bench.model.wakes == bench.lines.wake_lines and bench.model.wakes & ~bench.model.enables == 0);
+    var is_awake = false;
+    for (0..how.length) |_| {
+        bench.model.access();
+        is_awake = is_awake or bench.model.is_awake();
+    }
+    return .{ bench.lines.take_wake_lines(), is_awake };
+}
+
+test "a line that wakes ends a sleep by its level, also by one that is there already" {
+    for ([_]eic.Level{ .low, .high }) |level| for ([_]bool{ false, true }) |is_there| {
+        var bench: Bench = .{};
+        bench.start();
+        const line = comptime eic.pin_line(a4).?;
+        if ((level == .high) == is_there) bench.model.levels = 1 << line;
+        try bench.lines.attach(line, a4, .{ .wake = level }, null);
+        try testing.expect(bench.model.is_muxed(a4));
+        for (0..2) |_| {
+            // Awake it does nothing.
+            bench.model.wait(20);
+            try testing.expectEqual(eic.Sense.none, bench.model.sense[line]);
+            try testing.expectEqual(0, bench.model.enables | bench.model.wakes | bench.model.events | bench.model.flags);
+            const lines, const is_awake = sleep(&bench, .{});
+            try testing.expectEqual(if (is_there) Model.bit(line) else 0, lines);
+            try testing.expectEqual(is_there, is_awake);
+        }
+        if (!is_there) {
+            // One that comes, and one that is gone before the end.
+            for ([_]u64{ 20, 95 }) |at| {
+                const lines, _ = sleep(&bench, .{ .at = .{ at, line } });
+                try testing.expectEqual(1 << line, lines);
+                bench.model.toggle(line);
+            }
+        }
+        try testing.expectEqual(0, bench.model.handler_runs);
+        bench.detach(a4);
+        try bench.expect_free(a4);
+        // It ends no later sleep.
+        const lines, const is_awake = sleep(&bench, .{});
+        try testing.expect(lines == 0 and !is_awake);
+    };
+}
+
+test "a line that wakes needs no handler, and leaves the NVIC as it was" {
+    for ([_]bool{ false, true }) |has_handler| {
+        var bench: Bench = .{};
+        bench.start();
+        const line = comptime eic.pin_line(a4).?;
+        bench.model.levels = 1 << line;
+        // Without a line that wakes nothing is touched, not even the block without its clock.
+        _ = sleep(&bench, .{});
+        try testing.expectEqual(0, bench.model.resets);
+        try bench.lines.attach(line, a4, .{ .wake = .high }, null);
+        // As the image without the handler has it.
+        bench.model.line_enabled = has_handler;
+        const lines, const is_awake = sleep(&bench, .{});
+        try testing.expectEqual(1 << line, lines);
+        try testing.expect(is_awake);
+        bench.model.wait(20);
+        try testing.expectEqual(has_handler, bench.model.line_enabled);
+        try testing.expect(!bench.model.line_pending);
+        try testing.expectEqual(0, bench.model.handler_runs);
+    }
+}
+
+test "a line that wakes is taken for every other use" {
+    var bench: Bench = .{};
+    bench.start();
+    const line = comptime eic.pin_line(a5).?;
+    try bench.lines.attach(line, a5, .{ .wake = .low }, null);
+    try testing.expectError(error.Busy, bench.lines.attach(line, a5, .{ .wake = .low }, null));
+    try testing.expectError(error.Busy, bench.lines.attach(line, a5, .{ .level = .low }, null));
+    try testing.expectError(error.Busy, bench.attach(a5, .both));
+    try testing.expectError(error.Busy, bench.attach(a0, .both));
+    bench.detach(a0);
+    try testing.expect(bench.lines.table[line] != null);
+    bench.detach(a5);
+    try bench.expect_free(a5);
+    try bench.attach(a0, .both);
+    try testing.expectError(error.Busy, bench.lines.attach(line, a5, .{ .wake = .low }, null));
+    bench.toggle(a0);
+    try bench.expect_calls(&.{line});
+}
+
+test "a flag that an earlier use of the line has left ends no sleep" {
+    var bench: Bench = .{};
+    bench.start();
+    const line = comptime eic.pin_line(a4).?;
+    for (0..12) |at| {
+        try bench.attach(a4, .both);
+        bench.model.edge_at = .{ bench.model.now + at, line };
+        bench.detach(a4);
+        bench.model.levels = 0;
+        try bench.lines.attach(line, a4, .{ .wake = .high }, null);
+        bench.model.edge_at = null;
+        bench.model.levels = 0;
+        const lines, _ = sleep(&bench, .{});
+        try testing.expectEqual(0, lines);
+        bench.detach(a4);
+        bench.call_count = 0;
+    }
+}
+
+test "an edge of another line at any access of a sleep still gives its callback" {
+    const wake_line = comptime eic.pin_line(a4).?;
+    const edge_line = comptime eic.pin_line(accelerometer).?;
+    for ([_]bool{ false, true }) |has_level| for (0..130) |at| {
+        var bench: Bench = .{};
+        bench.start();
+        if (has_level) bench.model.levels = 1 << wake_line;
+        try bench.lines.attach(wake_line, a4, .{ .wake = .high }, null);
+        try bench.attach(accelerometer, .rising);
+        const lines, _ = sleep(&bench, .{ .at = .{ at, edge_line } });
+        // It is not a line that wakes.
+        try testing.expectEqual(if (has_level) Model.bit(wake_line) else 0, lines);
+        try bench.expect_calls(&.{edge_line});
+        try testing.expect(bench.model.line_enabled and !bench.model.line_pending);
+    };
+}
+
+test "a level at any access of a sleep is found or gone, and leaves nothing behind" {
+    const line = comptime eic.pin_line(a4).?;
+    var found: usize = 0;
+    for (0..160) |at| {
+        var bench: Bench = .{};
+        bench.start();
+        try bench.lines.attach(line, a4, .{ .wake = .high }, null);
+        const lines, const is_awake = sleep(&bench, .{ .at = .{ at, line } });
+        if (is_awake) try testing.expectEqual(1 << line, lines);
+        found += @intFromBool(lines != 0);
+        bench.model.wait(20);
+        try testing.expectEqual(0, bench.model.flags);
+        try testing.expect(!bench.model.line_pending);
+        try testing.expectEqual(0, bench.model.handler_runs);
+    }
+    try testing.expect(found > 100 and found < 160);
 }
 
 test "edges with interrupts masked give one call" {

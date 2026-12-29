@@ -48,6 +48,7 @@ Built:
 - `hal/ptc.zig` leaves `RUNSTDBY` at 0 ([What sleep does to the port](#what-sleep-does-to-the-port)).
 - `hal/power.zig`: `sleep` with `.idle`, `Slept`, `Error`. `hal/power_steps.zig`: the order of its steps over a hardware
   type, which `hal/power_tests.zig` runs against a model.
+- `hal/eic.zig`: `attach_wake`, and the two calls with which `power` turns the lines on and off ([Pins](#pins)).
 - `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start, and `SLEEPPRM` ([Startup](#startup)).
 - `examples/microchip/samd21/src/rtc_self_test.zig` checks the driver on a board ([Evidence](#evidence)).
 - `examples/microchip/samd21/src/sleep_self_test.zig` checks `.idle` on a board ([Evidence](#evidence)).
@@ -673,8 +674,8 @@ Each row names the file in `hal/` that has its tests. A test without a file is p
 | A match sets its flag one tick later, and only if the count reaches the value after the write | DS 19.6.3.1 | `rtc_tests.zig`: target at, before and after the count and across a wrap; match and handler between any two steps |
 | A count is up to one synchronization old, a flag is not | derived and measured, see [RTC](#rtc) | `rtc_tests.zig`: counts of several ages, from none to a whole synchronization: a reset at each quarter of a tick around a wrap keeps the right date unless the flag is gone; counts across a wrap, stamps and alarms are right |
 | `MODE`, `PRESCALER`, `MATCHCLR`, `EVCTRL` need a disabled RTC | DS 19.6.2.1 | `rtc_tests.zig`: order of the writes in `init`; none when it keeps the counter |
-| `WAKEUP` needs `INTENSET` | DS 21.6.8 | for each wake line; both off while awake |
-| A level flag returns while the level lasts | DS 21.6.3 | step 14 turns the sense off before it clears the flag; an edge of another line at every access of steps 8 and 14 still gives its callback |
+| `WAKEUP` needs `INTENSET` | DS 21.6.8 | `eic_tests.zig`: for each wake line; both off while awake |
+| A level flag returns while the level lasts | DS 21.6.3 | `eic_tests.zig`: step 14 turns the sense off before it clears the flag; an edge of another line at every access of steps 8 and 14 still gives its callback |
 | Time across a sleep never early | | a `Timeout`, a deadline and `sleep_us` against real time with the RTC at both ends of its range and the CPU clock at both of its own; many immediate returns; early wakes; a wrap at every step |
 | `until` in idle | | `power_tests.zig`: never early, and late by no more than [above](#time-across-a-standby), at both ends of the range; no compare if a SysTick wrap comes first, also if it comes in `arming` |
 | `until` in standby | | reached on `hal.time` at both ends of the range, with a hold and a DMA channel that come and go in `arming` |
