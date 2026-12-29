@@ -133,9 +133,10 @@ Each fact below is therefore marked with its source, and has a test on the board
 ### Sequences
 
 `init`: write protection off (DS 11.6.2.3); gate; `configure_generator` with 48 MHz / 14, 3.43 MHz, then `connect`; `ENABLE` = 0; bits 3 to 0 at
-offset 4 cleared; bits 6 to 0 of `FREQCTRL` cleared; `INIT` = 1; `RUNSTDBY` = 1, as FreeTouch sets it; both
-interrupts off; `YENABLE` = the lines of all pads in the options; `ENABLE` = 1. This is FreeTouch's order, with
-all lines at once instead of one per call.
+offset 4 cleared; bits 6 to 0 of `FREQCTRL` cleared; `INIT` = 1; both interrupts off; `YENABLE` = the lines of all pads
+in the options; `ENABLE` = 1. This is FreeTouch's order, with all lines at once instead of one per call. FreeTouch also
+sets `RUNSTDBY`. The driver leaves it 0, since nothing measures in standby: a measurement ends before the call returns.
+Then the block's clock stops there, and its settings stay ([low power](samd21-low-power.md#what-sleep-does-to-the-port)).
 
 `measure`: pin to function B, input, no pull; flags cleared; `YSELECT` = this
 line only; `SERRES`, `ADCACCUM`, `COMPCAP`, `INTCAP`, `BURSTMODE`; `CONVERT` = 1; wait; read `RESULT`.
@@ -191,7 +192,7 @@ then ends at its limit and does not follow a touch.
 
 ## Prior art
 
-- FreeTouch: registers, sequence and default settings. Different here: bounded waits, one block reset after an
+- FreeTouch: registers, sequence and default settings. Different here: `RUNSTDBY` stays 0, bounded waits, one block reset after an
   error, the sum instead of the average, one `init` for all lines, and a clock from a parameter instead of
   generator 3.
 - CircuitPython `touchio` on the same chip: FreeTouch's sequence, one threshold fixed at start-up 100 counts

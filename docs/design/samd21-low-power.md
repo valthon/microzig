@@ -45,6 +45,7 @@ Built:
   `slowest_rate` and `is_early_compare`.
 - `hal/dmac.zig`: `has_enabled_channel`, for a standby that DMA has to prevent.
 - `hal/infrared.zig` waits for less before it resets a TCC ([Errata](#errata)).
+- `hal/ptc.zig` leaves `RUNSTDBY` at 0 ([What sleep does to the port](#what-sleep-does-to-the-port)).
 - `hal/power.zig`: `sleep` with `.idle`, `Slept`, `Error`. `hal/power_steps.zig`: the order of its steps over a hardware
   type, which `hal/power_tests.zig` runs against a model.
 - `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start, and `SLEEPPRM` ([Startup](#startup)).
@@ -146,7 +147,7 @@ succeeded, or its clock does not answer). `.idle` without `until` needs no RTC; 
 | I2C | runs | stops | holds during a transaction |
 | SPI | runs | stops, settings kept | no hold: each call waits until the last bit is out. A device that the program has selected stays selected |
 | ADC | runs | stops, settings kept. Its analog part is off and starts again (DS 33.6.14) | no hold: a reading ends before the call returns. The driver needs no change: measured, the first `adc.read` after a standby is at most 3 of 4096 above the following ones, and the first one after 10 ms in Idle 0 as much below. It is the average of 16 conversions that hides the first one, which alone is off by about 20 after either sleep |
-| Touch | runs | its clock stops, settings kept | no hold: a measurement ends before the call returns. `init` sets `RUNSTDBY` today, and stops doing so, because nothing measures in standby. Measured, a standby begins and ends with the bit at 1 and at 0, and readings before and after agree. What the PTC draws with the bit set and no clock is not known |
+| Touch | runs | its clock stops, settings kept | no hold: a measurement ends before the call returns. `init` leaves `RUNSTDBY` at 0, because nothing measures in standby. Measured, a standby begins and ends with the bit at 1 and at 0, and readings before and after agree. What the PTC draws with the bit set and no clock is not known |
 | Flash | ready | low power, and the page buffer is lost (DS 22.5.1) | none: a flash call returns after its write, so the buffer is never in use |
 | NeoPixels | run | stop | no hold: while a frame is sent, its DMA channel is enabled. After that the serializer has only the zeros of the reset gap left |
 | Microphone | runs | stops | no hold: from `start` to `stop` its DMA ring is enabled. After a bus error the ring is off, so a standby is possible, and `read` goes on to report the error |
@@ -156,7 +157,7 @@ succeeded, or its clock does not answer). `.idle` without `until` needs no RTC; 
 | GPIO, pulls | hold | hold | the caller switches off loads such as LEDs and the amplifier |
 | BOD33 | works | off, unless its fuses or the caller set `RUNSTDBY` | stated only |
 | TC4, TCC2, other blocks the application drives | run | stop | the application holds, or stops them |
-| Voltage regulator | normal | low power. It must not be overloaded by clocks that run on (DS 16.6.2.8) | with the change to touch, no driver sets a `RUNSTDBY` bit, so only OSCULP32K, RTC and watchdog run |
+| Voltage regulator | normal | low power. It must not be overloaded by clocks that run on (DS 16.6.2.8) | no driver sets a `RUNSTDBY` bit, so only OSCULP32K, RTC and watchdog run |
 | Debugger | | with a probe attached the clocks go on (DS 16.5.7), and a halted CPU stops RTC and watchdog | sleep works and time stays right; its depth means nothing |
 
 ### Phases
