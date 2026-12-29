@@ -7,7 +7,8 @@ const MicroBuild = microzig.MicroBuild(.{
 
 const ClockSource = enum { osc8m, dfll48m, dfll48m_usb };
 const result_row = 0x3ff00;
-const trace_address = 0x2000_7fc0;
+/// Directly below the RTC's record.
+const trace_address = 0x2000_7f80;
 const trace_size = 56;
 /// What `spi_flash_self_test` keeps across a reset: a sector and four words.
 const backup_size = 4096 + 16;

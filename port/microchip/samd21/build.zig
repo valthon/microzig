@@ -3,6 +3,10 @@ const microzig = @import("microzig/build-internals");
 
 const Self = @This();
 
+/// Up to the RTC's record, which every image leaves alone: docs/design/samd21-low-power.md, "Record". The last 8 bytes
+/// after it are free on a bare chip, so that the record has one place on every target.
+const ram_length = 0x7fb8;
+
 chips: struct {
     atsamd21g18: *const microzig.Target,
 },
@@ -33,18 +37,18 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .patch_files = &.{b.path("patches/serial_number.zon")},
             .memory_regions = &.{
                 .{ .tag = .flash, .offset = 0x00000000, .length = 256 * 1024, .access = .rx },
-                .{ .tag = .ram, .offset = 0x20000000, .length = 32 * 1024, .access = .rwx },
+                .{ .tag = .ram, .offset = 0x20000000, .length = ram_length, .access = .rwx },
             },
         },
     };
 
     // Adafruit's uf2-samdx1 bootloader takes the first 8 KiB of flash (inc/uf2format.h,
     // APP_START_ADDRESS) and keeps its reset flag in the last word of RAM (inc/uf2.h,
-    // DBL_TAP_PTR). The second-last word stays free too, so the stack top is 8-byte aligned.
+    // DBL_TAP_PTR). The second-last word stays free too, so the end of the image's RAM is 8-byte aligned.
     var chip_behind_uf2 = chip_atsamd21g18.chip;
     chip_behind_uf2.memory_regions = &.{
         .{ .tag = .flash, .offset = 0x00002000, .length = 0x40000 - 0x2000, .access = .rx },
-        .{ .tag = .ram, .offset = 0x20000000, .length = 0x8000 - 8, .access = .rwx },
+        .{ .tag = .ram, .offset = 0x20000000, .length = ram_length, .access = .rwx },
     };
 
     return .{

@@ -133,7 +133,8 @@ instance's name.
   are read-modify-write or multi-step, and each runs in a critical section. Pin output,
   direction and toggle use the set, clear and toggle registers and need none.
 - **Atomic calls mask interrupts** for a few instructions and nest inside a critical section.
-- **The last 8 bytes of RAM belong to the bootloader** on a UF2 board. The linker never places
+- **The last 72 bytes of RAM belong to no image.** 64 of them hold the RTC's
+  [record](samd21-low-power.md#record), and the last 8 are the bootloader's on a UF2 board. The linker never places
   the stack or data there. An image that derives its own memory map from the board target and
   covers these bytes, or the flash of the bootloader, does not compile.
 
@@ -368,7 +369,8 @@ The Circuit Playground Express runs Adafruit's `uf2-samdx1` bootloader:
 | --- | --- |
 | flash `0x00000` to `0x02000` | bootloader, protected by the `BOOTPROT` fuse |
 | flash `0x02000` to `0x40000` | application, vector table first |
-| RAM `0x20000000` to `0x20007FF8` | application |
+| RAM `0x20000000` to `0x20007FB8` | application |
+| RAM `0x20007FB8` to `0x20007FF8` | the RTC's [record](samd21-low-power.md#record), which outlives resets and other images |
 | RAM `0x20007FF8` to `0x20008000` | kept free; the last word is the bootloader's reset flag |
 
 The bootloader checks the application's reset vector, loads its stack pointer, sets `VTOR` and jumps.
@@ -383,7 +385,7 @@ initial stack would overwrite the flag, and an unlucky stack value could read as
 The bootloader also reads flash word `0x020B4`, which the vector table of this chip does not reach.
 The value `0x87EEB07C` there makes every reset stay in the bootloader.
 
-A bare-chip target keeps the whole flash and RAM and produces an ELF for a debug probe. The board
+A bare-chip target keeps the whole flash, leaves out the same RAM and produces an ELF for a debug probe. The board
 target produces a UF2 file for family `SAMD21`.
 
 The bootloader's drive holds `CURRENT.UF2`, a copy of the whole flash from 0 to `0x40000`. An

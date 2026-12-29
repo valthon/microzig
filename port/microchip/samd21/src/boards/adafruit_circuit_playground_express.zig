@@ -103,12 +103,12 @@ const reset_flag_address = 0x2000_7ffc;
 const stay_in_bootloader = 0xf016_69ef;
 
 comptime {
-    // An image that derives its own memory map must still leave the bootloader and its flag alone.
+    // An image that derives its own memory map must still leave the bootloader, its flag and the RTC's record alone.
     for (microzig.config.memory_regions) |region| switch (region.tag) {
         .flash => if (region.offset < 0x2000)
             @compileError("flash below 0x2000 belongs to the UF2 bootloader"),
-        .ram => if (region.offset + region.length > 0x2000_7ff8)
-            @compileError("the last 8 bytes of RAM belong to the UF2 bootloader"),
+        .ram => if (region.offset + region.length > 0x2000_7fb8)
+            @compileError("the last 72 bytes of RAM belong to the RTC's record and the UF2 bootloader"),
         .none => {},
     };
 }
