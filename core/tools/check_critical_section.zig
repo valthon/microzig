@@ -27,6 +27,12 @@ const families = std.StaticStringMap(Family).initComptime(.{
         .{ .name = "loads_before_csrrs", .end = "csrrs" },
         .{ .name = "loads_before_csrrc", .end = "csrrc" },
     } } },
+    .{ "avr-avr5", Family{ .loads = &.{ "lds", "ld", "ldd" }, .functions = &.{
+        .{ .name = "masked_loads", .start = "cli", .end = "sei" },
+    } } },
+    .{ "msp430-msp430", Family{ .loads = &.{"mov"}, .functions = &.{
+        .{ .name = "masked_loads", .start = "dint", .end = "eint" },
+    } } },
     .{ "thumb-cortex_m0plus", Family{ .loads = &.{ "ldr", "ldm" }, .functions = &cortex_m } },
     .{ "thumb-cortex_m4", Family{ .loads = &.{ "ldr", "ldrd", "ldm" }, .functions = &cortex_m ++ .{
         Function{ .name = "loads_before_disable_fault_irq", .end = "cpsid" },
@@ -85,6 +91,8 @@ fn reads_variable(loads: []const []const u8, mnemonic: []const u8, operands: []c
     for (loads) |load| {
         if (std.mem.eql(u8, name, load)) break;
     } else return false;
+    // An MSP430 `mov` loads if its first operand is an address.
+    if (std.mem.eql(u8, name, "mov")) return std.mem.startsWith(u8, operands, "&");
     // Thumb code loads constants from beside the function.
     return std.mem.find(u8, operands, ".LCPI") == null;
 }
@@ -95,6 +103,8 @@ fn find_label(text: []const u8, name: []const u8) ?[]const u8 {
     while (lines.next()) |line| {
         const alias = std.mem.cutPrefix(u8, line, name) orelse continue;
         const label = std.mem.cutPrefix(u8, alias, " = ") orelse continue;
+        // AVR names the address of a function `pm(label)`.
+        if (std.mem.cutPrefix(u8, label, "pm(")) |inner| return std.mem.trimEnd(u8, inner, ")");
         return label;
     }
     return null;

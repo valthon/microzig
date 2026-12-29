@@ -184,6 +184,8 @@ fn add_critical_section_check(b: *std.Build, test_step: *std.Build.Step) void {
     const cpu = std.Target;
     const families = [_]struct { arch: std.Target.Cpu.Arch, model: *const std.Target.Cpu.Model, source: []const u8 }{
         .{ .arch = .riscv32, .model = &cpu.riscv.cpu.generic_rv32, .source = "../modules/riscv32-common/src/riscv32_common.zig" },
+        .{ .arch = .avr, .model = &cpu.avr.cpu.avr5, .source = "src/cpus/avr_common.zig" },
+        .{ .arch = .msp430, .model = &cpu.msp430.cpu.msp430, .source = "src/cpus/msp430.zig" },
         .{ .arch = .thumb, .model = &cpu.arm.cpu.cortex_m0plus, .source = "src/cpus/cortex_m.zig" },
         .{ .arch = .thumb, .model = &cpu.arm.cpu.cortex_m4, .source = "src/cpus/cortex_m.zig" },
     };

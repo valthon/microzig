@@ -8,11 +8,11 @@ pub fn abort() callconv(.c) noreturn {
 
 pub const interrupt = struct {
     pub fn enable_interrupts() void {
-        asm volatile ("sei");
+        asm volatile ("sei" ::: .{ .memory = true });
     }
 
     pub fn disable_interrupts() void {
-        asm volatile ("cli");
+        asm volatile ("cli" ::: .{ .memory = true });
     }
 };
 
