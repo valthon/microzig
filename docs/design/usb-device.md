@@ -4380,8 +4380,14 @@ withdraws the old IN packet, whether it is armed, queued in the HAL or already a
 by the host as the fence takes ownership. While Closed, drain and discard OUT and rearm.
 A rise (0→1) retires the pair again, including any old OUT acknowledged after the fall.
 On the in-place path, complete this work before accepting the rise's SETUP. The first
-rise also starts a new generation and retires any pre-DTR stream payload on that path.
-The controlled-detach path uses the fresh attachment as its isolation boundary. Until that edge, initial low DTR retains
+rise also starts a new generation. On RP2350, RP2040 B2, Nordic and SAMD21 it also retires
+any pre-DTR stream payload; on WCH, and on every `retire_by_detach` port, the first rise from
+Initial calls no hook and keeps the pre-DTR stream.
+The controlled-detach path uses the fresh attachment as its isolation boundary. On WCH a fall takes that path when
+output is in flight, and an edge on USBHS, a rise from Closed included, takes it at the OUT
+tripwire. Every other WCH edge that calls the hook retires in place on a controller whose
+in-place path H21 and H22 have selected, and detaches at every fall on any other
+([WCH retirement](#wch-retirement-without-a-fence)). Until that edge, initial low DTR retains
 stream I/O, including when the host sends only RTS changes. A host that never sends an
 edge stays in the same generation until configuration retirement. After a real fall, a host
 must raise DTR again to reopen. A repeated DTR level is inert. Validate class/interface OUT,
@@ -4476,7 +4482,7 @@ ready flags alone cannot protect a multi-field transition.
 | Event | Absent | Initial | Retiring | Closed | Open | Fault |
 | --- | --- | --- | --- | --- | --- | --- |
 | Valid DTR fall | No runtime | Already low, ACK | No nested dispatch | Already low, ACK | Record the close, then retire both, then Closed, or detach | Device off bus |
-| Valid DTR rise | No runtime | Retire both, then Open in-place. On the detach path enter Open in the same stream generation | No nested dispatch | Retire both, then Open | Already high, ACK | Device off bus |
+| Valid DTR rise | No runtime | Retire both, then Open in-place. On a `retire_by_detach` port enter Open in the same stream generation, with no hook call | No nested dispatch | Retire both, then Open | Already high, ACK | Device off bus |
 | Same-level line state, other class request/data | No runtime | Existing handling | Serialize after transition | Existing handling | Existing handling | Device off bus |
 | OUT completion | Ignore old lifetime | Set ready | HAL consumes old latch without callback | Consume packet, discard, rearm immediately | Set ready | Suppress |
 | IN completion | Ignore old lifetime | Complete or submit owed ZLP | HAL accounts for ACK without callback | No data IN owned | Complete or submit owed ZLP | Suppress |
@@ -4522,12 +4528,13 @@ A consumer that acts on how the host closed the port, such as the return to a bo
 the port is closed at 1200 baud, reads an event the driver recorded at the close, not the
 session state it samples later. The session snapshot cannot carry that event:
 
-- On a controller that retires by detach, the fall stops the function before the runtime
-  publishes Closed. The device re-enumerates, and the next runtime starts Initial in a new
+- When the fall retires by detach (at every fall on RP2040 B0/B1; on WCH at a fall with
+  output in flight, at the USBHS OUT tripwire, and at every fall on a controller whose
+  in-place path is not yet selected), it stops the function before the runtime publishes Closed. The device re-enumerates, and the next runtime starts Initial in a new
   configuration, with generation 0 and the default line coding. A sampler sees DTR high in
   one configuration, then no runtime, then DTR low at the default rate in another
   configuration, which no rule over the snapshot can tell from a plain reattachment.
-- On an in-place controller, a close and a reopen, or a close and a new SET_LINE_CODING,
+- When the fall retires in place, a close and a reopen, or a close and a new SET_LINE_CODING,
   between two samples leave a snapshot with DTR high or another rate. A consumer that is
   not called after every poll misses them: a blocking write helper polls USB itself.
 
@@ -4579,8 +4586,8 @@ each has its own record. The record is written only inside SETUP dispatch, which
 foreground copy is never torn. A port that dispatches SETUP from an interrupt reads it under
 the same serialization as `session()`.
 
-A consumer reads the record only through a runtime, as it reads `session()`, so on a controller
-that retires by detach a touch is acted on at the first poll of the next configuration. The
+A consumer reads the record only through a runtime, as it reads `session()`, so after a fall that
+retires by detach a touch is acted on at the first poll of the next configuration. The
 design keeps that wait rather than a second read path into the allocation during the hold: the
 allocation is core's per-driver storage, which consumers do not reach without a runtime (the
 `cdc_console.poll` carry moves the allocation whole and reads no field of it), and a
@@ -4593,7 +4600,7 @@ record starts at zero with the image, so every touch in it belongs to this image
 before the consumer's first read included. A read whose `touches` differs from the kept one is a
 request, whatever came after the touch: another close at another rate, a reopen, a new
 SetLineCoding or a re-enumeration. Compare for equality only; a wrap hides a touch only after
-2³² of them, each a control transfer, on a detach controller also a re-enumeration. The rule
+2³² of them, each a control transfer, and after a fall that retires by detach also a re-enumeration. The rule
 needs no configuration or session identity.
 
 #### The 1200-baud touch
@@ -4623,13 +4630,17 @@ can cancel a touch; the consumer acts after the poll in which it came.
 Add `DeviceInterface.VTable.ep_retire(interface, endpoint, replacement_out_len)` for
 an open non-control bulk endpoint. Return `error{Unavailable,Detached}!void`.
 `Unavailable` means a bus reset has latched and revoked the old configuration. The
-hook returns `Detached` after stopping the whole USB function. On the planned detach
-path it does so on the first retirement call at the fall, without a direction-local
-mutation. A recoverable whole-controller stop after partial retirement returns the
+hook returns `Detached` after stopping the whole USB function. On RP2040 B0/B1 it does so
+on the first retirement call at the fall, without a direction-local mutation. On WCH it does
+so on the IN call when output is in flight, after the OUT call has retired in place, and on
+USBHS also on the OUT call at its tripwire
+([WCH retirement](#wch-retirement-without-a-fence)). A recoverable whole-controller stop after partial retirement returns the
 same result. If ownership cannot be established and hardware remains live, first
 use the whole-device stop path below. The RP2xxx abort fault remains fatal after
-the stop. The CDC pair must expose either qualified in-place retirement or the controlled detach
-result below. The VTable slot can be absent for a controller used solely for non-CDC
+the stop. The CDC pair must expose either in-place retirement or the controlled detach result
+below. In-place retirement that takes a fence on an endpoint the SIE can still serve must be
+qualified ([Retirement qualification probes](#retirement-qualification-probes)); WCH's in-place
+path takes no fence and is selected by the hardware tests its section names instead. The VTable slot can be absent for a controller used solely for non-CDC
 configurations. `CDC.init` asserts that the slot is present. An invalid endpoint,
 direction or capacity violates the caller contract.
 
@@ -4643,7 +4654,9 @@ branch calls `on_bus_reset`. `live()` is the one check every HAL poll makes
 after each core callback, and the check CDC and core make before touching a data endpoint.
 `detached` is never downgraded to `unavailable`. The port's reset branch, and its fresh start
 after a controlled detach, set `lifetime` back to `live`. The port sets `retire_by_detach`
-before attachment when its controller uses the controlled-detach mechanism.
+before attachment when `ep_retire` can end a session by controlled detach: at every fall on
+RP2040 B0/B1, and on WCH at a fall with output in flight, at the USBHS OUT tripwire at either
+edge, and at every fall on a controller whose in-place path is not yet selected.
 
 The OUT call supplies a max-packet replacement length. Retire old payload, old reported
 readiness, old unreported completion and any additional hardware slot, then arm one empty
@@ -4696,8 +4709,8 @@ the port is not attached revokes `detached`.
 ### Controlled detach when in-place retirement does not qualify
 
 Select the mechanism for the controller and silicon revision before attachment. A failed
-qualification selects whole-device retirement, never a software attempt to reclaim the
-ambiguous arm. On a fall the shared callback receives `error.Detached`. The HAL inhibits
+fence qualification, or on WCH an in-place path that H21 and H22 have not selected, selects
+whole-device retirement, never a software attempt to reclaim the ambiguous arm. On a fall the shared callback receives `error.Detached`. The HAL inhibits
 the entire function immediately by its controller stop action below, withdraws the
 pull-up, and schedules fresh initialization from foreground. It does not publish a
 successful fall status on the old attachment. This device-observed fall retires the
@@ -4717,14 +4730,15 @@ RP2xxx holds USBCTRL reset then uses its normal init. Nordic uses the healthy
 `USBD.teardown` disable, a hold counted from the poll that sees the disable complete, and
 its existing reattach sequencing. WCH applies the SIE
 or PMA reset and pull-up controls in the controller table before normal init. An
-unexpected live fault in a qualified in-place path still stops the function via the
+unexpected live fault in an in-place path still stops the function via the
 fault path, including Nordic system reset if EasyDMA is quarantined.
 
 Re-enumeration is an ordinary fresh attachment. Every CDC function starts Initial,
-including across later SET_CONFIGURATION requests. On a controller using detach at the
-fall, the first rise records DTR and enters Open in the same stream generation.
+including across later SET_CONFIGURATION requests. On a `retire_by_detach` controller, the
+first rise from Initial records DTR and enters Open in the same stream generation.
 There is no retirement at that rise because the old terminal's attachment and endpoint
-data have already been destroyed. Transfers within the fresh pre-DTR stream belong to
+data have already been destroyed. On WCH, Initial also follows a SET_CONFIGURATION without a
+detach, and configuration retirement has emptied the endpoints there ([WCH retirement](#wch-retirement-without-a-fence)). Transfers within the fresh pre-DTR stream belong to
 the same initial session. A later observed fall ends that attachment. An unrelated CDC
 function that never raises DTR can resume its pre-DTR stream after re-enumeration.
 
@@ -4861,7 +4875,7 @@ lifetime is `unavailable` and sets it `live`. Every fresh attachment starts `liv
 
 | Entry point | Service | Acquiring | Owned | Failed |
 | --- | --- | --- | --- | --- |
-| `ep_retire` | Take the qualified fence or stop the function and return Detached | Same call waits within bound | Reconcile and publish | Unavailable until recovery |
+| `ep_retire` | Take the qualified fence, retire in place with no fence where nothing the SIE can serve is written (WCH), or stop the function and return Detached | Same call waits within bound | Reconcile and publish | Unavailable until recovery |
 | `ep_listen`, `ep_readv`, `ep_writev` | Ordinary ownership and halt rules | Serialized outside operation | Serialized outside operation | Data pair inaccessible |
 | `ep_set_stall` | Existing contract, share internal fence for retiring clear | No nested call | Internal clear may reset PID before releasing | Recovery owns endpoint |
 | Poll completion dispatch | Normal handlers | No nested dispatch | Revalidate or invalidate cached addressed events | Exit old poll on Detached or Unavailable, suppress all old callbacks and accesses |
@@ -4869,8 +4883,12 @@ lifetime is `unavailable` and sets it `live`. Every fresh attachment starts `liv
 
 ### Controller retirement and fault actions
 
-Nordic nRF5x, RP2350, RP2040 B2 and SAMD21 retire in place. RP2040 B0/B1 and every WCH controller
-use [controlled detach](#controlled-detach-when-in-place-retirement-does-not-qualify).
+Nordic nRF5x, RP2350, RP2040 B2 and SAMD21 retire in place. RP2040 B0/B1 use
+[controlled detach](#controlled-detach-when-in-place-retirement-does-not-qualify) at every
+fall. A WCH controller whose in-place path H21 and H22 have selected retires in place unless
+the function's bulk IN has output in flight at a fall, or USBHS meets its OUT tripwire at
+either edge, and uses controlled detach then; until that selection it detaches at every fall,
+as RP2040 B0/B1 do ([WCH retirement](#wch-retirement-without-a-fence)).
 A local timeout detects a broken or unproven ownership transfer. It never authorizes
 packet-memory access. A fallback that merely stops foreground polling would leave a
 live SIE able to serve an old packet. Shut off the entire USB function first, before
@@ -4883,9 +4901,9 @@ that still lack an ownership grant.
 | RP2350 and RP2040 B2, `port/raspberrypi/rp2xxx/src/hal/usb.zig` | In place. **IN** is retired under EP_ABORT, set while AVAILABLE is set and held until EP_ABORT_DONE within the deadline. DONE is the grant: a transaction in progress, with its STATUS writeback, has ended, and further accesses NAK. Resample the buffer control after the grant. The host took the packet if AVAILABLE reads 0 or its BUFF_STATUS bit is set, which can precede the writeback. W1C that bit alone and write the control with the PID kept if the packet was taken and flipped back if not, so the next write flips it once, and with STALL as the halt says; then release EP_ABORT. **OUT is never aborted**: EP_ABORT held on an armed, un-halted bulk OUT listen ACKs the host's packet and discards it with DATA_SEQ_ERROR (observed on RP2040 B2; not described in RP2040 datasheet Table 429). An empty listen holds nothing of the old session and is kept as the replacement. A completed buffer is scrubbed: wait within the deadline for a STATUS writeback that its BUFF_STATUS bit preceded, W1C that bit alone, then arm an empty listen at the saved capacity with the next PID and the halt, its fields settled before AVAILABLE. **Kept-listen attribution**: an empty OUT listen kept across the boundary whose completion is written back before the boundary's SETUP dispatch ends belongs to the old session and is scrubbed when the dispatch returns; one written back later belongs to the new session. The host sends the new session's OUT only after it has seen the request's status, which is published inside the dispatch. Check for a latched bus reset when acquiring each direction, after the grant and after each publication. `ep_writev` copies to DPRAM and directly arms it. The flash-reset status owner is EP0-only, with no deferred bulk IN queue. [RP2040 datasheet §§4.1.2.7.4, 4.1.2.8.2–3, 4.1.4, E2](https://datasheets.raspberrypi.com/rp2040/rp2040-datasheet.pdf) and [RP2350 datasheet §§12.7.2.1, 12.7.3.7.4, 12.7.3.8.2–3, 12.7.5](https://datasheets.raspberrypi.com/rp2350/rp2350-datasheet.pdf). | Every abort or writeback fence that times out holds USBCTRL in reset before the panic, so the host sees a detach and nothing touches DPRAM after the failed fence. The manuals tie DONE to idle without a numeric DONE bound; the deadline is one frame (1,000 µs). The reset is `resets.reset_block(.only(.usbctrl))`, the controller reset used by `Polled.deinit`, applied without first calling `on_bus_reset`, `ep_close_all` or reading/rewriting DPRAM. It stops the SIE and resets PULLUP_EN. A panic handler that breaks and loops is then safe for the bus. [RP2040 §§2.14, 4.1.4 MAIN_CTRL/SIE_CTRL](https://datasheets.raspberrypi.com/rp2040/rp2040-datasheet.pdf), [RP2350 §§7.5.3 RESETS.RESET, 12.7.5 MAIN_CTRL/SIE_CTRL](https://datasheets.raspberrypi.com/rp2350/rp2350-datasheet.pdf). |
 | RP2040 B0/B1, same HAL | Controlled detach. RP2040-E2 says not to use EP_ABORT on these revisions, and an endpoint disable cannot qualify IN withdrawal: an armed buffer can still be rewritten by STATUS. The port reads CHIP_ID.REVISION and sets `retire_by_detach` before attachment. [RP2040 datasheet §§4.1.2.8.2–3, 4.1.4, RP2040-E2](https://datasheets.raspberrypi.com/rp2040/rp2040-datasheet.pdf). | The retire asserts and holds RESETS.RESET.USBCTRL, which stops the SIE and clears PULLUP_EN, and returns `Detached`. A whole-controller stop passed its check on the bench (observed on RP2040). Poll does no MMIO while the lifetime is detached, and after the detach hold it drops the old flash-reset owner in RAM and runs `init` again ([Reacquiring the controller after detach](#reacquiring-the-controller-after-detach)). An unexpected fence failure elsewhere uses the same reset before panic. |
 | Nordic nRF5x, `port/nordic/nrf5x/src/hal/usbd.zig` | In place. **IN** ([Nordic IN retirement guard](#nordic-in-retirement-guard)): drop a deferred `in_pending[i]` packet, a zero-length one included, which poll would otherwise load after the SETUP. Disarm the endpoint with nrfx's abort sequence: write 0x7B6 + 2·(n − 1) to USBD+0x800, then OR bit 1 into USBD+0x804 ([nrfx v4.7.1 `drivers/src/nrfx_usbd.c` `usbd_ep_abort`](https://github.com/NordicSemiconductor/nrfx/blob/v4.7.1/drivers/src/nrfx_usbd.c); the PS does not document these registers), leaving EPINEN on. Wait a 100 µs guard: the disarm stops later IN tokens from taking the packet, but a transaction already on the wire still completes, and its ACK latched up to 47.2 µs after the disarm (observed on nRF52840). Then W1C the endpoint's EPDATASTATUS IN bit if set (the host took the packet before the disarm or during the guard: its toggle has moved once, only its completion is dropped), clear ENDEPIN, and read the bit again: set, it is an ACK later than the guard, which stops the function and returns `Detached` (a tripwire; the guard's bound is what excludes a late ACK). Otherwise clear `in_busy` and write STALL again if halted. Never write DTOGGLE or EPINEN: EPINEN off and on alone left a loaded packet to be sent in most trials, and a pending read on a disabled endpoint can fail as stalled ([Disabled endpoints can answer as stalled](#disabled-endpoints-can-answer-as-stalled)) (both observed on nRF52840). **Reconfiguration** ([Nordic guard on reconfiguration](#nordic-guard-on-reconfiguration)): `ep_close_all` turns every data endpoint's EPINEN and EPOUTEN bit off, disarms every IN endpoint, waits the same 100 µs guard once, and only then W1Cs the data endpoints' EPDATASTATUS bits; `ep_open` then disarms, W1Cs and enables an endpoint with no wait of its own. **OUT**: note whether the status bit was already latched and read the toggle (DTOGGLE selected with Nop, then read, as nrfx's `nrf_usbd_dtoggle_get` does). Turn EPOUTEN off and wait a 100 µs guard: a packet on the wire when EPOUTEN goes off latched up to 47.2 µs later, and read before it lands it would be copied twice (observed on nRF52840). A host OUT that arrives inside the guard can fail as stalled (observed on nRF52840), and what the host does next is untested ([Disabled endpoints can answer as stalled](#disabled-endpoints-can-answer-as-stalled)). Then W1C and count a packet that landed, clear ENDEPOUT, release the slot through SIZE.EPOUT, and read the status again for a later one. Each released packet moves the OUT toggle once. A toggle that moved with no late packet seen, or two packets latched through the disabled endpoint, leaves ownership unknown: stop the function (`teardown`) and return `Detached`. Otherwise forget the HAL's copied packet, write STALL again if halted, restore EPOUTEN and publish one empty listen; the toggle is never reset. The endpoint takes a whole packet whatever replacement length is asked for, as `ep_listen` does. Whether a STALL survives EPxEN off and on is not documented, so the port writes it again. A USBRESET or USBREMOVED event at entry, after each step or around publication returns `Unavailable`. [nRF52840 PS v1.11 §§6.35.6, 6.35.8, 6.35.10, 6.35.12–13](https://www.mouser.com/datasheet/3/926/1/nRF52840_PS_v1.11.pdf). | The healthy stop is the whole function: `USBD.teardown` (USBPULLUP off, ENABLE off), the detach hold, then a fresh startup. A stop the port makes on its own, such as a refused submission on an open idle endpoint, tells core through `on_bus_reset` on the next poll, as after VBUS loss. A stop inside `ep_retire` returns `Detached`, and core retires the configuration itself. A missing EasyDMA END resets the system where `run_easydma` detects it, with Cortex-M AIRCR.SYSRESETREQ and barriers as in `hal/radio/ble.zig:nvic_system_reset`, so quarantine never relies on a future poll or VBUS loss. |
-| WCH USBFS, `port/wch/ch32v/src/hals/usbfs.zig` | Controlled detach (`retire_by_detach` set at init): no bench evidence qualifies an in-place fence on this controller. `ep_retire` stops the function at the first call and never returns `Unavailable`. | R8_USB_CTRL = RST_SIE \| CLR_ALL with DEV_PU_EN clear, INT_EN = 0 and every INT_FG bit cleared ([CH32FV2x_V3x RM v2.5 §23.2.1.1 and Table 23-2, §§23.2.1.2, 23.2.1.5](https://www.wch-ic.com/downloads/CH32FV2x_V3xRM_PDF.html)). The reset stays held until fresh init; no endpoint DMA buffer is rewritten. |
-| WCH USBHS, `port/wch/ch32v/src/hals/usbhs.zig` | Controlled detach, as USBFS. It also exits every SETUP route (standalone SETUP_ACT, SETUP_ACT co-latched with a bulk TRANSFER, and TRANSFER with TOKEN_SETUP) without a TRANSFER release or OUT restore. | USB_CTRL = RST_SIE \| CLR_ALL for the 10 µs reset interval, then USB_CTRL = 0: the SIE released with DMA off and DEV_PU_EN clear. INT_EN = 0 and every INT_FG bit cleared, SETUP_ACT included ([CH32FV2x_V3x RM v2.5 §§22.2.1.1, 22.2.1.2, 22.2.1.8](https://www.wch-ic.com/downloads/CH32FV2x_V3xRM_PDF.html)). The SIE is not held in reset through the hold: PB6/PB7 switch to USBIO mode only after RB_UC_RESET_SIE is cleared ([CH32F/V20x_V30x_V31x RM V2.2 §22.2.1.1](https://www.wch-ic.com/downloads/CH32FV2x_V3xRM_PDF.html)), and with the reset held at full speed D+ and D− stayed high (J) through the hold, never SE0, so the host kept the device and the next open failed (observed on CH32V307). Released, the lines read SE0 through the hold and every detach was followed by a bus reset and a configuration (observed on CH32V307). The sequence is WCH's own disable, `USBHS_Device_Init(DISABLE)` in the [SimulateCDC example](https://github.com/openwch/ch32v307/blob/8b3699d9e4eafc3102e382b74266a1165a2bb584/EVT/EXAM/USB/USBHS/DEVICE/SimulateCDC/User/USB_Device/ch32v30x_usbhs_device.c#L194-L196). With DMA off the SIE writes no endpoint buffer during the hold; fresh init resets the SIE again. |
-| WCH PMA USBD, `port/wch/ch32v/src/hals/usbd.zig` | Controlled detach, as USBFS. | CNTR.FRES set with every interrupt mask clear, ISTR cleared, then `usb_port_set(false)` to remove the pull-up ([CH32FV2x_V3x RM v2.5 §21.2.2 item 3, §§21.3.1, 21.3.2](https://www.wch-ic.com/downloads/CH32FV2x_V3xRM_PDF.html)). FRES stays set until fresh init; no PMA payload is touched. |
+| WCH USBFS, `port/wch/ch32v/src/hals/usbfs.zig` | `retire_by_detach` set at init. No bench evidence qualifies an in-place fence on this controller, so `ep_retire` never withdraws an armed packet: with the bulk IN's `tx_busy` set at the IN call it stops the function and returns `Detached`; otherwise both calls retire in place, writing only an endpoint at NAK, and return `Unavailable` at a latched BUS_RST. H21 and H22 select that path on CH32V30x; CH32V20x keeps the stop at every fall until they pass there; with `Config.retire_in_place` false, `ep_retire` stops the function at every fall ([WCH retirement](#wch-retirement-without-a-fence)). | R8_USB_CTRL = RST_SIE \| CLR_ALL with DEV_PU_EN clear, INT_EN = 0 and every INT_FG bit cleared ([CH32FV2x_V3x RM v2.5 §23.2.1.1 and Table 23-2, §§23.2.1.2, 23.2.1.5](https://www.wch-ic.com/downloads/CH32FV2x_V3xRM_PDF.html)). The reset stays held until fresh init; no endpoint DMA buffer is rewritten. |
+| WCH USBHS, `port/wch/ch32v/src/hals/usbhs.zig` | As USBFS, selected in place by H21 and H22 at both speeds. In place, it adds the OUT scrub under a held TRANSFER that the hook's own INT_FG and INT_ST read attributes to the bulk OUT, and the OUT tripwire, which stops the function, whenever the toggle has moved and that read does not attribute it. A stop also exits every SETUP route (standalone SETUP_ACT, SETUP_ACT co-latched with a bulk TRANSFER, and TRANSFER with TOKEN_SETUP) without a TRANSFER release or OUT restore. | USB_CTRL = RST_SIE \| CLR_ALL for the 10 µs reset interval, then USB_CTRL = 0: the SIE released with DMA off and DEV_PU_EN clear. INT_EN = 0 and every INT_FG bit cleared, SETUP_ACT included ([CH32FV2x_V3x RM v2.5 §§22.2.1.1, 22.2.1.2, 22.2.1.8](https://www.wch-ic.com/downloads/CH32FV2x_V3xRM_PDF.html)). The SIE is not held in reset through the hold: PB6/PB7 switch to USBIO mode only after RB_UC_RESET_SIE is cleared ([CH32F/V20x_V30x_V31x RM V2.2 §22.2.1.1](https://www.wch-ic.com/downloads/CH32FV2x_V3xRM_PDF.html)), and with the reset held at full speed D+ and D− stayed high (J) through the hold, never SE0, so the host kept the device and the next open failed (observed on CH32V307). Released, the lines read SE0 through the hold and every detach was followed by a bus reset and a configuration (observed on CH32V307). The sequence is WCH's own disable, `USBHS_Device_Init(DISABLE)` in the [SimulateCDC example](https://github.com/openwch/ch32v307/blob/8b3699d9e4eafc3102e382b74266a1165a2bb584/EVT/EXAM/USB/USBHS/DEVICE/SimulateCDC/User/USB_Device/ch32v30x_usbhs_device.c#L194-L196). With DMA off the SIE writes no endpoint buffer during the hold; fresh init resets the SIE again. |
+| WCH PMA USBD, `port/wch/ch32v/src/hals/usbd.zig` | As USBFS, selected in place by H21 and H22: the stop with the bulk IN's `tx_busy` set (an armed STAT_TX VALID, or a CTR_TX not yet served), otherwise in place, writing only an endpoint whose STAT is NAK, under `Masked`, with `Unavailable` at ISTR RESET. | CNTR.FRES set with every interrupt mask clear, ISTR cleared, then `usb_port_set(false)` to remove the pull-up ([CH32FV2x_V3x RM v2.5 §21.2.2 item 3, §§21.3.1, 21.3.2](https://www.wch-ic.com/downloads/CH32FV2x_V3xRM_PDF.html)). FRES stays set until fresh init; no PMA payload is touched. |
 | SAMD21, `port/microchip/samd21/src/hal/usb.zig` | In place. Take the bank back, IN by clearing BK1RDY and OUT by setting BK0RDY, and wait a 100 µs guard for a transaction already on the wire. Then the CPU owns the bank. **IN**: TRCPT1 set means the host took the packet and the hardware moved the toggle. Clear means it did not, and the toggle stays. **OUT**: drop a received packet and TRCPT0. The replacement listen is noted, and its bank opens when the SETUP dispatch has returned, so it gets no packet of the old session ([samd21-usb.md](samd21-usb.md#withdrawal)). The global NAK of this controller does not hold data endpoints and takes no part in this. | `CTRLB.DETACH` at once, then `CTRLA.SWRST` and the start sequence at the end of the pass, with the pull-up off for more than 2 ms. Only a fault does this, for example a submission on an armed bank. |
 | STM32F103 | The example uses its own `usb_internals` and `usb_ll`, outside core's DeviceController. | Its separate PMA EP0 and CDC lifetimes are outside this design. |
 
@@ -5226,6 +5244,271 @@ the host results and no `-32` completion in `usbmon`, and every late ACK below 1
 longest recorded. Then run H12's close/reopen with a host read pending across the first rise
 from Initial and a write in the poll that dispatches it.
 
+### WCH retirement without a fence
+
+The three WCH controllers have no handshake that ends an IN transaction in progress and
+reports whether the host took the packet: nothing like RP2xxx's EP_ABORT and EP_ABORT_DONE, or
+Nordic's disarm with its guard ([Controller retirement and fault actions](#controller-retirement-and-fault-actions)).
+Their candidate fences ([Retirement qualification probes](#retirement-qualification-probes)) are
+not qualified, so no WCH HAL withdraws an armed IN packet in place. A withdrawal is needed only
+when an IN packet is armed. Once its in-place path is selected, `ep_retire` on these controllers stops the function and
+returns `Detached` in two cases: the IN call finds the CDC function's bulk IN with **output in
+flight**, or on USBHS the OUT call meets its tripwire (a moved toggle that it cannot attribute
+to a held TRANSFER, [In-place retirement](#in-place-retirement)). Otherwise it retires both
+directions in place and returns success, or `Unavailable` at a latched bus reset.
+
+The fence-qualification rule of [Retirement qualification probes](#retirement-qualification-probes)
+governs a fence: a write that takes away from the SIE an endpoint it can still serve. An
+in-place path that never writes such an endpoint has no fence to qualify and is not subject to
+that rule. This one rests instead on hypotheses O1 and O2 ([Open questions](#open-questions)),
+which H21 and H22 test on each controller. The selection is per controller, as the open
+question's fallbacks are:
+
+| Controller | Until H21 and H22 pass on it | Once both pass | Selected |
+| --- | --- | --- | --- |
+| USBFS | The stop at every fall. O2 rests here on the poll's INT_ST attribution, which the manual does not give, and a failed O2 keeps this selection until the SETUP route can see the OUT | In place, as below | In place on CH32V30x: H21 and H22 pass on the CH32V307. The stop at every fall on CH32V20x, where the same HAL drives the USBFS block and these runs have not been made, until both pass there |
+| USBHS | The stop at every fall. The runs must pass at both speeds | In place, as below | In place: H21 and H22 pass on the CH32V307 at both speeds |
+| USBD (PMA) | The stop at every fall. O1 has the S3 question to settle on a bulk endpoint | In place, as below | In place: H21 and H22 pass on the CH32V203 |
+
+A failed O1 on any controller keeps its stop at every fall. Each HAL selects through its
+`in_place_retirement` constant, the default of `Config.retire_in_place`, which is true once its
+runs pass; USBFS chooses it at compile time from the chip family. H21 and H22 run with
+`Config.retire_in_place` set, and the host tests cover both values. The rest of this section describes the in-place selection.
+
+#### Output in flight
+
+The IN call has output in flight when the HAL's `tx_busy` is set for the endpoint passed in:
+a packet that `ep_writev` armed, a zero-length one included, whose IN completion the HAL has not
+served. No other state takes part. CDC's staged bytes and an owed ZLP that is not yet submitted
+are software; `retire` drops them. The WCH HALs keep no deferred data IN: `ep_writev` arms a
+data endpoint before it returns. USBD defers only an EP0 IN across a hold (`release_then_in`).
+Only this function's bulk IN counts. The CDC notification IN and other functions' endpoints are
+not looked at, although a detach still ends them all ([Controlled detach](#controlled-detach-when-in-place-retirement-does-not-qualify)).
+
+| Controller | Arm (the only write that lets the endpoint send) | Completion | Idle at the check |
+| --- | --- | --- | --- |
+| USBFS, `hals/usbfs.zig` | `ep_writev` writes UEP_T_LEN, sets `tx_busy`, then writes UEP_TX_CTRL with RES ACK at the current T_TOG (CH32FV2x_V3x RM v2.5 §§23.2.2.7–8) | `handle_in`, from the IN TRANSFER, clears `tx_busy` and writes RES NAK with the next T_TOG | RES NAK written by firmware: `handle_in`, `ep_open`, `ep_close_all` or the reset branch |
+| USBHS, `hals/usbhs.zig` | As USBFS (RM v2.5 §§22.2.2.8–9) | As USBFS. `handle_in` also writes NAK to a data endpoint whose `tx_busy` is clear | As USBFS |
+| USBD (PMA), `hals/usbd.zig` | `ep_writev` writes the PMA and COUNT_TX, sets `tx_busy`, then `Epr.arm` sets STAT_TX VALID (RM v2.5 §21.3.6) | The SIE sets STAT_TX NAK and CTR_TX at a successful IN (§21.2.2); `handle_in` clears `tx_busy` and settles NAK | STAT_TX NAK |
+
+**Why the check is race-free.** `tx_busy` is written only in foreground: by `ep_writev`, the IN
+completion handler, `ep_open`, `ep_close_all` and the reset branch. The check runs inside SETUP
+dispatch in the same poll, so none of them can run between the check and its outcome. The USBD
+gate service (vector 36 and 35, through `irq_share.dispatch`) writes no STAT, COUNT, DTOG or
+endpoint state; it only moves CTR bits into the pending sets ([Code map](#code-map)). `tx_busy`
+is set before the arm write and cleared only after the completion has been served. The SIE moves
+a data IN endpoint only from armed to completed: on USBFS and USBHS RES is a firmware field
+(RM v2.5 §§22.2.2.9, 23.2.2.8), and on USBD the SIE writes STAT_TX only from VALID to NAK
+(§21.2.2). It never moves one from idle to armed (hypothesis O1 in
+[Open questions](#open-questions)). So:
+
+- **`tx_busy` clear.** The endpoint answers every IN token with NAK and holds no packet. It stays
+  that way until the next firmware arm, which belongs to the phase being installed. Every packet
+  armed before it has completed, and its completion handler accounted for it once, so the data
+  toggle agrees with the host's (USB 2.0 §8.6).
+- **`tx_busy` set.** Either the packet is armed and not taken, or the host took it and the HAL
+  has not served the completion yet. The second case happens when the poll serves the SETUP
+  first: USBD's `handle_ctr` serves the lowest endpoint first, so EP0's SETUP comes before a bulk
+  CTR_TX latched with it, and USBHS's SETUP_ACT branch runs before a bulk TRANSFER latched with
+  it. Both cases detach, so the check never reads an endpoint register, and it does not matter
+  whether the SIE completes the packet just before or just after the check.
+
+The check can err only towards a detach. A packet the host took whose completion is still
+latched costs a re-enumeration that an in-place path could have avoided. The session is still
+retired correctly.
+
+#### The packet the host is reading at the fall
+
+Bus transactions are serial (USB 2.0 §§5.3, 8.5), so when the fall's SETUP is dispatched, every
+IN transaction before it has ended, with or without the host's ACK.
+
+| Bulk IN at the dispatch | Outcome |
+| --- | --- |
+| Idle, host read pending | In place. The host's IN tokens get NAK (USB 2.0 §8.4.5), before the fall and after it. Closed arms no data IN (Session entry points: `write` discards and `flush` queues nothing), so the old read sees no further byte. The first packet armed after the rise is new-session data. An old read still pending at the rise could take it, which the host contract already forbids: the host joins old requests before the rise ([Boundary and host contract](#boundary-and-host-contract)) |
+| Armed, not taken | Detach. The SIE reset or forced reset discards the packet, and the host never receives it. The old handle sees the device removed |
+| Taken, completion not yet served | Detach. The bytes are with the host's consumer, as for any byte already copied to a host buffer |
+| Sent, host's ACK lost on the wire | `tx_busy` stays set: detach. The fresh attachment starts both toggles at DATA0, so the [link-fault limit](#boundary-and-host-contract) does not apply to this IN |
+
+#### In-place retirement
+
+The OUT call runs first ([`retire`](#session-events--phases): OUT, then IN), and every OUT case
+below is in place, so a WCH OUT call returns success or `Unavailable`, except for the USBHS
+tripwire. The IN call then decides. When it stops the function, the OUT's replacement listen is
+destroyed with everything else. This is the hook's "whole-controller stop after partial
+retirement" ([Endpoint retirement hook](#endpoint-retirement-hook)).
+
+**IN, nothing in flight.** No register write. The endpoint is already idle at NAK, at the
+toggle its last completion left. Return success; CDC marks the endpoint writable.
+
+**OUT.** The listen is kept: the hook never writes the response of an armed listen. It acts
+only where the endpoint is software-owned. On USBFS that is at NAK by firmware. On USBHS it is
+at NAK by firmware, or under a held TRANSFER that the hook's own read of INT_FG and INT_ST
+attributes to this endpoint, whose INT_BUSY busy-NAKs every following transaction (RM v2.5
+§22.2.1.1). On USBD it is at the STAT_RX NAK the SIE set at completion (§21.2.2).
+
+| OUT state at the call | USBFS | USBHS | USBD (PMA) |
+| --- | --- | --- | --- |
+| Reported, not consumed (`rx_armed` clear; in an open CDC endpoint every unarmed state is a reported packet, and `rx_last_len` holds its length, zero for a ZLP) | The endpoint is at NAK, written by `handle_out`. Clear `rx_last_len` and arm one listen as `ep_listen` does, at the current R_TOG | As USBFS. The arm records `rx_armed_toggle` | At NAK, settled by `handle_out`. Clear `rx_last_len` and arm as `ep_listen` does (`Btable.set_rx_count`, `Epr.arm`) |
+| Armed, nothing accepted | Keep; no write | Keep; no write (R_TOG equals `rx_armed_toggle`) | Keep; no write (CTR_RX clear in EPR and in the pending set, read masked) |
+| Armed, a packet accepted and not reported | Not seen at the check: under INT_BUSY a TRANSFER latched before the SETUP is served before the SETUP's own TRANSFER, and data tokens are busy-NAKed while the SETUP's TRANSFER is held (§23.2.1.1; observed on CH32V307 in [WCH control-write guard](#wch-control-write-guard)). This assumes that the poll's INT_ST read for the held bulk TRANSFER names the bulk OUT and not the SETUP accepted under it. INT_ST describes the current transaction (§23.2.1.6), so that is hypothesis O2 | R_TOG differs from `rx_armed_toggle` (AUTO toggle, §22.2.2.10; the test `handle_out` uses). The hook then reads INT_FG and INT_ST and makes the test `retire_setup_data_transfer` makes: `setup_data_transfer` is `.watching`, INT_FG TRANSFER is set, and INT_ST names this endpoint with an OUT token. Only then does it take the held TRANSFER as this packet's and scrub under that hold: write RX_CTRL ACK at R_TOG with AUTO, set `rx_armed_toggle` to R_TOG, and set `setup_data_transfer` to `.retire`, so the dispatch's tail releases the TRANSFER without dispatching it. In every other case it writes nothing, stops the function and returns `Detached` (the tripwire). A moved toggle without that attribution is an expected case, not a fault: INT_ST is overwritten by later transactions (§22.2.1.9), and when a SETUP_ACT is co-latched with the packet's TRANSFER while INT_ST names EP0, the poll releases that TRANSFER as EP0's without serving it. No TRANSFER of this endpoint is then held, so an RX_CTRL read-modify-write could race a live ACK, and `.retire` could clear another endpoint's completion. A SETUP reported through TRANSFER/TOKEN_SETUP leaves `setup_data_transfer` `.inactive` and takes the tripwire too. That INT_ST still names the held transaction at the hook's read is part of hypothesis O2 | CTR_RX set, in EPR or in the pending set (read masked). STAT_RX is NAK. `Epr.clear_ctr_rx`, which also clears the pending bit, then `Epr.arm` RX VALID. DTOG_RX keeps the SIE's toggle |
+
+In every case the data sequence is preserved: a scrubbed packet's toggle stays advanced, as the
+host's is, and an arm uses the current toggle. WCH HALs provide no `ep_set_stall`, so core
+answers halt requests on their endpoints with a request error (`DeviceInterface.set_halt`
+returns `NotSupported` without `ep_set_stall`). No data endpoint is ever halted, and the hook's halt rules have no
+case here.
+
+**Attribution.** An OUT completion that the HAL reports after the hook returns belongs to the
+phase being installed. At a fall that phase is Closed, which drains and discards every packet,
+old or not. At a rise every old OUT transaction comes before the rise's SETUP transaction on the
+bus, because the host joins old requests before it sends the rise. Its completion has therefore
+latched before the dispatch began. The check finds it in register state (USBHS R_TOG, USBD
+CTR_RX or the pending set; on USBHS one the hook cannot attribute to a held TRANSFER trips the
+tripwire) or already reported (USBFS, and any controller whose poll served it
+before the SETUP). A packet accepted between the check and the end of the dispatch is a host
+that broke the contract. A new-session OUT follows the rise's status. This is the RP2xxx
+kept-listen rule ([Controller retirement and fault actions](#controller-retirement-and-fault-actions)),
+with the boundary at the check instead of at the dispatch's return: on USBD the status IN is
+armed outside any hold ([WCH control-write guard](#wch-control-write-guard), Answer), so a
+check at the dispatch's return could scrub a new OUT.
+
+**Reset.** Each call reads the reset latch (USBFS and USBHS INT_FG BUS_RST, USBD
+`istr_is_reset`) at entry and after its last register write. A latched reset returns
+`Unavailable`, and the call writes nothing more. The existing tails then exit the poll
+([Exiting a revoked SETUP](#exiting-a-revoked-setup), dispatch table). A reset that latches after
+the IN call's last read is the reply-publication case there.
+
+**Which edges can detach.** Output in flight is possible only at a fall. A rise from Closed
+finds IN idle, because the fall left it idle and Closed arms nothing. The USBHS OUT tripwire
+can stop the function at either edge, a rise from Closed included: an old OUT whose TRANSFER
+an earlier poll released unserved leaves the same moved toggle with no TRANSFER held. It marks
+a completion the hook cannot attribute, not a session state, and detaching is the conservative
+answer. A rise from Initial calls no hook: CDC keeps the pre-DTR stream
+at that rise on a `retire_by_detach` port. On WCH, Initial begins at a configuration's start,
+after configuration retirement has set every data endpoint to NAK at DATA0 and dropped its HAL
+state (`ep_open`, `ep_close_all`), so the stream holds no earlier session's data. A retirement
+there could find the stream's IN armed, and the open would then re-enumerate the device.
+
+#### WCH in-flight phases
+
+| Phase | Hardware doing | Entered by | Left by | Owner |
+| --- | --- | --- | --- | --- |
+| Service | Ordinary bulk service; an armed IN or OUT can complete | Init, a successful edge, fresh attachment | `ep_retire` from SETUP dispatch | Foreground poll and the SIE |
+| Deciding | The SIE can complete an armed packet; firmware writes nothing on the endpoint until the case is known | Entry to each `ep_retire` call | Reset latched: `Unavailable`. In-place path not selected, at a fall: Stopped at the first call. IN with `tx_busy`: Stopped. USBHS OUT tripwire (a moved toggle that the hook's INT_FG and INT_ST read does not attribute to a held TRANSFER of this endpoint): Stopped. Otherwise In place | HAL, inside SETUP dispatch |
+| In place | OUT: an optional arm of a software-owned endpoint, or on USBHS a scrub under a held TRANSFER that the hook's read attributes to this endpoint. IN: nothing | Deciding with nothing in flight and no tripwire | Return success, or `Unavailable` at the post-write reset read | HAL |
+| Stopped | SIE held in reset (USBFS), SIE reset and released with DMA off (USBHS), or FRES (USBD); pull-up off, interrupts masked | `stop` from the IN call, from the USBHS OUT tripwire at either edge, or from the first call at a fall while the in-place path is not selected | Hold expiry, then fresh init in poll ([Reacquiring the controller after detach](#reacquiring-the-controller-after-detach)) | HAL poll |
+
+#### WCH in-flight ownership
+
+| Field | Written by | Read by | Guard |
+| --- | --- | --- | --- |
+| `tx_busy` (bulk IN) | `ep_writev`, `handle_in`, `ep_open`, `ep_close_all`, reset branch, fresh init | `ep_retire`'s decision, `ep_writev` | Foreground only; the decision runs in SETUP dispatch, serialized with them |
+| `rx_armed`, `rx_last_len` | `ep_listen`, `handle_out`, `ep_readv`, `ep_retire` (OUT), configuration and reset paths | Same | Foreground only |
+| `rx_armed_toggle` (USBHS) | `ep_listen`, `ep_retire` scrub | `handle_out`, `ep_retire` | Foreground only |
+| R_TOG, RES (USBFS, USBHS) | Firmware; the SIE advances R_TOG under AUTO at an accepted OUT | HAL | Written by the hook only at NAK, or on USBHS under a held TRANSFER that INT_FG and INT_ST attribute to this endpoint |
+| EPR CTR_RX, STAT_RX, DTOG_RX (USBD) | SIE at completion; HAL; the gate service moves CTR_RX into `rx_pending` | HAL, masked | `Masked` around the read of EPR and the pending set, and around each write (`Epr.clear_ctr_rx`, `Epr.arm`) |
+| `setup_data_transfer` (USBHS) | Poll's SETUP_ACT branch; `ep_open`, `ep_close_all`, `ep_retire` scrub set `.retire` | Poll after `handle_setup`; `ep_retire`'s attribution test (`.watching`) | Foreground only |
+| INT_FG TRANSFER, INT_ST (USBHS) | SIE; the poll W1Cs TRANSFER | Poll; `ep_retire`'s attribution test | The hook only reads them. A later transaction overwrites INT_ST (RM v2.5 §22.2.1.9), so a moved toggle that the read does not attribute is the tripwire |
+| `detached` hold, `core_stale` | `stop`, fresh init | Poll | Foreground only |
+
+#### WCH in-flight events × phases
+
+| Event | Service | Deciding | In place | Stopped | Cleared |
+| --- | --- | --- | --- | --- | --- |
+| Bulk IN ACK | Completion served by `handle_in` | `tx_busy` still set: detach whether the ACK lands before or after the read | Impossible: IN is at NAK with no packet | Discarded by the reset | Its TRANSFER or CTR_TX is cleared by the stop, or by the next poll's ordinary pass if no stop follows |
+| Bulk OUT accepted, before the SETUP | Ordinary completion | Found by the OUT case table (USBHS toggle, USBD CTR_RX), or already reported (USBFS). USBHS without an attributable held TRANSFER: the tripwire | Scrubbed or consumed before publication | Discarded | USBHS: the dispatch tail's TRANSFER release, or the stop at the tripwire; USBD: `Epr.clear_ctr_rx` before the arm |
+| USBHS: an accepted OUT's TRANSFER released as EP0's | The poll W1Cs it unserved when SETUP_ACT is co-latched with it and INT_ST names EP0 (`retire_ep0_transfer`) | The toggle has moved with no attributable TRANSFER: the tripwire | Not reached | Entered by the tripwire | Already cleared by the poll |
+| Bulk OUT accepted during the dispatch | Ordinary | USBFS: busy-NAKed. USBHS: under a held TRANSFER busy-NAKed, otherwise seen as above. USBD: seen if before the read | Reported after the dispatch to the new phase (Attribution) | Discarded | By the ordinary completion path |
+| Bus reset | Reset branch | `Unavailable`, nothing written | `Unavailable` at the post-write read | Not visible: the pull-up is off and interrupts are masked until fresh init | Next poll's reset branch |
+| New SETUP during the dispatch | Ordinary EP0 rules | Left latched; no nested dispatch | Left latched | Discarded | Next poll, under the EP0 rules |
+| USBD gate service | Moves CTR bits to the pending sets | The masked read sees EPR and the pending set together | Each write is masked | Detached by `stop` (`irq_share.detach`) | By the HAL, never by the service |
+
+#### WCH in-flight entry points × phases
+
+| Entry point | Service | Deciding | In place | Stopped |
+| --- | --- | --- | --- | --- |
+| `ep_retire` (IN) | Decide | Same call | Same call | Returns `Detached` (`detached` already set) |
+| `ep_retire` (OUT) | Decide | Same call | Same call | Returns `Detached` |
+| `ep_writev`, `ep_listen`, `ep_readv` | Ordinary | Not reachable: SETUP dispatch is inside the poll and CDC calls none of them between its two hook calls | Not reachable | `ep_writev` returns 0 on a revoked interface. CDC calls `ep_listen` and `ep_readv` only in an eligible session, and a revoked lifetime makes `session()` report Fault |
+| `poll` | Ordinary | Not reentered | Not reentered | Holds, then fresh init |
+| `ep_open`, `ep_close_all` | Configuration contract | Not reachable | Not reachable | Not called; core retires in software |
+
+#### WCH in-flight timing budget
+
+| Quantity | Value | Source | Used in |
+| --- | --- | --- | --- |
+| Decision and in-place work | No wait; a fixed number of register accesses per call, inside SETUP dispatch before its status | USB 2.0 §9.2.6.4 allows 50 ms for a request with no data stage | `ep_retire` |
+| Detach hold | Unchanged: more than 2 ms on USBFS and USBHS, 20 ms on USBD | [Timing budget](#timing-budget) | `usb_detach.Hold` |
+| OUT latch before the next SETUP | The SIE sets CTR_RX (USBD) or advances R_TOG (USBHS) at the end of the accepted transaction, before the host's next transaction | RM v2.5 §§21.2.2, 22.2.2.10; hypothesis O2 | Attribution |
+
+#### WCH in-flight spec rules
+
+| Clause | Rule | Host test |
+| --- | --- | --- |
+| USB 2.0 §8.4.5 | An idle IN answers NAK, and the edge arms nothing for the old session | Idle fall in place, IN registers unchanged |
+| USB 2.0 §8.6 | Toggles are preserved in place; a detach restarts both at DATA0 | In-place toggle checks, scrub keeps the advanced toggle |
+| USB 2.0 §5.8.3 | A full packet's ZLP is software until armed, and an armed ZLP is output in flight | Armed ZLP detaches, owed ZLP retires in place |
+
+#### WCH in-flight host tests
+
+On the HAL fakes in `port/wch/ch32v/src/hals/usbfs.zig`, `usbhs.zig` and `usbd.zig`, driving the
+real poll with `usb_detach.testing.Probe`, as the existing controlled-detach tests do. Every
+case but "Selection not set" runs with the HAL's in-place selection set.
+
+| Case | Stimulus | Today's code | Required |
+| --- | --- | --- | --- |
+| Idle fall | Open, IN idle, OUT armed empty; fall | Detaches | Success; Closed; no endpoint register write; no pull-up change; generation advanced |
+| Fall with IN armed | Open, data or ZLP armed; fall | Detaches | `Detached`; stop register state as today; no old completion |
+| Fall with IN taken, completion unserved | USBD: CTR_TX of the bulk IN co-latched with the SETUP. USBHS: bulk IN TRANSFER co-latched with SETUP_ACT | Detaches | `Detached` |
+| Fall with a reported OUT unread | `on_rx` reported, CDC not read: once a data packet, once a ZLP | Detaches | Success; one listen armed at the same toggle in both cases; the old bytes never read; a later OUT in Closed is drained |
+| Rise from Closed with an old OUT latched | USBFS: the old OUT's TRANSFER latched before the SETUP's own TRANSFER, so the poll serves it first and the Closed drain consumes it. USBHS: R_TOG moved, with SETUP_ACT co-latched with the bulk OUT's held TRANSFER and INT_ST naming it. USBD: CTR_RX set or moved into the pending set by the gate service. Then the first new OUT after status | Rise from Closed never reached (the fall detached) | No delivery of the old packet; the toggle stays advanced; the new OUT is delivered once |
+| USBHS tripwire, TRANSFER/TOKEN_SETUP route | Toggle moved, with the SETUP reported through TRANSFER/TOKEN_SETUP (`setup_data_transfer` `.inactive`); at a fall and at a rise from Closed | Detaches | `Detached`; no RX_CTRL write before the stop |
+| USBHS tripwire, INT_ST names another endpoint | Toggle moved, with SETUP_ACT co-latched with a held TRANSFER while INT_ST names EP0; again with INT_ST naming the CDC notification IN, and a second function's OUT | Detaches | `Detached`; no RX_CTRL write and no `.retire` before the stop |
+| USBHS toggle moved, no TRANSFER held | An earlier poll released the bulk OUT's TRANSFER as EP0's (SETUP_ACT co-latched, INT_ST naming EP0, that SETUP dropped as unstable); then a standalone SETUP_ACT carries the edge with INT_FG TRANSFER clear; at a fall and at a rise from Closed | Detaches | `Detached`; no RX_CTRL write and no `.retire` before the stop |
+| Reset at either call | BUS_RST or ISTR RESET at entry, and after the OUT arm | `Detached` | `Unavailable`; nothing written after the read; the next poll's reset branch retires the runtime |
+| Rise from Closed does not detach | Sequence of a fall, writes while Closed, then a rise, with no USBHS tripwire condition | Fall detaches | Rise succeeds with no stop |
+| Selection not set | Each HAL with the selection cleared: idle fall | Detaches | `Detached` at the first call, as today |
+| Two CDC functions | A's IN idle and B's IN armed; A falls | Detaches | Success; B untouched |
+| Close record | 1200-baud fall in place, then one with output in flight | Counted, detached | Both counted, the first with the runtime still configured |
+
+#### WCH in-flight hardware tests
+
+Both run with the in-place selection set. A controller whose runs pass gets its selection set
+in the HAL ([WCH retirement](#wch-retirement-without-a-fence)).
+
+| Test | Target and stimulus | Expected result |
+| --- | --- | --- |
+| H21 | USBD on a CH32V203 board, USBFS and USBHS (both speeds) on the YD-CH32V307VCT6; Linux with `usbmon`, then Windows. (a) Close and reopen an idle terminal with a host read pending. (b) Close while the image writes without pause and the host does not read. (c) Close at swept delays after the device arms one tagged packet with a read pending | (a) No disconnect; the first new packet B arrives once and no old byte follows the fall. (b) Re-enumeration, and no byte of the old stream on the new handle before its open. (c) Each run either stays attached with the tagged packet delivered before the fall's SETUP in `usbmon`, or detaches; never stays attached with the tag after the fall |
+| H22 | Same boards. With DTR low (Closed), the host writes a tagged OUT A and raises DTR at swept delays after A's ACK, from back-to-back, then writes B after the rise status | A never reaches the application in Open; B arrives once; the next OUT is accepted at the right toggle (no silent drop as a duplicate). On USBHS a variant holds the TRANSFER interrupt that names the data IN endpoint while the host sends OUT to the CDC endpoint, and checks INT_ST and the OUT toggle: the attribution test must not pass on that OUT. Settles O2 on each controller |
+
+#### WCH in-flight prior art
+
+| Port | What it does at a DTR edge | Reused here | Why WCH differs |
+| --- | --- | --- | --- |
+| RP2040 B2, RP2350 | IN: EP_ABORT, then EP_ABORT_DONE, then the BUFF_STATUS reconciliation decides whether the host took the packet. OUT: never aborted; the listen is kept, and completions written back before the dispatch returns are scrubbed (kept-listen attribution) | The kept OUT listen and its attribution rule, with the boundary moved to the check (Attribution) | No WCH controller has an abort handshake; WCH needs no withdrawal for an idle IN, and detaches instead of withdrawing an armed one |
+| Nordic nRF5x | IN: disarm with EPINEN kept on, a 100 µs guard, a re-read for a late ACK. OUT: EPOUTEN off, a guard, a toggle check | The rule that a race the hook cannot account for stops the function | The WCH path takes no fence, so the fence-qualification rule ([Retirement qualification probes](#retirement-qualification-probes)) does not apply to it: it writes only an endpoint at NAK, or on USBHS one under a held completion that its own read attributes, and stops at the tripwire otherwise |
+| RP2040 B0, B1 | Stops the function at the first call, as each WCH controller does until H21 and H22 select its in-place path | The stop, the hold and the fresh init | B0 and B1 keep the stop at every fall; whether the idle-IN rule here would serve them too is not part of this design |
+| WCH configuration retirement (`ep_open`, `ep_close_all`) | Writes NAK at DATA0 to both directions under the SETUP dispatch's hold and drops the HAL state; USBHS sets `setup_data_transfer` to `.retire` from INT_ST | `retire_setup_data_transfer`'s release of a held TRANSFER without dispatch, for the USBHS scrub | Configuration retirement resets the toggles, which a session edge must not do (USB 2.0 §8.6) |
+
+#### What changes in code
+
+- `ep_retire` in `hals/usbfs.zig`, `hals/usbhs.zig` and `hals/usbd.zig`: the decision, the
+  OUT case table, the USBHS attribution test and tripwire, and the reset reads, selected by a
+  constant per HAL that is true once H21 and H22 pass on that controller, as they do on USBHS,
+  USBD and the CH32V30x USBFS; USBFS on CH32V20x keeps it false until they pass there; with
+  `Config.retire_in_place` false, the unconditional `stop` stays.
+- The init comments in the three HALs and the module comment of `hals/usb_detach.zig`, which
+  say that no WCH controller can retire a bulk endpoint in place.
+- The doc comments of `DeviceInterface.ep_retire` and `retire_by_detach` in `core/src/core/usb.zig`,
+  and the comment on the Initial exception in `CDC.set_control_line_state`, which says the
+  attachment began after the previous session's detach: on WCH, Initial can follow an in-place
+  session after a SET_CONFIGURATION.
+  `retire_by_detach` keeps its name and its effect on CDC (the pre-DTR stream kept at the first
+  rise) and is documented as "`ep_retire` can end a session by controlled detach": always on
+  RP2040 B0/B1, and on WCH at a fall with output in flight, at the USBHS OUT tripwire at either
+  edge, and at every fall while the in-place path is not selected.
+- The host tests above, in the three HALs and in `core/src/core/usb/drivers/CDC.zig`'s tests.
+
 ### Retirement qualification probes
 
 Use a firmware trace marker at fence acquire, completion reconciliation and rearm. The host
@@ -5235,7 +5518,10 @@ ownership sequence and a documented or derived bound on each enabled wait. An
 unobserved failure in a finite sweep alone does not qualify in-place retirement.
 For **each** probe that fails or cannot establish its bound, select [controlled
 detach](#controlled-detach-when-in-place-retirement-does-not-qualify) for that controller
-and run the fallback case in the host and hardware plan.
+and run the fallback case in the host and hardware plan. The rule governs a fence, a write
+that takes an endpoint from the SIE while it can still serve it. An in-place path that never
+writes such an endpoint is not subject to it; WCH's is selected by H21 and H22 instead
+([WCH retirement](#wch-retirement-without-a-fence)).
 
 The bench settled the selection in the controller table. On nRF52840 the IN disarm with
 EPINEN kept on and a 100 µs guard passed the r_in criterion at every swept offset; a sequence
@@ -5248,16 +5534,22 @@ packet NAKed through the fence; that needs a bus capture
 ([Disabled endpoints can answer as stalled](#disabled-endpoints-can-answer-as-stalled) gives the results).
 On RP2040 B2 EP_ABORT failed for an armed bulk OUT listen, so OUT is
 retired without it; on RP2040 B0/B1 the whole-controller stop passed and is the mechanism.
-No WCH probe has run, so every WCH controller detaches. nRF52833 has not been probed
+No WCH probe has run, so no WCH controller withdraws an armed IN packet: a fall with output in
+flight detaches, as does the USBHS OUT tripwire at either edge. Every other edge that calls the
+hook retires in place without a fence once H21 and H22 select that path on the controller, and
+detaches at every fall until then ([WCH retirement](#wch-retirement-without-a-fence)).
+The WCH rows below are candidate fences for withdrawing an armed IN, which this design does
+not use. A WCH probe that passes would let that controller retire an armed IN in place too;
+one that fails leaves the armed IN to the detach and does not change the in-place path. nRF52833 has not been probed
 separately; it shares the nRF52840 path until it is.
 
 | Controller | Firmware stimulus | Host action | Measurement and pass criterion |
 | --- | --- | --- | --- |
 | RP2040 B0 and B1 | Stage separate armed IN, OUT and halted real OUT cases. Exercise a direction-local endpoint-control disable and candidate bounded idle fence without EP_ABORT, then retire and restore the endpoint | Sweep bulk tokens and ACK completion around disable, including a token already started and continuous retries; reopen and clear halt in a separate run | Capture AVAILABLE, FULL, PID and BUFF_STATUS before and after the grant, plus STALL responses. Require a defensible bound for all pre-disable STATUS writebacks, no old arm served after the grant, no writeback after reuse, and correct next PID or DATA0 after clear. If endpoint disable gives no provable idle boundary, use USBCTRL reset and re-enumeration |
 | nRF52840 and nRF52833 (run on each) | Load A by EasyDMA, independently queue A in `in_pending` after wake timeout, and bank two old OUT packets. Exercise direction disable/re-enable with the proposed ownership test and capture ENDEPIN, EPDATASTATUS, SIZE.EPOUT and toggle | Sweep IN transactions before, during and after acquisition, both ACKed before the fence and never taken. Sweep an already-started old OUT transaction across EPOUTEN disable, EPDATASTATUS clear and SIZE.EPOUT release. Retry on re-enable and send two new OUT packets before foreground rearm | Require retirement of loaded and deferred IN (including ZLP), no old payload or publication on re-enable, exactly one accounting of the racing ACK, correct next PID and exactly two new OUT deliveries. Account for the racing old OUT once without reporting it in the next generation and verify a usable replacement listen. Measure the disable-to-last-ACK/latch/slot-fill bound, loaded-IN withdrawal and ACK cutoff on each part. Otherwise select USBD disable and re-enumeration |
-| WCH USBFS | Mark entry and release of SETUP TRANSFER under INT_BUSY. Retire an armed IN and an OUT with earlier completion. Observe endpoint response and length registers before W1C | Race IN and OUT across the held flag, then issue first new bulk tokens as the flag clears | Require NAK while fenced, one prior event accounted for, stable PID/length before publication and no lost completion or old payload. If a successful data token enters the held interval, select SIE reset and re-enumeration |
-| WCH USBHS | Exercise standalone SETUP_ACT, SETUP_ACT co-latched with a bulk TRANSFER, and TRANSFER with TOKEN_SETUP alone, including its own W1C and OUT restore tail. Instrument token, TOG, TOG_OK, response and flag access; force a busy NAK after the sampled completion | Sweep competing IN/OUT during all three SETUP paths and across rearm, at full and high speed, including retries that overwrite TOG_OK | Require no successful token through either fence during reconciliation, one attribution of the co-latched data event, old completion suppressed, new event retained, and correct next PID. If the standalone path gives no bounded fence at either speed, select SIE reset and re-enumeration |
-| WCH PMA USBD | Instrument STAT NAK, direction-local CTR/DTOG and PMA access. Use the PMA fixture to inject late addressed bulk CTR and opposite-direction CTR between register operations, then reproduce the window on hardware | Sweep IN ACK or OUT reception across the addressed STAT write and send unrelated traffic in the opposite direction before rearm | Require a bound from inhibit to stable PMA/CTR, no old callback, correct resulting PID and continued opposite-direction completion. If a late status update can invalidate the fence or touch reused PMA, select FRES/pull-up detach and re-enumeration |
+| WCH USBFS | Mark entry and release of SETUP TRANSFER under INT_BUSY. Retire an armed IN and an OUT with earlier completion. Observe endpoint response and length registers before W1C | Race IN and OUT across the held flag, then issue first new bulk tokens as the flag clears | Require NAK while fenced, one prior event accounted for, stable PID/length before publication and no lost completion or old payload. If a successful data token enters the held interval, an armed IN keeps the detach |
+| WCH USBHS | Exercise standalone SETUP_ACT, SETUP_ACT co-latched with a bulk TRANSFER, and TRANSFER with TOKEN_SETUP alone, including its own W1C and OUT restore tail. Instrument token, TOG, TOG_OK, response and flag access; force a busy NAK after the sampled completion | Sweep competing IN/OUT during all three SETUP paths and across rearm, at full and high speed, including retries that overwrite TOG_OK | Require no successful token through either fence during reconciliation, one attribution of the co-latched data event, old completion suppressed, new event retained, and correct next PID. If the standalone path gives no bounded fence at either speed, an armed IN keeps the detach |
+| WCH PMA USBD | Instrument STAT NAK, direction-local CTR/DTOG and PMA access. Use the PMA fixture to inject late addressed bulk CTR and opposite-direction CTR between register operations, then reproduce the window on hardware | Sweep IN ACK or OUT reception across the addressed STAT write and send unrelated traffic in the opposite direction before rearm | Require a bound from inhibit to stable PMA/CTR, no old callback, correct resulting PID and continued opposite-direction completion. If a late status update can invalidate the fence or touch reused PMA, an armed IN keeps the detach |
 
 ### Timing budget
 
@@ -5265,7 +5557,8 @@ separately; it shares the nRF52840 path until it is.
 | --- | --- | --- | --- |
 | CDC class work | Fixed number of state updates, up to two hook calls per edge, one bounded packet consume/rearm per Closed completion | CDC dispatch, existing fixed buffers | No EP0-status wait or unbounded drain loop |
 | RP2xxx B2/RP2350 acquisition | At most 1,000 µs per IN EP_ABORT and per OUT writeback wait | HAL deadline, DONE when idle, H8 for idle/suspended evidence | Assert and hold USBCTRL reset before fatal panic |
-| RP2040 B0/B1, WCH USBFS, USBHS and PMA USBD acquisition | None: the first retirement call stops the function | Controlled detach | Host re-enumerates before the new session |
+| RP2040 B0/B1 acquisition | None: the first retirement call stops the function | Controlled detach | Host re-enumerates before the new session |
+| WCH USBFS, USBHS and PMA USBD acquisition | None: no wait. A fixed number of register accesses per call, inside SETUP dispatch before its status. The IN call stops the function with output in flight, the USBHS OUT call at its tripwire at either edge, and the first call at every fall while the in-place path is not selected | [WCH retirement](#wch-retirement-without-a-fence); USB 2.0 §9.2.6.4 | After any of those stops, the host re-enumerates before the new session |
 | Nordic acquisition | IN: a 100 µs guard after the disarm, EPINEN kept on. OUT: a 100 µs guard after EPOUTEN off. Both are counted in DWT cycles at 64 MHz by the HAL's `wait_cycles`, whose read bound still waits the count out when the counter stops. At most 200 µs of guard per DTR edge, inside SETUP dispatch before its status. Existing EasyDMA/ForceNormal guards each cap polling at 2²⁰ register reads | A full-speed 64-byte bulk transaction takes at most 59.2 µs ([Nordic IN retirement guard](#nordic-in-retirement-guard), USB 2.0 §5.11.3); late IN ACK and late OUT latch observed on nRF52840 (Controller table); HAL `EASYDMA_WAIT_TURNS`, `WAKE_WAIT_TURNS`, PS v1.11 §§6.35.8, 6.35.12 and nRF52833 PS v1.7 §§6.33.8, 6.33.12 | A toggle the OUT guard cannot account for, or an IN ACK seen at the IN guard's re-read, stops the function. An unexpected missing END or unsafe access triggers system reset even in quarantine |
 | Nordic reconfiguration | 100 µs once per `ep_close_all` call that reaches the registers: SET_CONFIGURATION while configured (the same value included), SET_CONFIGURATION(0), and poll's reset branch with a configuration live. Inside SETUP dispatch before its status, or inside the reset branch. `ep_open` adds no wait. Counted by `wait_cycles` as the retirement guards are | The 59.2 µs transaction bound ([Nordic guard on reconfiguration](#nordic-guard-on-reconfiguration)); USB 2.0 §9.2.6.4 allows 50 ms for a standard request with no data stage, and §9.2.6.2 gives 10 ms of reset recovery before the host's first request | No tripwire: `ep_close_all` cannot fail, and a bit later than the guard is excluded by the bound, as for the IN retirement |
 | Controlled detach | Pull-up off for more than 2 ms, 20 ms on WCH PMA. RP2xxx counts microseconds of its timer from the stop. WCH reads HAL time (`hal.time.get_time_since_boot`, the SysTick or TIM2 time base selected at startup, [ch32v-startup.md](ch32v-startup.md)), floored, from the stop; startup must establish usable HAL time before USB init. Nordic counts 70 ticks of the HAL time RTC at 32768 Hz (PRESCALER never written) from the poll that sees ENABLE read 0, and applies the same hold at boot | USB 2.0 §7.1.7.3/Table 7-13 for TDDIS; HAL timer. A hold read in whole units ends only once two readings differ by more than the minimum. A time base that is not crystal-derived is sized for a clock up to 5 % fast: the Nordic RTC runs on the LFRC, calibrated once at `hal.time.init` and given as "32.768 kHz +/-500 ppm" with a frequency that "will be affected by variation in temperature" (nRF52840 PS v1.11, CLOCK), so a release at N ticks is more than N − 1 periods of such a clock after the sample; both WCH time bases count a clock derived from HCLK, which can come from the HSI | Host re-enumerates before the new session |
@@ -5443,16 +5736,18 @@ correct behavior, assert it alongside the new invariant.
 | Nordic late old OUT during retirement | Inject an ACKed old OUT in the Nordic fake for both parts at EPOUTEN disable, EPDATASTATUS clear and SIZE.EPOUT release, including a late status/slot update after a sampled clear. Account for that old packet once, never publish it in the new generation, and verify the replacement listen accepts new data |
 | Nordic loaded IN racing the retirement | The cases in [Nordic IN guard tests](#nordic-in-guard-tests): an ACK latched during the guard is accounted once with no callback, a stale bit never completes B1, EPINEN is never cleared, and an ACK after the guard stops the function |
 | Nordic two new OUT packets after retirement | Copy and report the first packet, ACK the second before foreground read rearms, and verify that it waits until the next listen. Deliver both exactly once in order |
-| Controlled detach | Force fallback in each HAL's real poll path with a SETUP plus old EP0, bulk and unrelated completions pending, including Nordic deferred IN. A register/buffer access sentinel after Detached rejects any old-transfer touch. Assert no EP0 reply, STALL, deferred load or old callback. In a two-CDC composite close A and re-enumerate, while B never raises DTR and resumes pre-DTR I/O on its new handles. Assert pull-up off before reuse, minimum detach interval, core identity invalidated at loss and advanced again at fresh configuration, no old completion or fabricated status, and a clean accepting rise on the reattached device. Verify that the fresh first rise itself does not detach. Reacquire each port through its supported fresh init/startup path, then enumerate again and transfer on both directions. On RP2xxx seed an old flash-reset target and status, verify software-only owner release and successful `Polled.init` without the ordinary deinit path or an old flash callback. On Nordic check no second HFXO acquisition; on WCH check no old control, pool or RX restore state |
+| Controlled detach | Force fallback (on WCH, a fall with the bulk IN armed, and on USBHS also the OUT tripwire) in each HAL's real poll path with a SETUP plus old EP0, bulk and unrelated completions pending, including Nordic deferred IN. A register/buffer access sentinel after Detached rejects any old-transfer touch. Assert no EP0 reply, STALL, deferred load or old callback. In a two-CDC composite close A and re-enumerate, while B never raises DTR and resumes pre-DTR I/O on its new handles. Assert pull-up off before reuse, minimum detach interval, core identity invalidated at loss and advanced again at fresh configuration, no old completion or fabricated status, and a clean accepting rise on the reattached device. Verify that the fresh first rise itself does not detach. Reacquire each port through its supported fresh init/startup path, then enumerate again and transfer on both directions. On RP2xxx seed an old flash-reset target and status, verify software-only owner release and successful `Polled.init` without the ordinary deinit path or an old flash callback. On Nordic check no second HFXO acquisition; on WCH check no old control, pool or RX restore state |
 | Port events | RP2xxx fake injects BUFF_STATUS before AVAILABLE writeback and fresh completion after rearm. Nordic OUT-flow/DMA fakes separate copied A and local B. WCH USBFS fake checks INT_BUSY through SETUP. USBHS fake covers standalone SETUP_ACT, SETUP_ACT co-latched with bulk TRANSFER, and TRANSFER/TOKEN_SETUP alone at retirement, TOG_OK overwrite and both speeds. Reuse the EP0 prerequisite PMA fixture for late addressed bulk CTR and opposite-direction CTR preservation |
 
 The controller runs the hardware plan after implementation. Record board and silicon revision,
 host OS/driver/terminal, SETUP and status ownership, PID sequence, callback order, and tagged
 A/B payloads in both directions. Run CDC qualification across all controllers before enabling
-the common behavior. For H11–H14 exercise controlled detach by forcing that selection and
+the common behavior: the fence probes where a controller takes a fence, and on WCH H21 and H22,
+which select the in-place path ([WCH retirement](#wch-retirement-without-a-fence)). For H11–H14 exercise controlled detach by forcing that selection and
 measure pull-up-off time, old handle invalidation and clean re-enumeration, including a
 composite image with traffic on a non-CDC function. Run each numbered test's in-place
-cases where the corresponding probe qualifies the mechanism. On USBD (PMA), terminal open and
+cases where the corresponding probe qualifies the mechanism, and on WCH where H21 and H22 have
+selected it. On USBD (PMA), terminal open and
 close cycling with the foreground kept away from `poll` after each control read is H18 of the
 [merged-stage hardware test](#merged-stage-hardware-test). An open there depends on the SETUP
 that follows GET_LINE_CODING being answered
@@ -5462,9 +5757,9 @@ that follows GET_LINE_CODING being answered
 | --- | --- | --- |
 | H11 | Pico 2 W (RP2350) and XIAO RP2040 (record revision). Close/reopen with A in flight both ways, a max-size old IN/ZLP, old OUT retries after fall, and B immediately after rise status. Exercise fall while halted, halt in Closed with OUT held, read/rearm under halt, and injected OUT abort timeout with IN still armed | No A in the new generation and exactly one B. An empty real halted listen gives STALL, and the first packet after clear is DATA0. Record H3's unarmed halt interval separately. Fault injection stops both directions and removes the pull-up before panic. Hold USBCTRL reset through the disconnect interval. In the detach run, demonstrate successful RP2xxx reacquisition and enumeration after releasing the old flash-reset owner without normal deinit. Qualify B0/B1 on separate silicon before the common release |
 | H12 | Seeed XIAO nRF52840, plus nRF52833 separately. Repeat close/reopen with copied and hardware OUT slots, loaded IN, deferred data and deferred ZLP from a wake timeout. Sweep a racing old OUT across EPOUTEN disable, EPDATASTATUS clear and SIZE.EPOUT release. After rise send two new OUT packets so the second is ACKed before foreground reads the first and rearms. Inject missing END and try IN while the old endpoint would still be armed. Run the IN guard re-run of [Nordic IN guard tests](#nordic-in-guard-tests). Reconfiguration: on the XIAO nRF52840, with a host read pending on the bulk IN, send a raw usbfs control SET_CONFIGURATION with the selected value ([Nordic guard on reconfiguration](#nordic-guard-on-reconfiguration)), sweeping its delay against the device's IN load, then load B1 | Both old OUT slots retire. Account for any racing old ACK once without a new-generation callback, and verify the replacement listen still works. No host read or write fails as stalled during an IN retirement. Deferred and loaded IN never escape after retirement. Both new OUT packets arrive once in order. Controller-wide reset takes both directions offline before serving again. Across the reconfiguration B1 completes once at every delay; a host read may fail with EPIPE there, followed in usbmon by CLEAR_FEATURE(ENDPOINT_HALT) to the IN endpoint, after which the next reads work and nothing arrives twice. B1 arrives once at the host; where an EPIPE recovery kills a read URB, record from usbmon whether B1's IN completion came before the kill |
-| H13 | If available, Nano CH32V203 for PMA/USBFS where routed, and YD-CH32V307VCT6 for USBHS. Record the actual board, peripheral and both USBHS speeds. Repeat A/B close/reopen, exercise USBHS standalone SETUP_ACT, SETUP_ACT co-latched with bulk TRANSFER, and TRANSFER/TOKEN_SETUP alone, USBFS busy NAK, and PMA late addressed bulk CTR while preserving opposite-direction CTR. Inject a failed ownership grant | Each controller preserves completion attribution/PID, isolates both directions on failed acquisition, and delivers B once. A run on one WCH peripheral cannot qualify the others |
+| H13 | If available, Nano CH32V203 for PMA/USBFS where routed, and YD-CH32V307VCT6 for USBHS. Record the actual board, peripheral and both USBHS speeds. Repeat A/B close/reopen, exercise USBHS standalone SETUP_ACT, SETUP_ACT co-latched with bulk TRANSFER, and TRANSFER/TOKEN_SETUP alone, USBFS busy NAK, and PMA late addressed bulk CTR while preserving opposite-direction CTR. The WCH in-place path takes no ownership grant; force each of its stops instead: a fall with the bulk IN armed, and on USBHS the OUT tripwire | Each controller preserves completion attribution/PID, isolates both directions at each stop, and delivers B once. A run on one WCH peripheral cannot qualify the others |
 | H14 | Linux, Windows and macOS. Ordinary close/reopen, Linux with shortened drain timeout and pending reads, and explicit DTR control after joining old requests. Capture a successful close with observed fall, an unchanged-DTR close, and force a DTR clear to fail before dispatch followed by DTR-high. On the XIAO nRF52840, race a write against a DTR fall so that its OUT reaches the OUT retirement guard and fails, then reopen and write again | Record Linux old-TX retries and possible IN before withdrawal separately. Only the observed fall followed by accepted rise qualifies reopen. Failed clear can leave high DTR and make the new high request succeed at the same level with no retirement. Verify no new traffic before rise status in qualified cases. After the raced fall, record how the host recovered the pipe (CLEAR_FEATURE seen or not), and require the first new write to arrive whole on each host |
-| H20 | QT Py CH32V203 behind the UF2 loader (`uf2_selftest`) and Circuit Playground Bluefruit, from Linux and Windows, starting the image again after each entry. In order: open the port at 115200 and close it. Open at 115200 and close, then open at 1200 and close; on the QT Py the image reads the record under the third configuration of that sequence, after the one closed at 115200 and the one closed at 1200. Open at 1200 and close, idle and while the image is printing a report line. On the Bluefruit, also open at 1200, then close and at once reopen at 115200 while a report line is printing | The 115200 close alone does not enter. Each sequence with a 1200-baud close enters the loader or bootloader once: after a 115200 close, after a reopen, and on the QT Py after the close re-enumerated the device. An entry shows that the open raised DTR, since only a fall from Open counts |
+| H20 | QT Py CH32V203 behind the UF2 loader (`uf2_selftest`) and Circuit Playground Bluefruit, from Linux and Windows, starting the image again after each entry. In order: open the port at 115200 and close it. Open at 115200 and close, then open at 1200 and close; on the QT Py run this sequence idle, where each close retires in place, and again while the image prints without pause and the host has stopped reading before each close, where each close re-enumerates and the image reads the record under the third configuration of the sequence, after the one closed at 115200 and the one closed at 1200. Open at 1200 and close, idle and while the image is printing a report line. On the Bluefruit, also open at 1200, then close and at once reopen at 115200 while a report line is printing | The 115200 close alone does not enter. Each sequence with a 1200-baud close enters the loader or bootloader once: after a 115200 close, after a reopen, and on the QT Py both after an in-place close and after the close re-enumerated the device. An entry shows that the open raised DTR, since only a fall from Open counts |
 
 ## Prior art
 
@@ -5600,6 +5895,21 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 
 ## Open questions
 
+- **WCH in-flight hypotheses.** [WCH retirement](#wch-retirement-without-a-fence)
+  rests on two. O1: a WCH data endpoint at NAK stays inert. The SIE never moves a data IN at
+  NAK to armed, and never accepts a bulk OUT into an endpoint at NAK. The manual gives RES and
+  STAT_TX/STAT_RX as firmware fields that the SIE sets to NAK only at a completion
+  (CH32FV2x_V3x RM v2.5 §§21.2.2, 21.3.6, 22.2.2.9–10, 23.2.2.8–9). The acknowledged OUT at
+  STAT_RX NAK (S3) was observed on EP0 under a SETUP hold, not on a bulk endpoint. O2: an
+  OUT that completes before a SETUP is visible to the retirement in that SETUP's dispatch. On
+  USBHS it is visible as R_TOG against `rx_armed_toggle`; the scrub also needs the hook's INT_ST
+  read to name the transaction its held TRANSFER reports, and a toggle it cannot attribute
+  stops the function (the tripwire). On USBD it is visible as CTR_RX in the EPR or
+  the pending set. On USBFS it is visible because the poll serves the OUT's TRANSFER first,
+  which needs the poll's INT_ST read for that TRANSFER to name the bulk OUT and not the SETUP
+  accepted under it (§23.2.1.6). H21 and H22 test both, and until both pass on a controller
+  it keeps the detach at every fall. A failed O1 keeps that controller there. A failed O2 on USBFS does the same until the SETUP route
+  can see the OUT.
 - **WCH PMA status-write hypotheses.** The settle rule rests on S1 and S2 of
   [WCH PMA endpoint status writes](#wch-pma-endpoint-status-writes): that the SIE
   reads STAT only after it decodes a token's endpoint, and that PMAOVR and ERR leave STAT

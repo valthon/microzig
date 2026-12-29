@@ -175,8 +175,8 @@ pub const DeviceInterface = struct {
         /// IN endpoint is given null and returns idle. No callback is made for a retired
         /// packet. Called only from SETUP dispatch in the port's poll.
         ///
-        /// A port that cannot retire in place stops the whole function and returns
-        /// `Detached` (see `retire_by_detach`). Required by CDC.
+        /// A port that cannot retire the endpoint in place stops the whole function and
+        /// returns `Detached` (see `retire_by_detach`). Required by CDC.
         ep_retire: ?*const fn (*DeviceInterface, types.Endpoint, ?types.PacketLength) RetireError!void = null,
         signal_resume: ?*const fn (*DeviceInterface) RemoteWakeupError!void = null,
         /// The device hands the data stage of a control write to the controller, packet by
@@ -214,8 +214,12 @@ pub const DeviceInterface = struct {
     /// (USB 2.0 §5.6.5), and halt requests for them are refused.
     isochronous: EndpointSet = .{},
     configuring: bool = false,
-    /// Set by the port before attachment: `ep_retire` cannot retire in place on this
-    /// controller and stops the function at the first call instead.
+    /// Set by the port before attachment: `ep_retire` can end a session by controlled
+    /// detach. On RP2040 B0/B1 it always does, at the first call. On WCH it does at a
+    /// fall with output in flight, at the USBHS OUT tripwire at either edge, and at every
+    /// fall while the controller's in-place path is not selected ("WCH retirement without
+    /// a fence" in docs/design/usb-device.md). On such a controller CDC keeps the pre-DTR
+    /// stream at the first rise from Initial and calls no hook there.
     retire_by_detach: bool = false,
     /// Whether this configuration's endpoints are still usable (`Lifetime`).
     lifetime: Lifetime = .live,
