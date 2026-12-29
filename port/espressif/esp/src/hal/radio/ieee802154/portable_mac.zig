@@ -555,6 +555,14 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             if (register_bench) self.bench_terminal = target;
         }
 
+        /// Coexistence benches: how long after its ACK's terminal sample a STOP was issued.
+        pub inline fn bench_note_ack_stop(self: *Self, terminal_sample: u64) void {
+            if (bench_diagnostics) {
+                const longest = &self.coexistence.diagnostics.ack_stop_max_us;
+                longest.* = @max(longest.*, @as(u32, @truncate(self.clock() -% terminal_sample)));
+            }
+        }
+
         pub fn recover_coex_break(self: *Self, state: *core.State, stop_cutoff: u64, closing: bool) linksection(".iram1.esp154") bool {
             if (!self.coexistence.break_due) return true;
             self.coexistence.break_due = false;
@@ -1109,6 +1117,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 if (events.own_ack or events.rx_abort or events.watchdog or self.reached(deadline))
                     return self.read(state, .ack);
             }
+        }
+
+        pub inline fn stop_early(self: *Self) void {
+            self.issue_stop(null);
         }
 
         inline fn issue_stop(self: *Self, issued_at: ?*u64) void {

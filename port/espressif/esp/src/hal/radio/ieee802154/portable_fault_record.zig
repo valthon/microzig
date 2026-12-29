@@ -11,12 +11,15 @@ const core = @import("portable_core.zig");
 const Operation = @import("portable_queue.zig").Operation;
 
 /// Root decl `esp_ieee802154_fault_record` opts in; the coexistence bench
-/// root decl implies it. Host tests choose it per configuration.
+/// root decl implies it, unless the image sets the root decl
+/// `esp_ieee802154_no_fault_record`: the record's copies slow the path to our
+/// own ACK's STOP. Host tests choose it per configuration.
 pub const enabled = if (builtin.is_test)
     @hasDecl(@import("portable-host-options"), "fault_record") and @import("portable-host-options").fault_record
 else
     @hasDecl(@import("root"), "esp_ieee802154_fault_record") or
-        @hasDecl(@import("root"), "esp_ieee802154_coex_bench");
+        (@hasDecl(@import("root"), "esp_ieee802154_coex_bench") and
+            !(@hasDecl(@import("root"), "esp_ieee802154_no_fault_record") and @import("root").esp_ieee802154_no_fault_record));
 
 /// The check that raised a fault. A site keeps its value across edits: new
 /// sites append, and a retired site keeps its value reserved.

@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
         std.process.fatal("-Dcoex_fault=live requires -Dcoex_isolation=contended", .{});
     const coex_public_temperature = b.option(bool, "coex_public_temperature", "Keep public ownership of TSENS in the register bench") orelse true;
     const coex_inject_mask_us = b.option(u32, "coex_inject_mask_us", "bench_coex_shared_reset: spin this long under the interrupt mask once in every parked reset, after the pulse and before restore, or before every pulse with -Dcoex_inject_before_pulse (default 0, off)") orelse 0;
+    const coex_fault_record = b.option(bool, "coex_fault_record", "coexistence benches: keep the 802.15.4 fault record (default true). Without it our own ACK is stopped as fast as in an ordinary image") orelse true;
     const coex_fault_record_cost = b.option(bool, "coex_fault_record_cost", "coexistence benches: count the 802.15.4 fault record's per-frame cost in CPU cycles and print it at the end of the run") orelse false;
     const coex_fault_record_inject = b.option(bool, "coex_fault_record_inject", "coexistence pair self-tests: end the scored traffic with one TX the 802.15.4 terminal watchdog faults, and print the fault record; other images ignore it") orelse false;
     const coex_irq_load = b.option(bool, "coex_irq_load", "selftest_coex_wifi_ieee802154: measure the 802.15.4 interrupt load beside Wi-Fi instead of scoring traffic; needs a UDP echo peer") orelse false;
@@ -1937,6 +1938,7 @@ pub fn build(b: *std.Build) void {
                 options.addOption(bool, "public_temperature", coex_public_temperature);
                 options.addOption(u32, "inject_mask_us", if (shared_reset_bench) coex_inject_mask_us else 0);
                 options.addOption(bool, "inject_before_pulse", shared_reset_bench and coex_inject_before_pulse);
+                options.addOption(bool, "fault_record", coex_fault_record);
                 options.addOption(bool, "fault_record_cost", coex_fault_record_cost);
                 options.addOption(bool, "irq_load", coex_irq_load and std.mem.eql(u8, example.name, "selftest_coex_wifi_ieee802154"));
                 // Only the pair self-tests run the injected TX; other images ignore the option.

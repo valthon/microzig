@@ -150,6 +150,8 @@ var device: portable.Radio = .{};
 const register_bench = std.mem.eql(u8, options.suite, "bench_coex_register_ownership");
 const admission_bench = std.mem.eql(u8, options.suite, "bench_coex_startup_admission");
 pub const esp_ieee802154_coex_bench = {};
+/// `-Dcoex_fault_record=false`: time the driver without its fault record.
+pub const esp_ieee802154_no_fault_record = @hasDecl(options, "fault_record") and !options.fault_record;
 /// `-Dcoex_fault_record_cost`: count the fault record's per-frame cost in
 /// MPCCR cycles and print it at the end of the run.
 pub const esp_ieee802154_fault_record_cost = @hasDecl(options, "fault_record_cost") and options.fault_record_cost;
@@ -226,6 +228,9 @@ noinline fn finish(result: anyerror!void) ?[]const u8 {
     if (result) |_| {} else |_| report_remaining_peer_evidence();
     report_remaining_network_evidence();
     report_characterization();
+    std.log.info("COEX own_ack_stop run={d} max_us={d} limit_us={d}", .{
+        options.run, device.coex_diagnostics().ack_stop_max_us, portable.Radio.ack_stop_limit_us,
+    });
     if (esp_ieee802154_fault_record_cost)
         std.log.info("COEX fault_record_cost {f}", .{portable.Radio.fault_record.cost(&device)});
     result catch |err| {

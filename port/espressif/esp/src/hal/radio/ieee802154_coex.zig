@@ -130,6 +130,9 @@ pub const Diagnostics = struct {
     park_hold_retirements: u32 = 0,
     /// Shared reset bench: when the last park began, on the radio's public clock.
     park_start_us: u64 = 0,
+    /// Longest time from the sample that found our own ACK's terminal to its
+    /// STOP command. `ack_stop_limit_us` is the limit.
+    ack_stop_max_us: u32 = 0,
     park_process: u32 = 0,
     park_packet_latches: u13 = 0,
     isolate_fault: u8 = 0,

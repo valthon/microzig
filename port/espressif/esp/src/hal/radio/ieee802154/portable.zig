@@ -596,6 +596,7 @@ pub const Radio = struct {
             (if (self.state.data) |arm| arm.channel == channel else false);
     }
 
+    pub const ack_stop_limit_us = core.ack_stop_limit_us;
     pub const bench_fail_live_vote = common.bench_fail_live_vote;
     pub const bench_unexpected_trap = common.bench_unexpected_trap;
     pub const bench_report_panic = common.bench_report_panic;
