@@ -3,6 +3,7 @@ const microzig = @import("microzig");
 
 const SmpRole = @import("src/selftest_ble_smp_connection.zig").Role;
 const SmpMethod = @import("src/selftest_ble_smp_connection.zig").Method;
+const thread_commissioning = @import("src/thread_commissioning_protocol.zig");
 
 const MicroBuild = microzig.MicroBuild(.{
     .esp = true,
@@ -82,6 +83,11 @@ pub fn build(b: *std.Build) void {
         std.process.fatal("invalid smp_peer_address: expected aa:bb:cc:dd:ee:ff", .{}) else null;
     const ble_peer_name = b.option([]const u8, "ble_peer_name", "BLE central peer advertised name") orelse "H2-PEER";
     if (ble_peer_name.len == 0 or ble_peer_name.len > 31) @panic("ble_peer_name must be 1..31 bytes");
+    const thread_dataset = dataset_option(b, "thread_dataset", "thread_ble_commissioner: the active dataset it writes, as hex TLVs (default: a fixed test network)") orelse test_network;
+    const thread_dataset_2 = dataset_option(b, "thread_dataset_2", "thread_ble_commissioner: a second active dataset, for every other connection") orelse "";
+    const thread_ping_ms = b.option(u32, "thread_ping_ms", "thread_ble_commissioner: time between two reads of the state (10..60000, default 100)") orelse 100;
+    if (thread_ping_ms < 10 or thread_ping_ms > 60_000) std.process.fatal("-Dthread_ping_ms must be in 10..60000", .{});
+    const thread_reconnect_s = b.option(u32, "thread_reconnect_s", "thread_ble_commissioner: disconnect and connect again after this many seconds (default 0, stay connected)") orelse 0;
     const softap_ssid = b.option([]const u8, "softap_ssid", "SoftAP SSID (1..32 bytes)") orelse "microzig-softap";
     const softap_password = b.option([]const u8, "softap_password", "SoftAP WPA2 passphrase (8..63 printable ASCII bytes)") orelse "microzig-demo";
     if (softap_ssid.len == 0 or softap_ssid.len > 32)
@@ -173,14 +179,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(hci_event_tests).step);
-    // The 802.15.4 bench verdict oracles are std-only, so their tests run on
-    // the host; the firmware images that import them exclude test blocks.
+    // The 802.15.4 bench verdict oracles and the commissioning protocol are std-only, so their tests
+    // run on the host; the firmware images that import them exclude test blocks.
     for ([_][]const u8{
         "src/bench_close_sweep.zig",
         "src/bench_cca_occupied.zig",
         "src/bench_timing_verdict.zig",
         "src/energy_scan_verdict.zig",
         "src/rng_rank.zig",
+        "src/thread_commissioning_protocol.zig",
         "src/timed_launch_verdict.zig",
         "src/timed_rxafter_verdict.zig",
         "src/usj_hold_loss.zig",
@@ -1648,6 +1655,8 @@ pub fn build(b: *std.Build) void {
         .{ .ble = true, .name = "ble_scan", .file = "src/ble_scan.zig", .chips = &.{.esp32_c6}, .ble_options = true },
         .{ .ble = true, .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
         .{ .ble = true, .name = "ble_central", .file = "src/ble_central.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
+        // The central for thread_ble_commissioning, which has its own build function.
+        .{ .ble = true, .name = "thread_ble_commissioner", .file = "src/thread_ble_commissioner.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
         // Wi-Fi + BLE coexistence; its BLE peer is the XIAO ESP32-C6 build below.
         .{ .ble = true, .name = "selftest_coex_wifi_ble", .file = "src/selftest_coex_wifi_ble.zig", .chips = &.{.esp32_c6}, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         // ESP-NOW with BLE advertising in a Wi-Fi + BLE image; flash it on both boards.
@@ -1997,7 +2006,7 @@ pub fn build(b: *std.Build) void {
                 test_step.dependOn(&check.step);
             }
 
-            const ble_ram_image = c6_ble_scan or switch (target_enum) {
+            const ble_ram_image = c6_ble_scan or std.mem.eql(u8, example.name, "thread_ble_commissioner") or switch (target_enum) {
                 .esp32_c6 => std.mem.eql(u8, example.name, "selftest_coex_wifi_ble") or
                     use_coex_ble,
                 .esp32_h2 => std.mem.eql(u8, example.name, "selftest_ble_hci") or use_coex_ble,
@@ -2269,6 +2278,14 @@ pub fn build(b: *std.Build) void {
                 options.addOption(?u48, "peer_address", smp_peer_address);
                 fw.exe.root_module.addOptions("smp_options", options);
             }
+            if (std.mem.eql(u8, example.name, "thread_ble_commissioner")) {
+                const options = b.addOptions();
+                options.addOption([]const u8, "dataset", thread_dataset);
+                options.addOption([]const u8, "second_dataset", thread_dataset_2);
+                options.addOption(u32, "ping_ms", thread_ping_ms);
+                options.addOption(u32, "reconnect_s", thread_reconnect_s);
+                fw.exe.root_module.addOptions("commissioner_options", options);
+            }
             if (std.mem.eql(u8, example.name, "ble_mg24_peer")) {
                 fw.exe.root_module.addImport("bench", b.createModule(.{
                     .root_source_file = mz_dep.path("examples/silabs/efr32/src/ble_selftest_link.zig"),
@@ -2423,6 +2440,7 @@ pub fn build(b: *std.Build) void {
     add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size, antenna);
     add_openthread_examples(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker);
     add_openthread_wifi_bench(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, wifi_ssid, wifi_password, wifi_auth);
+    add_thread_ble_commissioning(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, stack_depth_checker, stacks.interrupt(true, .small));
 }
 
 /// OpenThread's command line as a Full and a Minimal Thread Device. The radio driver offers the
@@ -2462,12 +2480,7 @@ fn add_openthread_examples(
                 .image = desc.prefix,
             }) catch return;
             fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
-            fw.add_app_import("openthread_console", b.createModule(.{
-                .root_source_file = b.dependency("example_support", .{}).path("openthread_console.zig"),
-                .imports = &.{.{ .name = "lines", .module = b.createModule(.{
-                    .root_source_file = b.dependency("example_support", .{}).path("lines.zig"),
-                }) }},
-            }), .{});
+            fw.add_app_import("openthread_console", openthread_console(b), .{});
             // This layout keeps unwind tables in RAM, which the H2 is short of.
             fw.exe.root_module.unwind_tables = .none;
             if (target_enum == .xiao_esp32_c6) add_antenna_option(b, fw, antenna);
@@ -2566,6 +2579,69 @@ fn add_openthread_wifi_bench(
         install_image(mb, fw, app_size);
         mb.install_firmware(fw, .{ .format = .elf });
     }
+}
+
+/// A Thread node that a Bluetooth LE central commissions. It holds both radios, so it cannot offer CSL,
+/// which needs the radio at a set time.
+fn add_thread_ble_commissioning(
+    b: *std.Build,
+    mb: *MicroBuild,
+    selected: ?[]const u8,
+    app_partition_size: ?u32,
+    antenna: Antenna,
+    ram_placement_checker: *std.Build.Step.Compile,
+    stack_depth_checker: *std.Build.Step.Compile,
+    interrupt_stack_size: usize,
+) void {
+    const name = "thread_ble_commissioning";
+    if (selected) |pattern| if (std.mem.indexOf(u8, name, pattern) == null) return;
+    const optimize: std.builtin.OptimizeMode = .small;
+    const table = b.addWriteFiles().add(name ++ "_partitions.bin", &partition_table_with("openthread", 0x5000, 0x100000));
+    b.getInstallStep().dependOn(&b.addInstallFile(table, "firmware/" ++ name ++ "_partitions.bin").step);
+    for ([_]TargetEnum{ .esp32_h2, .esp32_c6, .xiao_esp32_c6 }) |target_enum| {
+        const desc = target_enum.get_target_desc(mb);
+        const fw = mb.add_firmware(.{
+            .name = b.fmt("{s}_{s}", .{ desc.prefix, name }),
+            .target = mb.ports.esp.with_portable_ieee802154_coex(desc.target),
+            .optimize = optimize,
+            .root_source_file = b.path("src/" ++ name ++ ".zig"),
+        });
+        const openthread = b.dependencyLazy("openthread", .{
+            .target = fw.exe.root_module.resolved_target.?,
+            .optimize = optimize,
+            .role = .ftd,
+            .cli = true,
+            .csl = false,
+            .sha256_block = true,
+            .p256_multiply = true,
+            // The radio archives bring their own.
+            .platform_printf = true,
+            .image = b.fmt("{s}_ble", .{desc.prefix}),
+        }) catch return;
+        fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
+        fw.add_app_import("openthread_console", openthread_console(b), .{});
+        fw.exe.root_module.unwind_tables = .none;
+        if (target_enum == .xiao_esp32_c6) add_antenna_option(b, fw, antenna);
+        fw.exe.root_module.strip = false;
+        fw.exe.link_emit_relocs = true;
+        const check = b.addRunArtifact(ram_placement_checker);
+        check.addFileArg(fw.exe.getEmittedBin());
+        check.addArgs(&.{ "--ble", "--shared-heap", "--radio-fatal" });
+        b.getInstallStep().dependOn(&check.step);
+        add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), "_interrupt29_handler_c", interrupt_stack_size);
+        // The task has 8 KiB. The security provider and the HCI transport are called through pointers.
+        add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), name ++ ".serve_ble", 7 * 1024);
+        install_image(mb, fw, app_partition_size);
+        mb.install_firmware(fw, .{ .format = .elf });
+    }
+}
+
+fn openthread_console(b: *std.Build) *std.Build.Module {
+    const support = b.dependency("example_support", .{});
+    return b.createModule(.{
+        .root_source_file = support.path("openthread_console.zig"),
+        .imports = &.{.{ .name = "lines", .module = b.createModule(.{ .root_source_file = support.path("lines.zig") }) }},
+    });
 }
 
 const ZigbeeChip = enum { esp32h2, esp32c6 };
@@ -2883,6 +2959,30 @@ fn add_antenna_option(b: *std.Build, fw: *MicroBuild.Firmware, antenna: Antenna)
     const options = b.addOptions();
     options.addOption(Antenna, "antenna", antenna);
     fw.exe.root_module.addOptions("antenna_options", options);
+}
+
+/// A network for tests only: its key is in this file. Channel 15, PAN ID 0x4d5a.
+const test_network = "\x0e\x08\x00\x00\x00\x00\x00\x01\x00\x00" ++ // active timestamp
+    "\x00\x03\x00\x00\x0f" ++ // channel
+    "\x35\x06\x00\x04\x00\x1f\xff\xe0" ++ // channel mask
+    "\x02\x08\x4d\x5a\x54\x45\x53\x54\x00\x01" ++ // extended PAN ID
+    "\x07\x08\xfd\x4d\x5a\x54\x45\x53\x54\x01" ++ // mesh-local prefix
+    "\x05\x10\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff" ++ // network key
+    "\x03\x0dMicroZig-Test" ++ // network name
+    "\x01\x02\x4d\x5a" ++ // PAN ID
+    "\x04\x10\xff\xee\xdd\xcc\xbb\xaa\x99\x88\x77\x66\x55\x44\x33\x22\x11\x00" ++ // PSKc
+    "\x0c\x04\x02\xa0\xf7\xf8"; // security policy
+comptime {
+    @setEvalBranchQuota(10_000);
+    std.debug.assert(thread_commissioning.is_active_dataset(test_network));
+}
+
+fn dataset_option(b: *std.Build, name: []const u8, description: []const u8) ?[]const u8 {
+    const text = b.option([]const u8, name, description) orelse return null;
+    const buffer = b.allocator.alloc(u8, text.len / 2) catch @panic("OOM");
+    const dataset = std.fmt.hexToBytes(buffer, text) catch std.process.fatal("-D{s} is not hex", .{name});
+    if (!thread_commissioning.is_active_dataset(dataset)) std.process.fatal("-D{s} is not a complete active dataset", .{name});
+    return dataset;
 }
 
 fn parse_mac(text: []const u8) ?u48 {

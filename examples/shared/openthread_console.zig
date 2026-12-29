@@ -18,6 +18,7 @@ const Lines = @import("lines").Lines;
 /// - `run_command(command: []const u8) bool` runs a command of the board. It returns false for any
 ///   other text.
 /// - `now_us() u64` is the time since boot.
+/// - `output_len: comptime_int`, optional, is the size of the output buffer in bytes.
 ///
 /// The state is in container variables, because OpenThread's command line writes through a bare
 /// function pointer.
@@ -50,7 +51,7 @@ pub fn CommandLine(comptime openthread: type, comptime Board: type) type {
         /// there is no connection at all, or while the connection awaits its first terminal, waits
         /// for the first one. A host that sends on a connection awaiting a terminal is that first one.
         pub const out = struct {
-            var buffer: [16 * 1024]u8 = undefined;
+            var buffer: [if (@hasDecl(Board, "output_len")) Board.output_len else 16 * 1024]u8 = undefined;
             var head: usize = 0;
             var len: usize = 0;
             /// The connection the queued text belongs to. Null while the text waits for a first one.
