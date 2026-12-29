@@ -69,22 +69,22 @@ pub fn Transmitter(comptime options: struct {
                 return microzig.interrupt.enter_critical_section();
             }
 
-            fn timeout(_: Registers, us: u32) time.Timeout {
+            pub fn timeout(_: Registers, us: u32) time.Timeout {
                 return .init(us);
             }
 
-            fn start_up(_: Registers) (clocks.Error || error{NoChannel})!void {
+            fn start_up(io: Registers) (clocks.Error || error{NoChannel})!void {
                 clocks.open_bus(.tcc0);
                 clocks.open_bus(.tcc1);
                 try clocks.connect(.TCC0_TCC1, .GCLK0);
 
-                try reset_control_timer(carrier);
+                try reset_control_timer(io, carrier);
                 carrier.WAVE.write_raw(2); // Normal PWM.
                 carrier.PER.write_raw(carrier_clocks - 1);
-                try reset_control_timer(unit_timer);
+                try reset_control_timer(io, unit_timer);
                 unit_timer.PER.write_raw(unit_clocks - 1);
-                try synchronize_control_timer(carrier);
-                try synchronize_control_timer(unit_timer);
+                try synchronize_control_timer(io, carrier);
+                try synchronize_control_timer(io, unit_timer);
 
                 channel = try dmac.claim();
                 pin.put(0);
@@ -106,13 +106,13 @@ pub fn Transmitter(comptime options: struct {
             }
 
             /// The buffer first, or it could still change the compare value.
-            fn clear_pulse(_: Registers) error{Timeout}!void {
-                try synchronize_control_timer(carrier);
+            fn clear_pulse(io: Registers) error{Timeout}!void {
+                try synchronize_control_timer(io, carrier);
                 carrier.CCB[1].write_raw(0);
-                try synchronize_control_timer(carrier);
+                try synchronize_control_timer(io, carrier);
                 carrier.CC[1].write_raw(0);
-                try synchronize_control_timer(carrier);
-                try synchronize_control_timer(unit_timer);
+                try synchronize_control_timer(io, carrier);
+                try synchronize_control_timer(io, unit_timer);
             }
 
             fn clear_overflow(_: Registers) void {
@@ -146,11 +146,11 @@ pub fn Transmitter(comptime options: struct {
                 unit_timer.CTRLA.write_raw(1 << 1);
             }
 
-            fn stop_timers(_: Registers) error{Timeout}!void {
+            fn stop_timers(io: Registers) error{Timeout}!void {
                 // They can have started just now.
-                try synchronize_control_timer(unit_timer);
+                try synchronize_control_timer(io, unit_timer);
                 unit_timer.CTRLA.write_raw(0);
-                try synchronize_control_timer(carrier);
+                try synchronize_control_timer(io, carrier);
                 carrier.CTRLA.write_raw(0);
             }
         };
@@ -356,20 +356,26 @@ fn synchronize_timer(timer: anytype) error{Timeout}!void {
     }
 }
 
-/// `timer` is a TCC.
-fn reset_control_timer(timer: anytype) error{Timeout}!void {
-    // DS 31.6.2.2 wants it disabled first.
-    try synchronize_control_timer(timer);
+/// `timer` is a TCC. `io` makes the time-outs, as in `Sender`.
+pub fn reset_control_timer(io: anytype, timer: anytype) error{Timeout}!void {
+    // DS 31.6.2.2 wants it disabled first. After a standby the other bits can stay set until this reset (ER 1.16.7).
+    const swrst_and_enable = 0b11;
+    try wait_for_bits(io, timer, swrst_and_enable);
     timer.CTRLA.write_raw(0);
-    try synchronize_control_timer(timer);
+    try wait_for_bits(io, timer, swrst_and_enable);
     timer.CTRLA.write_raw(1); // SWRST
-    try synchronize_control_timer(timer);
+    try wait_for_bits(io, timer, swrst_and_enable);
 }
 
-fn synchronize_control_timer(timer: anytype) error{Timeout}!void {
-    var timeout: time.Timeout = .init(synchronization_timeout_us);
+fn synchronize_control_timer(io: anytype, timer: anytype) error{Timeout}!void {
+    try wait_for_bits(io, timer, 0xffff_ffff);
+}
+
+/// Until these bits of `SYNCBUSY` are 0.
+fn wait_for_bits(io: anytype, timer: anytype, bits: u32) error{Timeout}!void {
+    var timeout = io.timeout(synchronization_timeout_us);
     var expired = false;
-    while (timer.SYNCBUSY.raw != 0) {
+    while (timer.SYNCBUSY.raw & bits != 0) {
         if (expired) return error.Timeout;
         expired = timeout.expired();
     }

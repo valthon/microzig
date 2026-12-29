@@ -44,6 +44,7 @@ Built:
 - `hal/rtc.zig` also has what `power` needs: `is_running`, `set_sleep_end`, `clear_sleep_end`, `has_sleep_end`,
   `slowest_rate` and `is_early_compare`.
 - `hal/dmac.zig`: `has_enabled_channel`, for a standby that DMA has to prevent.
+- `hal/infrared.zig` waits for less before it resets a TCC ([Errata](#errata)).
 - `hal/power.zig`: `sleep` with `.idle`, `Slept`, `Error`. `hal/power_steps.zig`: the order of its steps over a hardware
   type, which `hal/power_tests.zig` runs against a model.
 - `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start, and `SLEEPPRM` ([Startup](#startup)).
@@ -682,7 +683,7 @@ Each row names the file in `hal/` that has its tests. A test without a file is p
 | Count across resets, whether or not they take `INTFLAG` and `INTENSET` | measured, see [Record](#record) | `rtc_tests.zig`, with a model that drops them at a reset and one that keeps them: a reset at every access of every call and of the handler, with a wrap or a refresh at every point: the date is right or unset. The time away from 0 to 2 wraps against each phase of `mark`, with and without another reset in between: right or unset below three quarters of a wrap |
 | `mark` follows the count | | `rtc_tests.zig`: after every call, with another one from a handler between any two accesses, and after an alarm that was cleared, the compare still moves `mark` in each quarter |
 | A refresh does not end a sleep | | `power_tests.zig`: an idle goes on after it. Planned: a standby that is longer than a quarter of a wrap goes on after it; an alarm, a pin and `until` at the same moment still end it |
-| The synchronization bits of a TCC stick after a standby | ER 1.16.7 | `init` of the transmitter succeeds on a model with these bits set |
+| The synchronization bits of a TCC stick after a standby | ER 1.16.7 | `infrared_tests.zig`: the reset at the start of `init` succeeds on a model with these bits set |
 | Alarm | | `rtc_tests.zig`: `calibrate` to a faster and a slower rate, and `set_time` to both sides of it, move the compare |
 | A sleep leaves the alarm | | `power_tests.zig`: one that ends early leaves it armed or arms it at the old end |
 
