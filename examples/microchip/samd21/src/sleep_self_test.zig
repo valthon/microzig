@@ -311,9 +311,15 @@ fn sleep_until(end: u64) void {
     while (sleep(end, Nothing{}).reason != .deadline and get_us() < end) {}
 }
 
+/// `hal.time` at the next wrap of SysTick.
+fn next_wrap() u64 {
+    const offset = hal.time.get_offset();
+    return offset + ((get_us() - offset) / period_us + 1) * period_us;
+}
+
 /// Returns shortly after a wrap of SysTick, so that the next sleep has a period without one before it.
 fn sleep_until_wrap() bool {
-    const end = (get_us() / period_us + 1) * period_us;
+    const end = next_wrap();
     var timeout: hal.time.Timeout = .init(2 * period_us);
     while (get_us() < end) {
         _ = sleep(null, Nothing{});
@@ -714,7 +720,7 @@ const Reached = struct {
 fn check_wrap(ruler: Ruler) void {
     const first = stamp();
     for (0..32) |round| {
-        const boundary = (get_us() / period_us + 1) * period_us;
+        const boundary = next_wrap();
         // The call takes some hundred cycles until it stops the CPU.
         const distance = round * 64;
         while (hal.time.get_ticks() + distance < boundary * cycles_per_us) {}

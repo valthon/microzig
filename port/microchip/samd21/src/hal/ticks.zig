@@ -6,6 +6,8 @@ pub fn Counter(comptime mhz: u32) type {
 
         epoch: u32,
         elapsed: u24,
+        /// The time that passed while SysTick stood still, in microseconds.
+        offset: u64 = 0,
 
         pub fn sample(epoch: u32, counter: u24, pending: bool) @This() {
             return .{
@@ -15,11 +17,11 @@ pub fn Counter(comptime mhz: u32) type {
         }
 
         pub fn cycles(value: @This()) u64 {
-            return @as(u64, value.epoch) * period + value.elapsed;
+            return @as(u64, value.epoch) * period + value.elapsed + value.offset * mhz;
         }
 
         pub fn us(value: @This()) u64 {
-            return (@as(u64, value.epoch) << 18) + value.elapsed / mhz;
+            return (@as(u64, value.epoch) << 18) + value.elapsed / mhz + value.offset;
         }
     };
 }
@@ -56,6 +58,24 @@ test "SysTick counter zero and pending wrap at both rates" {
         try expect((1 << 18) + 1, C.sample(1, C.period - mhz, false).us());
         try expect(C.span - 1, C.sample(0xffff_ffff, 1, false).cycles());
         try expect(0, C.sample(0xffff_ffff, 0, true).cycles());
+    }
+}
+
+test "an offset moves the time and the cycles alike" {
+    const expect = @import("std").testing.expectEqual;
+    inline for (.{ 8, 48 }) |mhz| {
+        const C = Counter(mhz);
+        // A week.
+        const offset = 7 * 86_400 * 1_000_000;
+        inline for (.{ .{ 0, false }, .{ C.period - 1, false }, .{ 5, true } }) |state| {
+            var counter: C = .sample(3, state[0], state[1]);
+            const us = counter.us();
+            const cycles = counter.cycles();
+            counter.offset = offset;
+            try expect(us + offset, counter.us());
+            try expect(cycles + offset * mhz, counter.cycles());
+            try expect(counter.us(), counter.cycles() / mhz);
+        }
     }
 }
 
@@ -121,6 +141,26 @@ test "elapsed time stays right with interrupts masked for any length" {
                     }
                 }
             }
+        }
+    }
+}
+
+test "elapsed time counts an offset that is raised between two checks, also across a lost wrap" {
+    const std = @import("std");
+    const Model = TimeModel(48);
+    const period: u64 = Model.C.period;
+    for ([_]u64{ 0, 48, period - 48, period, 100 * period }) |offset| {
+        for ([_]u64{ 0, 480, period - 1 }) |step| {
+            var model: Model = .init(5 * period - 240);
+            var elapsed: Elapsed = .{ .last = model.sample() };
+            model.masked = true;
+            model.advance(step);
+            try std.testing.expectEqual(step + offset, elapsed.update(model.sample() + offset, Model.C.period));
+            // A second wrap is lost. The offset can hide that it is, and then a period is missing.
+            model.advance(period);
+            const counted = elapsed.update(model.sample() + 2 * offset, Model.C.period);
+            try std.testing.expect(counted <= step + period + 2 * offset);
+            try std.testing.expect(counted + period >= step + period + 2 * offset);
         }
     }
 }

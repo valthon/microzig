@@ -161,6 +161,7 @@ instance's name.
 | Record of connected channels | `clocks.connect`, `disconnect`; startup step 6 clears it | `clocks` | starts empty with RAM, before a root `init` runs; only inside a critical section |
 | SysTick | `time` when `time_base = .systick` | `time` | an image that installs its own SysTick handler must select `.none`; otherwise a compile error |
 | `epoch` | the SysTick handler | `time`, any context | word-sized; read inside a critical section together with the counter |
+| Offset of the time | `time.advance`, only upward; step 1 clears it | `time`, any context | critical section, the same as for `epoch` |
 | `NVMCTRL.CTRLB` | `hal.init` | hardware | whole-register write, twice in startup and nowhere else. `SLEEPPRM` is `DISABLED` each time |
 | `NVMCTRL` page buffer and command | `flash` | `flash` | one caller at a time; load, command and wait are one critical section |
 
@@ -227,9 +228,11 @@ Microchip's and Adafruit's own code use: DFLL `COARSE` 31, USB `TRANSN` 5, `TRAN
 SysTick counts CPU cycles from `period - 1` to 0 with `period = MHz × 2^18`. At 8 and 48 MHz the
 period fits the 24-bit counter and lasts 262,144 µs, so
 
-    µs = epoch × 2^18 + elapsed / MHz
+    µs = epoch × 2^18 + elapsed / MHz + offset
 
-needs one 32-bit division. A delay compares `get_ticks`, a 64-bit cycle count, against a deadline
+needs one 32-bit division. The offset is the time that passed while SysTick stood still, in whole microseconds.
+`get_ticks` adds it at the nominal rate, so both agree. SysTick then wraps at multiples of its period plus the
+offset, which `get_offset` returns. A delay compares `get_ticks`, a 64-bit cycle count, against a deadline
 computed from the clock's highest rate and rounded up, so on a typical part it runs a few percent
 long. `get_time_since_boot` uses the nominal rate; a driver that turns its difference into a minimum
 time adds its own margin.
@@ -254,6 +257,8 @@ that is not a count of register reads therefore uses one helper:
   cycles of the clock's fastest rate, rounded up as for a delay.
 - Each check adds the difference to the last value. If the value went back, a wrap was lost, and it adds
   one period to the difference. The value can go back by less than a period only, so the sum is right.
+- An offset that `advance` adds between two checks counts as time. It can hide that a wrap was lost between the same
+  two, and then the wait is a period longer.
 - It has expired when the sum reaches the limit.
 - `Timeout.since` counts from an earlier value of `get_ticks`. Until its first check it can miss lost wraps,
   which only makes the wait longer.
@@ -286,6 +291,7 @@ board needs time to run in standby, where SysTick stops.
 | --- | --- | --- | --- |
 | `hal.init` | called once, from Reset | restarts time from 0; only startup calls it | no |
 | `time.get_time_since_boot`, `get_ticks` | from startup step 1 on, returns 0: SysTick is stopped with its counter at 0, `epoch` is 0 and nothing is pending. A panic handler or logger may call it | yes | yes, except NMI and HardFault |
+| `time.advance` | no | with interrupts masked, for a time that has passed at least | with interrupts masked |
 | `time.sleep_us`, `sleep_ms` | panics: time does not advance. A panic handler must not call it | yes | only if the ISR's priority is below SysTick's, or for less than one period |
 | `time.Timeout` | no driver can wait yet; time stands still | yes | yes, except NMI and HardFault |
 | `clocks.enable_bus`, `disable_bus`, `connect`, `disconnect` | no, but for `watchdog.start` with a locked clock | yes | yes |
