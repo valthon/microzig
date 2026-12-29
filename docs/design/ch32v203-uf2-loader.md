@@ -24,6 +24,7 @@ install, replace or remove it, so the loader never writes the option bytes or it
   - `upload.c:upload_sector`: the upload session: which block is written, held back or refused.
   - `usb.c:usb_run`: polled USBD, mass storage and the synthesized FAT16 volume.
   - `startup.S`, `boot.c`: reset entry, watchdog start, jump to the image, flash programming.
+  - `info.h`: the version and the info record that `loader.ld` places in the last 32 bytes.
   - `emulate.py`: runs the linked loader against a model of the chip and of a USB host.
 - `port/wch/ch32v/src/boards/uf2_loader.zig`: the image's side: `Guard`, which feeds the
   watchdog and carries out the host's request, `reboot_to_loader` and `continue_after_reset`.
