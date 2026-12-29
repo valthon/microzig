@@ -282,10 +282,10 @@ pub fn executing_isr() bool {
 }
 
 pub fn enable_fault_irq() void {
-    asm volatile ("cpsie f");
+    asm volatile ("cpsie f" ::: .{ .memory = true });
 }
 pub fn disable_fault_irq() void {
-    asm volatile ("cpsid f");
+    asm volatile ("cpsid f" ::: .{ .memory = true });
 }
 
 pub fn nop() void {
@@ -301,13 +301,13 @@ pub fn sev() void {
     asm volatile ("sev");
 }
 pub fn isb() void {
-    asm volatile ("isb");
+    asm volatile ("isb" ::: .{ .memory = true });
 }
 pub fn dsb() void {
-    asm volatile ("dsb");
+    asm volatile ("dsb" ::: .{ .memory = true });
 }
 pub fn dmb() void {
-    asm volatile ("dmb");
+    asm volatile ("dmb" ::: .{ .memory = true });
 }
 pub fn clrex() void {
     asm volatile ("clrex");
