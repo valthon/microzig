@@ -348,6 +348,58 @@ pub const Band = struct {
     }
 };
 
+/// Airtime evidence from the peer for ACKs the DUT reported sending.
+pub const Airtime = struct {
+    band: Band,
+    sent: u32 = 0,
+    heard: u32 = 0,
+    outside: u32 = 0,
+    turnaround: verdict.Range = .{},
+
+    pub const least = 8;
+
+    pub fn add(self: *Airtime, seen: Seen) void {
+        if (!seen.ack_sent) return;
+        self.sent += 1;
+        const us = seen.turnaround_us orelse return;
+        self.heard += 1;
+        self.time(us);
+    }
+
+    /// Judge the time of one more ACK that answered the same request.
+    pub fn time(self: *Airtime, us: i32) void {
+        self.turnaround.add(.at(@as(i64, us) * verdict.ticks_per_us));
+        self.outside += @intFromBool(!self.band.holds(us));
+    }
+
+    pub fn result(self: Airtime) Verdict {
+        return .of(self.outside != 0, self.heard >= least and verdict.is_enough(self.heard, self.sent));
+    }
+};
+
+test "connected ACK airtime needs eight timed observations and rejects any outside the band" {
+    var airtime: Airtime = .{ .band = .standard };
+    airtime.add(with(on_time, "ack_sent", false));
+    for (0..7) |_| airtime.add(on_time);
+    try std.testing.expectEqual(@as(u32, 7), airtime.sent);
+    try std.testing.expectEqual(@as(u32, 7), airtime.heard);
+    try std.testing.expectEqual(.no_verdict, airtime.result());
+    airtime.add(on_time);
+    try std.testing.expectEqual(.pass, airtime.result());
+    // The peer has to hear nine in ten of the ACKs that the driver reported.
+    airtime.add(with(on_time, "turnaround_us", null));
+    try std.testing.expectEqual(.no_verdict, airtime.result());
+    airtime.add(on_time);
+    try std.testing.expectEqual(.pass, airtime.result());
+    var late = airtime;
+    late.add(with(on_time, "turnaround_us", @as(?i32, Band.standard.most + 1)));
+    try std.testing.expectEqual(.fail, late.result());
+    // A second ACK to a request does not count as heard, but its time does.
+    airtime.time(Band.standard.most + 1);
+    try std.testing.expectEqual(@as(u32, 9), airtime.heard);
+    try std.testing.expectEqual(.fail, airtime.result());
+}
+
 /// The ACKs of one case. Each has to be on time, or withheld with its frame
 /// delivered.
 pub const Answers = struct {

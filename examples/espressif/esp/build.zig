@@ -29,7 +29,9 @@ pub fn build(b: *std.Build) void {
     const nvs_test_table_offset = b.option(u32, "nvs-test-table-offset", "active bootloader partition-table offset for the H2 destructive NVS self-test");
     const flash_test_table_offset = b.option(u32, "flash-test-table-offset", "active bootloader partition-table offset for the destructive flash self-test");
     const h2_flash_test_table_offset = b.option(u32, "h2-flash-test-table-offset", "H2 override for the flash self-test partition-table offset");
-    const wifi_ssid = b.option([]const u8, "wifi_ssid", "Wi-Fi station SSID for tcp_server and Wi-Fi self-tests") orelse "SSID";
+    const station_ssid = b.option([]const u8, "wifi_ssid", "Wi-Fi station SSID for tcp_server and Wi-Fi self-tests");
+    const wifi_ssid = station_ssid orelse "SSID";
+    const timed_pair_connected = b.option(bool, "timed_pair_connected", "Add a connected Wi-Fi or BLE load to timed pair self-tests") orelse false;
     const wifi_password = b.option([]const u8, "wifi_password", "Wi-Fi station passphrase for tcp_server and Wi-Fi self-tests") orelse "";
     // Names of hal.radio.wifi.AuthMethod; the station joins no AP weaker than this.
     const wifi_auth = b.option([]const u8, "wifi_auth", "Weakest AP auth the station accepts, a hal.radio.wifi.AuthMethod name (default: wpa2_personal with a passphrase, none without)") orelse
@@ -189,6 +191,7 @@ pub fn build(b: *std.Build) void {
         "src/rng_rank.zig",
         "src/thread_commissioning_protocol.zig",
         "src/timed_launch_verdict.zig",
+        "src/timed_pair_verdict.zig",
         "src/timed_rxafter_verdict.zig",
         "src/usj_hold_loss.zig",
     }) |path| {
@@ -1958,6 +1961,8 @@ pub fn build(b: *std.Build) void {
                 options.addOption([]const u8, "isolation", @tagName(coex_isolation));
                 options.addOption(bool, "qualify", coex_qualify and !is_coex_bench);
                 options.addOption(?[]const u8, "wifi_peer", coex_wifi_peer);
+                options.addOption(bool, "timed_pair_connected", timed_pair_connected);
+                options.addOption(bool, "wifi_ssid_configured", station_ssid != null);
                 options.addOption(?u48, "ble_peer", if (coex_ble_peer) |value| parse_mac(value) orelse @panic("invalid coex_ble_peer") else null);
                 options.addOption(?u16, "ieee802154_peer", coex_ieee802154_peer);
                 options.addOption(bool, "ieee802154_first", zw_first);
@@ -2326,7 +2331,10 @@ pub fn build(b: *std.Build) void {
                 // The triple bench uses DHCP and sends UDP probes to numeric
                 // IPv4 addresses. Omit TCP, DNS and IPv6 to fit the factory slot.
                 var c_macros: std.ArrayList([]const u8) = .empty;
-                if (use_coex_wifi and use_coex_ble)
+                const connected_timing = timed_pair_connected and wifi_pair and
+                    (std.mem.eql(u8, example.file, "src/selftest_ieee802154_timed_measure_coex.zig") or
+                        std.mem.eql(u8, example.file, "src/selftest_ieee802154_timed_ack_coex.zig"));
+                if ((use_coex_wifi and use_coex_ble) or connected_timing)
                     c_macros.appendSlice(b.allocator, &.{ "LWIP_TCP=0", "LWIP_DNS=0", "LWIP_IPV6=0" }) catch @panic("OOM");
                 // Keep both endpoints of a one-second window at the 100 ms scoring cadence.
                 if (wifi_pair and !shared_reset_bench)

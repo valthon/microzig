@@ -1,6 +1,14 @@
 //! `selftest_ieee802154_timed_measure` in an image that shares the radio with
 //! Wi-Fi or BLE. Each measurement is made with the other protocol not started,
-//! started and idle, and active (`timed_pair.zig`).
+//! started and idle, and active (`timed_pair.zig`). Build in ReleaseSmall
+//! for the ESP32-C6 DUT and run selftest_ieee802154_timed_peer on an nRF52840.
+//! Set -Dtimed_pair_connected=true to add the connected load. For Wi-Fi,
+//! supply -Dwifi_ssid, -Dwifi_password and -Dwifi_auth as needed for a 2.4 GHz
+//! AP with DHCP, and -Dcoex_wifi_peer=IP:port for its UDP echo server.
+//! For BLE, run selftest_coex_ble_peer on another XIAO ESP32-C6 with
+//! -Dcoex_ble_echo=true and matching -Dcoex_run. Set -Dcoex_ble_peer to
+//! select a public address, and -Dantenna for the board's antenna.
+//! Capture the console from boot for the full report with the connected load.
 const std = @import("std");
 const bench = @import("ieee802154_bench.zig");
 const image = @import("selftest_ieee802154_timed_measure.zig");
@@ -10,10 +18,9 @@ pub const suite = "ieee802154_timed_measure" ++ pair.suffix;
 pub const label = image.label;
 pub const measure = image.measure;
 pub const report_launch = image.report_launch;
-// The Wi-Fi image leaves room for the guard's RAM text and the boot
-// stack, and the H2 has no room for the lines at all. All result lines
-// still go to the live logger before replay.
-pub const report_len = (if (pair.is_h2) 0 else if (std.mem.eql(u8, pair.suffix, "_wifi")) 46 else 48) * 1024;
+// Keep room for the median of every launch in the bounded attempt run. The H2
+// has no RAM for the lines: it prints them live only.
+pub const report_len = if (pair.is_h2) 0 else if (pair.connected) pair.connected_report_len else image.report_len;
 
 // No panic path may run from flash while the cache is off.
 pub const panic = std.debug.no_panic;
@@ -28,6 +35,9 @@ pub const cpu_clk_hz = pair.cpu_clk_hz;
 pub const init = pair.init;
 pub const prepare_radio = pair.prepare_radio;
 pub const partner = pair.partner;
+pub const connected_pair = pair.connected;
+pub const partner_reply = pair.Connection.record_reply;
+pub const ble_observation = pair.ble_observation;
 comptime {
     bench.export_startup();
 }

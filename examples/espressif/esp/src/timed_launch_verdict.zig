@@ -39,6 +39,329 @@ pub const Verdict = enum {
     }
 };
 
+/// Collect the planned readings despite arbitration. Plans may finish a
+/// batch already on air, so every reading from the last batch counts too.
+pub const Replacement = struct {
+    wanted: u32,
+    attempts: u32 = 0,
+    readings: u32 = 0,
+    taken: u32 = 0,
+    unexplained: u32 = 0,
+    contradictions: u32 = 0,
+
+    /// Twice the number of attempts needed at a 75% loss rate.
+    pub const attempt_factor = 8;
+    pub const Sample = enum {
+        read,
+        /// Arbitration took a frame of it.
+        taken,
+        /// A frame was lost on air without a recorded break.
+        unexplained,
+        /// The driver's report and the evidence exclude each other.
+        contradiction,
+        unmeasured,
+        peer_lost,
+    };
+
+    pub fn more(self: Replacement) bool {
+        return self.readings < self.wanted and self.attempts < self.wanted * attempt_factor;
+    }
+
+    pub fn record(self: *Replacement, sample: Sample) void {
+        self.attempts += 1;
+        switch (sample) {
+            .read => self.readings += 1,
+            .taken => self.taken += 1,
+            .unexplained => self.unexplained += 1,
+            .contradiction => self.contradictions += 1,
+            .unmeasured, .peer_lost => {},
+        }
+    }
+
+    /// Collection aims at the whole plan. The readings in hand when the
+    /// attempts are spent count from the share every other criterion needs.
+    pub fn result(self: Replacement, criterion: Verdict) Verdict {
+        return .of(self.is_refuted() or criterion == .fail, self.is_covered() and criterion == .pass);
+    }
+
+    /// Air loses a frame now and then without any partner. Only what was heard
+    /// says how good the air is: attempts that arbitration took add nothing.
+    pub fn allowed_losses(self: Replacement) u32 {
+        return 1 + self.readings / 20;
+    }
+
+    fn is_refuted(self: Replacement) bool {
+        return self.contradictions != 0 or self.unexplained > self.allowed_losses();
+    }
+
+    pub fn is_covered(self: Replacement) bool {
+        return is_enough(self.readings, self.wanted);
+    }
+};
+
+/// Allow for the peer's scheduled SFD position and the two clocks.
+pub const frame_slack_us = 150;
+
+/// How long before the end of a frame's SFD the break that lost it can have
+/// come. After a break the driver keeps RX closed for `rx_hold_us`, then starts
+/// it again (esp-ieee802154-coex.md, "RX break hold"). A frame that begins
+/// meanwhile is lost to that break and draws none of its own.
+pub fn break_lead_us(rx_hold_us: u32) u32 {
+    // The vendor's RX ramp of 146 us, and the service of the break and restart.
+    const restart_us = 250;
+    return rx_hold_us + restart_us + shr_us + frame_slack_us;
+}
+
+/// Evidence for each required frame is independent. A recorded break can
+/// explain only the frame it belongs to.
+pub const FrameEvidence = struct {
+    pub const State = enum { present, missing, unknown, unmeasured };
+
+    state: State,
+    arbiter_loss: bool = false,
+
+    pub fn reference(sent: bool, delivered: bool, latched: bool, arbiter_loss: bool) FrameEvidence {
+        return .{
+            .state = if (delivered and !latched) .unmeasured else if (!sent) .unknown else if (!latched) .missing else .present,
+            .arbiter_loss = arbiter_loss,
+        };
+    }
+};
+
+pub fn sample_verdict(contradiction: bool, complete: bool, frames: []const FrameEvidence) Replacement.Sample {
+    if (contradiction) return .contradiction;
+    if (complete) for (frames) |frame| if (frame.state == .unknown) return .contradiction;
+    var taken = false;
+    var unmeasured = false;
+    for (frames) |frame| switch (frame.state) {
+        .present => {},
+        .missing => {
+            if (!frame.arbiter_loss) return .unexplained;
+            taken = true;
+        },
+        .unknown => {},
+        .unmeasured => unmeasured = true,
+    };
+    if (taken) return .taken;
+    if (!complete) return .peer_lost;
+    return if (unmeasured) .unmeasured else .read;
+}
+
+pub const AckSample = struct {
+    deliveries: u8,
+    peer_sent: bool,
+    peer_failed: bool,
+    peer_heard_ack: bool,
+    dut_sent_ack: bool,
+    notified: ?bool,
+    data_break: bool,
+    ack_break: bool,
+
+    pub fn classify(self: AckSample, complete: bool) Replacement.Sample {
+        if (self.deliveries == 0) return sample_verdict(
+            self.peer_heard_ack or self.dut_sent_ack or self.peer_failed,
+            complete,
+            &.{.{ .state = if (self.peer_sent) .missing else .unknown, .arbiter_loss = self.data_break }},
+        );
+        const missing = !self.dut_sent_ack or self.notified == null;
+        // The request arrived, so air does not explain an ACK that was not sent.
+        const contradiction = self.deliveries != 1 or !(self.notified orelse true) or
+            (missing and (self.peer_heard_ack or self.dut_sent_ack or !self.ack_break));
+        return sample_verdict(contradiction, complete, &.{.{
+            .state = if (missing) .missing else .present,
+            .arbiter_loss = self.ack_break,
+        }});
+    }
+};
+
+pub fn ack_sample_result(kinds: []const Replacement, criterion: Verdict) Verdict {
+    var enough = criterion == .pass;
+    for (kinds) |kind| {
+        if (kind.is_refuted()) return .fail;
+        enough = enough and kind.is_covered();
+    }
+    return .of(criterion == .fail, enough);
+}
+
+test "ACK evidence defeats a break excuse even with partial logs" {
+    const base: AckSample = .{
+        .deliveries = 1,
+        .peer_sent = true,
+        .peer_failed = false,
+        .peer_heard_ack = false,
+        .dut_sent_ack = false,
+        .notified = null,
+        .data_break = true,
+        .ack_break = true,
+    };
+    for ([_]bool{ false, true }) |complete| {
+        try std.testing.expectEqual(.taken, base.classify(complete));
+        var sample = base;
+        sample.peer_heard_ack = true;
+        try std.testing.expectEqual(.contradiction, sample.classify(complete));
+        sample.deliveries = 0;
+        try std.testing.expectEqual(.contradiction, sample.classify(complete));
+        sample = base;
+        sample.dut_sent_ack = true;
+        try std.testing.expectEqual(.contradiction, sample.classify(complete));
+        sample = base;
+        sample.ack_break = false;
+        try std.testing.expectEqual(.contradiction, sample.classify(complete));
+    }
+}
+
+test "ACK coverage needs nine in ten of each template" {
+    var kinds = [_]Replacement{ .{ .wanted = 24, .readings = 48 }, .{ .wanted = 24 } };
+    try std.testing.expectEqual(.no_verdict, ack_sample_result(&kinds, .pass));
+    kinds[1].readings = 21;
+    try std.testing.expectEqual(.no_verdict, ack_sample_result(&kinds, .pass));
+    kinds[1].readings = 22;
+    try std.testing.expectEqual(.pass, ack_sample_result(&kinds, .pass));
+    kinds[1].contradictions = 1;
+    try std.testing.expectEqual(.fail, ack_sample_result(&kinds, .pass));
+}
+
+test "partial log preserves proven ACK and anchor losses and invalid launch mapping" {
+    const missing: FrameEvidence = .{ .state = .missing };
+    const unknown: FrameEvidence = .{ .state = .unknown };
+    const taken: FrameEvidence = .{ .state = .missing, .arbiter_loss = true };
+    try std.testing.expectEqual(.unexplained, sample_verdict(false, false, &.{missing}));
+    try std.testing.expectEqual(.unexplained, sample_verdict(false, false, &.{ missing, unknown }));
+    try std.testing.expectEqual(.contradiction, sample_verdict(true, false, &.{ taken, unknown }));
+    try std.testing.expectEqual(.peer_lost, sample_verdict(false, false, &.{unknown}));
+    var samples: Replacement = .{ .wanted = 1 };
+    samples.record(sample_verdict(false, false, &.{.{ .state = .present }}));
+    try std.testing.expect(samples.more());
+    var tally: Tally = .{ .lost = error.NoPeerLog };
+    tally.replace_incomplete_log();
+    try std.testing.expect(tally.lost == null);
+    tally.lost = error.NoPeer;
+    tally.replace_incomplete_log();
+    try std.testing.expectEqual(error.NoPeer, tally.lost.?);
+    samples.record(sample_verdict(false, true, &.{.{ .state = .present }}));
+    try std.testing.expectEqual(.pass, samples.result(.pass));
+}
+
+test "a trailing reference break does not excuse an unheard launch" {
+    const trailing: FrameEvidence = .{ .state = .missing, .arbiter_loss = true };
+    try std.testing.expectEqual(.unexplained, sample_verdict(false, true, &.{ trailing, .{ .state = .missing } }));
+    try std.testing.expectEqual(.taken, sample_verdict(false, true, &.{ trailing, .{ .state = .present } }));
+}
+
+test "replacement keeps readings at zero, half and three quarters arbitration loss" {
+    for ([_]u32{ 1, 2, 4 }) |stride| {
+        var samples: Replacement = .{ .wanted = 16 };
+        while (samples.more()) samples.record(if (samples.attempts % stride == stride - 1) .read else .taken);
+        try std.testing.expectEqual(16 * stride, samples.attempts);
+        try std.testing.expectEqual(16 * (stride - 1), samples.taken);
+        try std.testing.expectEqual(.pass, samples.result(.pass));
+    }
+}
+
+test "launch rows at the attempt bound need nine in ten readings" {
+    for ([_]struct { u32, Verdict }{ .{ 71, .no_verdict }, .{ 72, .pass }, .{ 79, .pass } }) |case| {
+        var samples: Replacement = .{ .wanted = 80 };
+        while (samples.more()) samples.record(if (samples.readings < case[0]) .read else .taken);
+        try std.testing.expectEqual(640, samples.attempts);
+        try std.testing.expectEqual(case[1], samples.result(.pass));
+        samples.record(.contradiction);
+        try std.testing.expectEqual(.fail, samples.result(.pass));
+    }
+}
+
+test "a missing last page takes nothing from a mode that has its readings" {
+    var direct: Replacement = .{ .wanted = 80, .attempts = 632, .readings = 80 };
+    var chained: Replacement = .{ .wanted = 80, .attempts = 632, .readings = 60 };
+    var tally: Tally = .{ .measuring = true, .lost = error.NoPeerLog };
+    for (0..8) |_| {
+        for ([_]*Replacement{ &direct, &chained }) |samples|
+            samples.record(sample_verdict(false, tally.lost == null, &.{.{ .state = .unknown }}));
+    }
+    try std.testing.expect(!direct.more() and !chained.more());
+    tally.replace_incomplete_log();
+    _ = tally.count(direct.result(.pass));
+    try std.testing.expectEqual(0, tally.unmet);
+    _ = tally.count(chained.result(.pass));
+    try std.testing.expectEqual(1, tally.unmet);
+    try tally.end_case();
+}
+
+test "replacement stops at its bound and retains definite failures" {
+    var samples: Replacement = .{ .wanted = 16 };
+    while (samples.more()) samples.record(if (samples.attempts == 1) .read else .taken);
+    try std.testing.expectEqual(16 * Replacement.attempt_factor, samples.attempts);
+    try std.testing.expectEqual(.no_verdict, samples.result(.pass));
+    try std.testing.expectEqual(.fail, samples.result(.fail));
+    var all_taken: Replacement = .{ .wanted = 16 };
+    while (all_taken.more()) all_taken.record(.taken);
+    try std.testing.expectEqual(all_taken.attempts, all_taken.taken);
+    try std.testing.expectEqual(.no_verdict, all_taken.result(.pass));
+    var refuted: Replacement = .{ .wanted = 1 };
+    refuted.record(.contradiction);
+    refuted.record(.read);
+    try std.testing.expectEqual(.fail, refuted.result(.pass));
+}
+
+test "a frame that was broken at its end and heard is unexplained, and few may be" {
+    const Status = Armed.Status;
+    try std.testing.expect(Status.of(.failed, Status.break_reason, true).can_be_heard());
+    try std.testing.expect(!Status.of(.failed, Status.break_reason, false).can_be_heard());
+    try std.testing.expect(!Status.of(.failed, 17, true).can_be_heard());
+    try std.testing.expect(!Status.of(.channel_access_failure, null, true).can_be_heard());
+    const present: FrameEvidence = .{ .state = .present };
+    var samples: Replacement = .{ .wanted = 80 };
+    for (0..80) |_| samples.record(.read);
+    for (0..samples.allowed_losses()) |_|
+        samples.record(sample_verdict(false, true, &.{ present, present, .{ .state = .missing } }));
+    try std.testing.expectEqual(.pass, samples.result(.pass));
+    samples.record(sample_verdict(false, true, &.{ present, present, .{ .state = .missing } }));
+    try std.testing.expectEqual(.fail, samples.result(.pass));
+}
+
+test "a frame that a complete log does not know is a contradiction in any order" {
+    const missing: FrameEvidence = .{ .state = .missing };
+    const unknown: FrameEvidence = .{ .state = .unknown };
+    try std.testing.expectEqual(.contradiction, sample_verdict(false, true, &.{ missing, unknown }));
+    try std.testing.expectEqual(.contradiction, sample_verdict(false, true, &.{ unknown, missing }));
+}
+
+test "arbitration does not raise the number of losses that a row allows" {
+    var samples: Replacement = .{ .wanted = 80 };
+    for (0..535) |_| samples.record(.taken);
+    for (0..33) |_| samples.record(.unexplained);
+    while (samples.more()) samples.record(.read);
+    try std.testing.expectEqual(72, samples.readings);
+    try std.testing.expectEqual(.fail, samples.result(.pass));
+}
+
+test "losses without a recorded break fail a row above the loss of ordinary air" {
+    for ([_][2]u32{ .{ 16, 1 }, .{ 80, 5 } }) |case| {
+        const wanted, const allowed = case;
+        var samples: Replacement = .{ .wanted = wanted };
+        for (0..allowed) |_| samples.record(.unexplained);
+        while (samples.more()) samples.record(.read);
+        try std.testing.expectEqual(.pass, samples.result(.pass));
+        try std.testing.expectEqual(.pass, ack_sample_result(&.{samples}, .pass));
+        samples = .{ .wanted = wanted };
+        for (0..allowed + 1) |_| samples.record(.unexplained);
+        while (samples.more()) samples.record(.read);
+        try std.testing.expectEqual(.fail, samples.result(.pass));
+        try std.testing.expectEqual(.fail, ack_sample_result(&.{samples}, .pass));
+    }
+}
+
+test "a break explains the frames that begin while RX stays closed after it, and no later one" {
+    const hold = 1_000;
+    const ramp = 146;
+    const lead = break_lead_us(hold);
+    // The frame begins this long after the break, whose SFD then ends `shr_us` later.
+    for (0..hold + ramp) |begin| try std.testing.expect(begin + shr_us <= lead);
+    // An interval that opens with the preamble misses most of them.
+    try std.testing.expect(hold + ramp > 2 * frame_slack_us);
+    const reopened = lead - shr_us + 1;
+    try std.testing.expect(reopened < hold + ramp + 2 * frame_slack_us);
+}
+
 /// The checks of a run. A lost peer says nothing about the driver.
 pub const Tally = struct {
     /// Launches may run under an override: no check passes.
@@ -46,6 +369,7 @@ pub const Tally = struct {
     passed: u16 = 0,
     failed: u16 = 0,
     undecided: u16 = 0,
+    unmet: u16 = 0,
     /// A part of the run ended with an error.
     incomplete: bool = false,
     /// The peer was lost during the case in hand.
@@ -55,7 +379,9 @@ pub const Tally = struct {
 
     /// Count a check. Returns the verdict to print.
     pub fn count(self: *Tally, measured: Verdict) Verdict {
-        const counted = if (self.measuring or self.lost != null) measured.demoted() else measured;
+        const criterion = if (self.lost != null) measured.demoted() else measured;
+        self.note_criterion(criterion);
+        const counted = if (self.measuring) criterion.demoted() else criterion;
         switch (counted) {
             .pass => self.passed += 1,
             .fail => self.failed += 1,
@@ -64,11 +390,29 @@ pub const Tally = struct {
         return counted;
     }
 
+    /// A diagnostic row with its own criterion and output format.
+    pub fn note_criterion(self: *Tally, criterion: Verdict) void {
+        if (self.measuring and criterion != .pass) self.unmet += 1;
+    }
+
     /// Keep a lost peer, so that the case can still judge what it measured.
     /// Every other error is the driver's and ends the case at once.
     pub fn lose(self: *Tally, err: anyerror) anyerror!void {
         if (!is_lost_peer(err)) return err;
         self.lost = err;
+    }
+
+    pub fn replace_incomplete_log(self: *Tally) void {
+        const lost = self.lost orelse return;
+        if (lost == error.NoPeerLog) self.lost = null;
+    }
+
+    /// The last log page can be missing after the attempts are spent.
+    /// A completed ACK timing criterion no longer depends on that page.
+    pub fn finish_ack_samples(self: *Tally, kinds: []const Replacement, criterion: Verdict) Verdict {
+        const judged = ack_sample_result(kinds, criterion);
+        if (judged == .pass) self.replace_incomplete_log();
+        return judged;
     }
 
     /// After a case's checks: the error of a peer that was lost in it.
@@ -319,6 +663,61 @@ pub fn Samples(comptime capacity: usize) type {
     };
 }
 
+/// Exact extrema and a median of the first readings that fit in the buffer.
+pub fn StepSamples(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        median_sample: Samples(capacity) = .{},
+        min: i32 = std.math.maxInt(i32),
+        max: i32 = std.math.minInt(i32),
+
+        pub fn add(self: *Self, value: i32) void {
+            self.min = @min(self.min, value);
+            self.max = @max(self.max, value);
+            self.median_sample.add(value);
+        }
+
+        pub fn summary(self: *Self) ?Samples(capacity).Summary {
+            const sample = self.median_sample.summary() orelse return null;
+            return .{ .min = self.min, .median = sample.median, .max = self.max };
+        }
+    };
+}
+
+pub fn step_median_capacity(comptime planned: usize, comptime pair: bool) usize {
+    // In pair images the extrema occupy two slots of the old buffer.
+    return if (pair) planned - 2 else planned;
+}
+
+test "standalone step median includes all 80 planned readings" {
+    var steps: StepSamples(step_median_capacity(80, false)) = .{};
+    for (0..80) |i| steps.add(@intCast(i));
+    try std.testing.expectEqual(80, steps.median_sample.len);
+    try std.testing.expectEqual(0, steps.median_sample.dropped);
+    try std.testing.expectEqual(40, steps.summary().?.median);
+}
+
+test "step extrema include readings after the median sample fills" {
+    var steps: StepSamples(3) = .{};
+    for ([_]i32{ 4, 5, 6, 2, 9 }) |value| steps.add(value);
+    try std.testing.expectEqual(@as(Samples(3).Summary, .{ .min = 2, .median = 5, .max = 9 }), steps.summary().?);
+    try std.testing.expectEqual(2, steps.median_sample.dropped);
+}
+
+pub fn staging_criterion(wrong_mics: u32, with_margin: ?i32, limit: i32) Verdict {
+    return .of(wrong_mics != 0 or (with_margin orelse limit) > limit, with_margin != null);
+}
+
+test "staging MIC failures count toward measuring END in every load" {
+    var tally: Tally = .{ .measuring = true };
+    for (0..4) |_| {
+        tally.note_criterion(staging_criterion(1, 10, 20));
+        tally.note_criterion(staging_criterion(0, 10, 20));
+    }
+    tally.note_criterion(staging_criterion(1, null, 20));
+    try std.testing.expectEqual(5, tally.unmet);
+}
+
 pub const Span = struct {
     lower: i64,
     upper: i64,
@@ -416,7 +815,7 @@ pub const Windows = struct {
 };
 
 /// Preamble and SFD of the 2.4 GHz O-QPSK PHY: 10 symbols of 16 us.
-const shr_us = 160;
+pub const shr_us = 160;
 /// The CCA the driver programs: 8 symbols.
 const cca_us = 128;
 
@@ -485,6 +884,15 @@ pub const Losses = struct {
         return self.latches[kind] != 0 or self.hardware[kind] != 0;
     }
 
+    /// The MAC counter and the driver's latch can describe the same break.
+    /// Consume one from both views so it cannot excuse a second lost frame.
+    pub fn claim(self: *Losses, kind: usize) bool {
+        if (!self.has(kind)) return false;
+        self.latches[kind] -|= 1;
+        self.hardware[kind] -|= 1;
+        return true;
+    }
+
     pub fn format(self: Losses, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         for ([_]*const [kinds]u32{ &self.latches, &self.hardware }, [_][]const u8{ "", "+" }) |counts, before| {
             try writer.writeAll(before);
@@ -493,11 +901,21 @@ pub const Losses = struct {
     }
 };
 
+test "one break in two counter views explains one lost frame" {
+    var interval: Losses = .{ .latches = .{ 1, 0, 0, 0, 0 }, .hardware = .{ 1, 0, 0, 0, 0 } };
+    var frames: [2]FrameEvidence = @splat(.{ .state = .missing });
+    for (&frames) |*frame| frame.arbiter_loss = interval.claim(0);
+    try std.testing.expectEqual(.taken, sample_verdict(false, true, frames[0..1]));
+    try std.testing.expectEqual(.unexplained, sample_verdict(false, true, &frames));
+    try std.testing.expectEqual(.unexplained, sample_verdict(false, true, frames[1..]));
+}
+
 /// Launches without a hold: the driver must arm them.
 pub const Armed = struct {
     /// Every launch has to be explained (esp-openthread.md, GAP-launch).
     /// Otherwise one in twenty may be lost.
     strict: bool = false,
+    coexistence: bool = false,
     submitted: u32 = 0,
     /// Refused, stopped for their skew, or missed before the launch stage.
     lost: u32 = 0,
@@ -534,6 +952,13 @@ pub const Armed = struct {
         pub fn is_arbitrated(self: Status) bool {
             return self == .busy or self == .coex_break;
         }
+
+        /// A break can come between the last symbol and TX_DONE. The MAC then latches the abort,
+        /// the driver reports a failure, and the peer has the whole frame. No break explains
+        /// that peer's frame, so it counts against the few samples that may go unexplained.
+        pub fn can_be_heard(self: Status) bool {
+            return self == .sent or self == .coex_break;
+        }
     };
 
     pub fn add(self: *Armed, armed: bool, status: Status) void {
@@ -552,7 +977,8 @@ pub const Armed = struct {
         const none_sent = self.sent == 0 and self.unmade == 0;
         const too_many = if (self.strict) self.lost != 0 else self.lost * 20 > self.submitted + self.unmade;
         // A partner that takes them all leaves nothing measured.
-        return .of(self.wrong != 0 or too_many or (none_sent and self.coex_break == 0), self.unmade == 0 and !none_sent);
+        const no_terminal = none_sent and self.coex_break == 0 and !self.coexistence;
+        return .of(self.wrong != 0 or too_many or no_terminal, self.unmade == 0 and !none_sent);
     }
 };
 
@@ -632,7 +1058,7 @@ pub const Launches = struct {
     outside: u32 = 0,
     causes: std.EnumArray(Cause, u32) = .initFill(0),
     /// Lower plus upper end of each interval: twice its middle.
-    middles: Samples(capacity) = .{},
+    middles: Samples(if (@hasDecl(@import("root"), "partner")) capacity * Replacement.attempt_factor else capacity) = .{},
     contract: Contract = .{},
     /// The antenna's ceiling is before its floor: one of the facts behind
     /// them does not hold.
@@ -702,6 +1128,14 @@ pub const Launches = struct {
         }
     }
 
+    /// Record an interval for the pair's replacement rule. A wide interval
+    /// that proves a violation still contributes to the receiver verdict.
+    pub fn add_pair_reading(self: *Launches, launch: Launch) FrameEvidence.State {
+        const before = self.measured;
+        self.add(launch, false);
+        return if (self.measured == before) .unmeasured else .present;
+    }
+
     /// Two facts bound the SFD at the antenna, whose distance from neither
     /// latch is known: the preamble cannot start before the launch command,
     /// so the SFD ends at least the SHR (and the CCA before it) after the
@@ -738,6 +1172,10 @@ pub const Launches = struct {
         return total;
     }
 
+    pub fn required(self: Launches) u32 {
+        return @max(1, (self.planned() * 9 + 9) / 10);
+    }
+
     /// Each launch where a receiver must find it.
     pub fn verdict(self: Launches) Verdict {
         return .of(self.outside != 0, is_enough(self.measured, self.planned()));
@@ -751,8 +1189,12 @@ pub const Launches = struct {
     /// A wrong offset moves every middle the same way, by less than one
     /// interval may hide.
     pub fn median_verdict(self: *Launches) Verdict {
+        return self.judge_median(is_enough(self.measured, self.planned()));
+    }
+
+    pub fn judge_median(self: *Launches, enough: bool) Verdict {
+        if (!enough) return .no_verdict;
         const middle = self.median_doubled();
-        if (!is_enough(self.measured, self.planned())) return .no_verdict;
         return .of(middle < 0 or middle > 2 * self.limits.late(), true);
     }
 
@@ -761,8 +1203,7 @@ pub const Launches = struct {
     }
 };
 
-/// Batches of launches that run again: with a wide anchor, or without one
-/// whose frame the coexistence arbiter took.
+/// Standalone launch batches that run again because of a wide anchor.
 pub const Retakes = struct {
     /// Of the batch in hand.
     taken: u32 = 0,
@@ -773,10 +1214,9 @@ pub const Retakes = struct {
     pub const limit = 3;
 
     /// Whether the batch whose widest anchor this is must run again.
-    /// `taken_frame`: the arbiter took one of its anchors' frames. Out of
-    /// retakes, its anchors are used as they are.
-    pub fn again(self: *Retakes, widest_anchor: i64, taken_frame: bool) bool {
-        if ((widest_anchor <= max_anchor and !taken_frame) or self.taken == limit) {
+    /// Out of retakes, the anchors are used as they are.
+    pub fn again(self: *Retakes, widest_anchor: i64) bool {
+        if (widest_anchor <= max_anchor or self.taken == limit) {
             self.taken = 0;
             return false;
         }
@@ -1061,6 +1501,11 @@ test "a measuring image never passes a check and keeps every failure" {
     try expectEqual(.no_verdict, Verdict.pass.demoted());
     try expectEqual(.no_verdict, Verdict.no_verdict.demoted());
     try expectEqual(.fail, Verdict.fail.demoted());
+    var tally: Tally = .{ .measuring = true };
+    try expectEqual(.no_verdict, tally.count(.pass));
+    try expectEqual(.no_verdict, tally.count(.no_verdict));
+    try expectEqual(.fail, tally.count(.fail));
+    try expectEqual(2, tally.unmet);
 }
 
 const peer_errors = [_]anyerror{ error.NoPeer, error.NoPeerLog };
@@ -1317,6 +1762,38 @@ test "an interval wider than a symbol that meets the bound is unmeasured" {
     try expectEqual(.no_verdict, launches.median_verdict());
 }
 
+test "delivered pair frames with unusable timing are replaced without masking failures" {
+    const reference = FrameEvidence.reference(true, true, false, false);
+    var launches: Launches = .{ .limits = limits, .chained = false };
+    const wide = launch_at(.{ .lower = us(-6), .upper = us(11) });
+    const outside = launch_at(.{ .lower = us(20), .upper = us(40) });
+    var samples: Replacement = .{ .wanted = 1 };
+    samples.record(sample_verdict(false, true, &.{reference}));
+    samples.record(sample_verdict(false, true, &.{.{ .state = launches.add_pair_reading(wide) }}));
+    try expect(samples.more());
+    try expectEqual(0, samples.readings);
+    try expectEqual(0, samples.unexplained);
+    try expectEqual(.unexplained, sample_verdict(false, true, &.{ reference, .{ .state = .missing } }));
+    samples.record(sample_verdict(false, true, &.{.{ .state = launches.add_pair_reading(outside) }}));
+    try expectEqual(.fail, samples.result(launches.verdict()));
+}
+
+test "a missing final ACK page preserves a verdict with enough readings of each kind" {
+    var kinds = [_]Replacement{
+        .{ .wanted = 24, .attempts = 192, .readings = 22 },
+        .{ .wanted = 24, .attempts = 192, .readings = 24 },
+    };
+    var tally: Tally = .{ .lost = error.NoPeerLog };
+    try expectEqual(.pass, tally.count(tally.finish_ack_samples(&kinds, .pass)));
+    // The connected airtime check can report its own verdict after a successful case.
+    try tally.end_case();
+
+    kinds[0].readings -= 1;
+    tally.lost = error.NoPeerLog;
+    try expectEqual(.no_verdict, tally.count(tally.finish_ack_samples(&kinds, .pass)));
+    try std.testing.expectError(error.NoPeerLog, tally.end_case());
+}
+
 test "a shifted offset fails the median although every launch passes" {
     for ([_]i64{ -3, 13 }) |middle| {
         var launches: Launches = .{ .limits = limits, .chained = false };
@@ -1486,21 +1963,14 @@ test "coexistence losses are counted between two readings" {
 
 test "a wide anchor repeats its batch up to the limit" {
     var retakes: Retakes = .{};
-    try expect(!retakes.again(Retakes.max_anchor, false));
-    for (0..Retakes.limit) |_| try expect(retakes.again(Retakes.max_anchor + 1, false));
-    try expect(!retakes.again(Retakes.max_anchor + 1, false));
+    try expect(!retakes.again(Retakes.max_anchor));
+    for (0..Retakes.limit) |_| try expect(retakes.again(Retakes.max_anchor + 1));
+    try expect(!retakes.again(Retakes.max_anchor + 1));
     try expectEqual(3, retakes.total);
     // The next batch has its own retakes.
-    try expect(retakes.again(Retakes.max_anchor + 1, false));
-    try expect(!retakes.again(0, false));
+    try expect(retakes.again(Retakes.max_anchor + 1));
+    try expect(!retakes.again(0));
     try expectEqual(4, retakes.total);
-}
-
-test "a frame that the arbiter took repeats its batch as a wide anchor does" {
-    var retakes: Retakes = .{};
-    for (0..Retakes.limit) |_| try expect(retakes.again(0, true));
-    try expect(!retakes.again(0, true));
-    try expectEqual(Retakes.limit, retakes.total);
 }
 
 test "a window without a reading needs a coexistence loss" {
@@ -1951,4 +2421,12 @@ test "a part that is not the driver's own steps enters a budget without a margin
     // Nothing is taken off a time that is less than none.
     try expectEqual(0, margin_of(-50));
     try expectEqual(1, margin_of(1));
+}
+
+test "strict standalone all-busy launches fail while coexistence has no verdict" {
+    var armed: Armed = .{ .strict = true };
+    for (0..16) |_| armed.add(true, .busy);
+    try std.testing.expectEqual(.fail, armed.verdict());
+    armed.coexistence = true;
+    try std.testing.expectEqual(.no_verdict, armed.verdict());
 }

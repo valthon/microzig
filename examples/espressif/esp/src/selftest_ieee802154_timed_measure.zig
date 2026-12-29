@@ -46,6 +46,8 @@ comptime {
 }
 
 const root = @import("root");
+const connected = @hasDecl(root, "connected_pair") and root.connected_pair;
+const Connection = if (connected) @import("timed_pair.zig").Connection else void;
 const cycles_per_us = timed.cycles_per_us;
 const ticks_per_us = verdict.ticks_per_us;
 const stage_lead_us = Driver.timed_stage_lead_us;
@@ -56,6 +58,9 @@ var override: verdict.Override = .none;
 pub const suite = "ieee802154_timed_measure";
 
 pub fn label() []const u8 {
+    if (connected and connected_load) return switch (override) {
+        inline else => |value| comptime root.suite ++ " override=" ++ value.text() ++ " load=connected",
+    };
     return switch (load) {
         inline else => |sharing| switch (override) {
             inline else => |value| comptime root.suite ++ " override=" ++ value.text() ++
@@ -65,6 +70,7 @@ pub fn label() []const u8 {
 }
 
 var load: timed.Load = .none;
+var connected_load = false;
 
 fn set_override(value: verdict.Override) void {
     override = value;
@@ -78,7 +84,7 @@ pub fn measure(s: *Session, limits: verdict.Limits) void {
     if (@hasDecl(root, "partner")) return measure_loads(s, limits);
     measure_driver(s, limits);
     section(s, "window_closes", window_closes(s));
-    report_budgets();
+    report_budgets(s);
     for ([_]verdict.Override{ .skew, .skew_lead }) |value| measure_launches(s, limits, value);
     section(s, "rampstop_frames", timed.ramp_stop_frames(s, limits));
     section(s, "rampstop_energy", timed.ramp_stop_energy(s));
@@ -90,19 +96,36 @@ pub fn measure(s: *Session, limits: verdict.Limits) void {
 }
 
 fn measure_loads(s: *Session, limits: verdict.Limits) void {
+    var ready = true;
     for (std.enums.values(timed.Load)) |value| {
         root.partner.enter(value) catch |err| {
             s.abandoned("partner_start", err);
+            ready = false;
             break;
         };
         load = value;
         measure_driver(s, limits);
-        report_budgets();
+        report_budgets(s);
         measure_launches(s, limits, .skew_lead);
         set_override(.none);
         section(s, "partner", root.partner.report());
     }
-    root.partner.leave() catch |err| s.abandoned("partner_stop", err);
+    root.partner.leave() catch |err| {
+        s.abandoned("partner_stop", err);
+        return;
+    };
+    if (connected and ready) {
+        connected_load = true;
+        const task = Connection.start(s) catch |err| {
+            s.abandoned("partner_start", err);
+            return;
+        } orelse return;
+        defer Connection.finish(s, task);
+        measure_driver(s, limits);
+        report_budgets(s);
+        measure_launches(s, limits, .skew_lead);
+        set_override(.none);
+    }
 }
 
 /// The driver as it is.
@@ -203,7 +226,7 @@ fn duration(from: u32, to: u32) i32 {
     return verdict.cycles_to_ticks_up(from, to, cycles_per_us);
 }
 
-noinline fn report_budgets() void {
+noinline fn report_budgets(s: *Session) void {
     set_override(.none);
     for (std.enums.values(Item)) |item| {
         const value = budgets.getPtr(item);
@@ -216,6 +239,12 @@ noinline fn report_budgets() void {
             MaybeUs{ .ticks = judged }, MaybeUs{ .ticks = value.left() },
             value.within(),
         });
+        const criterion: verdict.Verdict = if (value.left()) |left| .of(left < 0, true) else .no_verdict;
+        if (@hasDecl(root, "partner")) {
+            s.judge("budget", criterion, "item={t}", .{item});
+        } else {
+            s.note("budget", criterion, "item={t}", .{item});
+        }
     }
 }
 
@@ -231,13 +260,15 @@ fn enable_csl(s: *Session) !void {
 noinline fn staging(s: *Session) !void {
     try s.listen();
     // The longest frame has to go out at every level.
-    var armed: verdict.Armed = .{ .strict = true };
+    var armed: verdict.Armed = .{ .strict = true, .coexistence = @hasDecl(root, "partner") and (load != .none or connected_load) };
     for ([_]bool{ false, true }) |csl| {
         if (csl) try enable_csl(s);
         for (longest_frame.levels) |level| {
             var stats: verdict.Samples(staging_repeats) = .{};
             var sent: u32 = 0;
             var wrong_mics: u32 = 0;
+            var level_armed: verdict.Armed = .{ .strict = true, .coexistence = @hasDecl(root, "partner") and (load != .none or connected_load) };
+            const launches = if (connected and connected_load) &level_armed else &armed;
             for (0..staging_repeats) |_| {
                 s.sequence +%= 1;
                 const bytes = longest_frame.build(bench.pan, level, csl, s.sequence);
@@ -252,7 +283,7 @@ noinline fn staging(s: *Session) !void {
                     .security = if (level == 0) .none else .assign_counter,
                 });
                 const launched = watch.end(try s.await_tx(tx_at + 20_000));
-                armed.add(launched.is_armed(), launched.status());
+                launches.add(launched.is_armed(), launched.status());
                 launched.report_unsent("staging");
                 if (launched.tx.status == .sent) {
                     sent += 1;
@@ -264,11 +295,19 @@ noinline fn staging(s: *Session) !void {
                 stats.add(@bitCast(cycles));
                 budget(.preparation, duration(0, cycles));
             }
-            report_staging("timed", level, csl, &stats, sent, wrong_mics);
+            report_staging(s, "timed", level, csl, &stats, sent, wrong_mics);
+            if (connected and connected_load)
+                judge_level_armed(s, "timed", level, csl, &level_armed);
         }
     }
-    judge_longest(s, "staging_sent", &armed);
+    if (!connected or !connected_load) judge_longest(s, "staging_sent", &armed);
     try s.radio.set_csl(null);
+}
+
+fn judge_level_armed(s: *Session, command: []const u8, level: u3, csl: bool, armed: *const verdict.Armed) void {
+    var buffer: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&buffer, "{s}_l{d}_csl_{d}", .{ command, level, @intFromBool(csl) }) catch unreachable;
+    judge_longest(s, name, armed);
 }
 
 fn judge_longest(s: *Session, name: []const u8, armed: *const verdict.Armed) void {
@@ -283,27 +322,42 @@ fn sent_wrong_mic(level: u3) bool {
     return !longest_frame.has_right_mic(bench.microzig.drivers.ieee802154.ccm, frame[1..][0..longest_frame.len], timed.current_key, timed.extended);
 }
 
-fn report_staging(command: []const u8, level: u3, csl: bool, stats: *verdict.Samples(staging_repeats), sent: u32, wrong_mics: u32) void {
+fn report_staging(s: *Session, command: []const u8, level: u3, csl: bool, stats: *verdict.Samples(staging_repeats), sent: u32, wrong_mics: u32) void {
     const n = stats.len;
-    const summary = stats.summary() orelse return timed.print("STAGING {s} command={s} level={d} csl_ie={d} n=0", .{ label(), command, level, @intFromBool(csl) });
-    timed.print("STAGING {s} command={s} level={d} csl_ie={d} bytes={d} n={d} sent={d} wrong_mics={d} cycles_min={d} cycles_median={d} cycles_max={d} us_max={f} budget_us={d}", .{
-        label(), command, level, @intFromBool(csl), longest_frame.len, n, sent, wrong_mics, summary.min, summary.median, summary.max, Us{ .ticks = duration(0, @intCast(summary.max)) }, Driver.tx_preparation_lead_us,
-    });
+    const summary = stats.summary();
+    const max = if (summary) |read| duration(0, @intCast(read.max)) else null;
+    const judged = verdict.staging_criterion(wrong_mics, if (max) |ticks| ticks + verdict.margin_of(ticks) else null, Driver.tx_preparation_lead_us * ticks_per_us);
+    s.note("staging", judged, "command={s} level={d} csl_ie={d}", .{ command, level, @intFromBool(csl) });
+    if (summary) |read| {
+        timed.print("STAGING {s} command={s} level={d} csl_ie={d} bytes={d} n={d} sent={d} wrong_mics={d} cycles_min={d} cycles_median={d} cycles_max={d} us_max={f} budget_us={d} criterion={s}", .{
+            label(), command, level, @intFromBool(csl), longest_frame.len, n, sent, wrong_mics, read.min, read.median, read.max, Us{ .ticks = max.? }, Driver.tx_preparation_lead_us, judged.demoted().text(),
+        });
+    } else {
+        timed.print("STAGING {s} command={s} level={d} csl_ie={d} n=0 sent={d} wrong_mics={d} criterion={s}", .{ label(), command, level, @intFromBool(csl), sent, wrong_mics, judged.demoted().text() });
+    }
 }
 
-/// Windows that open and close with nothing on air.
+/// Wait without a call to the radio, so that only the interrupt can serve it.
+fn leave_alone(us: u64) void {
+    const until = bench.hal.time.get_time_since_boot().to_us() + us;
+    while (bench.hal.time.get_time_since_boot().to_us() < until) {}
+}
+
+/// Windows that open and close with nothing on air. In every other trial a
+/// poll can serve the deadlines before the interrupt does.
 noinline fn window_times(s: *Session) !void {
     const trials = 64;
     var windows: verdict.Windows = .{};
     try s.radio.set_rx_on_when_idle(false);
     try s.radio.sleep();
-    for (0..trials) |_| {
+    for (0..trials) |trial| {
         const before = timed.coex_losses();
         const start = s.radio.now_us() + 3_000;
         const end = start + verdict.window_us;
         _ = timed.device.bench_take_open();
         _ = timed.device.bench_take_close();
         try s.radio.receive_at(timed.channel, start, verdict.window_us);
+        if (trial % 2 == 0) leave_alone(end + 1_000 -| s.now());
         try s.wait_until(end + 1_000);
         const losses = timed.coex_losses().since(before);
         const maybe = timed.device.bench_take_open();
@@ -320,6 +374,8 @@ noinline fn window_times(s: *Session) !void {
         }
         const closed = if (timed.device.bench_take_close()) |close| budget_close(&close, end) else false;
         windows.add(maybe != null, closed, losses);
+        // A trial that left the radio alone may not have polled at all.
+        try s.poll();
         if (maybe == null or !closed) std.log.info("WINDOW {s} opened={} closed={} coex_losses={f}", .{ label(), maybe != null, closed, losses });
     }
     s.check("window_times", windows.unexplained == 0, "opened={d}/{d} closed={d}/{d} unexplained={d}", .{ windows.opened, trials, windows.closed, trials, windows.unexplained });
@@ -342,11 +398,13 @@ noinline fn untimed(s: *Session) !void {
     try s.listen();
     try enable_csl(s);
     var passes: [3]u32 = @splat(0);
-    var armed: verdict.Armed = .{ .strict = true };
+    var armed: verdict.Armed = .{ .strict = true, .coexistence = @hasDecl(root, "partner") and (load != .none or connected_load) };
     for (longest_frame.levels) |level| {
         var stats: verdict.Samples(staging_repeats) = .{};
         var sent: u32 = 0;
         var wrong_mics: u32 = 0;
+        var level_armed: verdict.Armed = .{ .strict = true, .coexistence = @hasDecl(root, "partner") and (load != .none or connected_load) };
+        const launches = if (connected and connected_load) &level_armed else &armed;
         for (0..staging_repeats) |_| {
             s.sequence +%= 1;
             const bytes = longest_frame.build(bench.pan, level, true, s.sequence);
@@ -362,7 +420,7 @@ noinline fn untimed(s: *Session) !void {
             });
             const launched = watch.end(try s.await_tx(s.radio.now_us() + 50_000));
             const maybe = timed.device.bench_take_untimed();
-            armed.add(if (maybe) |record| record.result == .issued else false, launched.status());
+            launches.add(if (maybe) |record| record.result == .issued else false, launched.status());
             launched.report_unsent("untimed");
             if (launched.tx.status == .sent) {
                 sent += 1;
@@ -383,10 +441,12 @@ noinline fn untimed(s: *Session) !void {
             const left = -verdict.latest_after(record.issued, latch, record.terminal_us, cycles_per_us) - (longest_tx_us + saved_us) * ticks_per_us;
             if (override == .none) budgets.getPtr(.untimed_watchdog).add_reading(verdict.watchdog_left(left, before));
         }
-        report_staging("untimed", level, true, &stats, sent, wrong_mics);
+        report_staging(s, "untimed", level, true, &stats, sent, wrong_mics);
+        if (connected and connected_load)
+            judge_level_armed(s, "untimed", level, true, &level_armed);
     }
     timed.print("RESULT {s} untimed issued_on_pass_1={d} issued_on_pass_2={d} not_issued={d}", .{ label(), passes[1], passes[2], passes[0] });
-    judge_longest(s, "untimed_sent", &armed);
+    if (!connected or !connected_load) judge_longest(s, "untimed_sent", &armed);
     try s.radio.set_csl(null);
 }
 
@@ -399,11 +459,19 @@ noinline fn terminal_service(s: *Session) !void {
         var unlike: u32 = 0;
         var unstarted: u32 = 0;
         var polled: u32 = 0;
-        for (0..staging_repeats) |_| {
+        const shared_load = @hasDecl(root, "partner") and (load != .none or connected_load);
+        var samples: verdict.Replacement = .{ .wanted = staging_repeats };
+        for (0..staging_repeats * verdict.Replacement.attempt_factor) |attempt| {
+            if (shared_load) {
+                if (!samples.more()) break;
+            } else if (attempt == staging_repeats) break;
+            const watch = if (@hasDecl(root, "partner")) timed.Watch.begin() else {};
+            var contradiction = false;
             try s.radio.set_rx_on_when_idle(!receive_after);
             if (receive_after) try s.radio.sleep() else try s.listen();
             var bytes: [protocol.max_frame_len]u8 = undefined;
             s.sequence +%= 1;
+            _ = timed.device.bench_take_receive();
             try s.submit(&.{
                 // Nobody has this address.
                 .bytes = protocol.encode_probe(&bytes, s.sequence, 9, protocol.header_len, wants_ack),
@@ -413,17 +481,31 @@ noinline fn terminal_service(s: *Session) !void {
                 .receive_after = receive_after,
             });
             // The frame is still on air: what comes next is its terminal.
-            _ = timed.device.bench_take_receive();
+            // Unless the partner's tasks held this one past it: then the record
+            // that goes here can be the terminal's.
+            const discarded = timed.device.bench_take_receive() != null;
             // A poll serves a terminal too, if it finds it before the interrupt
             // does. Without a call only the interrupt can.
-            const quiet_until = bench.hal.time.get_time_since_boot().to_us() + 3_000;
-            while (bench.hal.time.get_time_since_boot().to_us() < quiet_until) {}
+            leave_alone(3_000);
             const tx = try s.await_tx(s.radio.now_us() + 10_000);
+            var evidence: verdict.FrameEvidence = .{ .state = .missing };
             if (tx.status != @as(@TypeOf(tx.status), if (wants_ack) .no_ack else .sent)) {
                 unlike += 1;
+                if (shared_load) evidence.arbiter_loss = watch.end(tx).status() == .coex_break;
+                contradiction = !evidence.arbiter_loss;
             } else if (timed.device.bench_take_receive()) |record| {
-                if (record.interrupt) stats.add(duration(record.entry, record.start)) else polled += 1;
-            } else unstarted += 1;
+                if (record.interrupt) {
+                    stats.add(duration(record.entry, record.start));
+                    evidence.state = .present;
+                } else {
+                    polled += 1;
+                    evidence.state = .unmeasured;
+                }
+            } else {
+                unstarted += 1;
+                if (discarded) evidence.state = .unmeasured else contradiction = true;
+            }
+            if (shared_load) samples.record(verdict.sample_verdict(contradiction, true, &.{evidence}));
         }
         const times = stats.summary() orelse verdict.Samples(staging_repeats).Summary{ .min = 0, .median = 0, .max = 0 };
         timed.print("RESULT {s} terminal_service status={s} by={s} n={d} min_us={f} median_us={f} max_us={f} max_with_margin_us={f}", .{
@@ -432,7 +514,24 @@ noinline fn terminal_service(s: *Session) !void {
             Us{ .ticks = times.min },                          Us{ .ticks = times.median },
             Us{ .ticks = times.max },                          Us{ .ticks = times.max + verdict.margin_of(times.max) },
         });
-        s.check("terminal_service", stats.len == staging_repeats, "measured={d}/{d} other_status={d} no_rx_start={d} served_by_call={d}", .{ stats.len, staging_repeats, unlike, unstarted, polled });
+        const limit_us: i32 = if (wants_ack) 159 else 93; // esp-openthread.md table 5
+        if (shared_load) {
+            const with_margin = times.max + verdict.margin_of(times.max);
+            const late = receive_after and with_margin > limit_us * ticks_per_us;
+            s.judge("terminal_service", samples.result(.of(late, true)), "case={s}_{s} limit_us={?d} with_margin_us={f} measured={d}/{d} attempts={d} taken={d} contradictions={d} other_status={d} no_rx_start={d} served_by_call={d}", .{
+                if (receive_after) "receive_after" else "idle_rx", if (wants_ack) "no_ack" else "sent",
+                if (receive_after) limit_us else null,             Us{ .ticks = with_margin },
+                stats.len,                                         staging_repeats,
+                samples.attempts,                                  samples.taken,
+                samples.contradictions,                            unlike,
+                unstarted,                                         polled,
+            });
+        } else {
+            const complete = stats.len == staging_repeats;
+            s.check("terminal_service", complete, "case={s}_{s} measured={d}/{d} other_status={d} no_rx_start={d} served_by_call={d}", .{ if (receive_after) "receive_after" else "idle_rx", if (wants_ack) "no_ack" else "sent", stats.len, staging_repeats, unlike, unstarted, polled });
+            if (complete and receive_after and times.max + verdict.margin_of(times.max) > limit_us * ticks_per_us)
+                s.note("terminal_service", .fail, "case=receive_after_{s} limit_us={d}", .{ if (wants_ack) "no_ack" else "sent", limit_us });
+        }
     };
     try s.radio.set_rx_on_when_idle(true);
     try s.listen();
@@ -477,7 +576,7 @@ const Time = enum {
     span,
 };
 
-const Samples = verdict.Samples(timed.repeats * 8);
+const Samples = verdict.StepSamples(verdict.step_median_capacity(timed.repeats * 8, @hasDecl(root, "partner")));
 var quantities: [2][steps.len + std.enums.values(Time).len]Samples = undefined;
 
 pub const Launch = struct {
@@ -572,17 +671,19 @@ const MaybeUs = struct {
 noinline fn report_steps() void {
     for (&quantities, timed.mode_names) |*samples, mode| {
         for (steps, samples[0..steps.len]) |step, *stats| {
-            const n = stats.len;
+            const median_n = stats.median_sample.len;
+            const n = median_n + stats.median_sample.dropped;
             const summary = stats.summary() orelse continue;
-            timed.print("STEPS {s} mode={s} item={s} n={d} dropped={d} cycles_min={d} cycles_median={d} cycles_max={d} us_median={f}", .{
-                label(), mode, step.name, n, stats.dropped, summary.min, summary.median, summary.max, Us{ .ticks = verdict.cycles_to_ticks(0, @intCast(summary.median), cycles_per_us) },
+            timed.print("STEPS {s} mode={s} item={s} n={d} median_n={d} cycles_min={d} cycles_median={d} cycles_max={d} us_median={f}", .{
+                label(), mode, step.name, n, median_n, summary.min, summary.median, summary.max, Us{ .ticks = verdict.cycles_to_ticks(0, @intCast(summary.median), cycles_per_us) },
             });
         }
         for (std.enums.values(Time), samples[steps.len..]) |time, *stats| {
-            const n = stats.len;
+            const median_n = stats.median_sample.len;
+            const n = median_n + stats.median_sample.dropped;
             const summary = stats.summary() orelse continue;
-            timed.print("STEPS {s} mode={s} item={s} n={d} dropped={d} us_min={f} us_median={f} us_max={f}", .{
-                label(), mode, @tagName(time), n, stats.dropped, Us{ .ticks = summary.min }, Us{ .ticks = summary.median }, Us{ .ticks = summary.max },
+            timed.print("STEPS {s} mode={s} item={s} n={d} median_n={d} us_min={f} us_median={f} us_max={f}", .{
+                label(), mode, @tagName(time), n, median_n, Us{ .ticks = summary.min }, Us{ .ticks = summary.median }, Us{ .ticks = summary.max },
             });
         }
     }

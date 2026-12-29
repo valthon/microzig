@@ -10,6 +10,8 @@ pub const exports = @import("lwip/exports.zig");
 const c = lwip.c;
 
 var wifi: radio.wifi.Wifi = .{};
+var pair_initialized = false;
+var pair_socket_ready = false;
 
 var netif: c.netif = undefined;
 var attached = std.atomic.Value(bool).init(false);
@@ -32,6 +34,8 @@ pub fn take_reset_submission() @TypeOf(reset_submission) {
 }
 var next_arp_request: u64 = 0;
 // Published by the lwIP receive callback, sampled by the benchmark task.
+const root = @import("root");
+const connected_pair = @hasDecl(root, "connected_pair") and root.connected_pair;
 const reset_bench = std.mem.eql(u8, pair_options.suite, "bench_coex_shared_reset");
 // Retain the previous tag bank while early offers from the new one run.
 var echoes: [if (reset_bench) 2 else 1]qualification.Echo = @splat(.{});
@@ -47,7 +51,11 @@ pub fn start(allocator: std.mem.Allocator) !void {
 
 pub fn start_monitored(allocator: std.mem.Allocator, observer: ?Observer, after_init: ?*const fn () anyerror!void) !void {
     errdefer qualification.mark_failure(@src().fn_name);
-    try wifi.init(allocator, .{});
+    wifi.init(allocator, .{}) catch |err| {
+        if (connected_pair and err == error.WifiRollbackPending) pair_initialized = true;
+        return err;
+    };
+    if (connected_pair) pair_initialized = true;
     if (after_init) |verify| try verify();
     try wifi.apply(.{ .sta = .{
         .ssid = options.ssid,
@@ -71,6 +79,7 @@ pub fn start_monitored(allocator: std.mem.Allocator, observer: ?Observer, after_
         try lwip.c_err(c.udp_connect(socket, &ip, endpoint.port));
         c.udp_bind_netif(socket, &netif);
         c.udp_recv(socket, receive_probe, null);
+        if (connected_pair) pair_socket_ready = true;
     }
     resolve_neighbor();
 }
@@ -144,11 +153,39 @@ pub fn reserve_stage_probe(stage: Stage, earliest: u64, cutoff: u64) ?u64 {
     return now;
 }
 
+// A station may reassociate with the same AP. The association generation
+// changes even when its BSSID stays the same.
+var association: u32 = 0;
+var associated = false;
+
+pub fn connection_id() ?u32 {
+    c.LOCK_TCPIP_CORE();
+    defer c.UNLOCK_TCPIP_CORE();
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    return if (associated and wifi.get_sta_state() == .connected and
+        c.ip_2_ip4(&netif.ip_addr).addr != 0) association else null;
+}
+
+fn record_association(up: bool) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    if (up) association +%= 1;
+    associated = up;
+}
+
 pub fn on_event(event: radio.wifi.Event) void {
     switch (event) {
         .ScanDone => |done| record_completion(.scan, done.status == 0),
-        .StaConnected => record_completion(.association, true),
-        .StaDisconnected => reconnect.disconnected(),
+        .StaConnected => {
+            if (connected_pair) record_association(true);
+            record_completion(.association, true);
+        },
+        .StaStop => if (connected_pair) record_association(false),
+        .StaDisconnected => {
+            if (connected_pair) record_association(false);
+            reconnect.disconnected();
+        },
         else => {},
     }
 }
@@ -190,7 +227,7 @@ fn poll_stage(observer: ?Observer, stage: Stage, cutoff: u64) !Completion {
         const now = now_us();
         if (completion(stage)) |done| return done;
         if (now > cutoff) {
-            if (stage == .scan) try radio.wifi.CandidateScan.stop(&wifi);
+            if (!connected_pair and stage == .scan) try radio.wifi.CandidateScan.stop(&wifi);
             return .{ .timestamp = cutoff, .ok = false };
         }
         if (stage == .association) reconnect_due(now);
@@ -203,12 +240,16 @@ fn associate(observer: ?Observer) !void {
     errdefer qualification.mark_failure(@src().fn_name);
     reset_completions();
     try wifi.start();
-    var start_us = now_us();
-    try radio.wifi.CandidateScan.start(&wifi);
-    try wait_stage(observer, .scan, start_us);
-    try radio.wifi.CandidateScan.clear(&wifi);
+    // The timing pair uses the station's association scan. The separate
+    // startup benchmark scores a standalone scan before association.
+    if (!connected_pair) {
+        const scan_start = now_us();
+        try radio.wifi.CandidateScan.start(&wifi);
+        try wait_stage(observer, .scan, scan_start);
+        try radio.wifi.CandidateScan.clear(&wifi);
+    }
 
-    start_us = now_us();
+    var start_us = now_us();
     try observe(observer, .association, .before_connect, start_us);
     reconnect.arm(start_us + stage_limit_us(.association));
     defer reconnect.disarm();
@@ -246,6 +287,7 @@ pub fn verify_rollback(allocator: std.mem.Allocator) !void {
 
 pub fn stop() !void {
     errdefer qualification.mark_failure(@src().fn_name);
+    if (connected_pair) return stop_pair();
     try link_down();
     attached.store(false, .release);
     {
@@ -254,6 +296,38 @@ pub fn stop() !void {
         c.udp_remove(socket);
     }
     try wifi.deinit();
+}
+
+fn stop_pair() !void {
+    const had_netif = attached.swap(false, .acq_rel);
+    const down = if (had_netif) link_down() else {};
+    if (pair_socket_ready) {
+        c.LOCK_TCPIP_CORE();
+        defer c.UNLOCK_TCPIP_CORE();
+        c.udp_remove(socket);
+        pair_socket_ready = false;
+    }
+    const stopped = if (pair_initialized) deinit_pair(&wifi) else {};
+    if (stopped) |_| pair_initialized = false else |_| {}
+    const removed = if (had_netif) lwip.c_err(c.netifapi_netif_common(&netif, c.netif_remove, null)) else {};
+    try stopped;
+    try removed;
+    try down;
+}
+
+pub fn deinit_pair(handle: *radio.wifi.Wifi) !void {
+    const deadline = now_us() + std.time.us_per_s;
+    while (true) {
+        handle.deinit() catch |err| switch (err) {
+            error.WouldBlock, error.Timeout => {
+                if (now_us() >= deadline) return err;
+                hal.rtos.sleep(.from_ms(1));
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
 }
 
 fn link_down() !void {
@@ -315,7 +389,7 @@ fn service_locked() void {
 
 fn record_submission(probe: PendingProbe, failure: ?qualification.NetworkFailure) void {
     if (failure) |cause| echo(probe.run).note_failure(probe.run, probe.seq, cause);
-    if (reset_bench and failure == null) return;
+    if ((reset_bench or connected_pair) and failure == null) return;
     std.log.info("COEX run={d} direction=wifi_udp_echo seq={d} submission={s}", .{
         probe.run, probe.seq, if (failure) |cause| @tagName(cause) else "submitted",
     });
@@ -378,6 +452,7 @@ fn neighbor_known(hop: *const c.ip4_addr_t) bool {
 }
 
 fn receive_probe(_: ?*anyopaque, _: [*c]c.udp_pcb, packet: [*c]c.pbuf, _: [*c]const c.ip_addr_t, _: u16) callconv(.c) void {
+    // lwIP queueing can shift the receipt stamp. The partner gap limit allows for that delay.
     const received_us = now_us();
     defer _ = c.pbuf_free(packet);
     if (irq_load and packet.*.tot_len == load_len) {
@@ -391,7 +466,10 @@ fn receive_probe(_: ?*anyopaque, _: [*c]c.udp_pcb, packet: [*c]c.pbuf, _: [*c]co
     if (len > bytes.len or c.pbuf_copy_partial(packet, &bytes, len, 0) != len) return;
     // lwIP's connected UDP PCB selects the configured source IP and port.
     if (len == 4 and bytes[0] == 'C' and bytes[1] == 'Z') {
-        echo(bytes[2]).record(std.mem.readInt(u16, bytes[2..4], .big), received_us);
+        const history = echo(bytes[2]);
+        const new = connected_pair and history.completion(bytes[2], bytes[3]) == null;
+        history.record(std.mem.readInt(u16, bytes[2..4], .big), received_us);
+        if (new and history.completion(bytes[2], bytes[3]) != null) root.partner_reply(received_us);
     } else if (len == qualification.NetworkFailure.wire_len) {
         echo(bytes[2]).record_failure(bytes[0..len], .wifi);
     }
@@ -517,6 +595,13 @@ fn output(_: [*c]c.netif, pbuf: [*c]c.pbuf) callconv(.c) c.err_t {
     if (!tx_gate.enabled) return c.ERR_IF;
     const length = pbuf[0].tot_len;
     if (length > tx_buffer.len or c.pbuf_copy_partial(pbuf, &tx_buffer, length, 0) != length) return c.ERR_BUF;
+    // The timed suite measures echo traffic with the public TX path.
+    // The other coexistence suites score a vendor-entry cutoff.
+    if (connected_pair) {
+        if (transmit_deadline) |deadline| if (now_us() >= deadline) return c.ERR_TIMEOUT;
+        wifi.send_packet(.sta, tx_buffer[0..length]) catch return c.ERR_IF;
+        return c.ERR_OK;
+    }
     if (transmit_deadline) |deadline| {
         const at = radio.wifi.CandidateTx.send_before(&wifi, .sta, tx_buffer[0..length], deadline) catch |err| {
             if (reset_bench) std.log.info("COEX reset_wifi vendor_tx_error={t}", .{err});

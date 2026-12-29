@@ -102,10 +102,12 @@ pub fn main() void {
     session.judge_stack("stack_main", .{ .size = stack.len(), .free = stack.untouched() });
     report.replay(suite);
     while (true) {
-        std.log.info("SELFTEST {s} END result={s} pass={d} fail={d} no_verdict={d} idle_median_dbm={?d} idle_distinct={?d}", .{
-            suite,                                            session.result(),
-            session.tally.passed,                             session.tally.failed,
-            session.tally.undecided,                          if (session.idle) |idle| idle.median else null,
+        std.log.info("SELFTEST {s} END result={s} pass={d} fail={d} no_verdict={d}" ++ (if (measuring) " unmet={d}" else "") ++ " idle_median_dbm={?d} idle_distinct={?d}", .{
+            suite,                   session.result(),
+            session.tally.passed,    session.tally.failed,
+            session.tally.undecided,
+        } ++ (if (measuring) .{session.tally.unmet} else .{}) ++ .{
+            if (session.idle) |idle| idle.median else null,
             if (session.idle) |idle| idle.distinct else null,
         });
         bench.pause_ms(1000);
@@ -224,17 +226,37 @@ pub const Session = struct {
     }
 
     pub fn judge(self: *Session, name: []const u8, measured: Verdict, comptime fmt: []const u8, args: anytype) void {
+        const unmet = self.tally.unmet;
         print_check(name, self.tally.count(measured), fmt, args);
+        self.name_unmet(unmet, name, fmt, args);
+    }
+
+    /// Count the criterion of a row that has its own output format.
+    pub fn note(self: *Session, name: []const u8, criterion: Verdict, comptime fmt: []const u8, args: anytype) void {
+        const unmet = self.tally.unmet;
+        self.tally.note_criterion(criterion);
+        self.name_unmet(unmet, name, fmt, args);
+    }
+
+    /// A measuring image demotes its checks, so their lines do not show which
+    /// criteria the count in the END line stands for.
+    fn name_unmet(self: *const Session, before: u16, name: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (!measuring) return;
+        if (self.tally.unmet != before) print("UNMET {s} {s} " ++ fmt, .{ label(), name } ++ args);
     }
 
     /// Check that a stack was large enough. After its last use.
     pub fn judge_stack(self: *Session, name: []const u8, stack: verdict.Stack) void {
+        const unmet = self.tally.unmet;
         print_check(name, self.tally.count_stack(stack), "free={d} of={d} margin={d}", .{ stack.free, stack.size, verdict.Stack.margin });
+        self.name_unmet(unmet, name, "free={d}", .{stack.free});
     }
 
     /// A part of the run ended with an error.
     pub fn abandoned(self: *Session, name: []const u8, err: anyerror) void {
+        const unmet = self.tally.unmet;
         print_check(name, self.tally.abandon(err), "error={s}", .{@errorName(err)});
+        self.name_unmet(unmet, name, "error={s}", .{@errorName(err)});
     }
 
     fn print_check(name: []const u8, counted: Verdict, comptime fmt: []const u8, args: anytype) void {
@@ -479,8 +501,9 @@ pub const mode_names = [2][]const u8{ "direct", "chained" };
 const Mode = struct {
     chained: bool,
     sfd: verdict.Launches,
+    samples: verdict.Replacement = .{ .wanted = verdict.Launches.capacity },
     command: verdict.Overflows,
-    armed: verdict.Armed = .{ .strict = shared },
+    armed: verdict.Armed = .{ .strict = shared, .coexistence = shared },
     outcomes: std.EnumArray(Outcome, u32) = .initFill(0),
     /// Overflow to the DUT's own SFD latch.
     ramp: verdict.Range = .{},
@@ -541,17 +564,27 @@ const Mode = struct {
             command.measured, armed, command.outside, command.unmeasured, Us{ .ticks = command.range.min() }, Us{ .ticks = command.range.max() }, command.lateness_us, self.delay_min_us,
         });
         const causes = &sfd.causes;
-        s.judge(case_name("launch", name, "receiver"), sfd.verdict(), "measured={d} outside={d} no_anchor={d} not_sent={d} not_heard={d} no_reference={d} drift={d} wide={d} sfd_min={f} sfd_max={f} anchor_max={f} own_sfd_max={f} repeated_batches={d}", .{
+        const receiver = if (shared) self.samples.result(.of(sfd.outside != 0, true)) else sfd.verdict();
+        s.judge(case_name("launch", name, "receiver"), receiver, "measured={d} outside={d} no_anchor={d} not_sent={d} not_heard={d} no_reference={d} drift={d} wide={d} sfd_min={f} sfd_max={f} anchor_max={f} own_sfd_max={f}" ++
+            (if (shared) " attempts={d} complete_log_readings={d}/{d} taken={d} unexplained={d}/{d} contradictions={d}" else " repeated_batches={d}"), .{
             sfd.measured,                   sfd.outside,
             causes.get(.no_anchor),         causes.get(.not_sent),
             causes.get(.not_heard),         causes.get(.no_reference),
             causes.get(.drift),             causes.get(.wide),
             Us{ .ticks = sfd.air.min() },   Us{ .ticks = sfd.air.max() },
             Us{ .ticks = self.anchor_max }, Us{ .ticks = self.own_max },
-            retakes.total,
-        });
-        s.judge(case_name("launch", name, "median"), sfd.median_verdict(), "sfd={f} limit_us={d}", .{ Us{ .ticks = @divFloor(sfd.median_doubled(), 2) }, sfd.limits.lateness_us });
-        s.judge(case_name("launch", name, "contract"), sfd.contract_verdict(), "measured={d} beyond={d} undecided={d} contradictions={d} antenna_min={f} antenna_max={f} earliest_us=-{d} latest_us={d}", .{
+        } ++ (if (shared) .{ self.samples.attempts, self.samples.readings, self.samples.wanted, self.samples.taken, self.samples.unexplained, self.samples.allowed_losses(), self.samples.contradictions } else .{retakes.total}));
+        const middle = sfd.median_doubled();
+        const median = if (shared)
+            self.samples.result(sfd.judge_median(self.samples.is_covered()))
+        else
+            sfd.median_verdict();
+        s.judge(case_name("launch", name, "median"), median, "sfd={f} limit_us={d}", .{ Us{ .ticks = @divFloor(middle, 2) }, sfd.limits.lateness_us });
+        const contract = if (shared)
+            self.samples.result(.of(sfd.contract.broken != 0, sfd.contract.undecided == 0 and sfd.contract.measured == sfd.measured))
+        else
+            sfd.contract_verdict();
+        s.judge(case_name("launch", name, "contract"), contract, "measured={d} beyond={d} undecided={d} contradictions={d} antenna_min={f} antenna_max={f} earliest_us=-{d} latest_us={d}", .{
             sfd.contract.measured,            sfd.contract.broken,
             sfd.contract.undecided,           sfd.contradictions,
             Us{ .ticks = sfd.antenna.min() }, Us{ .ticks = sfd.antenna.max() },
@@ -559,6 +592,14 @@ const Mode = struct {
         });
     }
 };
+
+pub const frame_slack_us = verdict.frame_slack_us;
+pub const shr_us = verdict.shr_us;
+pub const break_lead_us = verdict.break_lead_us(portable.rx_hold_us);
+
+pub fn air_after_sfd_us(len: usize) u32 {
+    return @intCast((1 + len + protocol.fcs_len) * 32);
+}
 
 /// Another protocol shares the radio of this image.
 const shared = @hasDecl(root, "partner");
@@ -642,18 +683,34 @@ const Batch = struct {
 
     anchors: [references]?Span = @splat(null),
     trials: [references - 1]?Trial = @splat(null),
-    /// What the arbiter took from this batch.
-    losses: verdict.Losses = .{},
+    /// A missing reference with a recorded RX break that can have lost it.
+    anchor_break: [references]bool = @splat(false),
 
     /// Launch between the frames of `plan`, which the peer has started.
     fn run(batch: *Batch, s: *Session) !void {
         batch.* = .{};
-        const before = coex_losses();
         // A first turn of the loop from a cold cache would widen a bracket.
         _ = device.bench_bracket_sfd_ticks(true, 20);
         var expected = s.epoch + first_us;
         for (&batch.anchors, 0..) |*anchor, i| {
-            anchor.* = try s.anchor(@intCast(i), expected);
+            if (shared) {
+                try s.wait_until(expected - break_lead_us);
+                const before = coex_losses();
+                try s.wait_until(expected - frame_slack_us);
+                const latch = device.bench_bracket_sfd_ticks(true, 2 * frame_slack_us);
+                try s.wait_until(expected + air_after_sfd_us(plan.len) + frame_slack_us);
+                var losses = coex_losses().since(before);
+                if (latch) |span| {
+                    try s.wait_until(to_us(span.upper) + 1_000);
+                    if (s.reference(@intCast(i)) != null) anchor.* = to_span(span);
+                }
+                // Both adjacent launches may need this same missing reference.
+                // They share its evidence, not separate claims on the counter.
+                batch.anchor_break[i] = s.reference(@intCast(i)) == null and
+                    losses.claim(@backingInt(portable.CoexLoss.data));
+            } else {
+                anchor.* = try s.anchor(@intCast(i), expected);
+            }
             const sfd = middle_us(anchor.* orelse {
                 expected += step_us;
                 continue;
@@ -663,15 +720,18 @@ const Batch = struct {
             const chained = i % 2 == 1;
             const bytes = protocol.encode_launch(launch_base + @as(u8, @intCast(i)));
             const tx_at = sfd + step_us / 2;
-            const watch: Watch = .begin();
+            var watch: Watch = .begin();
             try s.submit(&.{ .bytes = &bytes, .channel = channel, .csma_ca = chained, .max_frame_retries = 0, .tx_at_us = tx_at });
+            if (shared) {
+                try s.wait_until(tx_at - portable.timed_launch_offset_us(chained) - frame_slack_us);
+                watch.before = coex_losses();
+            }
             // The DUT latches its own SFD about 40 us before `tx_at`.
             try s.wait_until(tx_at - 100);
             const own = device.bench_bracket_sfd_ticks(false, 1_000);
             const tx = try s.await_tx(tx_at + 4_000);
             batch.trials[i] = .{ .tx_at = tx_at, .own = if (own) |ticks| to_span(ticks) else null, .launched = watch.end(tx) };
         }
-        batch.losses = coex_losses().since(before);
     }
 
     fn widest(self: *const Batch) i64 {
@@ -682,11 +742,40 @@ const Batch = struct {
         return width;
     }
 
-    /// The arbiter ended a reception, and a peer's frame was not latched.
-    fn lost_frame(self: *const Batch) bool {
-        if (!self.losses.has(@backingInt(portable.CoexLoss.data))) return false;
-        for (self.anchors) |anchor| if (anchor == null) return true;
-        return false;
+    fn sample(self: *const Batch, s: *const Session, index: usize, launched: ?*const Launched, launch_reading: verdict.FrameEvidence.State, invalid_reading: bool) verdict.Replacement.Sample {
+        var frames: [3]verdict.FrameEvidence = undefined;
+        var contradiction = invalid_reading;
+        for (index..index + 2, frames[0..2]) |i, *frame| {
+            const seq: u8 = @intCast(i);
+            const sent = s.find(.sent, seq) != null;
+            contradiction = contradiction or s.find(.send_failed, seq) != null;
+            frame.* = .reference(sent, s.reference(seq) != null, self.anchors[i] != null, self.anchor_break[i]);
+        }
+        const heard = s.find(.heard, launch_base + @as(u8, @intCast(index))) != null;
+        if (launched) |tx| {
+            const status = tx.status();
+            contradiction = contradiction or !tx.is_armed() or status == .other or (heard and !status.can_be_heard());
+            var losses = tx.losses;
+            frames[2] = if (status != .sent)
+                .{ .state = .missing, .arbiter_loss = status.is_arbitrated() and !heard }
+            else if (heard)
+                .{ .state = launch_reading }
+            else if (s.tally.lost != null)
+                .{ .state = .unknown }
+            else
+                .{ .state = .missing, .arbiter_loss = losses.claim(@backingInt(portable.CoexLoss.tx)) };
+        } else {
+            contradiction = contradiction or heard or self.anchors[index] != null;
+            // Without the leading reference there was no launch to hear.
+            frames[2] = .{ .state = .present };
+        }
+        const result = verdict.sample_verdict(contradiction, s.tally.lost == null, &frames);
+        if (result == .unexplained or result == .contradiction)
+            std.log.info("LOST {s} slot={d} sample={t} launched={} heard={} before={t}/{} after={t}/{} launch={t}/{}", .{
+                label(),         index,                  result,          launched != null,       heard, frames[0].state, frames[0].arbiter_loss,
+                frames[1].state, frames[1].arbiter_loss, frames[2].state, frames[2].arbiter_loss,
+            });
+        return result;
     }
 
     /// The peer's capture of launch `index` on this clock.
@@ -732,7 +821,9 @@ pub noinline fn launches(s: *Session, limits: verdict.Limits) !void {
     var tx_stamps: Stamps = .{};
     var used: usize = 0;
     var runs: usize = 0;
-    while (s.tally.lost == null and used < repeats) : (runs += 1) {
+    while (s.tally.lost == null and
+        (if (shared) modes[0].samples.more() or modes[1].samples.more() else used < repeats)) : (runs += 1)
+    {
         if (!try s.start_attempt(&.{Batch.plan})) break;
         try batch.run(s);
         try s.fetch_attempt();
@@ -741,7 +832,7 @@ pub noinline fn launches(s: *Session, limits: verdict.Limits) !void {
         };
         // A repeated batch, or one without its log, leaves no receiver-side
         // measurement. What it shows of a wrong driver counts all the same.
-        const repeated = s.tally.lost != null or retakes.again(batch.widest(), batch.lost_frame());
+        const repeated = !shared and (s.tally.lost != null or retakes.again(batch.widest()));
         for (&batch.trials, 0..) |*maybe, i| {
             const mode = &modes[i % 2];
             if (!repeated) for (batch.anchors[i..][0..2]) |anchor| if (anchor) |span| {
@@ -749,6 +840,7 @@ pub noinline fn launches(s: *Session, limits: verdict.Limits) !void {
             };
             const trial = &(maybe.* orelse {
                 if (!repeated) mode.sfd.skip(.no_anchor);
+                if (shared) mode.samples.record(batch.sample(s, i, null, .present, false));
                 continue;
             });
             const overflow = mode.add(&trial.launched);
@@ -763,6 +855,7 @@ pub noinline fn launches(s: *Session, limits: verdict.Limits) !void {
             trial.launched.report_unsent(mode_names[i % 2]);
             if (trial.launched.tx.status != .sent) {
                 if (!repeated) mode.sfd.skip(.not_sent);
+                if (shared) mode.samples.record(batch.sample(s, i, &trial.launched, .present, false));
                 continue;
             }
             if (trial.own) |own| {
@@ -771,14 +864,30 @@ pub noinline fn launches(s: *Session, limits: verdict.Limits) !void {
                 if (overflow) |at| mode.ramp.add(own.minus(at));
             }
             switch (batch.map(s, i)) {
-                .air => |air| mode.sfd.add(.{ .tx_at_us = trial.tx_at, .air = air, .overflow = overflow, .own = trial.own }, repeated),
-                .unmeasured => |cause| if (!repeated) mode.sfd.skip(cause),
+                .air => |air| {
+                    const reading: verdict.Launches.Launch = .{ .tx_at_us = trial.tx_at, .air = air, .overflow = overflow, .own = trial.own };
+                    if (shared) {
+                        const placement = mode.sfd.add_pair_reading(reading);
+                        mode.samples.record(batch.sample(s, i, &trial.launched, placement, false));
+                    } else {
+                        mode.sfd.add(reading, repeated);
+                    }
+                },
+                .unmeasured => |cause| {
+                    if (!repeated) mode.sfd.skip(cause);
+                    if (shared) mode.samples.record(batch.sample(s, i, &trial.launched, .present, cause == .drift));
+                },
             }
         }
         used += @intFromBool(!repeated);
+        // Its samples count as attempts without a reading, also at the bound.
+        if (shared) s.tally.replace_incomplete_log();
     }
     for (modes, mode_names) |*mode, name| {
-        mode.armed.unmade = @intCast((repeats - used) * (Batch.references - 1) / modes.len);
+        mode.armed.unmade = if (shared)
+            mode.samples.wanted -| mode.samples.attempts
+        else
+            @intCast((repeats - used) * (Batch.references - 1) / modes.len);
         mode.sfd.unmade = mode.armed.unmade;
         mode.report(s, name, retakes);
     }
@@ -856,7 +965,7 @@ const Stops = struct {
     outcome: ?Outcome = null,
     status: ?Radio.TxStatus = null,
     /// The launches without a hold.
-    controls: verdict.Armed = .{ .strict = shared },
+    controls: verdict.Armed = .{ .strict = shared, .coexistence = shared },
     /// Launches whose overflow the bench has to place.
     planned: u32 = 0,
     command: verdict.Overflows,
@@ -998,6 +1107,7 @@ pub noinline fn ramp_stop_energy(s: *Session) !void {
             const silent = energy.judge(&values);
             emitted += @intFromBool(silent == .fail);
             unclear += @intFromBool(silent == .no_verdict);
+            s.note("rampstop", silent, "mode={s} hold_us={d}", .{ name, hold_us });
             print("RESULT {s} rampstop_{s} hold_us={d} median_dbm={d} min_dbm={d} max_dbm={d} silent={s}", .{
                 label(), name, hold_us, verdict.median(&sorted), sorted[0], sorted[repeats - 1], (if (measuring) silent.demoted() else silent).text(),
             });

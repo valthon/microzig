@@ -2472,7 +2472,7 @@ rule counts for it on the steps before the first sample, which that run prints a
 | Host unit | the capabilities and the vtable at each CPU clock the HAL accepts, with a source that cannot be read, in another build mode, in an image with the first-fault record, and in a coexistence image, the last two with and without `esp_ieee802154_launch_bench`, below 160 MHz too; the C6 read-back at 80, 120 and 160 MHz; a timed `transmit` and `receive_at` there; the OpenThread adapter's `init` against that vtable | no timed operation outside the qualified clock and build, or in an image whose budgets are not shown to hold |
 | Host unit | proposal 15's rules in the reference model, compared with the reducer over the matrix of table 6's `receive_after` row, on both chips and with K. The model keeps the flag with the TX and has one rule for its application, one for its loss and one for the choice of RX after it. It checks the armed channel and intent after every settlement, not only at `poll`. The model has no RX break hold, so the hold cases of that row are reducer tests, `coex/rx_break_hold_receive_after` | the flag's whole life, and no deaf gap |
 | Host unit | the adapter's requirements: declared, translated and behaved (proposal 16) | the driver cannot stop meeting the adapter unnoticed |
-| Host unit | the receiver-side rule of GAP-launch on synthetic intervals of every width up to a symbol: a correct launch, at each lateness from 0 to the bound, each offset error from 0 to 3.9 µs and each place of the SFD in its interval, passes; an interval wholly before 0, or wholly past the bound plus 3.9 µs, fails; one wider than a symbol is unmeasured; a mode whose median is shifted out of 0 to the bound fails though each of its launches passes. The launch-command rule the same way, without the offset error: a launch at `S` whose interval crosses the bound passes. An anchor past its bound repeats the batch, up to the limit | no correct launch fails for its interval's width, and a wrong offset fails the mode |
+| Host unit | the receiver-side rule of GAP-launch on synthetic intervals of every width up to a symbol: a correct launch, at each lateness from 0 to the bound, each offset error from 0 to 3.9 µs and each place of the SFD in its interval, passes; an interval wholly before 0, or wholly past the bound plus 3.9 µs, fails; one wider than a symbol is unmeasured; a mode whose median is shifted out of 0 to the bound fails though each of its launches passes. The launch-command rule the same way, without the offset error: a launch at `S` whose interval crosses the bound passes. In standalone images an anchor past its bound repeats the batch, up to the limit | no correct launch fails for its interval's width, and a wrong offset fails the mode |
 | Host unit | the port's source check: every `register_chipv7_phy` and `phy_wakeup_init` call after a `hold_rf`, every `phy_close_rf` before a `release_rf`, and a fixture function without the hold that it rejects | the RF holds on every PHY path |
 | Host unit | the shared key, counter-return, seal-history and probing code under both drivers' tests | one counter rule on both chips |
 | Host unit | Annex C vectors through the ESP seal paths; the `ecp.c` replacements with a fake hardware multiply, called through `ecjpake`, `ecdsa` sign and verify, `pk`, and `mbedtls_ecp_gen_key`, and each `hal.ecc` error; the AES and SHA hooks failing; the payload digest of every length, from the SHA block and with it timing out | crypto routing and fallback |
@@ -2681,7 +2681,8 @@ others:
     later the notify, the later the ACK. Nothing says that it always does.
     `late_ack_recovery`: the driver then serves the next requests, after a disable and an enable if a
     late ACK ended in a fault;
-  - the pair images and the first-fault record: `ack_time_l<n>` again, with the partner active.
+  - the pair images and the first-fault record: `ack_time_l<n>` again, with the partner active and,
+    when selected, connected with echo traffic.
 
   `selftest_ieee802154_timed_ack` runs `ack_dma_odd`, `ack_places`, `late_ack_withheld`,
   `stop_sample_gaps`, `ack_time_l<n>` and the driver's tails of GAP-mask, in this order, with the
@@ -2691,7 +2692,8 @@ others:
   the run.
   `selftest_ieee802154_timed_ack_ble` and `selftest_ieee802154_timed_ack_wifi` are the pair images, with
   the first-fault record: they add the park's places and `ack_time_l<n>` with the partner active, and
-  leave out `stop_sample_gaps`. Their partner needs no peer of its own. The root of these images
+  leave out `stop_sample_gaps`. The connected load repeats the ACK step at every level with its own
+  echo peer. The root of these images
   declares `esp_ieee802154_ack_bench` (`portable_ack_bench.zig`).
 
   `selftest_ieee802154_timed_gaps` runs `ack_frame_l<n>`, `ack_turnaround`, `csl_ack_phase`, `ack_match`
@@ -2731,18 +2733,9 @@ others:
   A new setup lead or guard from `ack_turnaround` changes `B`, and with it the limits
   of an open tail and of the hold in `late_ack_withheld`. So does a change of the ACK buffer's
   layout, through the time of the ACK step.
-- GAP-launch: the launch offset and the command-to-SFD time, the start skew `S`, the launch margin
-  `M` and the terms of the stage lead have measured values at the qualified clocks (table 5), and so
-  have the preparation at every security level that the driver sends (level 4, encryption without
-  authentication, is refused by `transmit`), the window and close steps, and the start after `now1`
-  at 160 MHz. Left to measure:
-  - the budgets as they stand in table 5, by the margin rule, in every image, with the CPU seal inside
-    the preparation lead: no timed or untimed launch of the longest frame is missed at any level, on
-    each chip at its slowest qualified clock;
-  - an owned frame's STOP in R or Rw, which the lead does not cover;
-  - the H2 offset for direct TX, which is derived;
-  - the pair images (coexistence), at 160 MHz. Coexistence adds these steps, which the measuring
-    images include:
+- GAP-launch: the H2 offset for direct TX is derived. Check the budgets in table 5 at the
+  qualified clocks, including an owned frame's STOP in R or Rw and preparation of the longest
+  frame at each supported security level. At 160 MHz the pair images include these steps:
 
     | Budget | What a pair image adds |
     | --- | --- |
@@ -2752,27 +2745,69 @@ others:
     | Skew `S`, margin `M`, the overflow and the untimed command tolerance | the clock read runs the same latch code with the pair image's placement |
     | Launch reserve of the untimed watchdog | the steps of the window service guard, which run before the command here too |
 
-    They report `transmit_timing` and `receive_timing` false (proposal 6, "Coexistence") until all of
-    these have been shown with BLE and with Wi-Fi, the partner active:
+    Check the pair images with BLE and Wi-Fi under the specified loads:
 
-    1. every item of table 5 keeps the margin rule with the constants as they stand;
-    2. each launch that does not end `sent` is explained. The self-test prints the MAC's abort reason
-       and the driver's coexistence loss counts for each launch. A launch ended by a coexistence
-       break (TX_ABORT 18) or by a busy CCA is an arbitration loss and is counted apart. Any other
-       loss fails the run;
-    3. the receiver-side rule below has its nine launches in ten measured. A peer frame that the
-       arbiter took from the ESP is repeated like a wide anchor;
-    4. each window opens and closes within its budgets, and one that has no reading is explained by a
-       recorded coexistence loss;
-    5. `selftest_ieee802154_timed` passes as a pair image on two boards, beside a BLE connection with
-       traffic and beside a Wi-Fi station with traffic, not only a scan, and the partner keeps its
-       connection through launches of levels 1–3, whose masked section does the most CPU work.
+    1. Each table 5 budget keeps its margin with the common constants.
+    2. A launch that does not end `sent` needs a cause. A coexistence break (TX_ABORT 18) or a
+       busy CCA counts as arbitration. The self-test reports the abort reason and coexistence loss
+       counts. Every other unexplained terminal fails.
+    3. For receiver-side launch timing, terminal service and ACK step timing, keep every usable
+       reading and replace samples taken by arbitration until the planned count is reached. A
+       recorded arbitration loss explains one missing frame when its kind matches and the
+       counter increments during that frame's interval. Use RX loss for an incoming reference
+       or ACK request, own-ACK loss for its reply, and TX loss for a launch. Sample the counters
+       around the frame's expected airtime, allowing for clock and scheduling uncertainty.
+       For RX loss the interval also reaches back over one [RX break
+       hold](esp-ieee802154-coex.md#rx-break-hold), the restart after it and the same uncertainty:
+       a frame that begins while RX is still closed is lost to a break that is already over and
+       draws none of its own.
+       Count a shared reference as one frame even when both adjacent launches need it. This
+       interval rule draws on hundreds of samples. A driver fault that loses frames also loses
+       some in intervals with no recorded break. Air loses a frame now and then without any
+       partner, so each launch mode and ACK request kind allows one such loss and one more for
+       every 20 readings, and fails above that. The rejected
+       alternative, frame identities in the counters, adds interrupt-path driver work solely for
+       the test.
+       Replace a delivered frame whose timing could not be measured. An interval wholly
+       outside the legal range still proves a failure at any width.
+       A partial peer log preserves any failure its received pages already establish.
+       Collect the planned count for each launch mode, terminal case and ACK request kind. Stop
+       after at most eight attempts per planned reading, and then require at least nine in ten of
+       each.
+       A missing final page at the attempt limit leaves the verdicts to the readings already in
+       hand. Report attempts, readings and classified losses. An out-of-limit reading, or evidence
+       that contradicts the driver's report, fails even at the bound: a launch that the peer heard
+       but the driver reported neither as sent nor as broken by coexistence, a delivered request
+       without an ACK and without a recorded own-ACK loss, or a terminal without the RX start it
+       owes. A break can come between a frame's last symbol and TX_DONE: the driver then reports a
+       failure and the peer has the whole frame. No break explains that, so such a launch counts
+       as one of the few unexplained samples. Too few readings without a definite failure yield no
+       verdict.
+    4. Each observed window opens and closes within its budgets. In half of the trials nothing
+       calls the radio, so that the interrupt can serve both deadlines. A window with no reading
+       needs a recorded coexistence loss.
+    5. Apply the same rules with `-Dtimed_pair_connected=true`. The measuring image reports
+       `unmet` on the END line for every load, counting criteria that failed or had insufficient
+       evidence before the measuring image demotes passes, and names each in an `UNMET`
+       line. At each ACK security level the peer must time at least eight ACKs, and nine in ten of those that the driver reported sending. When the
+       peer's log is incomplete, a driver-reported ACK that the received pages do not time is left
+       out of both counts, because its entry may be on a missing page. Every observed turnaround must stay in band.
+       The starting connection or association must survive. Echo gaps, including the tail to the
+       end of measurement, must stay within 250 ms for Wi-Fi. For BLE the limit is the supervision
+       timeout less two attendance periods, using the connection parameters in force during the gap.
+
+    The measuring image reads CPU work and interrupt latency from the driver's records. The
+    ACK image and the receiver-side rule above cover what the partner can change on air.
+    Rejected: running the whole `selftest_ieee802154_timed` suite as a pair image. Its verdicts
+    require the peer to hear every frame, while arbitration can close reception during an
+    otherwise correct exchange.
 
     The share of launches that arbitration takes is reported, not judged: the interface promises a
     launch time, not airtime, and #159's limits cover what a partner may take.
 
-  How the measuring image reads them: the preparation is read at every security level against the
-  one lead. `stage_work` is the largest sum within one launch, counted from the deadline or from the
+  The measuring image reports step extrema over all readings and the median over the first
+  readings that fit its bounded buffer. It prints both counts. Preparation is read at every
+  security level against the common lead. `stage_work` is the largest sum within one launch, counted from the deadline or from the
   interrupt's entry, whichever is later, because a service that began before the deadline did part of
   its work early.
 
@@ -2843,7 +2878,7 @@ others:
       and one of the clock. The widest anchor bracket in the runs behind table 5's
       budgets was 5.3 µs (C6) and 6.8 µs (H2). The bound for an anchor is 8 µs, a chosen value above
       both, so an ordinary interval is at most about 10 µs wide.
-    - If an anchor's bracket is wider than the bound, the batch of launches that it belongs to is run
+    - In a standalone image, if an anchor's bracket is wider than the bound, its batch is run
       again, at most three times. After that the anchor is used with the width it has. The loop also
       runs once before its first use, so that a cold cache does not widen the first anchor.
     - A repeated batch replaces receiver-side measurements only. A failure in the discarded batch
@@ -2858,8 +2893,8 @@ others:
     `uncertainty_10us`. The antenna's early limit is 96 µs (direct) or 194 µs (CCA→TX) before
     `tx_at_us` at worst, so a correct driver meets this rule in both modes with the declared value and
     with any value that table 5 allows.
-  - *Enough data.* At least nine launches in ten must be measured. Unmeasured launches are counted
-    and named by cause, so half of them cannot go missing behind a pass.
+  - *Enough data.* A standalone image needs at least nine launches in ten measured. Pair images use
+    the replacement rule in condition 3. Both report why a launch gave no reading.
   - *Definite results.* A wrong status, a frame delivered twice, a frame in a closed window or an
     ACK the driver should not have sent is final: the case fails and is not repeated. Only what a
     lost frame on air explains is tried again, and a case that runs out of attempts has no verdict.
@@ -2904,7 +2939,8 @@ others:
   without an override and rounded against the driver. The same measurement runs at 160 MHz in
   `selftest_ieee802154_timed_measure_160`, and in `selftest_ieee802154_timed_measure_ble` and
   `selftest_ieee802154_timed_measure_wifi` as the pair images: before the other protocol starts, with
-  it idle, and with it active.
+  it idle, and with it active. The connected load repeats those measurements with an associated
+  Wi-Fi station with an IPv4 address or a subscribed BLE connection and bidirectional echo traffic.
 
   Radio exchanges show only the difference between the distances of the ESP's TX and RX SFD
   latches from the antenna, never either distance. So for the SFD at the antenna the self-test has
@@ -2929,6 +2965,8 @@ others:
   `selftest_ieee802154_timed_rxafter` runs these cases and the scans below against the peer image
   of GAP-launch. The measuring image also reads the terminal's service up to RX_START with the flag
   and with idle RX already on, and table 5's services with the wider stale-arm test.
+  The connected run applies the table's terminal-service bounds to the measured
+  `receive_after` cases with the margin rule.
 
   For proposal 16 it runs scans of 2 s on both chips, and `selftest_ieee802154_timed_scan` runs the
   longest scan. Each length runs with a single burst from the peer early in the scan and with a single

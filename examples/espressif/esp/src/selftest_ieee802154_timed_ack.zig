@@ -63,6 +63,8 @@ comptime {
 const root = @import("root");
 /// What another protocol does meanwhile, in an image that shares the radio.
 const Partner = if (@hasDecl(root, "partner")) root.partner else void;
+const connected = @hasDecl(root, "connected_pair") and root.connected_pair;
+const Connection = if (connected) @import("timed_pair.zig").Connection else void;
 const shared = Partner != void;
 
 const first_us = timed.first_us;
@@ -95,6 +97,14 @@ pub fn run_cases(s: *Session, _: verdict.Limits) !void {
         try step_times(s, "active");
         try Partner.report();
         try Partner.leave();
+    }
+    if (connected) {
+        const task = Connection.start(s) catch |err| {
+            s.abandoned("partner_start", err);
+            return;
+        } orelse return;
+        defer Connection.finish(s, task);
+        try step_times(s, "connected");
     }
 }
 
@@ -180,11 +190,11 @@ pub fn receive_frame(rx: Radio.RxFrame) void {
 
 /// From the end of the SFD to the end of a frame: its PHR, `len` octets and FCS.
 fn air_us(len: usize) u32 {
-    return @intCast((1 + len + protocol.fcs_len) * 32);
+    return timed.air_after_sfd_us(len);
 }
 
 /// Preamble and SFD.
-const shr_us = 160;
+const shr_us = timed.shr_us;
 
 /// Give the peer the frames of the next plans. False if the peer is lost.
 fn load(s: *Session, requests: []const ack.Request) !bool {
@@ -225,9 +235,15 @@ fn begin(s: *Session, plan: []const protocol.Step) !?u64 {
     return if (try s.anchor(0, expected)) |span| timed.middle_us(span) else expected;
 }
 
+const StreamLosses = [protocol.template_slots][per_slot]struct { data: bool, ack: bool };
+
+fn run_stream(s: *Session, count: u8) !bool {
+    return read_stream(s, count, null, null);
+}
+
 /// Every template `count` times, a step apart, and the peer's log. The peer
 /// logs every ACK on air. False if it is lost.
-fn run_stream(s: *Session, count: u8) !bool {
+fn read_stream(s: *Session, count: u8, losses: ?*StreamLosses, started: ?*bool) !bool {
     var plan: [1 + protocol.template_slots]protocol.Step = undefined;
     plan[0] = .{ .sequence = 0, .delay_us = first_us };
     for (plan[1..][0..loaded], 0..) |*step, slot| step.* = .{
@@ -238,8 +254,45 @@ fn run_stream(s: *Session, count: u8) !bool {
         .template = @intCast(slot),
         .ack = true,
     };
-    _ = try begin(s, plan[0 .. 1 + loaded]) orelse return false;
+    const reference = try begin(s, plan[0 .. 1 + loaded]) orelse return false;
+    if (started) |flag| flag.* = true;
+    if (losses) |record| {
+        const slack = timed.frame_slack_us;
+        for (0..count) |index| for (0..loaded) |slot| {
+            const frame = index * loaded + slot + 1;
+            const sfd = reference + frame * timed.step_us;
+            const end = sfd + air_us(templates[slot].len);
+            try s.wait_until(sfd - timed.break_lead_us);
+            const before_rx = timed.coex_losses();
+            try s.wait_until(end - slack);
+            const before_ack = timed.coex_losses();
+            try s.wait_until(end + slack);
+            var rx = timed.coex_losses().since(before_rx);
+            try s.wait_until(end + @as(u32, @intCast(ack.Band.standard.most)) + shr_us + air_us(ack.max_ack_len) + slack);
+            var own_ack = timed.coex_losses().since(before_ack);
+            record[slot][index] = .{
+                .data = rx.claim(@backingInt(portable.CoexLoss.data)),
+                .ack = own_ack.claim(@backingInt(portable.CoexLoss.own_ack)),
+            };
+        };
+    }
     try s.fetch_attempt();
+    // Also of a log whose end is lost: what was read of it can be out of the band.
+    if (connected) if (step_airtime) |reading| {
+        for (exchanges[0..loaded], 0..) |*slot_exchanges, slot| {
+            for (slot_exchanges[0..count], 0..) |*exchange, index| {
+                const reply = seen(s, slot, index, true);
+                // An ACK that is not in a partial log may be on the lost page.
+                if (s.tally.lost == null or reply.turnaround_us != null) reading.add(reply);
+                var first = exchange.ack_sent;
+                for (s.log[0..s.logged]) |entry| {
+                    if (entry.kind != .overheard or entry.sequence != sequence_of(slot, index)) continue;
+                    if (!first) if (turnaround_of(s, slot, entry)) |us| reading.time(us);
+                    first = false;
+                }
+            }
+        }
+    };
     return s.tally.lost == null;
 }
 
@@ -248,10 +301,7 @@ fn seen(s: *const Session, slot: usize, index: usize, reached: bool) ack.Seen {
     const exchange = &exchanges[slot][index];
     const sequence = sequence_of(slot, index);
     const legacy = ack.is_legacy(&templates[slot]);
-    const turnaround: ?i32 = if (s.find(.overheard, sequence)) |heard| us: {
-        const sent = s.find(.sent, sequence) orelse break :us null;
-        break :us @intCast(@as(i64, heard.at_us) - sent.at_us - air_us(templates[slot].len) - shr_us);
-    } else null;
+    const turnaround: ?i32 = if (s.find(.overheard, sequence)) |heard| turnaround_of(s, slot, heard) else null;
     return .{
         .deliveries = exchange.deliveries,
         .ack_sent = exchange.ack_sent,
@@ -260,6 +310,13 @@ fn seen(s: *const Session, slot: usize, index: usize, reached: bool) ack.Seen {
         .acked = legacy and s.find(.acked, sequence) != null,
         .reached = reached,
     };
+}
+
+/// From the end of a request to the start of an ACK that the peer heard of it.
+fn turnaround_of(s: *const Session, slot: usize, heard: protocol.Entry) ?i32 {
+    const sent = s.find(.sent, heard.sequence) orelse
+        (if (connected) s.find(.no_ack, heard.sequence) orelse s.find(.acked, heard.sequence) else null) orelse return null;
+    return @intCast(@as(i64, heard.at_us) - sent.at_us - air_us(templates[slot].len) - shr_us);
 }
 
 var capture_buffer: [protocol.max_frame_len]u8 = undefined;
@@ -323,15 +380,21 @@ noinline fn dma_odd(s: *Session, right: *bool) !void {
         var copies: [dma_levels.len]ack.Copies = @splat(.{ .planned = count * rounds });
         var deliveries: [dma_levels.len]ack.Deliveries = @splat(.{});
         for (0..rounds) |_| {
-            if (!try run_stream(s, count)) break;
+            const complete = try run_stream(s, count);
+            if (!shared and !complete) break;
             for (&copies, &deliveries, 0..) |*copy, *delivered, slot| for (exchanges[slot][0..count], 0..) |*exchange, i| {
-                delivered.add(exchange.deliveries, s.find(.overheard, sequence_of(slot, i)) != null);
+                const sequence = sequence_of(slot, i);
+                delivered.add(exchange.deliveries, s.find(.overheard, sequence) != null or
+                    (shared and s.find(.acked, sequence) != null));
                 if (exchange.deliveries == 0) continue;
                 if (!exchange.ack_sent) {
                     copy.unsent += 1;
                     continue;
                 }
-                const heard = try fetch_ack(s, sequence_of(slot, i)) orelse continue;
+                // An incomplete page list can still prove a delivery fault.
+                // Captured bytes require another exchange with the peer.
+                if (shared and s.tally.lost != null) continue;
+                const heard = try fetch_ack(s, sequence) orelse continue;
                 var request: [protocol.max_frame_len]u8 = undefined;
                 var expected: [ack.max_ack_len]u8 = undefined;
                 const same = if (ack.expected_ack(codec, &expected, templates[slot].write(&request, sequence_of(slot, i)), &.{ .counter = exchange.counter }, &key)) |bytes|
@@ -411,7 +474,12 @@ const table_len = 16;
 fn step_times(s: *Session, load_name: []const u8) !void {
     for (ack.levels) |level| {
         var name: [32]u8 = undefined;
-        try contain(s, level_name(&name, "ack_time", level), step_time(s, level, load_name));
+        const case = level_name(&name, "ack_time", level);
+        if (connected and std.mem.eql(u8, load_name, "connected")) {
+            try contain(s, case, step_time_with_airtime(s, level));
+        } else {
+            try contain(s, case, step_time(s, level, load_name));
+        }
     }
 }
 
@@ -432,9 +500,35 @@ noinline fn step_time(s: *Session, level: u3, load_name: []const u8) !void {
     var withheld: u32 = 0;
     var oldest: ?AckBench.Record = null;
     var unsent: u32 = 0;
-    if (try load(s, &requests)) for (0..rounds) |_| {
-        if (!try run_stream(s, count)) break;
-        for (&times, 0..) |*time, slot| for (exchanges[slot][0..count]) |*exchange| {
+    var samples: [kinds.len]verdict.Replacement = @splat(.{ .wanted = rounds * count });
+    var wrong: u32 = 0;
+    if (try load(s, &requests)) for (0..rounds * (if (shared) verdict.Replacement.attempt_factor else 1)) |_| {
+        var losses: StreamLosses = undefined;
+        if (shared and !more_ack_readings(&samples)) break;
+        var started = false;
+        const complete = try read_stream(s, count, if (shared) &losses else null, &started);
+        if (!started or (!shared and !complete)) break;
+        for (&times, 0..) |*time, slot| for (exchanges[slot][0..count], 0..) |*exchange, index| {
+            if (shared) {
+                const seq = sequence_of(slot, index);
+                const reading: verdict.AckSample = .{
+                    .deliveries = exchange.deliveries,
+                    .peer_sent = s.find(.sent, seq) != null or s.find(.no_ack, seq) != null,
+                    .peer_failed = s.find(.send_failed, seq) != null,
+                    .peer_heard_ack = s.find(.acked, seq) != null or s.find(.overheard, seq) != null,
+                    .dut_sent_ack = exchange.ack_sent,
+                    .notified = if (exchange.record) |record| record.notified() else null,
+                    .data_break = losses[slot][index].data,
+                    .ack_break = losses[slot][index].ack,
+                };
+                const sample = reading.classify(complete);
+                samples[slot].record(sample);
+                if (sample == .unexplained or sample == .contradiction)
+                    std.log.info("LOST {s} level={d} partner={s} slot={d} index={d} sample={t} deliveries={d} sent={} peer_heard={} dut_sent={} notified={?} data_break={} ack_break={}", .{
+                        root.suite, level, load_name, slot, index, sample, reading.deliveries, reading.peer_sent, reading.peer_heard_ack, reading.dut_sent_ack, reading.notified, reading.data_break, reading.ack_break,
+                    });
+                wrong += @intFromBool(exchange.deliveries > 1);
+            }
             if (exchange.deliveries == 0) continue;
             const record = &(exchange.record orelse continue);
             unsent += @intFromBool(!exchange.ack_sent);
@@ -450,6 +544,10 @@ noinline fn step_time(s: *Session, level: u3, load_name: []const u8) !void {
             time.add(total);
             all.add(total);
         };
+        if (!complete) {
+            if (shared and more_ack_readings(&samples)) s.tally.replace_incomplete_log();
+            if (s.tally.lost != null) break;
+        }
     };
     timed.print("RESULT {s} ack_step level={d} partner={s} short_max={f} costly_max={f} admitted_max={f} parsed_max={f} built_max={f} sealed_max={f} notified_max={f}", .{
         root.suite,                    level,                         load_name,
@@ -459,12 +557,45 @@ noinline fn step_time(s: *Session, level: u3, load_name: []const u8) !void {
     });
     if (oldest) |record| timed.print("RESULT {s} withheld level={d} partner={s} point={t} carried={} dated={f} age={f} limit_us={d}", .{ root.suite, level, load_name, record.point, record.carried, raw_microseconds(record.dated), raw_microseconds(record.age), portable.ack_budget_us });
     var name: [32]u8 = undefined;
-    // An active partner can cut an ACK that the driver has sent.
-    const lost = withheld != 0 or (unsent != 0 and !shared);
-    s.judge(level_name(&name, if (std.mem.eql(u8, load_name, "active")) "ack_time_active" else "ack_time", level), if (lost) .fail else ack.within(&all, planned), "measured={d}/{d} withheld={d} unsent={d} notify_max={f} with_margin={f} limit_us={d}", .{
+    const judged = if (withheld != 0 or wrong != 0 or (!shared and unsent != 0))
+        .fail
+    else if (shared)
+        s.tally.finish_ack_samples(&samples, ack.within(&all, all.count))
+    else
+        ack.within(&all, planned);
+    const group = if (connected and std.mem.eql(u8, load_name, "connected"))
+        "ack_time_connected"
+    else if (std.mem.eql(u8, load_name, "active"))
+        "ack_time_active"
+    else
+        "ack_time";
+    s.judge(level_name(&name, group, level), judged, "measured={d}/{d} withheld={d} unsent={d} notify_max={f} with_margin={f} limit_us={d}" ++
+        (if (shared) " attempts={d} short_readings={d}/{d} costly_readings={d}/{d} taken={d} unexplained={d}+{d} contradictions={d} wrong={d}" else ""), .{
         all.count, planned, withheld, unsent, microseconds(worst(all)), microseconds(if (all.worst) |reading| reading.judged else null), step_limit_us,
-    });
+    } ++ (if (shared) .{ samples[0].attempts + samples[1].attempts, samples[0].readings, samples[0].wanted, samples[1].readings, samples[1].wanted, samples[0].taken + samples[1].taken, samples[0].unexplained, samples[1].unexplained, samples[0].contradictions + samples[1].contradictions, wrong } else .{}));
     try s.tally.end_case();
+}
+
+fn more_ack_readings(samples: []const verdict.Replacement) bool {
+    for (samples) |kind| if (kind.more()) return true;
+    return false;
+}
+
+// The suite task owns the accumulator while the connected level runs.
+var step_airtime: ?*ack.Airtime = null;
+
+fn step_time_with_airtime(s: *Session, level: u3) !void {
+    var airtime: ack.Airtime = .{ .band = band };
+    step_airtime = &airtime;
+    defer step_airtime = null;
+    const result = step_time(s, level, "connected");
+    // A level that ended early has not heard all of its ACKs.
+    const judged = if (result) |_| airtime.result() else |_| airtime.result().demoted();
+    s.judge("ack_airtime_connected", judged, "level={d} sent={d} heard={d} required={d} unheard={d}/{d} outside={d} turnaround_min={f} turnaround_max={f} limit_min_us={d} limit_max_us={d}", .{
+        level,                                   airtime.sent,                            airtime.heard,      ack.Airtime.least, airtime.sent - airtime.heard, airtime.sent, airtime.outside,
+        Us{ .ticks = airtime.turnaround.min() }, Us{ .ticks = airtime.turnaround.max() }, airtime.band.least, airtime.band.most,
+    });
+    return result;
 }
 
 fn worst(budget: verdict.Budget) ?i32 {
@@ -711,13 +842,14 @@ noinline fn requests_at(s: *Session, place: *const Place, prefix: []const u8) !v
         }
         readings.merge(&timed.device.bench_take_ack_readings());
         try s.fetch_attempt();
-        if (s.tally.lost != null) break;
+        if (!shared and s.tally.lost != null) break;
         for (exchanges[0][0..place.count], reached[0..place.count], 0..) |*exchange, there, i| {
             var right = true;
             if (place.reached) |in_place| right = if (exchange.record) |*record| in_place(record) else false;
             if (place.carried_us) |limit_us| right = right and if (exchange.record) |*record| record.carried_within(limit_us) else false;
             answers.add(seen(s, 0, i, there and right));
         }
+        if (s.tally.lost != null) break;
     }
     var points = place.points.iterator();
     while (points.next()) |point| {
@@ -1015,7 +1147,8 @@ noinline fn late_ack(s: *Session) !void {
         var answers: [seal_levels.len]ack.Answers = @splat(.{ .expected = case.expected, .band = band, .shared = shared });
         var uncounted: [seal_levels.len]u32 = @splat(0);
         timed.device.bench_hold_ack(case.age_us);
-        if (try run_stream(s, count)) for (&answers, &uncounted, 0..) |*answer, *missing, slot| for (exchanges[slot][0..count], 0..) |*exchange, i| {
+        const complete = try run_stream(s, count);
+        if (complete or shared) for (&answers, &uncounted, 0..) |*answer, *missing, slot| for (exchanges[slot][0..count], 0..) |*exchange, i| {
             answer.add(seen(s, slot, i, true));
             missing.* += @intFromBool(exchange.deliveries != 0 and exchange.counter == null);
         };
