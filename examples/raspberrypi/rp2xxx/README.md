@@ -62,7 +62,13 @@ None for now! But an HSTX or other new feature example could go here in the futu
 
 ## Flashing
 
-You can flash all examples using either your file browser by dragging the example `.uf2` file from `zig-out/firmware/` to the directory.
+Hold BOOTSEL while you plug in the board. Then build and load an example with one command:
+```sh-session
+zig build upload -Doptimize=ReleaseSmall -Dexample=pico_blinky
+```
+[`uf2-upload`](../../../tools/uf2/README.md#load-a-uf2-file-onto-a-board) has its options.
+
+You can also drag the example's `.uf2` file from `zig-out/firmware/` onto the board's drive in your file browser.
 
 Or you can use [`picotool`](https://github.com/raspberrypi/picotool) to flash a uf2 file:
 ```sh-session
