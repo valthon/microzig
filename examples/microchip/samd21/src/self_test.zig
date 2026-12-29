@@ -32,6 +32,8 @@ pub const Test = struct {
     /// Starts the test's record.
     magic: u32,
     console: usb_console.Mode,
+    /// Runs under the watchdog.
+    before_hal_init: ?*const fn () void = null,
 };
 
 /// Each test calls this from its root `init`, which replaces the HAL's own, to catch a hang there as
@@ -41,6 +43,7 @@ pub fn init(comptime config: Test) void {
         if (returns_to_bootloader) microzig.board.reset_to_bootloader();
         show_crash();
     }
+    if (config.before_hal_init) |run| run();
     hal.init();
     if (config.console != .off) usb_console.start(config.name, config.console);
 }

@@ -1,6 +1,6 @@
 # SAMD21 watchdog and reset cause
 
-Covers: port/microchip/samd21/src/hal/watchdog.zig, port/microchip/samd21/src/hal/reset.zig
+Covers: port/microchip/samd21/src/hal/watchdog.zig, port/microchip/samd21/src/hal/reset.zig, examples/microchip/samd21/src/watchdog_self_test.zig
 
 Citations are those of [`samd21.md`](samd21.md): "DS" is the data sheet DS40001882L, "ER" the silicon
 errata DS80000760M, both for device variant A.
@@ -76,6 +76,9 @@ still come after a feed or while it is turned off.
 The data sheet disagrees with itself on `CONFIG`: its register page has it synchronize too (DS 18.8.2), but the list
 of such registers has only the other two (DS 18.6.5). The driver waits after that write all the same, which is right
 either way.
+
+On the board that runs the [self-test](#evidence), a write acts after two to three periods. A write of `CONFIG` with
+the watchdog off does not set `SYNCBUSY` there, so that wait costs one read.
 
 The watchdog stands while a debugger holds the CPU (DS 18.5.7). ER 1.5.4 changes the closed window that the user
 row presets on some revisions; the driver writes its own.
@@ -241,3 +244,37 @@ interrupt between any two accesses of `feed`, `start` and `stop`. `start` is tes
 synchronizes and with one that does not, and the margin with writes that act early and late in the time that `SYNCBUSY`
 is set. The tests of the startup sequence (`hal/tests.zig`) run a watchdog on the same model through `hal.init`, with
 its clock locked and not, and with a warning after each step.
+
+`watchdog_self_test` checks the driver on a Circuit Playground Express without wiring; the
+[README](../../examples/microchip/samd21/README.md#watchdog-self-test) has its checks and its record.
+
+- **It measures without resets first.** The early warning shows the period of the counter against the CPU clock.
+  The difference of two warnings is free of the time that a start takes, and gives the rate for the times in this
+  part. USB is off, because the frames of a host would change the rate of the CPU clock between two measurements. The
+  console runs only after that, in the checks that compare no time.
+- **Then it lets the chip reset**, one step for each kind. Before each, it puts its record and the step in RAM
+  below the crash trace, with a checksum. The next start judges the cause and goes on with the next step. While a
+  step waits, it keeps writing the time to that RAM, so the last value is the time of the reset. The time between the
+  warning and the reset is free of what the start takes, and gives the rate for this step.
+- **Then it starts before `hal.init`.** In the last of these runs, the watchdog starts with a callback between the crash
+  trace and `hal.init`. The callback has to come once, and as long after `hal.init` as the warning takes.
+- **A hang is still a hang.** The crash trace ends only when the watchdog runs with the settings of the step, and
+  every wait for a reset is bounded. A step that does not end is stored by the next start, as in every self-test,
+  and a reset that does not come fails its check. A panic and an abort by the host mark the trace themselves, so
+  they count at any time, also while the watchdog is off.
+- **It asks the chip which answer on `CONFIG` is right**, and the chip says the list. With the watchdog off, it writes
+  `CONFIG`, `EWCTRL` and `CTRL`, and stores when `SYNCBUSY` is set. That is a measurement and no check. The write of
+  `CTRL` is the control: it turns the watchdog on, with the longest period. Every write changes its register, because
+  one that changes nothing need not synchronize.
+- **An emulator run**, by hand, on a model of the WDT from the data sheet: the clock domain and its delay, the
+  discarded writes, the stalls, the closed window, and the settings that the user row can load. The test passes at
+  both ends of the oscillator's range, and with a watchdog that the user row has started, with and without a
+  window, with either answer on `CONFIG`, and with a CPU clock that changes its rate when the frames of a host
+  arrive. Then the model does one thing wrong at a time, and the run fails there: the period, the rate, a late warning,
+  a late reset, no reset, a window that does not reset or has another length, a feed without effect, and a wrong reset
+  cause. With the call to `enable_line` taken out of `hal.init`, only the check of the start before it fails. After a
+  hang or a panic in a step, the record names the step. In each case the image returns to the bootloader. This proves
+  the test, not the chip.
+
+No self-test covers the always-on mode, which only a loss of power would end, a watchdog that the user row has
+started, or the 32 kHz clock of generator 2: the self-tests lock the watchdog's clock to another generator.

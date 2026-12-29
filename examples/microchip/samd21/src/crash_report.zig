@@ -85,6 +85,17 @@ pub fn crashed() bool {
     };
 }
 
+/// The next reset is part of the test. Until `restart`, only a panic or an abort by the host counts as one.
+pub fn expect_reset() void {
+    trace.magic = 0;
+}
+
+/// Takes the watchdog back after a step that had one of its own.
+pub fn restart() void {
+    hal.watchdog.start(watchdog) catch @panic("the watchdog does not run");
+    trace.magic = Trace.valid;
+}
+
 pub fn enter(step: u32) void {
     trace.step = step;
     hal.watchdog.feed();

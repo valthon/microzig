@@ -28,6 +28,8 @@
 | `sound_level` shows on the ten NeoPixels how loud it is at the microphone | yes | no |
 | `microphone_self_test` checks the microphone's driver, and that the microphone hears the speaker | yes | no |
 | `usb_cdc` is a USB serial port that sends back what it receives | yes | no |
+| `watchdog` recovers from a program that no longer feeds the watchdog | yes | no |
+| `watchdog_self_test` checks the watchdog's times and resets, and the reset cause | yes | no |
 | `usb_self_test` and `usb_self_test_interrupt` check the USB driver, polled and in the interrupt, with a script on the host | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
@@ -57,6 +59,10 @@ on at 32, and each next one at twice as much. The full scale is 16,368.
 
 `usb_cdc` returns to the bootloader when the host opens its port at 1200 baud and closes it, as the Arduino IDE does
 before an upload.
+
+In `watchdog`, the red LED blinks slowly while the program feeds the watchdog. Hold button A to stop the feeding. The
+watchdog resets the chip three to five seconds later, and the LED blinks fast, because the program has read why the
+chip was reset. Another kind of reset, such as a press of the reset button, makes it slow again.
 
 An image can open the drive itself with `microzig.board.reset_to_bootloader()`.
 
@@ -96,6 +102,7 @@ The first four bytes name the test:
 - `FL21`: flash chip
 - `DA21`: audio output
 - `MI21`: microphone
+- `WD21`: watchdog
 - `US21`: USB
 
 ### Self-test console
@@ -116,8 +123,11 @@ the board opens the drive. `spi_flash_self_test` first puts back what it has cha
 
 `console` in the answer is the mode of the test:
 
-- `windows`: the console pauses while the test times something, and a command waits until then. All tests but the two
+- `windows`: the console pauses while the test times something, and a command waits until then. All tests but the three
   below have this mode.
+- `live`: the console always answers. `watchdog_self_test` starts it after its measurements, about one and a half seconds
+  after the start, and stops it before its first reset. So the script reports that the test no longer answers, or finds
+  no port at all, and the result is in the record.
 - `off`: there is no console. `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
   script](#usb-self-test). With `-Dself-test-clock=osc8m` no test has a console, because USB needs the other clock.
 
@@ -425,6 +435,30 @@ and a noisy room.
 At the end the speaker plays a tone of 1,065 Hz for less than half a second, and the microphone must hear it:
 at that frequency the level must be four times as high as beside it. Do not cover the speaker or the
 microphone. The test needs a 48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
+
+## Watchdog self-test
+
+`watchdog_self_test` measures the watchdog's clock and its early warning against the CPU clock, and checks the feed, the
+closed window, `stop` and the lock of the clock. Then it lets the chip reset five times: by a feed in the closed window,
+by a time-out, by a time-out with a window, by `hal.watchdog.reset`, and by a system reset request. After each one it
+checks the reset cause, and for the first three when the reset came. After the last one it starts the watchdog before
+`hal.init`, and its early warning has to call back after that.
+
+It takes about fifteen seconds until the drive opens, with the bootloader's short wait after each reset. The LED stays
+dark until the blinks at the end. Do not press the reset button and do not disconnect the board before the blinks: a reset
+that the test did not cause fails the check that waits for one.
+
+The test keeps its progress in RAM that outlives a reset. Read the result as follows:
+
+- Slow blinks, then the drive, and a [record](#watchdog-record) whose fail mask is zero: it passed.
+- Fast blinks: the fail mask names the checks. The reset cause and the times of each reset are beside it.
+- A [hang record](#hang-record) instead: a step did not end within 16 seconds, or panicked. In the step `stop` this
+  can also mean that the watchdog went on after `stop`.
+- An empty row, all bytes 0xFF: the run did not get to its end. The power was lost, or the RAM did not
+  outlive a reset and the test started again.
+
+A reset that never comes does not hold up the test. It gives up after two seconds, notes the cause as 0xFFFFFFFF and goes
+on.
 
 ## USB self-test
 
@@ -1083,6 +1117,60 @@ Results are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `ChannelInUse`, 4 `ChannelLocke
 
 Results are 0 for none, 1 `Busy`, 2 `NotSupported`, 3 `Timeout`, 4 `ChannelInUse`, 5 `ChannelLocked`, 6
 `NoChannel`, 7 `BusError`, 8 `NotRunning`, 9 another error, and 255 not run.
+
+### Watchdog record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `57 44 32 31` (`WD21`) |
+| 0x04 | Version, currently 2 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | First error: 0 none, 1 `Timeout`, 2 `ChannelInUse`, 3 `ChannelLocked`, 4 `AlwaysOn` |
+| 0x18 | PM.RCAUSE at the start of the test |
+| 0x1C–0x20 | CPU cycles from the start of the watchdog to the warning after 128 and after 512 of its cycles |
+| 0x24 | Calls of the warning's callback in both |
+| 0x28 | Rate of the watchdog's clock in Hz, from the difference of the two |
+| 0x2C | CPU cycles of the longest feed |
+| 0x30–0x34 | CPU cycles until a closed window of 128 cycles opens, after the start and after a feed |
+| 0x38–0x48 | PM.RCAUSE after each reset, in the order of bits 6 to 10. 0xFFFFFFFF if the reset did not come |
+| 0x4C–0x5C | CPU cycles until the warning before each reset, or zero |
+| 0x60–0x70 | CPU cycles until each reset, from the feed for the first and from the start for the next two. Zero for the others |
+| 0x74–0x7C | CPU cycles from a write of CONFIG, of EWCTRL and of CTRL, with the watchdog off, until SYNCBUSY is first seen set. Zero if it never is |
+| 0x80–0x88 | The same until it is last seen set |
+| 0x8C | CPU cycles from the end of `hal.init` until the warning 256 cycles after a start before it |
+| 0x90 | Calls of the callback for that warning |
+| 0x94–0x98 | As 0x1C–0x20, measured after it |
+| 0x9C–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | The callback comes once for each warning, on time, and the rate is in the range of the data sheet |
+| 1 | Feeds hold off the warning for longer than the period |
+| 2 | A feed takes less than 1,000 CPU cycles, also right after another one |
+| 3 | The warning comes when the closed window opens, and a feed after it closes the window again without a reset |
+| 4 | No reset after `stop`, and the watchdog is off after it |
+| 5 | `ChannelLocked` for another generator and for another divider than the locked ones |
+| 6 | A feed in the closed window resets within 7 cycles of the slowest watchdog clock, with the cause `watchdog` |
+| 7 | A period of 512 cycles ends within the limits of `times`, with the cause `watchdog` and with the warning on time |
+| 8 | A period of 512 cycles after a closed window of 256 cycles ends with the cause `watchdog` and with the warning on time |
+| 9 | `watchdog.reset` resets with the cause `watchdog` |
+| 10 | `reset.request` resets with the cause `system_request` |
+| 11 | After a start before `hal.init`, the callback comes once and on time. Skipped if the reset of bit 10 did not come |
+
+"On time" allows 7 cycles of the watchdog's clock. SYNCBUSY stays set for up to 6 after a write (DS40001882L §14.3.1.8),
+and the write acts within them, so the count can begin that long before a start returns or after a feed. In bit 11
+the 7 cycles also cover the time that `hal.init` takes, less than a cycle. The length of a cycle comes from the same
+part of the run: in bits 0, 3 and 11 from the difference of two warnings, and in bits 7 and 8 from the time between the
+warning and the reset. Neither contains the delay of a write. Both have to be in the range of the data sheet. The times
+of different parts do not compare, because the frames of a USB host change the rate of the CPU clock. So the test
+measures without USB, and connects to the host only for the checks of the feed and of the lock.
+
+The synchronization is only measured. The data sheet disagrees with itself on CONFIG (DS40001882L §18.6.5 and §18.8.2),
+and the driver is right with both answers. On the chip that was measured, CONFIG does not synchronize. The write of CTRL
+turns the watchdog on, which has to synchronize for about 5 to 6 cycles of the watchdog's clock. If CTRL has zeros
+here, the measurement does not work and says nothing about the other two.
 
 ### USB record
 
