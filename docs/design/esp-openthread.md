@@ -934,9 +934,9 @@ the PTI row of table 3 says when each is written. Between the launch stage and t
 the MAC runs no operation (RX is retired), so a coexistence break (TX_ABORT 18) in a timed C or T
 ends an operation the MAC started: it follows #169's break rules as for an untimed one, is never
 `missed`, and its counter is spent and reported, never returned. A window without a
-grant listens for what remains of it, as ieee802154-enhanced.md table 2 says. The load limits of
-#159 (GAP-load) bound what a router can promise under Wi-Fi traffic; this design does not change
-them. The rules here for timed operations take effect in a coexistence image, at 160 MHz, once
+grant listens for what remains of it, as ieee802154-enhanced.md table 2 says. The RX break hold and
+its [load](esp-ieee802154-coex.md#hold-timing-budget) bound what a router can promise under Wi-Fi
+traffic; this design does not change them. The rules here for timed operations take effect in a coexistence image, at 160 MHz, once
 GAP-launch has passed in such images. Until then, and at any other clock, the driver does not offer
 them there, and `Node.init` refuses its radio (proposal 6, "Qualified CPU clock and build").
 
@@ -2484,7 +2484,8 @@ test, and as peers ESP-IDF v6.1.1 `examples/openthread/ot_cli` built with CSL an
 enabled (its defaults leave `OPENTHREAD_CSL_ENABLE` and `OPENTHREAD_LINK_METRICS` off) and the
 nRF52840 node of step 3. #50's acceptance items: join a network the reference formed, ping across,
 parent of a sleepy reference child, and child of another vendor's router or border router. On the
-C6 the list runs again with Wi-Fi traffic and with BLE advertising, within #159's limits.
+C6 the list runs again with Wi-Fi traffic and with BLE advertising, within the
+limits of the RX break hold.
 
 ## Implementation steps
 

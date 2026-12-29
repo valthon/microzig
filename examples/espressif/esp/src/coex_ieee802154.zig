@@ -157,6 +157,8 @@ pub const esp_ieee802154_fault_record_cost = @hasDecl(options, "fault_record_cos
 /// with one TX whose completion the driver hides, so the terminal watchdog
 /// faults it and the record holds a capture to print.
 pub const esp_ieee802154_fault_record_inject = @hasDecl(options, "fault_record_inject") and options.fault_record_inject;
+/// `-Dcoex_irq_load`: measure the interrupt load instead of scoring traffic.
+pub const esp_ieee802154_irq_load = @hasDecl(options, "irq_load") and options.irq_load;
 /// The image prints the record it holds, or held=none, in every attempt.
 const report_fault_record = esp_ieee802154_fault_record_cost or esp_ieee802154_fault_record_inject;
 pub const esp_coex_fault = if (@hasDecl(options, "fault")) options.fault else .off;
@@ -402,7 +404,7 @@ fn run() !void {
     try link.set_tx_power(coex_bench.interop_tx_power);
     try link.set_rx_on_when_idle(false);
     try link.enable();
-    try wait_for_154_peer(link);
+    if (!esp_ieee802154_irq_load) try wait_for_154_peer(link);
     if (portable_first and use_peer and !after_deinit) {
         try link.receive(bench.channel);
         if (options.wifi) {
@@ -427,8 +429,12 @@ fn run() !void {
         try expect_reset_refusal("ble_live_reset_refusal", true);
     }
     if (register_bench) try recovery_stimuli(link);
-    try run_schedule(link, allocator);
-    try endpoint_summary(link);
+    if (esp_ieee802154_irq_load) {
+        try @import("coex_irq_load.zig").run(&device, link, allocator);
+    } else {
+        try run_schedule(link, allocator);
+        try endpoint_summary(link);
+    }
     if (esp_ieee802154_fault_record_inject) try inject_terminal_watchdog(link);
     try link.disable();
     while (bench.poll_with_fault_log(link)) |event| {
@@ -461,6 +467,8 @@ fn run() !void {
 }
 
 comptime {
+    if (esp_ieee802154_irq_load and (!options.use_wifi or !options.use_ieee802154))
+        @compileError("-Dcoex_irq_load needs both radios");
     if (esp_ieee802154_fault_record_inject and (triple or esp_ieee802154_shared_reset_bench or register_bench or admission_bench))
         @compileError("-Dcoex_fault_record_inject runs in the pair self-tests only");
 }

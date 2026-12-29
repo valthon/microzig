@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
     const coex_inject_mask_us = b.option(u32, "coex_inject_mask_us", "bench_coex_shared_reset: spin this long under the interrupt mask once in every parked reset, after the pulse and before restore, or before every pulse with -Dcoex_inject_before_pulse (default 0, off)") orelse 0;
     const coex_fault_record_cost = b.option(bool, "coex_fault_record_cost", "coexistence benches: count the 802.15.4 fault record's per-frame cost in CPU cycles and print it at the end of the run") orelse false;
     const coex_fault_record_inject = b.option(bool, "coex_fault_record_inject", "coexistence pair self-tests: end the scored traffic with one TX the 802.15.4 terminal watchdog faults, and print the fault record; other images ignore it") orelse false;
+    const coex_irq_load = b.option(bool, "coex_irq_load", "selftest_coex_wifi_ieee802154: measure the 802.15.4 interrupt load beside Wi-Fi instead of scoring traffic; needs a UDP echo peer") orelse false;
     const coex_inject_before_pulse = b.option(bool, "coex_inject_before_pulse", "bench_coex_shared_reset: spin before every reset pulse (twice in a BLE start) instead of once after the pulse, before restore") orelse false;
     const gate_peer_central = b.option(bool, "ble_gate_peer_central", "Run the pairing gate peer as central (run 2)") orelse false;
     const smp_role = b.option(SmpRole, "smp_role", "SMP self-test role (default auto)") orelse .auto;
@@ -1910,6 +1911,7 @@ pub fn build(b: *std.Build) void {
                 options.addOption(u32, "inject_mask_us", if (shared_reset_bench) coex_inject_mask_us else 0);
                 options.addOption(bool, "inject_before_pulse", shared_reset_bench and coex_inject_before_pulse);
                 options.addOption(bool, "fault_record_cost", coex_fault_record_cost);
+                options.addOption(bool, "irq_load", coex_irq_load and std.mem.eql(u8, example.name, "selftest_coex_wifi_ieee802154"));
                 // Only the pair self-tests run the injected TX; other images ignore the option.
                 options.addOption(bool, "fault_record_inject", coex_fault_record_inject and !is_coex_bench and peer != .wifi_ble);
                 if (fault_image)

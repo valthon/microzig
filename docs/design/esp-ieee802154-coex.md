@@ -1187,6 +1187,15 @@ as for any arm.
 `rx_hold_us` is a port constant, not a client option. The timing budget
 below gives its bounds.
 
+**Cost.** A break takes two interrupts, the break service and the restart
+at the compare. The service retires the arm through the ordinary verified
+STOP, which with its second sample and settlement is about half of its
+time. The MAC does not retire by itself: without a STOP, `TXRX_STATUS`
+still shows it busy long after the service would have ended. The remaining
+savings are small and lie in the STOP and event-enable paths that every
+operation uses, so the break keeps the general path.
+[Interrupt load](#interrupt-load-beside-wi-fi) describes the measurement.
+
 #### Hold phases
 
 The hold is a sub-state of R and B. It adds no public phase.
@@ -1245,7 +1254,7 @@ Every call not listed uses its R or B cell of table 4.
 | --- | --- | --- | --- |
 | `rx_hold_us` | 1000 µs, a port constant | Port policy, inside the bounds below | Programmed on TIMER1 from the clock sample at the end of break service |
 | Break rate during a run of breaks | At most one per `rx_hold_us` + `t_svc`, where `t_svc` is the break interrupt service up to the hold's clock sample plus the restart service at the compare. The hold starts after break service, so neither service overlaps it | This design | Replaces the former immediate-restart rate, bounded only by service and restart latency |
-| CPU share of break service | At most `t_svc` / (`rx_hold_us` + `t_svc`) | This design. Qualification records the largest `t_svc` and the measured share under Wi-Fi load (GAP-load) | Wi-Fi, BLE and application service keep their existing per-link and bench-task gap criteria under that load |
+| CPU share of break service | At most `t_svc` / (`rx_hold_us` + `t_svc`). On the C6 at 160 MHz `t_svc` is about 140 µs. Breaks come only in the part of the period in which Wi-Fi has the RF, so a listening receiver costs about 6 % of the CPU, with Wi-Fi traffic or without, and a few percent of the UDP echo rate that the measurement gets through Wi-Fi | This design, measured as in [Interrupt load](#interrupt-load-beside-wi-fi) | Wi-Fi, BLE and application service keep their existing per-link and bench-task gap criteria under that load |
 | Retrying sender's minimum attempt spacing | 1664 µs = 480 µs shortest ACK-requesting PPDU (6-octet SHR and PHR plus a 9-octet addressed MPDU, at 32 µs per octet) + 864 µs `macAckWaitDuration` (54 symbols) + 128 µs CCA (8 symbols) + 192 µs `aTurnaroundTime` (12 symbols), with a zero initial backoff | IEEE Std 802.15.4-2020 O-QPSK 2450 MHz PHY timing, `macAckWaitDuration`, `aTurnaroundTime` and the unslotted CSMA-CA and retransmission rules | The deaf interval from the break to RX ready again (`rx_hold_us` + `t_svc` + the base RX ramp and rearm time) stays below this spacing, so it covers at most one attempt start from a given sender. Each break costs that sender at most one attempt in the hold, plus the one the break itself cut |
 | Arbiter phases | With BLE stopped, the scheme cited in [Qualification inputs and scoring](#qualification-inputs-and-scoring) has a 102.4 ms period with a 51.2 ms Wi-Fi slot, far longer than a hold. With BLE running, a refusal window of similar length was measured ([fair time-sharing](#fair-time-sharing-with-a-connected-station)) | Pinned C6 `libcoexist.a`; bench measurement | A hold delays listening after the RF returns by at most `rx_hold_us`. Through a long Wi-Fi phase, breaks recur at most once per hold. Frames inside the slot are not heard ([fair time-sharing](#fair-time-sharing-with-a-connected-station)) |
 
@@ -3347,9 +3356,23 @@ against the Wi-Fi-only control under
 Any unexplained BLE or 802.15.4 loss fails the attempt. The shared-reset bench
 allows no unexplained loss.
 
+#### Interrupt load beside Wi-Fi
+
+`selftest_coex_wifi_ieee802154` built with `-Dcoex_irq_load` measures what
+listening costs instead of scoring traffic. It needs the UDP peer and no
+802.15.4 peer. Under a quiet station, paced datagrams and a full echo
+window in turn, the 802.15.4 radio sleeps for one phase and listens for the
+next. Two measurements stand beside each other: the driver's interrupts by
+class with their CPU cycles, and the time left to a task of the lowest
+priority, which also shows the trap entry and exit. The run fails when a
+sleeping radio takes a break, or when a listening one takes none under the
+full echo window. An image without the option holds no counters.
+
+#### UDP and BLE echo peers
+
 The in-tree UDP peer is the `softap` image built with `-Dcoex_wifi_echo=true`
-on UDP port 7. Its normal echo
-returns `CZ` followed by run and sequence. This peer and the BLE echo peer
+on UDP port 7. It returns the datagrams of the interrupt load measurement
+unchanged. Its normal echo returns `CZ` followed by run and sequence. This peer and the BLE echo peer
 can send a failure notice containing the bytes `C!`, run, sequence and
 one reason byte. The UDP reason is echo submission failure (1).
 The BLE reasons are ATT echo write failure (2), peer queue overflow (3)
@@ -3517,7 +3540,6 @@ proof. Its CPU traps take the ordinary trap log, which prints a single
 - GAP-iram: static analysis cannot bound the cache-off call graph through indirect vendor and ROM calls. Hardware runs cover the paths they exercise; the register bench runs K with the cache suspended in both branches.
 - GAP-recovery: the natural condition that clears C6 CCM status bit 18 is unknown. The register bench forces it.
 - GAP-count: the wrap and clear behavior of the C6 coexistence counters is undocumented, so they support diagnostics and not accounting.
-- GAP-load (#159): the interrupt load of RX coexistence breaks while Wi-Fi is active is unmeasured in qualification. The RX break hold bounds it by `t_svc` / (`rx_hold_us` + `t_svc`). Qualification records `t_svc` and the measured share.
 - GAP-scan: how often a scan's pieces are refused beside BLE, with which reason a running piece ends, and whether a piece can finish without having measured ([refused scan pieces](#refused-scan-pieces)).
 - GAP-downlink: whether an unexplained Wi-Fi echo is lost over the air or inside the vendor Wi-Fi library is unknown without an air capture. The control comparison bounds its rate, not its cause.
 - Whether the pinned blob sets CONNECTING again, or reports `StaDisconnected`, on every failed association cycle inside one connect call. A hardware trace that shows it allows a per-cycle liveness deadline of 23.92 s plus margin in place of 75 s.

@@ -13,6 +13,7 @@ const entropy = @import("portable_entropy.zig");
 const rng = @import("../../rng.zig");
 const mac = @import("portable_mac.zig");
 const qualification = @import("portable_qualification.zig");
+const irq_load = @import("portable_irq_load.zig");
 const trace = @import("portable_trace.zig");
 const lifecycle = @import("portable_lifecycle.zig");
 const variant = @import("portable_variant.zig");
@@ -68,6 +69,7 @@ pub const k_budget_us = @import("portable_coex_recovery.zig").k_budget_us;
 pub const rx_hold_us = core.rx_hold_us;
 /// The shared reset bench's owed stimulus wait record.
 pub const OwedWait = core.OwedWait;
+pub const IRQ_Load = irq_load.Load;
 pub const park_lost_to_hold = core.park_lost_to_hold;
 /// Indexes `GrantCounts` from `Radio.coex_grant_counts`.
 pub const CoexLoss = @import("../ieee802154_coex.zig").Loss;
@@ -196,6 +198,7 @@ extern const __esp154_portable_iram: u8;
 
 var owner: ?*Radio = null;
 var releasing = false;
+var irq_load_counts: if (irq_load.enabled) irq_load.Load else void = if (irq_load.enabled) .{} else {};
 
 pub const interrupt_handler: microzig.cpu.InterruptHandler = .{ .c = irq_entry };
 
@@ -203,6 +206,11 @@ fn irq_entry(_: *microzig.cpu.TrapFrame) linksection(".ram_text") callconv(.c) v
     // Slot 29 has highest priority and the ESP RISC-V trampoline keeps MIE masked.
     const self = owner orelse return;
     if (!self.executor.routed) return;
+    const load_start = if (irq_load.enabled) .{ .cycles = microzig.cpu.csr.mpccr.read_raw(), .mark = self.irq_load_mark() } else {};
+    defer if (irq_load.enabled) {
+        const class = irq_load.classify(load_start.mark, self.irq_load_mark());
+        irq_load_counts.spans[@backingInt(class)].add(microzig.cpu.csr.mpccr.read_raw() -% load_start.cycles);
+    };
     defer if (mac.ack_bench) self.ack_bench().leave(&self.executor, &self.state, self.executor.bench_cycle_count(), 0, 0);
     if (@hasDecl(@import("root"), "esp_ieee802154_usj_overlap"))
         self.executor.bench.usj_overlap = @import("root").esp_ieee802154_usj_overlap();
@@ -705,6 +713,25 @@ pub const Radio = struct {
         defer cs.leave();
         if (self.rf.enabled and self.executor.routed and !self.state.quarantined) self.executor.sample_coex_counters();
         return self.executor.coexistence.grants;
+    }
+
+    inline fn irq_load_mark(self: *const Radio) irq_load.Mark {
+        const latches = &self.executor.coexistence.grants.latches;
+        return .{
+            .breaks = latches[@backingInt(CoexLoss.data)] +% latches[@backingInt(CoexLoss.own_ack)],
+            .hold = self.state.rx_hold_generation(),
+        };
+    }
+
+    /// The interrupt counts since the last call. They are in MPCCR cycles, so
+    /// the caller enables cycle counting first. For an image whose root sets
+    /// `esp_ieee802154_irq_load`.
+    pub fn take_irq_load(_: *Radio) IRQ_Load {
+        if (!variant.pair or !irq_load.enabled) @compileError("select the IEEE 802.15.4 interrupt load bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer irq_load_counts = .{};
+        return irq_load_counts;
     }
 
     pub fn coex_mac_proof(self: *const Radio) ?coex_diagnostics_types.MacProof {
