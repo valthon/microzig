@@ -304,14 +304,22 @@ fn read_with(comptime resident: bool, state: *counter.State, io: anytype, compti
 
 const Unit = enum { unit0, unit1 };
 
-test "SYSTIMER returns a stale snapshot without moving the panic seed" {
+test "SYSTIMER keeps its last count during a loss and resumes after repair" {
     inline for (.{ false, true }) |resident| {
         var state: counter.State = .{};
-        var io: Counter = .{ .mode = .valid };
+        var io: Counter = .{ .mode = .valid, .value = 5119 };
         const first = read_with(resident, &state, &io, .unit0);
-        io.value = first - 2;
-        try std.testing.expectEqual(first - 1, read_with(resident, &state, &io, .unit0));
+        io.value = first -% 1025;
+        try std.testing.expectEqual(first, read_with(resident, &state, &io, .unit0));
         try std.testing.expectEqual(first, state.last);
+
+        // The guard loads the counter without changing the fold state.
+        io.value = first +% 99;
+        try std.testing.expectEqual(first +% 100, read_with(resident, &state, &io, .unit0));
+
+        // A reader preempted across the repair folds its pre-repair sample last.
+        io.value = first -% 1024;
+        try std.testing.expectEqual(first +% 100, read_with(resident, &state, &io, .unit0));
     }
 }
 
@@ -340,7 +348,7 @@ fn unexpected_snapshot_failure() noreturn {
     @panic("unexpected SYSTIMER snapshot failure");
 }
 
-test "SYSTIMER extended clock seeds above half span and assigns stale samples to their own revolution" {
+test "SYSTIMER extended clock seeds above half span and clamps preempted readers" {
     const wrap: u64 = 1 << 52;
     var state: counter.State = .{};
     var io: Counter = .{ .mode = .valid };
@@ -355,15 +363,15 @@ test "SYSTIMER extended clock seeds above half span and assigns stale samples to
     try std.testing.expect(state.seeded);
     try std.testing.expectEqual(0, state.revolution);
     try std.testing.expectEqual(wrap + 8, Read.sample(&state, &io, 8));
-    try std.testing.expectEqual(wrap - 2, Read.sample(&state, &io, std.math.maxInt(u52) - 1));
-    try std.testing.expectEqual(wrap + 5, Read.sample(&state, &io, 5));
+    try std.testing.expectEqual(wrap + 8, Read.sample(&state, &io, std.math.maxInt(u52) - 1));
+    try std.testing.expectEqual(wrap + 8, Read.sample(&state, &io, 5));
     try std.testing.expectEqual(8, state.last);
     try std.testing.expectEqual(1, state.revolution);
 
     state = .{};
     try std.testing.expectEqual(10, Read.sample(&state, &io, 10));
     const late = (wrap / 2) + 10;
-    try std.testing.expectEqual(late, Read.sample(&state, &io, late));
+    try std.testing.expectEqual(10, Read.sample(&state, &io, late));
     try std.testing.expectEqual(10, state.last);
     try std.testing.expectEqual(0, state.revolution);
 }

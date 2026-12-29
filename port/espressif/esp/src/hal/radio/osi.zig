@@ -1716,11 +1716,23 @@ fn retire_frequency_hop() bool {
         if (counter.read() -% started > 1000) break;
         const first = systimer_start orelse break;
         const now = clock() catch break;
-        if (now -% first >= 500 * 16) break;
+        if (frequency_hop_wait_expired(first, now)) break;
     }
     freq_module_resetn();
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
     return readiness.read() & 0x100 != 0;
+}
+
+inline fn frequency_hop_wait_expired(start: u52, now: u52) bool {
+    const systimer_read = @import("../systimer_read.zig");
+    return systimer_read.elapsed_at_least(start, now, 500 * systimer_read.ticks_per_us);
+}
+
+test "PHY frequency-hop fallback waits through a backwards SYSTIMER sample" {
+    const start = 16_000;
+    try std.testing.expect(!frequency_hop_wait_expired(start, start - 1024));
+    try std.testing.expect(!frequency_hop_wait_expired(start, start + 7999));
+    try std.testing.expect(frequency_hop_wait_expired(start, start + 8000));
 }
 
 pub fn phy_temperature_lock() void {

@@ -125,7 +125,7 @@ pub const Unit = enum(u1) {
     /// tick, so ticks polls suffice for a normally advancing counter.
     pub fn wait_ticks(self: Unit, start: u52, ticks: u32) error{Timeout}!void {
         @import("primary_guard.zig").require_primary();
-        return wait_until(self, start, ticks, try_read_serialized);
+        return wait_until(self, start, ticks, read_serialized_resident);
     }
 
     pub fn delay_ticks(self: Unit, ticks: u32) error{Timeout}!void {
@@ -148,13 +148,7 @@ pub const Unit = enum(u1) {
     /// compiler would copy from a flash constant.
     pub inline fn wait_ticks_resident(self: Unit, start: u52, ticks: u32) error{Timeout}!void {
         @import("primary_guard.zig").require_primary();
-        if (ticks == 0) return;
-        for (0..ticks) |_| {
-            var now: u52 = 0;
-            if (!self.read_serialized_resident(&now)) return error.Timeout;
-            if (now -% start >= ticks) return;
-        }
-        return error.Timeout;
+        return wait_until(self, start, ticks, read_serialized_resident);
     }
 
     /// `try_read` for code in RAM, inlined into the caller.
@@ -325,10 +319,12 @@ pub const TestTimeline = struct {
     }
 };
 
-fn wait_until(counter: anytype, start: u52, ticks: u32, comptime read: anytype) error{Timeout}!void {
+inline fn wait_until(counter: anytype, start: u52, ticks: u32, comptime read: anytype) error{Timeout}!void {
     if (ticks == 0) return;
     for (0..ticks) |_| {
-        if ((try read(counter)) -% start >= ticks) return;
+        var now: u52 = 0;
+        if (!read(counter, &now)) return error.Timeout;
+        if (snapshot.elapsed_at_least(start, now, ticks)) return;
     }
     return error.Timeout;
 }
@@ -339,17 +335,21 @@ test "counter wait times out without progress and accepts native rollover" {
         step: u52,
         reads: usize = 0,
 
-        fn try_read(self: *@This()) error{Timeout}!u52 {
+        fn read(self: *@This(), out: *u52) bool {
             self.reads += 1;
             self.value +%= self.step;
-            return self.value;
+            out.* = self.value;
+            return true;
         }
     };
     var stopped: Fake = .{ .value = 5, .step = 0 };
-    try std.testing.expectError(error.Timeout, wait_until(&stopped, 5, 4, Fake.try_read));
+    try std.testing.expectError(error.Timeout, wait_until(&stopped, 5, 4, Fake.read));
     try std.testing.expectEqual(4, stopped.reads);
+    var behind: Fake = .{ .value = 4, .step = 0 };
+    try std.testing.expectError(error.Timeout, wait_until(&behind, 5, 4, Fake.read));
+    try std.testing.expectEqual(4, behind.reads);
     var running: Fake = .{ .value = std.math.maxInt(u52), .step = 1 };
-    try wait_until(&running, running.value, 4, Fake.try_read);
+    try wait_until(&running, running.value, 4, Fake.read);
     try std.testing.expectEqual(3, running.value);
 }
 

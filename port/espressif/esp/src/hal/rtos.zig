@@ -1244,7 +1244,7 @@ fn service_tick_alarm() linksection(".ram_text") bool {
 fn service_ticks(counter: u52) linksection(".ram_text") bool {
     assert_in_cs();
     const distance = counter -% rtos_state.last_tick_target;
-    if (distance < alarm_period) return false;
+    if (distance < alarm_period or distance >= 1 << 51) return false;
     const elapsed, const fraction = divide_tick_distance(distance);
     rtos_state.last_tick_target = counter -% fraction;
     const previous = now_ticks();
@@ -2830,6 +2830,27 @@ test "RTOS catches up latched ticks across counter and sleep-queue rollover" {
     TestScheduler.tick_at(anchor +% (6 * alarm_period));
     try TestTasks.check_ready_once(&later);
     try std.testing.expect(!TestScheduler.has_sleepers());
+}
+
+test "RTOS leaves sleepers parked when a pending alarm samples a counter behind its last tick" {
+    if (!host_test) return error.SkipZigTest;
+    var caller = TestTasks.task(TestTasks.high);
+    var sleeper = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    const anchor: u52 = 4 * alarm_period;
+    rtos_state.last_tick_target = anchor;
+    TestTasks.block(&sleeper, .{ .sleep = .from_ticks(1) });
+
+    // A pending alarm can reach the ISR after the counter has lost bits.
+    TestScheduler.tick_at(anchor - 1024);
+    try std.testing.expectEqual(0, rtos_state.current_ticks);
+    try std.testing.expectEqual(0, rtos_state.overflow_count);
+    try std.testing.expectEqual(anchor, rtos_state.last_tick_target);
+    try std.testing.expect(TestScheduler.has_sleepers());
+
+    TestScheduler.tick_at(anchor + alarm_period);
+    try std.testing.expectEqual(1, rtos_state.current_ticks);
+    try TestTasks.check_ready_once(&sleeper);
 }
 
 test "RTOS skips empty epochs when a tick gap spans multiple rollovers" {
@@ -4547,7 +4568,8 @@ inline fn wait_budget(timeout: ResolvedTimeout, cutoff: anytype, ready: bool) Re
     if (@TypeOf(cutoff) == void or requested == .expired) return requested;
     const remaining = cutoff.remaining_ticks() catch return .expired;
     if (remaining == 0 and !ready) return .expired;
-    return @fromBackingInt(@intCast(@min(@backingInt(requested), remaining)));
+    const wait_slice = @max(1, Duration.from_ms(20).to_ticks());
+    return @fromBackingInt(@min(@backingInt(requested), remaining, wait_slice));
 }
 
 test "absolute wait enrollment recomputes the budget after each wake" {
@@ -4567,4 +4589,66 @@ test "absolute wait enrollment recomputes the budget after each wake" {
     try std.testing.expectEqual(@as(u64, 1), @backingInt(wait_budget(.never, Cutoff{ .ticks = 1 }, false)));
     try std.testing.expectEqual(RemainingWait.expired, wait_budget(.never, Cutoff{ .ticks = 0 }, false));
     try std.testing.expectEqual(RemainingWait.expired, wait_budget(.never, Cutoff{ .ticks = null }, true));
+}
+
+fn expect_park_wait_after_unit0_repair(comptime wait_on_mutex: bool) !void {
+    const Cutoff = @import("radio/coex_cutoff.zig").Cutoff;
+    const cutoff_ticks = 5;
+    const baseline: u52 = 2 * 3_600 * 16_000_000;
+    const lost_ticks: u52 = 3_600 * 16_000_000;
+    const Interleave = struct {
+        waiter: *Task,
+        cutoff: Cutoff = @fromBackingInt(baseline + cutoff_ticks * alarm_period),
+        first_sample: bool = true,
+
+        pub fn remaining_ticks(self: *@This()) TimeoutError!u32 {
+            const raw = baseline + TestScheduler.timer_ticks() -
+                (if (self.first_sample) lost_ticks else 0);
+            self.first_sample = false;
+            const now: Cutoff = @fromBackingInt(raw);
+            if (!now.before(self.cutoff)) return error.Timeout;
+            return @intCast((@backingInt(self.cutoff) -% raw) / alarm_period);
+        }
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            TestScheduler.advance(@intCast(action.sleep.to_ticks()));
+            TestTasks.run(self.waiter);
+        }
+    };
+
+    var caller = TestTasks.task(TestTasks.high);
+    var owner = TestTasks.task(.lowest);
+    var mutex: Mutex = .{};
+    var sem: Semaphore = .init(0, 1);
+    TestScheduler.init(&owner);
+    if (wait_on_mutex) mutex.lock();
+    TestTasks.ready(&caller);
+    TestTasks.run(&caller);
+
+    var interleave: Interleave = .{ .waiter = &caller };
+    TestScheduler.on_switch = .{ .context = &interleave, .run = Interleave.run };
+    defer TestScheduler.on_switch = null;
+
+    const result = if (wait_on_mutex)
+        lock_until(&mutex, .never, &interleave)
+    else
+        take_before(&sem, .never, &interleave);
+    try std.testing.expectError(error.Timeout, result);
+    const cs = enter_critical_section();
+    defer cs.leave();
+    const elapsed = now_ticks();
+    const latest = cutoff_ticks + @max(1, Duration.from_ms(20).to_ticks());
+    try std.testing.expect(elapsed >= cutoff_ticks);
+    try std.testing.expectEqual(@min(latest, elapsed), elapsed);
+}
+
+test "park_wait_rechecks_cutoff_after_unit0_repair (held mutex)" {
+    if (!host_test) return error.SkipZigTest;
+    try expect_park_wait_after_unit0_repair(true);
+}
+
+test "park_wait_rechecks_cutoff_after_unit0_repair (empty semaphore)" {
+    if (!host_test) return error.SkipZigTest;
+    try expect_park_wait_after_unit0_repair(false);
 }
