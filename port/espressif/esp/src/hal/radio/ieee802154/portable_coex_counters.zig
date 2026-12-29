@@ -1,4 +1,4 @@
-//! ESP32-C6 coexistence debug counters. The executor owns the raw baselines.
+//! ESP32-C6 and ESP32-H2 coexistence debug counters. The executor owns the raw baselines.
 const std = @import("std");
 
 pub inline fn fold(raw: *[5]u16, totals: *[5]u32, sample: [5]u16) u32 {

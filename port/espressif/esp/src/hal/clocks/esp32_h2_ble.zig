@@ -8,6 +8,11 @@ pub fn pin(admitted: clocks.Frequencies) void {
     frequencies = admitted;
 }
 
+/// The published profile. The controller's configuration reports its rates.
+pub fn pinned() clocks.Frequencies {
+    return frequencies orelse fail_unpinned();
+}
+
 /// Called under the clock configuration critical section.
 pub fn is_pinned() bool {
     return frequencies != null;

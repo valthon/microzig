@@ -228,7 +228,8 @@ clocks are running. This preserves the 1536 APB-cycle spacing from ESP-IDF v6.1.
 The target links the PHY and coexistence archives from the `esp-wifi-sys` pin. In H2 images
 without BLE, `hal.radio.blobs` and the shared PHY and modem clock helpers remain available.
 The example build's `test` step checks the link for those entry points. H2 BLE and portable
-IEEE 802.15.4 use separate opt-in targets. H2 does not support Wi-Fi.
+IEEE 802.15.4 use separate opt-in targets, and `with_portable_ieee802154_coex` runs both
+together. H2 does not support Wi-Fi.
 
 `examples/espressif/esp/src/selftest_h2.zig` checks the port on a bare module with no wiring and
 reports over USB Serial/JTAG. Build it in `examples/espressif/esp` with
@@ -904,15 +905,17 @@ across the deadline and an expired ACK window without a completion event.
 The radio selection is `microzig_options.hal.radio.radios`. Wi-Fi defaults
 to true, BLE and IEEE 802.15.4 to false. ESP32-C6 supports Wi-Fi + BLE,
 Wi-Fi + portable IEEE 802.15.4, BLE + portable IEEE 802.15.4 and all three
-together. Set only the flags for the protocols you use. Coexistence with
+together. ESP32-H2 supports BLE + portable IEEE 802.15.4. Set only the flags
+for the protocols you use. Coexistence with
 802.15.4 requires the `with_portable_ieee802154_coex` image-boot target and
 the root `esp_ieee802154_portable` declaration. Use interrupt 29 for the
 portable MAC and interrupt 28 for BLE in such an image. See the
 [portable coexistence design](../../../docs/design/esp-ieee802154-coex.md#invariants)
-for the supported workloads and resource requirements.
+for the supported workloads and resource requirements, and the
+[ESP32-H2 one](../../../docs/design/esp32-h2-ieee802154-coex.md) for what differs there.
 `hal.radio.wifi` configures Wi-Fi and `hal.radio.interrupt` selects the
 common radio interrupt line.
-The C6 coexistence adapter provides shared clock and baseband ownership,
+The C6 and H2 coexistence adapter provides shared clock and baseband ownership,
 and higher-priority radio timer and BLE callout tasks for coexistence.
 
 A coexistence image's radios share one heap: it backs the blob OSI adapter's
@@ -3213,7 +3216,9 @@ RTOS and interrupt stack. Register `hal.radio.ble_interrupt_handler` on interrup
 29 and the RTOS handler on interrupt 31. See `selftest_ble_hci` and
 `selftest_ble_smp` for complete configurations. The H2 uses the same transport
 and shared host as the C6. Only `Controller.start` can initialize the controller.
-BLE owns the modem until reset, and the H2 light and
+In such an image BLE owns the modem until reset. To run it beside IEEE 802.15.4, use
+`with_portable_ieee802154_coex` instead, with BLE on interrupt 28
+([design](../../../docs/design/esp32-h2-ieee802154-coex.md)). The H2 light and
 deep sleep entry points are unavailable in BLE images. See the
 [controller design](../../../docs/design/esp32-h2-ble.md).
 

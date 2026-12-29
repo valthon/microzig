@@ -1,5 +1,6 @@
 //! Build-time selection of the PHY clients in an ESP radio image.
-//! Coexistence requires an ESP32-C6 target.
+//! Coexistence requires an ESP32-C6 target, or an ESP32-H2 target for the
+//! Bluetooth LE and IEEE 802.15.4 pair.
 pub const Radios = @TypeOf(default);
 
 const builtin = @import("builtin");
@@ -47,8 +48,11 @@ pub const default: packed struct(u3) {
         if (comptime !self.coexistence()) return;
         if (comptime builtin.os.tag == .freestanding) {
             const microzig = @import("microzig");
-            if (!std.mem.eql(u8, microzig.config.chip_name, "ESP32-C6"))
-                @compileError("radio coexistence requires ESP32-C6");
+            if (std.mem.eql(u8, microzig.config.chip_name, "ESP32-H2")) {
+                if (!self.supported_on_h2())
+                    @compileError("radio coexistence on ESP32-H2 requires exactly Bluetooth LE and IEEE 802.15.4");
+            } else if (!std.mem.eql(u8, microzig.config.chip_name, "ESP32-C6"))
+                @compileError("radio coexistence requires ESP32-C6 or ESP32-H2");
             const hal = microzig.hal;
             if (self.ieee802154 and
                 (!@hasDecl(hal, "ieee802154_coex_layout") or !hal.ieee802154_coex_layout))
@@ -58,6 +62,11 @@ pub const default: packed struct(u3) {
             if (@as(u3, @bitCast(self)) == @as(u3, @bitCast(supported))) return;
         }
         @compileError("unsupported hal.radio.radios coexistence selection");
+    }
+
+    /// The H2 has no Wi-Fi, so its one coexistence set is the BLE pair.
+    fn supported_on_h2(self: @This()) bool {
+        return self.ble and self.ieee802154 and !self.wifi;
     }
 
     pub fn ieee802154_coexistence(self: @This()) bool {
@@ -103,4 +112,13 @@ test "each C6 pair and the triple are accepted" {
         try expect(selection.coexistence());
         try expect(selection.ieee802154_coexistence() == selection.ieee802154);
     }
+}
+
+test "the H2 accepts only the Bluetooth LE and IEEE 802.15.4 set" {
+    var accepted: u32 = 0;
+    inline for (supported_coex_sets) |selection| {
+        try std.testing.expectEqual(!selection.wifi, selection.supported_on_h2());
+        accepted += @intFromBool(selection.supported_on_h2());
+    }
+    try std.testing.expectEqual(1, accepted);
 }

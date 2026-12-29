@@ -59,6 +59,7 @@ pub fn build(b: *std.Build) void {
     const coex_154_peer = b.option(bool, "coex_154_peer", "Enable the IEEE 802.15.4 coex exchange in bench_turnaround peer mode") orelse false;
     const coex_wifi_echo = b.option(bool, "coex_wifi_echo", "Enable the UDP probe echo in the SoftAP peer") orelse false;
     const coex_bench_peer = b.option(CoexPeer, "coex_bench_peer", "Select the coex bench companion (wifi_ble is available in bench_coex_shared_reset)");
+    const coex_cpu_mhz = b.option(enum { @"48", @"64", @"96" }, "coex_cpu_mhz", "ESP32-H2 coexistence images: CPU clock in MHz (default 96); the ESP32-C6 ones run at 160") orelse .@"96";
     const coex_post_claim_failure = b.option(bool, "coex_post_claim_failure", "Exercise BLE post-claim startup failure in the admission bench") orelse false;
     const coex_admission_after_deinit = b.option(bool, "coex_admission_after_deinit", "Cold-start a peer after portable Deinit in the admission bench") orelse false;
     const coex_admission_quarantine = b.option(bool, "coex_admission_quarantine", "Inject failed portable reset readback in the admission bench") orelse false;
@@ -66,7 +67,7 @@ pub fn build(b: *std.Build) void {
     const coex_fault = b.option(enum { off, live, join, readback }, "coex_fault", "Inject a coexistence fail-stop bench fault") orelse .off;
     if (coex_fault == .live and coex_isolation != .contended)
         std.process.fatal("-Dcoex_fault=live requires -Dcoex_isolation=contended", .{});
-    const coex_public_temperature = b.option(bool, "coex_public_temperature", "Keep public ownership of TSENS in the register bench") orelse true;
+    const coex_public_temperature = b.option(bool, "coex_public_temperature", "Keep public ownership of TSENS in the register bench and in the ESP32-H2 admission bench") orelse true;
     const coex_inject_mask_us = b.option(u32, "coex_inject_mask_us", "bench_coex_shared_reset: spin this long under the interrupt mask once in every parked reset, after the pulse and before restore, or before every pulse with -Dcoex_inject_before_pulse (default 0, off)") orelse 0;
     const coex_fault_record = b.option(bool, "coex_fault_record", "coexistence benches: keep the 802.15.4 fault record (default true). Without it our own ACK is stopped as fast as in an ordinary image") orelse true;
     const coex_fault_record_cost = b.option(bool, "coex_fault_record_cost", "coexistence benches: count the 802.15.4 fault record's per-frame cost in CPU cycles and print it at the end of the run") orelse false;
@@ -472,7 +473,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseSmall,
             .root_source_file = mixed_ble_source,
         });
-        invalid_ble.exe.expect_errors = .{ .contains = "ESP32-H2 BLE and IEEE 802.15.4 cannot be selected together" };
+        invalid_ble.exe.expect_errors = .{ .contains = "ESP32-H2 BLE and IEEE 802.15.4 together require with_portable_ieee802154_coex" };
         test_step.dependOn(&invalid_ble.exe.step);
     }
 
@@ -855,7 +856,7 @@ pub fn build(b: *std.Build) void {
         \\        .interrupt26 = if (selected.wifi) radio.wifi_connect_154_interrupt_handler else null,
         \\        .interrupt28 = if (selected.ble) radio.bluetooth.interrupt_handler else hal.rtos.interrupt_handler,
         \\        .interrupt29 = radio.ieee802154_portable.interrupt_handler,
-        \\        .interrupt30 = radio.interrupt_handler,
+        \\        .interrupt30 = if (selected.h2) null else radio.interrupt_handler,
         \\        .interrupt31 = if (selected.ble) hal.rtos.interrupt_handler else null,
         \\    },
         \\    .hal = .{
@@ -870,9 +871,9 @@ pub fn build(b: *std.Build) void {
         \\var controller: radio.bluetooth.Controller = .{};
         \\var wifi: radio.wifi.Wifi = .{};
         \\var mac: radio.ieee802154_portable.Radio = .{};
-        \\var storage: [selected.heap_kib * 1024]u8 align(16) = undefined;
+        \\var storage: [(if (selected.h2) 48 else selected.heap_kib) * 1024]u8 align(16) = undefined;
         \\var heap: radio.SharedHeap = undefined;
-        \\const clock_config: hal.clocks.Config = .init_comptime(160_000_000);
+        \\const clock_config: hal.clocks.Config = .init_comptime(if (selected.h2) 96_000_000 else 160_000_000);
         \\pub fn init() void {
         \\    hal.init_sequence(clock_config);
         \\}
@@ -914,7 +915,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const stacks = @TypeOf(esp).ieee802154_stacks;
-    for ([_]struct { name: []const u8, wifi: bool, ble: bool, enhanced: bool = false, heap_kib: usize = 112 }{
+    const h2_pair_target = esp.with_portable_ieee802154_coex(esp.chips.esp32_h2);
+    for ([_]struct { name: []const u8, h2: bool = false, wifi: bool, ble: bool, enhanced: bool = false, heap_kib: usize = 112 }{
         .{ .name = "coex-wifi-rtos-slot28", .wifi = true, .ble = false },
         .{ .name = "coex-ble-unobserved", .wifi = false, .ble = true },
         .{ .name = "coex-triple-unobserved", .wifi = true, .ble = true },
@@ -922,14 +924,17 @@ pub fn build(b: *std.Build) void {
         .{ .name = "coex-ble-enhanced", .wifi = false, .ble = true, .enhanced = true },
         // Too large for a heap that all three radios can start from: a link and stack fixture.
         .{ .name = "coex-triple-enhanced", .wifi = true, .ble = true, .enhanced = true, .heap_kib = 16 },
+        .{ .name = "h2-coex-ble-unobserved", .h2 = true, .wifi = false, .ble = true },
+        .{ .name = "h2-coex-ble-enhanced", .h2 = true, .wifi = false, .ble = true, .enhanced = true },
     }) |selection| for ([_]std.builtin.OptimizeMode{ .small, .safe, .fast }) |mode| {
         const probe = mb.add_firmware(.{
             .name = if (mode == .small) selection.name else b.fmt("{s}-{t}", .{ selection.name, mode }),
-            .target = pair_target,
+            .target = if (selection.h2) h2_pair_target else pair_target,
             .optimize = mode,
             .root_source_file = unobserved_coex_source,
         });
         const probe_options = b.addOptions();
+        probe_options.addOption(bool, "h2", selection.h2);
         probe_options.addOption(bool, "wifi", selection.wifi);
         probe_options.addOption(bool, "ble", selection.ble);
         probe_options.addOption(bool, "enhanced", selection.enhanced);
@@ -939,7 +944,7 @@ pub fn build(b: *std.Build) void {
         if (selection.wifi) add_stack_check(b, stack_depth_checker, probe, pair_step, "hal.radio.ieee802154_pause.run", stacks.admission_task(selection.enhanced, mode));
         add_stack_check(b, stack_depth_checker, probe, pair_step, "_interrupt29_handler_c", stacks.interrupt(selection.enhanced, mode));
         // The identity gate holds the ReleaseSmall images that both sides build.
-        if (mode == .small and selection.heap_kib == 112)
+        if (mode == .small and !selection.h2 and selection.heap_kib == 112)
             add_identity_elf_probe(mb, probe, identity_elf_probes, standalone_identity_check, maybe_example);
     };
     const small_interrupt_stack = mb.add_firmware(.{
@@ -971,8 +976,11 @@ pub fn build(b: *std.Build) void {
     small_interrupt_stack.exe.expect_errors = .{ .contains = b.fmt("portable IEEE 802.15.4 needs cpu.interrupt_stack.size of at least {d}", .{stacks.interrupt(true, .small)}) };
     pair_step.dependOn(&small_interrupt_stack.exe.step);
     const needs_coex_layout = "select the portable IEEE 802.15.4 coexistence target";
-    const needs_c6 = "radio coexistence requires ESP32-C6";
+    const needs_coex_chip = "radio coexistence requires ESP32-C6 or ESP32-H2";
     const h2_unported = "Radio drivers are not ported to ESP32-H2";
+    const h2_needs_layout = "ESP32-H2 BLE and IEEE 802.15.4 together require with_portable_ieee802154_coex";
+    const h2_needs_pair = "radio coexistence on ESP32-H2 requires exactly Bluetooth LE and IEEE 802.15.4";
+    const h2_coex = esp.with_portable_ieee802154_coex(esp.chips.esp32_h2);
     const rejected = .{
         .{ "legacy-wifi-154", esp.chips.esp32_c6, true, false, true, needs_coex_layout },
         .{ "legacy-ble-154", esp.chips.esp32_c6, false, true, true, needs_coex_layout },
@@ -981,13 +989,22 @@ pub fn build(b: *std.Build) void {
         .{ "standalone-layout-with-wifi-154", esp.with_portable_ieee802154(esp.chips.esp32_c6), true, false, true, needs_coex_layout },
         .{ "standalone-layout-with-ble-154", esp.with_portable_ieee802154(esp.chips.esp32_c6), false, true, true, needs_coex_layout },
         .{ "coex-layout-with-single-radio", esp.with_portable_ieee802154_coex(esp.chips.esp32_c6), false, false, true, "requires an IEEE 802.15.4 coexistence selection" },
-        .{ "c3-wifi-ble", esp.chips.esp32_c3, true, true, false, needs_c6 },
-        .{ "c3-wifi-154", esp.chips.esp32_c3, true, false, true, needs_c6 },
-        .{ "c3-ble-154", esp.chips.esp32_c3, false, true, true, needs_c6 },
-        .{ "c3-triple", esp.chips.esp32_c3, true, true, true, needs_c6 },
+        .{ "c3-wifi-ble", esp.chips.esp32_c3, true, true, false, needs_coex_chip },
+        .{ "c3-wifi-154", esp.chips.esp32_c3, true, false, true, needs_coex_chip },
+        .{ "c3-ble-154", esp.chips.esp32_c3, false, true, true, needs_coex_chip },
+        .{ "c3-triple", esp.chips.esp32_c3, true, true, true, needs_coex_chip },
         .{ "h2-wifi-ble", esp.chips.esp32_h2, true, true, false, h2_unported },
         .{ "h2-wifi-154", esp.chips.esp32_h2, true, false, true, h2_unported },
-        .{ "h2-triple", esp.chips.esp32_h2, true, true, true, "ESP32-H2 BLE and IEEE 802.15.4 cannot be selected together" },
+        .{ "h2-triple", esp.chips.esp32_h2, true, true, true, h2_needs_layout },
+        .{ "h2-ble-154", esp.chips.esp32_h2, false, true, true, h2_needs_layout },
+        .{ "h2-ble-layout-with-ble-154", esp.with_ble(esp.chips.esp32_h2), false, true, true, h2_needs_layout },
+        .{ "h2-standalone-layout-with-ble-154", esp.with_portable_ieee802154(esp.chips.esp32_h2), false, true, true, h2_needs_layout },
+        .{ "h2-coex-layout-with-wifi", h2_coex, true, false, false, "requires an IEEE 802.15.4 coexistence selection" },
+        .{ "h2-coex-layout-with-wifi-ble", h2_coex, true, true, false, h2_needs_pair },
+        .{ "h2-coex-layout-with-wifi-154", h2_coex, true, false, true, h2_needs_pair },
+        .{ "h2-coex-layout-with-triple", h2_coex, true, true, true, h2_needs_pair },
+        .{ "h2-coex-layout-with-single-154", h2_coex, false, false, true, "requires an IEEE 802.15.4 coexistence selection" },
+        .{ "h2-coex-layout-with-single-ble", h2_coex, false, true, false, "requires an IEEE 802.15.4 coexistence selection" },
     };
     inline for (rejected) |case| {
         const source = b.addWriteFiles().add(b.fmt("{s}.zig", .{case[0]}), b.fmt(
@@ -1034,7 +1051,7 @@ pub fn build(b: *std.Build) void {
         ),
         .optimize = .ReleaseSmall,
     });
-    stock_driver.exe.expect_errors = .{ .contains = "esp_ieee802154_portable requires the portable C6 target" };
+    stock_driver.exe.expect_errors = .{ .contains = "esp_ieee802154_portable requires the portable IEEE 802.15.4 target" };
     test_step.dependOn(&stock_driver.exe.step);
 
     const missing_marker = mb.add_firmware(.{
@@ -1047,7 +1064,7 @@ pub fn build(b: *std.Build) void {
         ),
         .optimize = .ReleaseSmall,
     });
-    missing_marker.exe.expect_errors = .{ .contains = "declare esp_ieee802154_portable in the image root to use the portable C6 target" };
+    missing_marker.exe.expect_errors = .{ .contains = "declare esp_ieee802154_portable in the image root to use the portable IEEE 802.15.4 target" };
     test_step.dependOn(&missing_marker.exe.step);
 
     const ram_placement_checker = b.addExecutable(.{
@@ -1442,11 +1459,11 @@ pub fn build(b: *std.Build) void {
 
     const examples: []const Example = &.{
         .{ .name = "selftest_coex_wifi_ieee802154", .file = "src/coex_ieee802154.zig", .chips = &.{.esp32_c6}, .coex_peer = .wifi, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
-        .{ .name = "selftest_coex_ble_ieee802154", .file = "src/coex_ieee802154.zig", .chips = &.{.esp32_c6}, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
+        .{ .name = "selftest_coex_ble_ieee802154", .file = "src/coex_ieee802154.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
         .{ .name = "selftest_coex_wifi_ble_ieee802154", .file = "src/coex_ieee802154.zig", .chips = &.{.esp32_c6}, .coex_peer = .wifi_ble, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
-        .{ .name = "bench_coex_register_ownership", .file = "src/coex_ieee802154.zig", .chips = &.{.esp32_c6}, .coex_peer = .wifi, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
-        .{ .name = "bench_coex_shared_reset", .file = "src/coex_ieee802154.zig", .chips = &.{.esp32_c6}, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
-        .{ .name = "bench_coex_startup_admission", .file = "src/coex_ieee802154.zig", .chips = &.{.esp32_c6}, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
+        .{ .name = "bench_coex_register_ownership", .file = "src/coex_ieee802154.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .coex_peer = .wifi, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
+        .{ .name = "bench_coex_shared_reset", .file = "src/coex_ieee802154.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
+        .{ .name = "bench_coex_startup_admission", .file = "src/coex_ieee802154.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
         .{ .name = "kv_store_reset", .file = "src/kv_store_reset.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
         // Radio heap exhaustion bench faults (docs/design/esp-radio.md, "Test plan").
         .{ .name = "bench_heap_fault_wifi_timer", .file = "src/bench_heap_fault.zig", .chips = &.{.esp32_c3}, .heap_fault = .{ .site = "timer_setfn", .radios = .wifi }, .features = .{ .image_boot_only = true } },
@@ -1474,10 +1491,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_ieee802154_timed_gaps", .file = "src/selftest_ieee802154_timed_gaps.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_timed_measure", .file = "src/selftest_ieee802154_timed_measure.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_timed_measure_160", .file = "src/selftest_ieee802154_timed_measure_160.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
-        .{ .name = "selftest_ieee802154_timed_measure_ble", .file = "src/selftest_ieee802154_timed_measure_coex.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
+        .{ .name = "selftest_ieee802154_timed_measure_ble", .file = "src/selftest_ieee802154_timed_measure_coex.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
         .{ .name = "selftest_ieee802154_timed_measure_wifi", .file = "src/selftest_ieee802154_timed_measure_coex.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .coex_peer = .wifi, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         .{ .name = "selftest_ieee802154_timed_ack", .file = "src/selftest_ieee802154_timed_ack.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
-        .{ .name = "selftest_ieee802154_timed_ack_ble", .file = "src/selftest_ieee802154_timed_ack_coex.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
+        .{ .name = "selftest_ieee802154_timed_ack_ble", .file = "src/selftest_ieee802154_timed_ack_coex.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
         .{ .name = "selftest_ieee802154_timed_ack_wifi", .file = "src/selftest_ieee802154_timed_ack_coex.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .coex_peer = .wifi, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         .{ .name = "selftest_ieee802154_timed_rxafter", .file = "src/selftest_ieee802154_timed_rxafter.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_timed_scan", .file = "src/selftest_ieee802154_timed_scan.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
@@ -1791,10 +1808,18 @@ pub fn build(b: *std.Build) void {
             const release_fault_image = fault_image and (coex_fault == .join or coex_fault == .readback);
             const is_coex_bench = std.mem.startsWith(u8, example.name, "bench_coex_");
             const shared_reset_bench = std.mem.eql(u8, example.name, "bench_coex_shared_reset");
-            const coex_peer = if (is_coex_bench and (shared_reset_bench or coex_bench_peer != .wifi_ble))
+            const h2_pair = target_enum.chip() == .esp32_h2 and example.coex_peer != null;
+            const coex_peer = if (is_coex_bench and h2_pair)
+                // The H2 has no Wi-Fi.
+                coex_bench_peer orelse .ble
+            else if (is_coex_bench and (shared_reset_bench or coex_bench_peer != .wifi_ble))
                 coex_bench_peer orelse example.coex_peer
             else
                 example.coex_peer;
+            if (h2_pair and coex_peer != .ble) {
+                incompatible_selection = true;
+                continue;
+            }
             const wifi_pair = coex_peer == .wifi or coex_peer == .wifi_ble;
             const use_coex_wifi = wifi_pair and (is_coex_bench or coex_isolation == .contended or coex_isolation == .wifi_only);
             const use_coex_ble = (coex_peer == .ble or coex_peer == .wifi_ble) and
@@ -1907,7 +1932,8 @@ pub fn build(b: *std.Build) void {
             }
             if (compact_debug) {
                 fw.exe.root_module.strip = false;
-                if (!wifi_pair) fw.core_mod.import_table.get("hal").?.optimize = .ReleaseSafe;
+                // The H2 has no RAM for the timed suites with safety checks in the HAL.
+                if (!wifi_pair and !(h2_pair and std.mem.startsWith(u8, example.name, "selftest_ieee802154_timed"))) fw.core_mod.import_table.get("hal").?.optimize = .ReleaseSafe;
             }
             if (coex_154_peer and std.mem.eql(u8, example.name, "bench_turnaround")) {
                 const options = b.addOptions();
@@ -1928,6 +1954,11 @@ pub fn build(b: *std.Build) void {
                 options.addOption(bool, "ieee802154_first", zw_first);
                 options.addOption([]const u8, "suite", example.name);
                 options.addOption(u8, "run", coex_run);
+                options.addOption(u32, "cpu_clk_hz", if (h2_pair) switch (coex_cpu_mhz) {
+                    .@"48" => 48_000_000,
+                    .@"64" => 64_000_000,
+                    .@"96" => 96_000_000,
+                } else 160_000_000);
                 options.addOption(bool, "use_ieee802154", is_coex_bench or coex_isolation == .contended or coex_isolation == .ieee802154_only);
                 options.addOption(bool, "use_wifi", use_coex_wifi);
                 options.addOption(bool, "use_ble", use_coex_ble);
@@ -1969,7 +2000,7 @@ pub fn build(b: *std.Build) void {
             const ble_ram_image = c6_ble_scan or switch (target_enum) {
                 .esp32_c6 => std.mem.eql(u8, example.name, "selftest_coex_wifi_ble") or
                     use_coex_ble,
-                .esp32_h2 => std.mem.eql(u8, example.name, "selftest_ble_hci"),
+                .esp32_h2 => std.mem.eql(u8, example.name, "selftest_ble_hci") or use_coex_ble,
                 else => false,
             };
             const scheduler_image = (target_enum == .esp32_c3 or target_enum == .esp32_c6 or target_enum == .esp32_h2) and
@@ -1998,9 +2029,8 @@ pub fn build(b: *std.Build) void {
                 check.addFileArg(fw.exe.getEmittedBin());
                 if (ble_ram_image and !release_fault_image) {
                     check.addArg("--ble");
-                    // C6 coexistence images allocate the BLE hooks from the shared radio heap.
-                    if (target_enum == .esp32_c6 and (std.mem.eql(u8, example.name, "selftest_coex_wifi_ble") or
-                        use_coex_ble))
+                    // Coexistence images allocate the BLE hooks from the shared radio heap.
+                    if (use_coex_ble or (target_enum == .esp32_c6 and std.mem.eql(u8, example.name, "selftest_coex_wifi_ble")))
                         check.addArg("--shared-heap");
                 }
                 if (portable_clock_image) check.addArg("--clock");

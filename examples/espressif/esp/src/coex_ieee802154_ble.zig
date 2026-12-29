@@ -57,7 +57,7 @@ pub fn service() !void {
     };
 }
 
-// The C6 archive supplies the controller query declared in the ESP-IDF
+// The controller archive supplies the query declared in the ESP-IDF
 // NimBLE controller/ble_ll_adv.h (with the vendor's r_ prefix).
 extern fn r_ble_ll_adv_enabled() u8;
 

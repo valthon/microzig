@@ -10,7 +10,7 @@ The controller registers the shared blob allocation and task hooks directly. The
 wraps those task primitives to retain its PP worker during teardown.
 
 The C3 and C6 radio HAL connects vendor libraries to MicroZig's RTOS and keeps the timer worker
-live while a radio holds a reference. In C6 coexistence images the HAL installs the
+live while a radio holds a reference. In C6 and H2 coexistence images the HAL installs the
 adapter for the vendor RF arbiter. The IEEE 802.15.4 MAC has its own state machine.
 
 ## Code map
@@ -35,7 +35,9 @@ ESP32-C6 supports Wi-Fi + BLE, Wi-Fi + portable 802.15.4, BLE + portable
 `microzig_options.hal.radio.radios`. The [C6 portable coexistence
 design](esp-ieee802154-coex.md#invariants) specifies the image-boot linker
 layout, root opt-in and IRQ routes for a set that includes 802.15.4.
-Standalone portable 802.15.4 also supports H2.
+ESP32-H2 supports BLE + portable 802.15.4 through the same lifecycle; the
+[H2 coexistence design](esp32-h2-ieee802154-coex.md) gives its clock check, power-up steps and
+chip values. Standalone portable 802.15.4 also supports H2.
 
 **Acquire from a task.** Enable the RTOS and install the radio handler. Each acquire checks for
 the PLL CPU clock (C6 TRM v1.2 §8.2.4.4, as cited at `port/espressif/esp/src/hal/radio.zig:init`).

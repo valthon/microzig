@@ -27,6 +27,8 @@ pub const Values = struct {
     timer4_settings: u32,
     /// The arbiter's low-power clock after `coex_pre_init`: crystal / 50.
     arbiter_clock: u32,
+    /// The `MODEM_LPCON.CLK_CONF` gates that `coex_pre_init` must leave alone.
+    other_lpcon_gates: u32,
     hop_end: HopEnd,
     k_budget_us: u32,
     btbb_field: Proof,
@@ -43,6 +45,13 @@ pub const Values = struct {
     txrx_switch_delay: u32,
 
     const timing_mask = 0xffe01ffc;
+
+    /// Close a hop through the vendor's bounded wait, which resets the
+    /// frequency module when the hop does not end. False if it still runs.
+    pub fn close_hop(comptime self: Values, hw: anytype) bool {
+        hw.wait_hop_done();
+        return self.hop_end.has_ended(hw.read_hop());
+    }
 
     pub fn btbb_timing_valid(comptime self: Values, word: u32) bool {
         const configured = word & timing_mask;
@@ -73,6 +82,8 @@ pub const esp32_c6: Values = .{
     .arbiter_base = 0x600af000,
     .timer4_settings = 0x2f00_0fa0,
     .arbiter_clock = 0x314,
+    // WIFIPWR, I2C_MST and LP_TIMER.
+    .other_lpcon_gates = 0xd,
     .hop_end = .{ .address = 0x600a00cc, .mask = 1 << 8, .ended = 1 << 8 },
     .k_budget_us = recovery.longest_run_us(160),
     .btbb_field = .{ .address = 0x600a08fc, .mask = 0xff00, .expected = 0xc800 },
@@ -98,6 +109,8 @@ pub const esp32_h2: Values = .{
     .arbiter_base = 0x600ad000,
     .timer4_settings = 0x2f00_0c80,
     .arbiter_clock = 0x314,
+    // I2C_MST and FE_MEM.
+    .other_lpcon_gates = 0x24,
     .hop_end = .{ .address = 0x600a00c4, .mask = 1 << 15, .ended = 0 },
     // ESP-IDF v6.1.1 esp_system/port/soc/esp32h2/Kconfig.cpu: 48 MHz is the slowest CPU clock.
     .k_budget_us = recovery.longest_run_us(48),
@@ -148,6 +161,37 @@ test "coex chip values: the hop check accepts only an ended hop" {
     try std.testing.expect(esp32_c6.hop_end.has_ended(1 << 8));
     try std.testing.expect(esp32_h2.hop_end.has_ended(~@as(u32, 1 << 15)));
     try std.testing.expect(!esp32_h2.hop_end.has_ended(1 << 15));
+}
+
+test "coex chip values: closing the H2 hop reports a hop that the vendor could not end" {
+    const Phy = struct {
+        /// Reads of a busy hop before it ends by itself.
+        busy: u32,
+        reset_ends_hop: bool = true,
+        resets: u32 = 0,
+
+        pub fn wait_hop_done(self: *@This()) void {
+            // phy_wait_freq_set_busy gives up after 1000 units.
+            for (0..1000) |_| {
+                if (self.busy == 0) return;
+                self.busy -= 1;
+            }
+            self.resets += 1;
+            if (self.reset_ends_hop) self.busy = 0;
+        }
+
+        pub fn read_hop(self: *@This()) u32 {
+            return if (self.busy == 0) 0 else esp32_h2.hop_end.mask;
+        }
+    };
+    var ended: Phy = .{ .busy = 0 };
+    try std.testing.expect(esp32_h2.close_hop(&ended));
+    var busy: Phy = .{ .busy = 999 };
+    try std.testing.expect(esp32_h2.close_hop(&busy) and busy.resets == 0);
+    var stuck: Phy = .{ .busy = std.math.maxInt(u32) };
+    try std.testing.expect(esp32_h2.close_hop(&stuck) and stuck.resets == 1);
+    var dead: Phy = .{ .busy = std.math.maxInt(u32), .reset_ends_hop = false };
+    try std.testing.expect(!esp32_h2.close_hop(&dead) and dead.resets == 1);
 }
 
 test "coex chip values: baseband timing accepts both BLE delays and no other chip's" {

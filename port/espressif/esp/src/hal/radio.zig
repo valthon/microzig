@@ -20,6 +20,7 @@ const efuse = @import("efuse.zig");
 pub const bluetooth = @import("radio/bluetooth.zig");
 const osi = @import("radio/osi.zig");
 const phy_i2c = @import("radio/phy_i2c.zig");
+const h2_modem_access = @import("radio/esp32_h2_modem_access.zig");
 
 /// Cumulative blob analog-bus hook invocations, for diagnostics.
 pub const phy_i2c_counts = phy_i2c.read_counts;
@@ -52,13 +53,15 @@ pub const Options = struct {
 
 const serialize_init = coex_enabled or (compatibility.chip == .esp32_c6 and microzig.options.hal.radio.radios.ble);
 const pair_selected = @import("radio/ieee802154_admission.zig").selected;
+const h2_pair = pair_selected and compatibility.chip == .esp32_h2;
 const init_mutex = if (pair_selected) &@import("radio/ieee802154_admission.zig").mutex else &radio_init_mutex;
 const coex_clock = @import("radio/ieee802154_coex.zig");
 var radio_init_mutex: if (callbacks.host_test) microzig.radio_test.Mutex else @import("rtos.zig").Mutex = .{};
 var refcount: std.atomic.Value(usize) = .init(0);
 pub const InitError = Allocator.Error || error{ CpuClockNotPll, SlowClockCalibrationTimeout } ||
     (if (coex_enabled) (@import("radio/coex_abi.zig").InitError || error{ WouldBlock, SharedHeapNotAttached }) else error{}) ||
-    (if (pair_selected) error{ Busy, Timeout } else error{});
+    (if (pair_selected) error{ Busy, Timeout } else error{}) ||
+    (if (h2_pair) error{ InvalidCpuClock, ModemAccessDenied } else error{});
 
 const shared_heap = @import("radio/shared_heap.zig");
 
@@ -143,7 +146,11 @@ inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool
             @import("lp_companion_hp.zig").require_hp_owned_lp_access();
         // C6 TRM v1.2 §8.2.4.4: Wi-Fi requires the PLL CPU clock source.
         // Read hardware so custom hal.init_sequence clock configurations are checked too.
-        const source = if (callbacks.host_test) microzig.radio_test.clock_source else switch (compatibility.chip) {
+        if (h2_pair and !callbacks.host_test) {
+            const clocks_h2 = @import("clocks/esp32_h2.zig");
+            try @import("radio/ble/esp32_h2_clocks.zig").check_frequencies(clocks_h2.read_frequencies() orelse return error.InvalidCpuClock);
+        }
+        const source = if (callbacks.host_test) microzig.radio_test.clock_source else if (h2_pair) 1 else switch (compatibility.chip) {
             .esp32_s31 => @compileError("hal.radio is not ported to ESP32-S31"),
             .esp32_p4 => @compileError("hal.radio is not ported to ESP32-P4"),
             .esp32_h2 => @compileError("radio is not ported to ESP32-H2"),
@@ -157,7 +164,7 @@ inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool
                 @compileError("radio requires the rtos option to be enabled");
 
             if (!callbacks.host_test) {
-                microzig.cpu.interrupt.expect_handler(microzig.options.hal.radio.interrupt, interrupt_handler);
+                if (!h2_pair) microzig.cpu.interrupt.expect_handler(microzig.options.hal.radio.interrupt, interrupt_handler);
                 osi.export_symbols();
                 phy_i2c.export_symbols();
             }
@@ -184,7 +191,9 @@ inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool
     if (pair_selected) timer.prioritize_phy_worker();
     if (pause.selected) try finish_start_step(pause.init(gpa), gpa, cutoff);
 
-    {
+    if (h2_pair) {
+        try finish_start_step(h2_modem_access.open(), gpa, cutoff);
+    } else {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
 
@@ -316,6 +325,7 @@ fn close_pair() void {
 fn retire_common(gpa: Allocator, park_backstop: ?Cutoff) void {
     if (pause.selected) pause.join(gpa);
     @import("radio/coex.zig").retire_pair(gpa, park_backstop);
+    if (h2_pair and !callbacks.host_test) h2_modem_access.close();
     if (callbacks.host_test) HostResources.stop(gpa);
 }
 
@@ -361,6 +371,9 @@ pub fn read_mac(iface: enum {
     ap,
     bt,
 }) [6]u8 {
+    // IDF v6.1.1 port/esp32h2/Kconfig.mac: BLE uses the base address, and
+    // there is no Wi-Fi interface.
+    if (compatibility.chip == .esp32_h2) return @import("efuse_h2.zig").read_mac();
     var mac = efuse.read_mac();
     switch (iface) {
         .sta => {},

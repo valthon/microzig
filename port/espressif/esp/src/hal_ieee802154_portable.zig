@@ -48,8 +48,8 @@ pub const temperature = if (ieee802154_coex_layout) struct {
 pub const ieee802154_coex_layout = @import("portable-radio-options").coexistence;
 pub const uart = common.uart;
 pub const usb_serial_jtag = common.usb_serial_jtag;
-pub const HAL_Options = if (compatibility.chip == .esp32_h2) opts: {
-    // Only the portable target needs scheduler options on H2. Preserve
+pub const HAL_Options = if (compatibility.chip == .esp32_h2 and !ieee802154_coex_layout) opts: {
+    // Only the portable target without BLE needs scheduler options on H2. Preserve
     // the common HAL's other fields and their defaults.
     const fields = @typeInfo(common.HAL_Options).@"struct";
     const count = fields.field_names.len;
@@ -71,6 +71,8 @@ pub const phy_scheduler_options = microzig.options.hal.rtos;
 
 pub fn interrupt_at(comptime name: []const u8) ?microzig.cpu.InterruptHandler {
     const application = @field(microzig.options.interrupts, name);
+    // A coexistence image enables the RTOS and installs its handler itself.
+    if (ieee802154_coex_layout) return application;
     if (!std.mem.eql(u8, name, @tagName(phy_scheduler_options.interrupt))) return application;
     if (application != null) @compileError("H2 portable PHY scheduler interrupt is reserved");
     return scheduler.interrupt_handler;
@@ -82,7 +84,7 @@ pub fn init() void {
 
 pub fn init_sequence(config: clocks.Config) void {
     common.init_sequence(config);
-    if (compatibility.chip == .esp32_h2) scheduler.init();
+    if (compatibility.chip == .esp32_h2 and !ieee802154_coex_layout) scheduler.init();
 }
 pub const sigma_delta = common.sigma_delta;
 pub const pcnt = common.pcnt;
@@ -136,5 +138,5 @@ comptime {
     if (ieee802154_coex_layout and !microzig.options.hal.radio.radios.ieee802154_coexistence())
         @compileError("the portable IEEE 802.15.4 coexistence target requires an IEEE 802.15.4 coexistence selection");
     if (!@hasDecl(@import("root"), "esp_ieee802154_portable"))
-        @compileError("declare esp_ieee802154_portable in the image root to use the portable C6 target");
+        @compileError("declare esp_ieee802154_portable in the image root to use the portable IEEE 802.15.4 target");
 }

@@ -9,7 +9,9 @@ const rf_binding = @import("portable_rf_binding.zig");
 const coex = @import("../coex.zig");
 
 pub const is_h2 = @import("../../compatibility.zig").chip == .esp32_h2;
-pub const pair = !is_h2 and @import("../ieee802154_admission.zig").selected;
+pub const pair = @import("../ieee802154_admission.zig").selected;
+/// The H2 image whose 802.15.4 driver owns the modem alone.
+pub const exclusive_h2 = is_h2 and !pair;
 pub const registers = if (is_h2) microzig.chip.peripherals.IEEE802154_MAC else microzig.chip.peripherals.IEEE802154;
 pub const Opcode = @TypeOf(registers.COMMAND.read().OPCODE);
 pub const has_crc_injection = !is_h2; // No TEST_CONTROL definition in the H2 IDF MAC header.
@@ -55,7 +57,7 @@ pub inline fn timer0_count() u32 {
 
 pub const sensitivity_dbm: i8 = @import("portable_rx_metrics.zig").sensitivity(is_h2);
 
-pub const NativeRf = rf_binding.Binding(is_h2, H2_Hardware, C6_Rf);
+pub const NativeRf = rf_binding.Binding(exclusive_h2, H2_Hardware, SharedRf);
 
 extern fn bt_bb_v2_init_cmplx(print_version: c_int) void;
 extern fn bt_bb_get_rssi_comp() u32;
@@ -64,7 +66,7 @@ extern fn phy_close_rf() void;
 extern fn phy_xpd_tsens() void;
 
 // ESP-IDF v6.1.1 esp_hw_support/modem/port/esp32h2/modem_clock_impl.c,
-// IEEE802154_CLOCK_DEPS and PHY_CLOCK_DEPS. Both leases are exclusive here.
+// IEEE802154_CLOCK_DEPS and PHY_CLOCK_DEPS, for the image without a BLE controller.
 fn h2_clocks(enabled: bool) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
@@ -78,8 +80,9 @@ fn h2_clocks(enabled: bool) void {
     });
 }
 
-const C6_Rf = struct {
-    pub fn start(_: *C6_Rf, _: rf_binding.NoHardware) error{HardwareFault}!i8 {
+/// The C6 PHY, or the PHY that a C6 or H2 pair image counts references to.
+const SharedRf = struct {
+    pub fn start(_: *SharedRf, _: rf_binding.NoHardware) error{HardwareFault}!i8 {
         c6_clocks.ieee802154_clocks_set_enabled(true);
         if (pair) {
             c6_phy.phy_modem_enable(.ieee802154);
@@ -89,10 +92,10 @@ const C6_Rf = struct {
             bt_bb_v2_init_cmplx(0);
         }
         if (!pair) c6_clocks.ieee802154_mac_reset();
-        return 0;
+        return if (is_h2) baseband_rssi_compensation() else 0;
     }
 
-    pub fn stop(_: *const C6_Rf, _: rf_binding.NoHardware) void {
+    pub fn stop(_: *const SharedRf, _: rf_binding.NoHardware) void {
         if (pair) {
             c6_phy.phy_modem_disable(.ieee802154);
             coex.btbb_disable();
@@ -151,7 +154,7 @@ const H2_Hardware = struct {
     }
 
     pub fn rssi_compensation(_: H2_Hardware) i8 {
-        return @bitCast(@as(u8, @truncate(bt_bb_get_rssi_comp())));
+        return baseband_rssi_compensation();
     }
 
     pub fn close_rf(_: H2_Hardware) void {
@@ -161,6 +164,10 @@ const H2_Hardware = struct {
         if (comptime rng.sar_option_enabled()) rng.release_rf(.h2_ieee802154);
     }
 };
+
+fn baseband_rssi_compensation() i8 {
+    return @bitCast(@as(u8, @truncate(bt_bb_get_rssi_comp())));
+}
 
 const rng = @import("../../rng.zig");
 

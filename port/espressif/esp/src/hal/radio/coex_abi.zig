@@ -28,23 +28,23 @@ pub const Adapter = extern struct {
 // The blob reads magic at a fixed offset on RV32.
 comptime {
     if (@sizeOf(usize) == 4 and (@offsetOf(Adapter, "magic") != 0x4c or @sizeOf(Adapter) != 0x50))
-        @compileError("unexpected C6 coex adapter layout");
+        @compileError("unexpected coex adapter layout");
 }
 
 pub const InitError = error{ CoexAdapterRegistrationFailed, CoexPreInitFailed };
 
-pub fn verify_c6_headers(comptime C: type) void {
+pub fn verify_headers(comptime C: type) void {
     const Native = C.coex_adapter_funcs_t;
     if (@sizeOf(Adapter) != @sizeOf(Native) or @alignOf(Adapter) != @alignOf(Native) or
         C.COEX_ADAPTER_VERSION != 2 or C.COEX_ADAPTER_MAGIC != 0xdeadbeaf)
-        @compileError("C6 coexistence adapter ABI mismatch");
+        @compileError("coexistence adapter ABI mismatch");
     for (@typeInfo(Adapter).@"struct".field_names) |field| {
         if (@offsetOf(Adapter, field) != @offsetOf(Native, "_" ++ field))
-            @compileError("C6 coexistence adapter offset mismatch for " ++ field);
+            @compileError("coexistence adapter offset mismatch for " ++ field);
     }
     if (C.ieee802154_coex_event_t != c_uint or C.IEEE802154_HIGH != 1 or C.IEEE802154_MIDDLE != 2 or
         C.IEEE802154_LOW != 3 or C.IEEE802154_IDLE != 4 or C.IEEE802154_EVENT_MAX != 5)
-        @compileError("unexpected C6 IEEE 802.15.4 coexistence event ABI");
+        @compileError("unexpected IEEE 802.15.4 coexistence event ABI");
 }
 
 // IDF v5.5.1 esp_system/startup_funcs.c:157-163. The pinned coex_schm_init

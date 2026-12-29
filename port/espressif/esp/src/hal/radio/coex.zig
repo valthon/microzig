@@ -1,4 +1,4 @@
-//! C6 ABI from IDF v5.5.1 esp_coex/include/private/esp_coexist_adapter.h:16-52.
+//! C6 and H2 ABI from IDF v5.5.1 esp_coex/include/private/esp_coexist_adapter.h:16-52.
 //! Declare the versioned interface here because esp-wifi-sys also ships older headers.
 const fatal = @import("fatal.zig");
 const std = @import("std");
@@ -174,7 +174,7 @@ pub fn TimerCallbacks(comptime Kernel: type, comptime Target: type) type {
 /// until `timer.deinit`: the attached heap, as for every radio timer node.
 pub fn init(gpa: std.mem.Allocator) !void {
     if (pair_selected) {
-        comptime abi.verify_c6_headers(@import("esp-wifi-driver"));
+        comptime abi.verify_headers(@import("esp-wifi-driver"));
         saved_clock = lpcon.COEX_LP_CLK_CONF.read();
         pair_clock_owned = true;
         if (!analog.arbiter_clock(true)) return error.CoexPreInitFailed;
@@ -241,9 +241,9 @@ const PairStartupHardware = struct {
 };
 
 fn checked_pre_init(hw: anytype) c_int {
-    const other_gates = hw.gates() & 0xd;
+    const other_gates = hw.gates() & chip.values.other_lpcon_gates;
     const rc = hw.pre_init();
-    if (!hw.repair_gate() or hw.gates() & 0xd != other_gates) return -1;
+    if (!hw.repair_gate() or hw.gates() & chip.values.other_lpcon_gates != other_gates) return -1;
     if (rc == 0 and !hw.verify_ready()) return -1;
     return rc;
 }

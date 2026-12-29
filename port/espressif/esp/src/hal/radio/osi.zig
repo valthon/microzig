@@ -162,12 +162,13 @@ pub fn putchar(ch: c_int) callconv(.c) c_int {
     return ch;
 }
 
-/// XTAL frequency in MHz, referenced by the C6 PHY blob.
+/// XTAL frequency in MHz, referenced by the C6 PHY and the coexistence blobs.
 pub fn rtc_clk_xtal_freq_get() callconv(.c) c_int {
     return switch (compatibility.chip) {
         .esp32_s31 => @compileError("hal.radio is not ported to ESP32-S31"),
         .esp32_p4 => @compileError("hal.radio is not ported to ESP32-P4"),
-        .esp32_h2 => @compileError("osi is not ported to ESP32-H2"),
+        // ESP32-H2 TRM v1.2 §7.2.4.1: the main crystal is 32 MHz.
+        .esp32_h2 => 32,
         .esp32_c3 => 40,
         .esp32_c6 => peripherals.PCR.SYSCLK_CONF.read().CLK_XTAL_FREQ,
     };
@@ -200,8 +201,10 @@ pub fn export_symbols() void {
     @export(&usleep, .{ .name = "usleep", .linkage = .weak });
     @export(&v_task_delay, .{ .name = "vTaskDelay", .linkage = .weak });
 
-    @export(&WIFI_EVENT, .{ .name = "WIFI_EVENT" });
     @export(&esp_radio_printf, .{ .name = "__esp_radio_printf" });
+    // The H2 archives reference none of the symbols below.
+    if (coex_chip.is_h2) return;
+    @export(&WIFI_EVENT, .{ .name = "WIFI_EVENT" });
     @import("ftm_calibration.zig").export_symbols();
     @export(&esp_fill_random, .{ .name = "esp_fill_random" });
     if (compatibility.chip == .esp32_c6) {
@@ -1543,9 +1546,8 @@ fn clocks_phy_set_enabled(enable: bool) void {
     switch (compatibility.chip) {
         .esp32_s31 => @compileError("hal.radio is not ported to ESP32-S31"),
         .esp32_p4 => @compileError("hal.radio is not ported to ESP32-P4"),
-        .esp32_h2 => @compileError("osi is not ported to ESP32-H2"),
         .esp32_c3 => clocks_phy_set_enabled_c3(enable),
-        .esp32_c6 => clocks_c6.phy_clocks_set_enabled(enable),
+        .esp32_c6, .esp32_h2 => clocks_c6.phy_clocks_set_enabled(enable),
     }
 }
 
@@ -1643,6 +1645,11 @@ const phy = struct {
             clocks_c6.calibration_clocks_set_enabled(true);
             if (calibrated) {
                 phy_wakeup_init();
+            } else if (coex_chip.is_h2) {
+                reset_h2_modem();
+                if (c.register_chipv7_phy(null, null, c.PHY_RF_CAL_FULL) != 0)
+                    @panic("shared radio PHY calibration failed");
+                calibrated = true;
             } else {
                 phy_init_param_set(1);
                 phy_bbpll_en_usb(true);
@@ -1661,14 +1668,26 @@ const phy = struct {
         if (pair_selected and (powered_on or tracked != null))
             @import("../temperature/esp32_c6_coex.zig").restore_after_phy();
         // esp_adapter.c:558-562 sets the Wi-Fi enable after esp_phy_enable.
-        if (modem == .wifi) phy_wifi_enable_set(1);
+        if (!coex_chip.is_h2 and modem == .wifi) phy_wifi_enable_set(1);
+    }
+
+    /// ESP-IDF v6.1.1 esp_phy/src/phy_init_esp32hxx.c esp_phy_enable. The first
+    /// modem user of the boot runs this before either MAC is configured, so the
+    /// full modem reset meets no live user. Without the reset, receiver state
+    /// that a USB Serial/JTAG reset left behind would spoil the DC offsets that
+    /// calibration measures.
+    fn reset_h2_modem() void {
+        // hal/esp32h2/include/hal/modem_syscon_ll.h modem_syscon_ll_reset_all.
+        const reset = &peripherals.MODEM_SYSCON.MODEM_RST_CONF;
+        reset.write_raw(0xffff_ffff);
+        reset.write_raw(0);
     }
 
     fn disable_modem(modem: phy_modems.Modem, cutoff: ?Cutoff) void {
         if (pair_selected and cutoff != null) phy_temperature_lock_before(cutoff.?) else mutex.lock();
         defer mutex.unlock();
         // esp_adapter.c:564-568 clears the Wi-Fi enable before esp_phy_disable.
-        if (modem == .wifi) phy_wifi_enable_set(0);
+        if (!coex_chip.is_h2 and modem == .wifi) phy_wifi_enable_set(0);
         if (!modems.disable(modem)) return;
         timer.disarm(&tracking_timer);
         phy_close_rf();
@@ -1702,7 +1721,26 @@ const phy = struct {
 
 extern fn freq_module_resetn() void;
 
+const H2_Hop = struct {
+    pub fn wait_hop_done(_: H2_Hop) void {
+        phy.phy_wait_freq_hw_hop_done();
+    }
+
+    pub fn read_hop(_: H2_Hop) u32 {
+        return coex_chip.read_word(coex_chip.values.hop_end.address);
+    }
+};
+
+const admission_bench = @hasDecl(@import("root"), "esp_ieee802154_admission_bench") and
+    @import("root").esp_ieee802154_admission_bench;
+/// The hop word that the last RF close left, before the common clocks stop.
+pub var bench_closed_hop: if (admission_bench) ?u32 else void = if (admission_bench) null else {};
+
 fn retire_frequency_hop() bool {
+    defer if (admission_bench) {
+        bench_closed_hop = coex_chip.read_word(coex_chip.values.hop_end.address);
+    };
+    if (coex_chip.is_h2) return coex_chip.values.close_hop(H2_Hop{});
     // Pinned C6 libphy phy_hw_freq.o:phy_wait_freq_set_busy. Use the
     // hardware timeout with a bounded SYSTIMER fallback for a stalled
     // modem counter (ESP32-C6 TRM, System Timer, Counter Read).

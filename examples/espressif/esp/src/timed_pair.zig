@@ -1,5 +1,5 @@
 //! The other protocol of the timed 802.15.4 self-tests that share the radio
-//! with Wi-Fi or BLE, at 160 MHz: started and idle, or active. BLE advertises,
+//! with Wi-Fi or BLE: started and idle, or active. BLE advertises,
 //! Wi-Fi scans all channels again and again. Neither needs a peer of its own.
 const std = @import("std");
 const bench = @import("ieee802154_bench.zig");
@@ -10,17 +10,18 @@ const microzig = bench.microzig;
 const hal = bench.hal;
 const radio = hal.radio;
 const Load = timed.Load;
+pub const is_h2 = hal.compatibility.chip == .esp32_h2;
 
 /// Ends the names of a pair image and its suite.
 pub const suffix = if (options.wifi) "_wifi" else "_ble";
 
 pub const microzig_options: microzig.Options = .{
-    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = if (is_h2) 6144 else 8192 } },
     .interrupts = .{
         .interrupt26 = if (options.wifi) radio.wifi_connect_154_interrupt_handler else null,
         .interrupt28 = if (options.ble) radio.bluetooth.interrupt_handler else null,
         .interrupt29 = radio.ieee802154_portable.interrupt_handler,
-        .interrupt30 = radio.interrupt_handler,
+        .interrupt30 = if (is_h2) null else radio.interrupt_handler,
         .interrupt31 = hal.rtos.interrupt_handler,
     },
     .hal = .{
@@ -30,17 +31,17 @@ pub const microzig_options: microzig.Options = .{
     },
 };
 const clock_config: hal.clocks.Config = .init_comptime(cpu_clk_hz);
-pub const cpu_clk_hz = 160_000_000;
+pub const cpu_clk_hz = options.cpu_clk_hz;
 
 pub fn init() void {
     hal.init_sequence(clock_config);
 }
 
-var shared_storage: [112 * 1024]u8 align(16) = undefined;
+var static_storage: [if (is_h2) 48 * 1024 else 112 * 1024]u8 align(16) = undefined;
 var shared_heap: radio.SharedHeap = undefined;
 
 pub fn prepare_radio() !void {
-    shared_heap = try .init(&shared_storage);
+    shared_heap = try .init(&static_storage);
     try radio.attach_shared_heap(&shared_heap);
 }
 
@@ -93,7 +94,7 @@ const Ble = struct {
         try controller.stop_for_coex();
     }
 
-    // The C6 archive supplies the controller query declared in the ESP-IDF
+    // The controller archive supplies the query declared in the ESP-IDF
     // NimBLE controller/ble_ll_adv.h (with the vendor's r_ prefix).
     extern fn r_ble_ll_adv_enabled() u8;
 };

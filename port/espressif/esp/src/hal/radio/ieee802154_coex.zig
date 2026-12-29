@@ -1,4 +1,4 @@
-//! The pinned C6 coexistence ABI used by portable IEEE 802.15.4.
+//! The pinned C6 and H2 coexistence ABI used by portable IEEE 802.15.4.
 const microzig = @import("microzig");
 const systimer = @import("../systimer.zig");
 const std = @import("std");
@@ -18,6 +18,8 @@ extern var coex_pti_tab_ptr: ?*const anyopaque;
 extern var coex_pti_tab: [48]u8;
 
 pub fn table_ready() bool {
+    // The H2 table is data in libcoexist.a, not a ROM pointer.
+    if (chip.is_h2) return true;
     const table = @intFromPtr(coex_pti_tab_ptr orelse return false);
     // C6 TRM, System and Memory, Internal SRAM.
     return table == @intFromPtr(&coex_pti_tab) and table >= 0x40800000 and table + coex_pti_tab.len <= 0x40880000;
@@ -735,6 +737,8 @@ pub fn time_us() linksection(".iram1.esp154") callconv(.c) i64 {
 }
 
 pub fn run_break(comptime bench_enabled: bool, force_launch: bool) linksection(".iram1.esp154") struct { status: BreakStatus, launched: bool } {
+    // The H2 archive's notification is an empty function.
+    if (chip.is_h2) return .{ .status = .ready, .launched = false };
     clock = .{ .active = true, .last = clock.last };
     if (bench_enabled and force_launch) {
         if (!bench_launch_entry_matches()) {

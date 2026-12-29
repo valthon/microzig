@@ -1,4 +1,5 @@
-//! C6 clock users from IDF v5.5.1 esp_hw_support/modem_clock.c:303-315.
+//! Shared modem clock users of the C6 (IDF v5.5.1 esp_hw_support/modem_clock.c:303-315)
+//! and the H2 (IDF v6.1.1 hal/esp32h2/modem_clock_hal.c).
 //! The caller holds the critical section across updating users and applying gates.
 pub const Users = struct {
     wifi: u32 = 0,

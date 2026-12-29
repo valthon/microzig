@@ -44,7 +44,10 @@ pub const ledc = switch (compatibility.chip) {
     .esp32_s31 => @import("hal/ledc/esp32_s31.zig"),
     .esp32_p4 => clic_unported("ledc"),
 };
-pub const radio = if (compatibility.has_clic) clic_unported("radio") else if (compatibility.chip == .esp32_h2) @import("hal/radio/esp32_h2.zig") else @import("hal/radio.zig");
+// An H2 image with BLE and 802.15.4 together uses the shared radio HAL.
+const h2_pair_layout = compatibility.chip == .esp32_h2 and @hasDecl(microzig, "hal") and
+    @hasDecl(microzig.hal, "ieee802154_coex_layout") and microzig.hal.ieee802154_coex_layout;
+pub const radio = if (compatibility.has_clic) clic_unported("radio") else if (compatibility.chip == .esp32_h2 and !h2_pair_layout) @import("hal/radio/esp32_h2.zig") else @import("hal/radio.zig");
 pub const rng = if (is_p4) clic_unported("rng") else if (is_s31) struct {
     pub const random_u32 = rng_impl.random_u32;
     pub const read = rng_impl.read;
@@ -138,8 +141,12 @@ comptime {
         } else if (compatibility.chip != .esp32_h2) {
             radios.validate();
             if (compatibility.chip == .esp32_c6 and radios.ble) _ = @import("with_ble");
+        } else if (h2_pair_layout) {
+            radios.validate();
+            _ = @import("esp-h2-ble-archives");
+            _ = @import("esp-h2-radio-blobs");
         } else if (radios.ble and radios.ieee802154) {
-            @compileError("ESP32-H2 BLE and IEEE 802.15.4 cannot be selected together");
+            @compileError("ESP32-H2 BLE and IEEE 802.15.4 together require with_portable_ieee802154_coex");
         } else if (radios.wifi or (radios.ieee802154 and !@hasDecl(microzig.hal.radio, "Portable802154"))) {
             @compileError("Radio drivers are not ported to ESP32-H2");
         } else if (radios.ble) {
@@ -322,6 +329,8 @@ test {
     _ = @import("hal/radio/ieee802154_frame.zig");
     _ = @import("hal/radio/ieee802154_rx.zig");
     _ = @import("hal/radio/esp32_h2_bluetooth.zig");
+    _ = @import("hal/radio/ble/esp32_h2_coex.zig");
+    _ = @import("hal/radio/ieee802154_coex_clocks.zig");
     if (@hasDecl(microzig, "ble_scheduler_test") and compatibility.chip == .esp32_h2)
         _ = @import("hal/radio/ble/npl.zig");
 }

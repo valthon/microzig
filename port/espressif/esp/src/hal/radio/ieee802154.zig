@@ -559,5 +559,5 @@ fn configure_security(key: [16]u8, extended: [8]u8, offset: u7) void {
 
 comptime {
     if (@hasDecl(@import("root"), "esp_ieee802154_portable"))
-        @compileError("esp_ieee802154_portable requires the portable C6 target");
+        @compileError("esp_ieee802154_portable requires the portable IEEE 802.15.4 target");
 }

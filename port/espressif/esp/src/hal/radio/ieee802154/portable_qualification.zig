@@ -12,7 +12,7 @@ else
 pub const Image = struct {
     is_h2: bool,
     mode: @TypeOf(builtin.mode),
-    /// The C6 shares its radio with Wi-Fi or BLE.
+    /// The C6 shares its radio with Wi-Fi or BLE, the H2 with BLE.
     coexistence: bool,
     /// The image keeps the first-fault record, whose bookkeeping runs in
     /// every service.

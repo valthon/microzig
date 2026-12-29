@@ -16,6 +16,7 @@ const peer = if (options.wifi) Wifi else Ble;
 const qualification = @import("coex_qualification.zig");
 const stack_usage = @import("stack_usage.zig");
 const peer_154 = options.ieee802154_peer orelse 3;
+const is_h2 = hal.compatibility.chip == .esp32_h2;
 const triple = options.wifi and options.ble;
 const use_peer = options.use_wifi or options.use_ble;
 
@@ -59,13 +60,13 @@ const QuarantinePanic = struct {
 pub const std_options = microzig.std_options(.{ .logFn = coex_bench.log });
 pub const esp_ieee802154_portable: radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
 pub const microzig_options: microzig.Options = .{
-    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = if (is_h2) 6144 else 8192 } },
     .interrupts = .{
         .Exception = .{ .c = trap_handler },
         .interrupt26 = if (options.wifi) radio.wifi_connect_154_interrupt_handler else null,
         .interrupt28 = if (options.ble) radio.bluetooth.interrupt_handler else null,
         .interrupt29 = portable.interrupt_handler,
-        .interrupt30 = radio.interrupt_handler,
+        .interrupt30 = if (is_h2) null else radio.interrupt_handler,
         .interrupt31 = hal.rtos.interrupt_handler,
     },
     .hal = .{
@@ -83,7 +84,7 @@ comptime {
     _ = microzig.export_startup();
 }
 
-const clock_config: hal.clocks.Config = .init_comptime(160_000_000);
+const clock_config: hal.clocks.Config = .init_comptime(options.cpu_clk_hz);
 
 pub fn init() void {
     main_stack = .paint(stack_bottom());
@@ -91,7 +92,7 @@ pub fn init() void {
 }
 
 const debug_wifi = options.debug_build and options.wifi;
-const use_local_heap = !debug_wifi and !triple;
+const use_local_heap = !debug_wifi and !triple and !is_h2;
 const local_stack_reserve = 24 * 1024;
 const minimum_stack_headroom = 2 * 1024;
 extern var microzig_heap_start: u8;
@@ -124,19 +125,25 @@ noinline fn report_main_stack() bool {
 // links Debug helpers into RAM. It only checks the link, since it does not
 // fit the app partition.
 const triple_storage = 105 * 1024;
-var shared_storage: [if (debug_wifi) 104 * 1024 else if (triple) triple_storage else 112 * 1024]u8 align(16) = undefined;
+// The H2 has less SRAM. Its heap also holds what the C6 pair takes from its
+// separate local heap.
+var static_storage: [if (is_h2) 57 * 1024 else if (debug_wifi) 104 * 1024 else if (triple) triple_storage else 112 * 1024]u8 align(16) = undefined;
 var shared_heap: radio.SharedHeap = undefined;
 var shared_heap_ready = false;
 
+fn shared_storage() []align(16) u8 {
+    return &static_storage;
+}
+
 fn init_shared_heap() !void {
-    shared_heap = try .init(&shared_storage);
+    shared_heap = try .init(shared_storage());
     shared_heap_ready = true;
 }
 
 // The heap counts its own peak use. Its sentinel sits in the storage's last
 // word, so a painted storage cannot show the peak.
 noinline fn report_shared_heap() void {
-    const total = shared_storage.len;
+    const total = shared_storage().len;
     if (!shared_heap_ready) {
         std.log.err("COEX shared_heap high_water_bytes=unavailable total_bytes={d}", .{total});
         return;
@@ -149,6 +156,8 @@ var device: portable.Radio = .{};
 
 const register_bench = std.mem.eql(u8, options.suite, "bench_coex_register_ownership");
 const admission_bench = std.mem.eql(u8, options.suite, "bench_coex_startup_admission");
+/// The image keeps public ownership of the temperature sensor.
+const owns_temperature = options.public_temperature and (register_bench or (admission_bench and is_h2));
 pub const esp_ieee802154_coex_bench = {};
 /// `-Dcoex_fault_record=false`: time the driver without its fault record.
 pub const esp_ieee802154_no_fault_record = @hasDecl(options, "fault_record") and !options.fault_record;
@@ -204,6 +213,7 @@ pub fn main() void {
         run_fault_bench() catch |err| std.log.err("FAIL {t}", .{err});
         return;
     }
+    if (is_h2) std.log.info("COEX run={d} cpu_clk_hz={d}", .{ options.run, options.cpu_clk_hz });
     if (register_bench) std.log.info("COEX register ownership public_temperature={}", .{options.public_temperature});
     if (admission_bench and (options.post_claim_failure or options.admission_quarantine)) {
         std.log.info("COEX admission stimulus={s}", .{if (options.post_claim_failure) "postclaim" else "fail-stop"});
@@ -350,9 +360,15 @@ fn run_fault_bench() !void {
 
 /// Every suite here can park the MAC for a shared reset or a BLE start or
 /// stop. Without an injected spin, any parked reset recorded past its
-/// budget fails the run.
+/// budget fails the run on the C6. The H2 has the same budget and a slower
+/// CPU: its lateness is reported.
 fn run_without_overrun() !void {
     try run();
+    if (is_h2) {
+        const overrun = portable.Radio.park_overrun_snapshot();
+        std.log.info("COEX park_overrun run={d} count={d} max_late_us={d}", .{ options.run, overrun.count, overrun.max_ticks / 16 });
+        return;
+    }
     if (esp_ieee802154_park_inject_mask_us == 0)
         try check("park_overrun_none", portable.Radio.park_overrun_snapshot().count == 0);
 }
@@ -375,7 +391,7 @@ fn run() !void {
         break :local local_heap.allocator();
     } else shared_heap.heap.allocator();
     if (esp_ieee802154_shared_reset_bench) return bench_late_ack(allocator);
-    if (register_bench and options.public_temperature) try hal.temperature.init();
+    if (owns_temperature) try hal.temperature.init();
     if (options.post_claim_failure) return failed_ble_start(allocator);
     if (admission_bench and options.admission_quarantine) return fail_stop_admission(allocator);
     if (register_bench) {
@@ -463,12 +479,85 @@ fn run() !void {
             log.recovery_cases[0], log.recovery_cases[1], log.recovery_launch, log.recovery_bypass, log.recovery_skipped, log.recovery_fault,
         });
         const settled = log.recovery_skipped == 0 and log.recovery_fault == 0;
-        const service_result = check("recovery_service_branches", log.recovery_cases[0] == 0xf and settled);
-        const close_result = check("recovery_close_branches", log.recovery_cases[1] == 0xf and settled);
+        const service_result = check("recovery_service_branches", log.recovery_cases[0] == recovery_branches and settled);
+        const close_result = check("recovery_close_branches", log.recovery_cases[1] == recovery_branches and settled);
         try service_result;
         try close_result;
     }
+    if (admission_bench and options.use_ble and !options.wifi) {
+        try report_closed_hop("admission");
+        try release_orders(allocator);
+    }
     try check("portable_retirement", true);
+}
+
+/// The modem's last user closes the RF and ends the PHY's frequency hop.
+/// Print the hop word that the close left before the common clocks stopped.
+fn report_closed_hop(order: []const u8) !void {
+    const hop_end = portable.coex_chip.values.hop_end;
+    const word = portable.Radio.bench_take_closed_hop();
+    const ended = if (word) |hop| hop_end.has_ended(hop) else false;
+    std.log.info("COEX rf_close run={d} order={s} addr=0x{x} word={?x} mask=0x{x} ended={}", .{
+        options.run, order, hop_end.address, word, hop_end.mask, ended,
+    });
+    try check("rf_close_hop_ended", ended);
+}
+
+/// Start both radios in either order, then release them in the same order,
+/// so that each of them is the modem's last user once.
+fn release_orders(allocator: std.mem.Allocator) !void {
+    errdefer qualification.mark_failure(@src().fn_name);
+    const link = device.ieee802154_radio();
+    for ([_]bool{ false, true }, [_][]const u8{ "ieee802154_first", "ble_first" }) |ble_first, order| {
+        if (ble_first) try Ble.bench_start(allocator);
+        try device.init(allocator);
+        try link.enable();
+        try link.receive(bench.channel);
+        if (!ble_first) try Ble.bench_start(allocator);
+        if (owns_temperature) try observe_temperature(order);
+        if (ble_first) try Ble.bench_stop();
+        try link.disable();
+        while (bench.poll_with_fault_log(link)) |event| {
+            if (event == .fault) return error.RadioFault;
+        }
+        try device.deinit();
+        if (!ble_first) try Ble.bench_stop();
+        try report_closed_hop(order);
+        if (owns_temperature) _ = try read_temperature("released");
+    }
+}
+
+/// Two periods of the PHY's temperature tracking (ESP-IDF v6.1.1
+/// esp_phy/src/phy_init.c, 1 s).
+const temperature_observation_us = 2_100_000;
+
+/// Read the public temperature sensor while the PHY's tracking uses it.
+fn observe_temperature(order: []const u8) !void {
+    var low = try read_temperature(order);
+    var high = low;
+    var reads: u32 = 1;
+    const deadline = now_us() + temperature_observation_us;
+    while (now_us() < deadline) : (reads += 1) {
+        bench.pause_ms(5);
+        const celsius = try sample_temperature();
+        low = @min(low, celsius);
+        high = @max(high, celsius);
+    }
+    std.log.info("COEX TSENS run={d} stage=tracking order={s} reads={d} celsius={d}..{d}", .{ options.run, order, reads, low, high });
+}
+
+fn read_temperature(stage: []const u8) !f32 {
+    const celsius = try sample_temperature();
+    std.log.info("COEX TSENS run={d} stage={s} celsius={d}", .{ options.run, stage, celsius });
+    return celsius;
+}
+
+fn sample_temperature() !f32 {
+    const celsius = hal.temperature.read_celsius();
+    if (microzig.chip.peripherals.APB_SARADC.APB_TSENS_CTRL.read().TSENS_PU != 1) return error.TemperatureSensorOff;
+    // The sensor's calibrated range at its default offset.
+    if (celsius < -10 or celsius > 80) return error.ImplausibleTemperature;
+    return celsius;
 }
 
 comptime {
@@ -518,6 +607,7 @@ fn bench_late_ack(allocator: std.mem.Allocator) !void {
     try link.set_tx_power(coex_bench.interop_tx_power);
     try link.enable();
     try wait_for_154_peer(link);
+    try BasebandWords.read().report("bring_up", portable.coex_chip.values.btbb_standalone_mask);
     const traffic = &reset_wifi_traffic;
     if (options.use_wifi) try Wifi.start(allocator);
     errdefer if (options.use_wifi and !traffic.stop.load(.acquire)) Wifi.stop() catch |err|
@@ -627,6 +717,16 @@ fn bench_reset_trials(allocator: std.mem.Allocator, link: bench.Interface, traff
             try check("park_overrun_recorded", overrun.count >= reset_triggers.len and
                 overrun.max_ticks / 16 >= esp_ieee802154_park_inject_mask_us - longest_park_budget_us);
     }
+    if (options.use_ble and is_h2) {
+        try Ble.bench_start(allocator);
+        ble_running = true;
+        try link.receive(bench.channel);
+        const timer = try exercise_timer4();
+        try check("timer4_words", timer.verified());
+        try restart_ble_in_reset(allocator, link);
+        try Ble.bench_stop();
+        ble_running = false;
+    }
     if (options.use_ble) {
         for ([_][]const u8{ "ble_stop_first", "ble_stop_second" }, 0..) |item, index| {
             if (!triple or index != 0) {
@@ -643,7 +743,7 @@ fn bench_reset_trials(allocator: std.mem.Allocator, link: bench.Interface, traff
                 try traffic.require(item);
             }
         }
-        try Ble.bench_check_disable_samples(ParkStimulus.ble_disables(triple, stimulus_resets));
+        try Ble.bench_check_disable_samples(ParkStimulus.ble_disables(triple, stimulus_resets) + h2_ble_disables);
     }
     try link.disable();
     try device.deinit();
@@ -652,6 +752,94 @@ fn bench_reset_trials(allocator: std.mem.Allocator, link: bench.Interface, traff
         try traffic.require("wifi_progress_after_retirement");
     }
 }
+
+/// The stop in `restart_ble_in_reset`, and the one after it.
+const h2_ble_disables = if (is_h2) 2 else 0;
+
+/// A shared reset with BLE enabled restarts BLE in the park, the longest
+/// parked section of the pair.
+fn restart_ble_in_reset(allocator: std.mem.Allocator, link: bench.Interface) !void {
+    errdefer qualification.mark_failure(@src().fn_name);
+    const old_session = Ble.bench_session();
+    const late_before = portable.Radio.park_overrun_snapshot().count;
+    radio.bluetooth.bench_begin_restart_trace();
+    const completion = try portable.Radio.shared_reset_timed(allocator) orelse return error.MissingRestartCompletion;
+    const words: BasebandWords = .read();
+    const trace = radio.bluetooth.bench_restart_trace();
+    var delivery: ?TraceDeliveryError = null;
+    report_reset_trace(&trace, 0, false, &delivery);
+    if (delivery) |err| return err;
+    std.log.info("COEX ble_restart_park run={d} cpu_clk_hz={d} parked_us={d} budget_us={d} within_budget={} late={d}", .{
+        options.run,             options.cpu_clk_hz,              (completion.ticks -% (trace.cutoff -% trace.budget_ticks)) / 16,
+        trace.budget_ticks / 16, trace.within_budget(completion), portable.Radio.park_overrun_snapshot().count - late_before,
+    });
+    try words.report("ble_restart", portable.coex_chip.values.btbb_field.mask);
+    try Ble.bench_verify_restart(old_session);
+    const live = try wait_rx_live(link, {});
+    std.log.info("COEX ble_restart_rx run={d} rx_unarmed={d}", .{ options.run, live.unarmed });
+}
+
+/// The baseband and MAC words that `bt_bb_v2_init_cmplx` programs, read
+/// while the 802.15.4 radio holds the modem.
+const BasebandWords = struct {
+    const values = portable.coex_chip.values;
+
+    field: u32,
+    words: [values.btbb_words.len]u32,
+    timing: u32,
+    delays: [4]u32,
+
+    fn read() BasebandWords {
+        const chip = portable.coex_chip;
+        const mac = chip.mac;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        var result: BasebandWords = .{
+            .field = chip.read_word(values.btbb_field.address),
+            .words = undefined,
+            .timing = chip.read_word(chip.Values.timing_address),
+            .delays = .{
+                mac.TXON_DELAY.read().TXON_DELAY,
+                mac.TXOFF_DELAY.read().TXOFF_DELAY,
+                mac.RXON_DELAY.read().RXON_DELAY,
+                mac.TXRX_SWITCH_DELAY.read().TXRX_SWITCH_DELAY,
+            },
+        };
+        for (values.btbb_words, &result.words) |proof, *word| word.* = chip.read_word(proof.address);
+        return result;
+    }
+
+    /// `proved`: the bits of the first word that the driver proves at this
+    /// stage.
+    fn report(self: BasebandWords, stage: []const u8, proved: u32) !void {
+        const Values = portable.coex_chip.Values;
+        var pass = report_word(stage, .{
+            .address = values.btbb_field.address,
+            .mask = proved,
+            .expected = values.btbb_field.expected & proved,
+        }, self.field);
+        for (values.btbb_words, self.words) |proof, word| pass = report_word(stage, proof, word) and pass;
+        const timing_ok = values.btbb_timing_valid(self.timing);
+        std.log.info("COEX baseband run={d} stage={s} addr=0x{x} word=0x{x} field=0x{x} expected=0x{x}/0x{x} ok={}", .{
+            options.run,           stage,                 Values.timing_address, self.timing, Values.timing_field(self.timing),
+            values.btbb_timing(0), values.btbb_timing(1), timing_ok,
+        });
+        const expected = [4]u32{ values.txon_delay, values.txoff_delay, values.rxon_delay, values.txrx_switch_delay };
+        const delays_ok = std.mem.eql(u32, &self.delays, &expected);
+        std.log.info("COEX mac_delays run={d} stage={s} txon/txoff/rxon/switch={any} expected={any} ok={}", .{
+            options.run, stage, self.delays, expected, delays_ok,
+        });
+        try check("baseband_words", pass and timing_ok and delays_ok);
+    }
+
+    fn report_word(stage: []const u8, proof: portable.coex_chip.Proof, word: u32) bool {
+        const ok = word & proof.mask == proof.expected;
+        std.log.info("COEX baseband run={d} stage={s} addr=0x{x} word=0x{x} mask=0x{x} expected=0x{x} ok={}", .{
+            options.run, stage, proof.address, word, proof.mask, proof.expected, ok,
+        });
+        return ok;
+    }
+};
 
 const ParkStimulus = qualification.ParkStimulus;
 
@@ -712,6 +900,7 @@ fn park_stimulus(
         qualification.mark_failure("ble_restart_park_cutoff");
         return error.BleRestartParkCutoff;
     }
+    const baseband: BasebandWords = .read();
     const after = device.coex_diagnostics();
     try check("park_stimulus_trigger", true);
     const boundary_observed = if (already_owed)
@@ -727,6 +916,7 @@ fn park_stimulus(
         qualification.mark_failure("shared_reset_ack_query");
         return err;
     };
+    try baseband.report("shared_reset", portable.coex_chip.values.btbb_field.mask);
     // A stimulus was not lost to a hold if the DUT published a copy of it
     // (ParkAck) before the park began, or by the owed wait's end, whichever
     // holds the wait or the park met. A park that retired a hold is this
@@ -1227,25 +1417,41 @@ fn wait_for_154_peer(link: bench.Interface) !void {
 // one-based row means the logger call for that row has yet to return.
 export var coex_retirement_row: i32 = 0;
 
+/// The ENABLE word of scheme timer 0. CANCEL follows it, and the next timer
+/// is 16 bytes on.
+const first_timer_enable = portable.coex_chip.values.timer(0) + 8;
+
+/// The bits of one-bit fields of a MODEM_SYSCON register.
+fn field_mask(comptime register: []const u8, comptime names: []const []const u8) u32 {
+    const Fields = @TypeOf(@field(microzig.chip.peripherals.MODEM_SYSCON, register).read());
+    comptime var mask: u32 = 0;
+    inline for (names) |name| mask |= @as(u32, 1) << @bitOffsetOf(Fields, name);
+    return mask;
+}
+
 fn report_register_trace(stage: qualification.RegisterCoverage.Stage, seq: u8) !void {
     errdefer qualification.mark_failure(@src().fn_name);
     var entries: [64]portable.Radio.RegisterTrace.Entry = undefined;
     const report = portable.Radio.bench_drain_registers(&entries);
     var pass = !report.overflow;
-    var coverage: qualification.RegisterCoverage = .{};
+    var coverage: qualification.RegisterCoverage = .{
+        // With 802.15.4 first the gate is open already.
+        .borrows = @intFromBool(is_h2 and stage == .startup and !options.ieee802154_first),
+    };
     const retirement_row: *volatile i32 = &coex_retirement_row;
     for (entries[0..report.count], 1..) |entry, index| {
-        // ESP32-C6 TRM v1.2 §8.5 and IDF v6.1.1 modem_syscon_reg.h.
+        // ESP32-C6 TRM v1.2 §8.5 and the C6 and H2 modem_syscon_reg.h of
+        // ESP-IDF v6.1.1.
         const known = switch (entry.owner) {
-            .arbiter_gate => entry.address == 0x600af018 and entry.mask == 2,
-            .arbiter_clock => entry.address == 0x600af008 and entry.mask == 0xffff,
+            .arbiter_gate => entry.address == @intFromPtr(&microzig.chip.peripherals.MODEM_LPCON.CLK_CONF) and entry.mask == 2,
+            .arbiter_clock => entry.address == @intFromPtr(&microzig.chip.peripherals.MODEM_LPCON.COEX_LP_CLK_CONF) and entry.mask == 0xffff,
             .temporary_zb => entry.address == @intFromPtr(&microzig.chip.peripherals.MODEM_SYSCON.CLK_CONF) and
-                entry.mask == 0x0180_0000,
+                entry.mask == field_mask("CLK_CONF", &.{ "CLK_ZB_APB_EN", "CLK_ZB_MAC_EN" }),
             .temporary_bt => entry.address == @intFromPtr(&microzig.chip.peripherals.MODEM_SYSCON.CLK_CONF1) and
-                entry.mask == 0x0006_0000,
+                entry.mask == field_mask("CLK_CONF1", &.{ "CLK_BT_APB_EN", "CLK_BT_EN" }),
             .shared_reset => entry.address == @intFromPtr(&microzig.chip.peripherals.MODEM_SYSCON.MODEM_RST_CONF) and
-                entry.mask == 1 << 17 | 1 << 18 and (entry.before ^ entry.after) & entry.mask == entry.mask,
-            .timer_retirement => entry.address >= 0x600af408 and entry.address <= 0x600af44c and
+                entry.mask == field_mask("MODEM_RST_CONF", &.{ "RST_BTBB", "RST_BTBB_APB" }) and (entry.before ^ entry.after) & entry.mask == entry.mask,
+            .timer_retirement => entry.address >= first_timer_enable and entry.address <= first_timer_enable + 4 * 16 + 4 and
                 (entry.address & 0xf == 8 or entry.address & 0xf == 12) and entry.mask == 1,
         };
         const preserved = (entry.before ^ entry.after) & ~entry.mask == 0;
@@ -1258,7 +1464,7 @@ fn report_register_trace(stage: qualification.RegisterCoverage.Stage, seq: u8) !
             .temporary_zb => coverage.zb = true,
             .shared_reset => coverage.shared_reset(entry.after & entry.mask == entry.mask),
             .timer_retirement => {
-                const offset = entry.address - 0x600af408;
+                const offset = entry.address - first_timer_enable;
                 const cancel = offset & 0xf == 4;
                 if (cancel or entry.after & entry.mask == 0)
                     coverage.timer_write(@intCast(2 * (offset / 16) + @intFromBool(cancel)));
@@ -1276,6 +1482,9 @@ fn report_register_trace(stage: qualification.RegisterCoverage.Stage, seq: u8) !
     if (!pass) return error.RegisterLedgerMismatch;
 }
 
+/// The registers that a refused start or reset must leave as they were. The
+/// last word leaves out the scene priority (PTI), which a live link sets to
+/// idle for every RX break hold.
 fn shared_snapshot() [6]u32 {
     const p = microzig.chip.peripherals;
     const cs = microzig.interrupt.enter_critical_section();
@@ -1287,7 +1496,7 @@ fn shared_snapshot() [6]u32 {
         p.MODEM_SYSCON.CLK_CONF.raw,
         p.MODEM_SYSCON.CLK_CONF1.raw,
         p.MODEM_SYSCON.MODEM_RST_CONF.raw,
-        if (zb_enabled) p.IEEE802154.COEX_PTI.raw & 0x1ff else 0,
+        if (zb_enabled) portable.coex_chip.mac.COEX_PTI.raw & 0x1f0 else 0,
     };
 }
 
@@ -1309,43 +1518,64 @@ fn expect_cold_refusal(allocator: std.mem.Allocator, name: []const u8) !void {
 fn expect_reset_refusal(name: []const u8, controller_running: bool) !void {
     errdefer qualification.mark_failure(@src().fn_name);
     const before = shared_snapshot();
-    const timer_enable: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af448);
-    const timer_cancel: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af44c);
+    const bluetooth = hal.radio.bluetooth;
     const arbiter_on = before[0] & 2 != 0;
-    const enable = if (arbiter_on) timer_enable.read() else 0;
-    const cancel = if (arbiter_on) timer_cancel.read() else 0;
-    hal.radio.bluetooth.bench_reset_request(5, 1);
-    hal.radio.bluetooth.bench_reset_request(4, 1);
+    const timer4: ?bluetooth.Timer4Sample = if (arbiter_on) bluetooth.sample_timer4() else null;
+    bluetooth.bench_reset_request(5, 1);
+    bluetooth.bench_reset_request(4, 1);
     try check(name, std.mem.eql(u32, &before, &shared_snapshot()) and
-        (!arbiter_on or (timer_enable.read() == enable and timer_cancel.read() == cancel)));
+        (if (timer4) |sample| std.meta.eql(sample, bluetooth.sample_timer4()) else true));
     if (controller_running) {
-        const bluetooth = hal.radio.bluetooth;
-        const stopped = blk: {
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            if (!arbiter_on) return error.Timer4ClockOff;
-            const initial = bluetooth.sample_timer4();
-            const armed = bluetooth.bench_arm_timer4();
-            const during_arm = observe_timer4(armed.first);
-            const route = bluetooth.bench_stop_timer4();
-            const during_stop = observe_timer4(bluetooth.sample_timer4());
-            break :blk .{ .initial = initial, .armed = armed, .during_arm = during_arm, .during_stop = during_stop, .route = route };
-        };
-        const armed = stopped.armed;
-        std.log.info("COEX timer4 stimulus clock={x} gate={x} config={x} latency={x} initial={x}/{x} immediate={x}/{x}", .{
-            armed.clock, armed.gate, armed.settings, armed.latency, stopped.initial.enable, stopped.initial.cancel, armed.first.enable, armed.first.cancel,
-        });
-        report_timer4("arm", stopped.during_arm);
-        report_timer4("stop", stopped.during_stop);
+        const timer = try exercise_timer4();
         const after = shared_snapshot();
-        std.log.info("COEX ble_timer_only_stop route={t} registers={any}->{any}", .{ stopped.route, before, after });
-        const arm_verified = !stopped.initial.armed() and stopped.during_arm.last.armed() and
-            armed.settings & 0x3fff_ffff == bluetooth.timer4_settings and armed.latency & 0x00ff_ffff == 0;
-        if (!arm_verified) return error.Timer4ArmUnverified;
-        try check("ble_timer_only_stop", after[0] & 2 != 0 and
-            qualification.timer_stop_observed(arm_verified, stopped.route == .clean, stopped.during_stop.seen.enable, stopped.during_stop.seen.cancel) and
-            std.mem.eql(u32, &before, &after));
+        std.log.info("COEX ble_timer_only_stop route={t} registers={any}->{any}", .{ timer.route, before, after });
+        if (!timer.arm_verified()) return error.Timer4ArmUnverified;
+        try check("ble_timer_only_stop", after[0] & 2 != 0 and timer.verified() and std.mem.eql(u32, &before, &after));
     }
+}
+
+const Timer4Exercise = struct {
+    const Armed = @TypeOf(hal.radio.bluetooth.bench_arm_timer4());
+
+    initial: hal.radio.bluetooth.Timer4Sample,
+    armed: Armed,
+    during_arm: Timer4Observation,
+    during_stop: Timer4Observation,
+    route: hal.radio.bluetooth.Timer4Stop,
+
+    fn arm_verified(self: *const Timer4Exercise) bool {
+        return !self.initial.armed() and self.during_arm.last.armed() and
+            self.armed.settings & 0x3fff_ffff == hal.radio.bluetooth.timer4_settings and self.armed.latency & 0x00ff_ffff == 0;
+    }
+
+    fn verified(self: *const Timer4Exercise) bool {
+        return self.arm_verified() and
+            qualification.timer_stop_observed(true, self.route == .clean, self.during_stop.seen.enable, self.during_stop.seen.cancel);
+    }
+};
+
+/// Arm BLE's scheme timer 4 and stop it again, both masked, and print its
+/// words in each state.
+fn exercise_timer4() error{Timer4ClockOff}!Timer4Exercise {
+    const bluetooth = hal.radio.bluetooth;
+    const timer: Timer4Exercise = blk: {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (microzig.chip.peripherals.MODEM_LPCON.CLK_CONF.read().CLK_COEX_EN == 0) return error.Timer4ClockOff;
+        const initial = bluetooth.sample_timer4();
+        const armed = bluetooth.bench_arm_timer4();
+        const during_arm = observe_timer4(armed.first);
+        const route = bluetooth.bench_stop_timer4();
+        const during_stop = observe_timer4(bluetooth.sample_timer4());
+        break :blk .{ .initial = initial, .armed = armed, .during_arm = during_arm, .during_stop = during_stop, .route = route };
+    };
+    const armed = timer.armed;
+    std.log.info("COEX timer4 stimulus clock={x} gate={x} config={x} latency={x} initial={x}/{x} immediate={x}/{x}", .{
+        armed.clock, armed.gate, armed.settings, armed.latency, timer.initial.enable, timer.initial.cancel, armed.first.enable, armed.first.cancel,
+    });
+    report_timer4("arm", timer.during_arm);
+    report_timer4("stop", timer.during_stop);
+    return timer;
 }
 
 const Timer4Observation = struct {
@@ -1356,7 +1586,7 @@ const Timer4Observation = struct {
 };
 
 fn observe_timer4(first: hal.radio.bluetooth.Timer4Sample) Timer4Observation {
-    // The bench clock is XTAL / 50 (1.25 us per tick), from COEX_LP_CLK_CONF
+    // The bench clock is the crystal / 50, from COEX_LP_CLK_CONF
     // and libcoexist.a:coex_hw_timer_tick_get. Sample across clock edges,
     // well before the configured 5 ms period. The sampled arm and stop
     // transitions provide the readback evidence for CANCEL bit 1.
@@ -1435,9 +1665,14 @@ fn register_fresh_acquire(allocator: std.mem.Allocator, seq: u8) !void {
 /// Each K case runs this many times in one bench run. A phase x branch x
 /// cache cell holds 3 offsets x 2 bit-8 settings, so it gets 102 samples.
 const k_case_repeats = 17;
-/// K entry before the settled frame's terminal: 100 us (the old admission
-/// refused this), half of K's budget, and 50 us after the terminal.
-const k_entry_offsets = [_]i32{ 100, portable.k_budget_us / 2, -50 };
+/// K entry before the settled frame's terminal: 60 us more than K's budget,
+/// half of it, and 50 us after the terminal.
+const k_entry_offsets = [_]i32{ portable.k_budget_us + 60, portable.k_budget_us / 2, -50 };
+/// The C6 cases run K with and without the vendor hook's launch. The H2's
+/// hook launches nothing, so K has one branch there.
+const k_launch_cases: []const bool = if (is_h2) &.{false} else &.{ false, true };
+/// `recovery_cases` bits: bit 8 of the saved policy, then the launch.
+const recovery_branches: u4 = if (is_h2) 0b0101 else 0b1111;
 /// Where K entry landed against the terminal: at least K's budget ahead,
 /// less than that ahead, or at or past it.
 const K_Landing = enum { ahead, straddle, past };
@@ -1455,7 +1690,7 @@ fn recovery_stimuli(link: bench.Interface) !void {
     for ([_]bool{ false, true }) |closing| {
         for ([_]u1{ 0, 1 }) |policy| {
             try device.bench_coex_policy(policy);
-            for ([_]bool{ false, true }) |force_launch| {
+            for (k_launch_cases) |force_launch| {
                 for ([_]bool{ false, true }) |cache_off| {
                     for (k_entry_offsets) |offset| {
                         const stimulus_seq = Control.seq(window, .initial);
@@ -1483,19 +1718,25 @@ fn recovery_stimuli(link: bench.Interface) !void {
         landings[0][1], landings[1][1], landings[2][1],
     });
     var every_landing = true;
-    for (landings) |branches| for (branches) |hits| {
+    for (landings) |branches| for (branches[0..k_launch_cases.len]) |hits| {
         every_landing = every_landing and hits > 0;
     };
     try check("k_landing_buckets", every_landing);
     const k = device.bench_coex_k();
+    const clock_read_us = device.bench_clock_read_us();
+    std.log.info("COEX k_clock run={d} cpu_clk_hz={d} clock_read_us={d}", .{ options.run, options.cpu_clk_hz, clock_read_us });
     var cells_ok = true;
-    for (k.cells, 0..) |branches, closing| for (branches, 0..) |caches, launched| for (caches, 0..) |cell, cache_off| {
+    var margin_ok = true;
+    for (k.cells, 0..) |branches, closing| for (branches[0..k_launch_cases.len], 0..) |caches, launched| for (caches, 0..) |cell, cache_off| {
         std.log.info("COEX k_time run={d} close={d} launched={d} cache_off={d} count={d} max_check_us={d} max_pre_us={d} budget_us={d}", .{
             options.run, closing, launched, cache_off, cell.count, cell.max_check_us, cell.max_pre_us, portable.k_budget_us,
         });
         cells_ok = cells_ok and cell.count >= 100 and cell.max_check_us <= portable.k_budget_us;
+        margin_ok = margin_ok and (5 * cell.max_check_us + 3) / 4 + clock_read_us <= portable.k_budget_us;
     };
     try check("k_time_cells", cells_ok);
+    // Only the H2 budget is a scaled one that needs its margin measured.
+    if (is_h2) try check("k_budget_margin", margin_ok);
 }
 
 fn recovery_case(
@@ -1664,14 +1905,17 @@ fn ownership(disabled: bool) !void {
     const coex_gate = p.MODEM_LPCON.CLK_CONF.read().CLK_COEX_EN;
     const coex_clock = p.MODEM_LPCON.COEX_LP_CLK_CONF.raw & 0xffff;
     const gates = p.MODEM_SYSCON.CLK_CONF.read();
-    const pti = if (disabled) 0 else p.IEEE802154.COEX_PTI.raw & 0x1ff;
-    const timing_ok = disabled or (p.IEEE802154.TXON_DELAY.read().TXON_DELAY == 0x23 and
-        p.IEEE802154.TXOFF_DELAY.read().TXOFF_DELAY == 0 and p.IEEE802154.RXON_DELAY.read().RXON_DELAY == 0x32 and
-        p.IEEE802154.TXRX_SWITCH_DELAY.read().TXRX_SWITCH_DELAY == 0x7f);
+    const pti = if (disabled) 0 else portable.coex_chip.mac.COEX_PTI.raw & 0x1ff;
+    const values = portable.coex_chip.values;
+    const mac = portable.coex_chip.mac;
+    const timing_ok = disabled or (mac.TXON_DELAY.read().TXON_DELAY == values.txon_delay and
+        mac.TXOFF_DELAY.read().TXOFF_DELAY == values.txoff_delay and mac.RXON_DELAY.read().RXON_DELAY == values.rxon_delay and
+        mac.TXRX_SWITCH_DELAY.read().TXRX_SWITCH_DELAY == values.txrx_switch_delay);
     cs.leave();
     const zb: u1 = @intFromBool(!disabled);
+    std.log.info("COEX ownership disabled={} pti=0x{x}", .{ disabled, pti });
     try check("lease_readback", coex_gate == 1 and gates.CLK_ZB_MAC_EN == zb and gates.CLK_ZB_APB_EN == zb);
-    try check("arbiter_clock_selection", coex_clock == 0x314);
+    try check("arbiter_clock_selection", coex_clock == portable.coex_chip.values.arbiter_clock);
     try check("portable_timing", timing_ok);
     if (!disabled) try check("idle_pti", pti & 0xff == 0x81);
 }

@@ -1348,7 +1348,7 @@ fn core_heap_panic(image: Image, item: Symbol, site: u32, target: u32, kind: Edg
 }
 
 // The entry and the ISR side of these dispatchers are resident. The
-// C6 blob posts events from its task and skips variadic logging cache-off.
+// C6 and H2 blobs post events from their tasks and skip variadic logging cache-off.
 fn is_task_branch(caller: []const u8, targets: []const Symbol) bool {
     for (targets) |target| {
         const name = function_name(target.name);

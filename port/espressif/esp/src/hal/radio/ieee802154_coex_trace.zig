@@ -1,4 +1,4 @@
-//! Register observations for the C6 ownership bench. Producers hold the IRQ mask.
+//! Register observations for the coexistence ownership bench. Producers hold the IRQ mask.
 const root = @import("root");
 
 pub const enabled = @hasDecl(root, "esp_ieee802154_register_bench") and root.esp_ieee802154_register_bench;
