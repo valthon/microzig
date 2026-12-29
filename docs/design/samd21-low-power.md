@@ -1,9 +1,8 @@
 # SAMD21 low power and RTC
 
-Covers: port/microchip/samd21/src/hal/power.zig, port/microchip/samd21/src/hal/power_steps.zig, port/microchip/samd21/src/hal/power_holds.zig, port/microchip/samd21/src/hal/rtc.zig, examples/microchip/samd21/src/rtc_self_test.zig, examples/microchip/samd21/src/sleep_self_test.zig
+Covers: port/microchip/samd21/src/hal/power.zig, port/microchip/samd21/src/hal/power_steps.zig, port/microchip/samd21/src/hal/power_holds.zig, port/microchip/samd21/src/hal/rtc.zig, examples/microchip/samd21/src/rtc_self_test.zig, examples/microchip/samd21/src/sleep_self_test.zig, examples/microchip/samd21/src/standby_self_test.zig, examples/microchip/samd21/src/standby_driver_self_test.zig
 
-Status: built in part, see [the order of the work](#order-of-the-work). Every number is cited, derived, chosen or
-measured, and says which.
+Status: built. Every number is cited, derived, chosen or measured, and says which.
 
 Citations are those of [`samd21.md`](samd21.md): "DS" is the data sheet DS40001882L, "ER" the silicon errata
 DS80000760M, both for device variant A. "Measured" means on an ATSAMD21G18A revision D at room temperature: it shows
@@ -55,6 +54,7 @@ Not covered:
 - `examples/microchip/samd21/src/rtc_self_test.zig` checks the driver on a board ([Evidence](#evidence)).
 - `examples/microchip/samd21/src/sleep_self_test.zig` checks `.idle` on a board ([Evidence](#evidence)).
 - `examples/microchip/samd21/src/standby_self_test.zig` checks `.standby` on a board.
+- `examples/microchip/samd21/src/standby_driver_self_test.zig` checks the drivers before, after and against a standby.
 
 `rtc` uses `hal.reset.cause`. `power` reads one status bit of the watchdog and calls nothing of its driver
 ([`samd21-watchdog.md`](samd21-watchdog.md)).
@@ -749,7 +749,8 @@ ER 1.14.2 and DS 22.5.1 do not fit together: the data sheet says that flash ente
 
 ## Evidence
 
-The hardware properties that are marked as measured above have been measured one by one with register code.
+The hardware properties that are marked as measured above have been measured one by one with register code. The three
+self-tests of the sleep pass on a Circuit Playground Express.
 
 **RTC on the host.** The model of the RTC in `hal/rtc_tests.zig` fails a test at each access that would hold the bus or
 that the hardware would discard. It raises the RTC's interrupt, other callers and resets at every access. A reset takes
@@ -796,8 +797,7 @@ record that a reset damages, and a clock that a reset takes away. After a hang o
 to the bootloader. This proves the test and the logic of the driver, not the chip.
 
 **Sleep on a board.** `sleep_self_test` needs a Circuit Playground Express and no hand; the
-[README](../../examples/microchip/samd21/README.md#sleep-self-test) has its checks and its record. They pass on
-that board.
+[README](../../examples/microchip/samd21/README.md#sleep-self-test) has its checks and its record.
 
 - USB is off until the last check, since the frames of a host move the rate of the CPU clock and their interrupts end
   sleeps. SysTick stays on and ends every idle after 262 ms, so a lost wake shows as a late one.
@@ -828,6 +828,9 @@ the driver, not the chip.
 
 **Standby on a board.** `standby_self_test` needs a Circuit Playground Express that lies still and untouched, and no hand;
 the [README](../../examples/microchip/samd21/README.md#standby-self-test) has its checks and its record.
+
+`standby_driver_self_test` checks the drivers on the same terms
+([README](../../examples/microchip/samd21/README.md#standby-driver-self-test)).
 
 **Proof of a standby.** Around one sleep `standby_self_test` reads three counters: the RTC, SysTick, and TC4 on
 generator 0 without `RUNSTDBY`.
@@ -872,7 +875,21 @@ For the compare the test first measures how long before its prediction by a stam
 | the refresh and the overflow in a standby | `standby_self_test` | one goes on, the other ends the call |
 | a software reset, and a watchdog reset out of a standby, with an overflow since the clock was set | `standby_self_test` | count and date continue |
 | USB on, and off again | `standby_self_test` | `held_by.usb`, then a standby |
+| I2C, SPI, DMA, ADC, touch, EIC edge, UART, audio and infrared before and after | `standby_driver_self_test` | nothing that was on needs a new setup |
+| a standby after a DMA ring was used and stopped | `standby_driver_self_test` | `GCLKREQ` keeps no clock on |
+| each driver at work, then `.standby` | `standby_driver_self_test` | `held_by`, idle depth, the transfer is whole |
 | an overflow that the driver has not seen, `calibrate` without frames, a run after another one or after an upload | `rtc_self_test` | the date is right or unset; `NoReference`; the date continues |
+
+**An emulator run** of both, by hand, on a model of a standby from the data sheet: which clocks stop, how the EIC detects a
+level without one, and that a write to the watchdog does not arrive. The tests pass at both ends of the oscillator's
+range, with each clock that they can be built for, and with a CPU clock that is a few percent fast or slow.
+`standby_self_test` also passes with counts of no age and of four and five ticks. Both tests fail if the model does one
+thing wrong at a time: a wake that is lost, late or missing for one of the sources, a sleep that is
+an idle, an idle that stops the clocks, a level that is ignored or mistaken, an RTC, a watchdog or a SysTick that does not
+keep its count, and a block that is off after the standby. They also fail with a driver without one of its holds, without
+the check of the caller, that ends the sleep with a refresh, or that leaves the end of the sleep behind. After a hang or a
+panic in any step, and if nothing ends a sleep, the image returns to the bootloader. This proves the tests and the logic
+of the drivers, not the chip.
 
 **Needs a hand.** A short loss of USB power with the clock set, after which `is_set` has to be false, and the reset pin
 ([open questions](#open-questions)).
@@ -897,9 +914,9 @@ It needs `hal.watchdog` and `hal.reset`. Each step is one pull request and updat
 2. Built: `.idle` with guard and `until`; `SLEEPPRM` in startup. [`samd21.md`](samd21.md): steps 3 and 10, the owner of
    `CTRLB`, the row for ER 1.14.2.
    `sleep_self_test` checks the sleep on a board.
-3. `.standby`: offset in `hal.time`, holds in the drivers, the look at the DMA channels, the wait before the reset of a
-   TCC, touch without `RUNSTDBY`, wake lines in `eic`, the steps of `sleep_self_test` for a standby. The touch self-test
-   runs before and after its change. [`samd21.md`](samd21.md): "Timestamps use the nominal rate", which gets the
+3. Built: `.standby`: offset in `hal.time`, holds in the drivers, the look at the DMA channels, the wait before the reset
+   of a TCC, touch without `RUNSTDBY`, wake lines in `eic`, `standby_self_test` and `standby_driver_self_test`. The touch
+   self-test runs before and after its change. [`samd21.md`](samd21.md): "Timestamps use the nominal rate", which gets the
    exception of a standby; "The sum never runs ahead of real time", which stays true and now covers the offset; the
    owners of `epoch`; the alternative of the RTC as a time base; the rows for ER 1.5.7 and 1.5.8.
    [`samd21-eic.md`](samd21-eic.md): purpose, phases and entry points. [`samd21-touch.md`](samd21-touch.md): the

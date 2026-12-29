@@ -33,6 +33,7 @@
 | `rtc_self_test` checks the RTC's count, alarm and calibration, and that the date outlives resets | yes | no |
 | `sleep_self_test` checks that the CPU wakes from Idle 0 on time and that no interrupt is slept over | yes | no |
 | `standby_self_test` checks the same for Standby, and that `hal.time` is right after it | yes | no |
+| `standby_driver_self_test` uses the drivers before and after a standby, and asks for one while they work | yes | no |
 | `usb_self_test` and `usb_self_test_interrupt` check the USB driver, polled and in the interrupt, with a script on the host | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
@@ -109,6 +110,7 @@ The first four bytes name the test:
 - `RT21`: RTC
 - `LP21`: sleep (low power)
 - `SB21`: standby
+- `SD21`: drivers and the standby
 - `US21`: USB
 
 ### Self-test console
@@ -136,7 +138,8 @@ the board opens the drive. `spi_flash_self_test` first puts back what it has cha
   no port at all, and the result is in the record. `rtc_self_test` does the same from about five seconds after the start.
   `sleep_self_test` starts it for its last check, after about half a minute, and keeps it to the end.
   `standby_self_test` starts it after about a minute, only until it has calibrated the RTC.
-- `off`: there is no console. `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
+- `off`: there is no console. `standby_driver_self_test` has none, because USB prevents a standby.
+  `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
   script](#usb-self-test). With `-Dself-test-clock=osc8m` no test has a console, because USB needs the other clock.
 
 Nothing answers if a test hangs with interrupts masked or in an interrupt handler. Then the watchdog ends it.
@@ -552,6 +555,20 @@ to its end. A sleep whose own end never comes is ended by the early warning of t
 by an alarm. If neither does, the watchdog resets the chip, and there is a hang record.
 
 At the end the test leaves a date, as the [RTC self-test](#rtc-self-test) does.
+
+## Standby driver self-test
+
+`standby_driver_self_test` uses I2C, SPI, DMA, the ADC, touch, an external interrupt, the UART, the audio output and the
+infrared transmitter, then again after each of ten standbys. Those that prevent a standby are off in it, the others stay
+on. After that it asks for a standby while DMA, I2C, the UART, the audio output, and the infrared transmitter and receiver
+work, and for one with a hold of the application and one that is too short. Each has to be an idle that names its reason,
+the transfer has to be whole, and the next standby has to work.
+
+It takes about ten seconds until the drive opens. The board is not on USB, and the LED stays dark. The test turns the
+amplifier of the speaker off. Nothing may touch the board or be connected to the pads A1, A4 and TX.
+
+Read the result as for the [watchdog self-test](#watchdog-self-test): slow blinks and a [record](#standby-driver-record)
+whose fail mask is zero, a fail mask that names the checks, or a [hang record](#hang-record).
 
 ## USB self-test
 
@@ -1501,6 +1518,47 @@ guarantees. A check of many rounds stops after some bad ones.
 | 22 | With USB on the sleep is an idle that names USB, and without it a standby again |
 | 23 | As bit 15 after the calibration. Without a host with the rate from before |
 | 24 | After every call the interrupt enables, the sleep mode, SysTick and the wake lines are as before, and the RTC driver has no end of a sleep left |
+
+### Standby driver record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `53 44 32 31` (`SD21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Byte: first error of the sleep and of its sources, as in the [standby record](#standby-record) |
+| 0x15 | Byte: first error of another driver, 0 none, 1 any other, 2 `Busy`, 3 `Timeout`, 4 `NoChannel`, 5 `NotReady`, 6 `BusError`, 7 `DmaFailed`, 8 `Overrun`, 9 `NotPlaying`, 10 `ChannelInUse`, 11 `ChannelLocked` |
+| 0x16 | 16 bits: calls after which a mask, a sleep mode or the RTC driver was not as before |
+| 0x18 | Calls of `power.sleep` |
+| 0x1C, 0x1E | 16 bits each: the drivers that did not work before the first standby, and after one. Bits 0 to 8 are I2C, SPI, DMA, ADC, touch, external interrupt, UART, audio, infrared |
+| 0x20 | Standbys after which all drivers were used |
+| 0x24–0x2C | A standby until an alarm in a second, after all this: ticks of the RTC, CPU cycles by SysTick and by TC4 |
+| 0x30 | Touch: 16 bits each for the reading before the standbys, the lowest and the highest after one |
+| 0x36 | The same for a quarter of the supply, read by the ADC |
+| 0x3C | The same for the level of the DAC while the audio output plays |
+| 0x42 | Zero |
+| 0x44–0x8B | Calls for a standby while something works, 8 bytes each: DMA, I2C, UART, audio, audio that plays nothing, infrared transmitter, infrared receiver, application, too short |
+| 0x8C–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+A value of 16 bits stops at its maximum. Calls while something works have four of them: how many, how many were a standby or
+an idle for another reason, all reasons that they gave as the bits of `power.Holds`, and the milliseconds of the work.
+
+| Bit | Check |
+| --- | --- |
+| 0 | Every driver works before the first standby |
+| 1 | Every driver works after each standby, without a new setup of those that were on |
+| 2 | Only the RTC counts through a standby after the DMA transfers and the audio output's ring |
+| 3 | An enabled DMA channel keeps the sleep at Idle 0, and the transfer is whole |
+| 4 | An I2C transaction does, until its result is taken |
+| 5 | The UART does, and the bytes arrive |
+| 6 | The audio output does, while it plays and while it does not, and it plays without a gap |
+| 7 | The infrared transmitter does, and the frame has its length |
+| 8 | The infrared receiver does |
+| 9 | A hold of the application does, until the last one is released |
+| 10 | A time less than 2 ms away does |
+| 11 | After every call the masks, the sleep mode, SysTick, the wake lines and the RTC driver are as before |
 
 ### USB record
 

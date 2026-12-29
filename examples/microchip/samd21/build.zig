@@ -73,6 +73,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-rtc_self_test", .file = "src/rtc_self_test.zig", .self_test = true, .ram_end = progress_address },
         .{ .target = board, .name = "circuit_playground_express-sleep_self_test", .file = "src/sleep_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-standby_self_test", .file = "src/standby_self_test.zig", .self_test = true, .ram_end = progress_address },
+        .{ .target = board, .name = "circuit_playground_express-standby_driver_self_test", .file = "src/standby_driver_self_test.zig", .self_test = true, .needs_48_mhz = true },
     };
 
     for (available_examples) |example| {
