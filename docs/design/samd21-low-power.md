@@ -37,8 +37,6 @@ Not covered:
 
 ## Code map
 
-Built:
-
 - `hal/rtc.zig`: `init`, `get_time`, `set_time`, `is_set`, `set_alarm`, `clear_alarm`, `calibrate`, `interrupt`, and
   `stamp`, which `calibrate` uses. `hal/rtc_tests.zig` runs it against a model of the RTC.
 - `hal/rtc.zig` also has what `power` needs: `is_running`, `set_sleep_end`, `clear_sleep_end`, `has_sleep_end`,
@@ -56,10 +54,7 @@ Built:
 - `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start, and `SLEEPPRM` ([Startup](#startup)).
 - `examples/microchip/samd21/src/rtc_self_test.zig` checks the driver on a board ([Evidence](#evidence)).
 - `examples/microchip/samd21/src/sleep_self_test.zig` checks `.idle` on a board ([Evidence](#evidence)).
-
-Planned:
-
-- `examples/microchip/samd21/src/sleep_self_test.zig` gains the steps for a standby.
+- `examples/microchip/samd21/src/standby_self_test.zig` checks `.standby` on a board.
 
 `rtc` uses `hal.reset.cause`. `power` reads one status bit of the watchdog and calls nothing of its driver
 ([`samd21-watchdog.md`](samd21-watchdog.md)).
@@ -831,48 +826,56 @@ that reports an early compare as the deadline, that ends the sleep with a refres
 behind. After a hang or a panic in any step the image returns to the bootloader. This proves the test and the logic of
 the driver, not the chip.
 
-**Standby.** Planned as further steps of `sleep_self_test`, with USB as the only connection:
+**Standby on a board.** `standby_self_test` needs a Circuit Playground Express that lies still and untouched, and no hand;
+the [README](../../examples/microchip/samd21/README.md#standby-self-test) has its checks and its record.
 
-**Proof of a standby.** Around one sleep the image reads three counters: the RTC, SysTick, and TC4 on generator 0
-without `RUNSTDBY`.
+**Proof of a standby.** Around one sleep `standby_self_test` reads three counters: the RTC, SysTick, and TC4 on
+generator 0 without `RUNSTDBY`.
 
 | What happened, for a sleep of 1 s | RTC | SysTick | TC4 |
 | --- | --- | --- | --- |
 | WFI returned at once | about 0 | about 0 | about 0 |
 | Idle 0 | 1 s | 1 s | 1 s |
-| Standby | 1 s | under 1 ms | under 1 ms |
+| Standby | 1 s | a few ms, for the way in and out | the same |
 
-A control with `SLEEPDEEP` left clear must fail the check for standby. This proves that the main clocks stood still. It
+The same with `.idle` is the control, which must not pass for a standby. This proves that the main clocks stood still. It
 does not prove the low-power states of regulator and flash. `Slept` makes no such claim: `depth` is the mode that was
 asked for.
 
-**A clock that is not the chip's.** The accelerometer has its own oscillator. At its lowest data rate its interrupt pin
-wakes the chip, and the RTC time between wakes must match the time measured awake. The host also times the gap between
-the loss of USB and the new enumeration. This catches an RTC that stopped along with everything else.
+**A clock that is not the chip's.** The accelerometer has its own oscillator. At a low data rate its interrupt pin wakes
+the chip, and the RTC time between wakes must match the time measured awake. The record also says how long the test ran
+after its console went off, which the host can compare with the gap between the loss of USB and the new enumeration. This
+catches an RTC that stopped along with everything else.
 
 **Always back to the bootloader.** The image writes each step to the retained trace of the self-tests before it takes
-it. It turns USB off, sleeps, writes its results to flash and starts the bootloader or attaches again to report. The
-watchdog runs throughout on the locked generator of the self-tests with the longest period; its reset enters the
-bootloader through the trace. The generator needs no `RUNSTDBY`, which the lock would not let the image set anyway. The
-first standby arms three sources: RTC, accelerometer, and the early warning, in this order in time.
+it. The watchdog runs throughout on the locked generator of the self-tests with the longest period, and its early warning
+ends a sleep whose own end never comes. If nothing ends it, the reset by the watchdog enters the bootloader through the
+trace. The generator needs no `RUNSTDBY`, which the lock would not let the image set anyway. The first standby arms three
+sources: RTC, accelerometer, and the early warning, in this order in time.
 
-| Test | Shows |
-| --- | --- |
-| each source alone: alarm, `until`, accelerometer, early warning | wake sources |
-| rounds for each stamp at 48 and at 8 MHz | the 20 µs are enough for one round |
-| TC4 match moved over the entry by single cycles; its handler makes the guard ready. After the wake the test reads TC4's count and flag | no lost wake. In idle every match must end the sleep. In standby TC4 may stop before its match; only a flag that was set and a sleep that went on to the backstop is a failure |
-| the same with the RTC compare, with an alarm that shares it, and with a pulse on a wake pin | same for compare and pin |
-| SysTick wrap moved over the WFI by single cycles | steps 9 and 11 |
-| many standbys of random length against the host's time, with and without `calibrate` | `hal.time` never ahead, and behind by no more than the budget |
-| a wake line with its pin at either level, on a line that shares the EIC with an edge line | `lines`, and no lost callback |
-| I2C, SPI, DMA, ADC, touch, EIC edge, infrared and USB before and after | nothing needs a new setup |
-| a standby after a DMA ring was used and stopped | `GCLKREQ` keeps no clock on |
-| each driver at work, then `.standby` | `held_by`, idle depth, the transfer is whole |
-| `sleep` directly after a feed, with the warning as the backstop | the warning comes on time after the feed, in the standby |
-| software, watchdog and bootloader resets, and an upload, with the clock set and an overflow counted since | count and date continue |
-| a software reset with an overflow that the driver has not seen | the date is right or unset |
-| a short loss of USB power with the clock set | `is_set` is false |
-| `calibrate`, then the rate against the host's time; `calibrate` without frames | gain by the calibration; `NoReference` |
+**Races at the entry.** TC4 stops with the clocks. So a match that is late stays away until the standby is over, and a lost
+one shows only if its handler has run and the sleep went on. The compare of the RTC and the pin of the accelerometer do not
+stop. Each of them comes at one moment after another around the WFI, and one that is slept over shows as a late return.
+For the compare the test first measures how long before its prediction by a stamp it comes, as `sleep_self_test` does.
+
+| Test | In | Shows |
+| --- | --- | --- |
+| each source alone: alarm, `until`, accelerometer, early warning | `standby_self_test` | wake sources |
+| rounds and length of the stamps right after a standby | `standby_self_test` | whether the 20 µs are enough for one round |
+| TC4 match moved over the entry by single cycles, and at random moments of the call; its handler makes the guard ready | `standby_self_test` | no work of a handler is slept over |
+| the same with the compare of an alarm, and with the level of a sample | `standby_self_test` | same for compare and pin |
+| `until` next to an alarm that shares the compare | `standby_self_test` | neither is lost |
+| SysTick wrap moved over the WFI by single cycles | `standby_self_test` | steps 9 and 11 |
+| many standbys of random length, with the rate by the CPU clock, and by the frames of the host after `calibrate` | `standby_self_test` | `hal.time` never ahead, and behind by no more than the budget |
+| a wake line with its pin at either level, also next to an edge line | `standby_self_test` | `lines`, and no lost callback |
+| `sleep` from right after a feed until the feed has arrived | `standby_self_test` | the early warning comes on time after the feed, in the standby |
+| the refresh and the overflow in a standby | `standby_self_test` | one goes on, the other ends the call |
+| a software reset, and a watchdog reset out of a standby, with an overflow since the clock was set | `standby_self_test` | count and date continue |
+| USB on, and off again | `standby_self_test` | `held_by.usb`, then a standby |
+| an overflow that the driver has not seen, `calibrate` without frames, a run after another one or after an upload | `rtc_self_test` | the date is right or unset; `NoReference`; the date continues |
+
+**Needs a hand.** A short loss of USB power with the clock set, after which `is_set` has to be false, and the reset pin
+([open questions](#open-questions)).
 
 Not provable here: any current, regulator and flash states, revisions other than that of the board, temperature and
 supply, brown-out in standby. Rare lockups (ER 1.5.7, 1.5.8, 1.14.2) are handled by the vendor's workaround; runs

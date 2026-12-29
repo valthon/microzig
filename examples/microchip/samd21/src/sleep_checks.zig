@@ -49,6 +49,7 @@ pub const Error = hal.power.Error || rtc.InitError || hal.eic.Error || hal.watch
     NotSet,
     Bus,
     NoCompare,
+    NoReference,
 };
 
 /// 0, or 1 + the index in `Error`.
@@ -69,6 +70,7 @@ pub fn note(result: Error!void) bool {
             error.AlwaysOn => 9,
             error.Bus => 10,
             error.NoCompare => 11,
+            error.NoReference => 12,
         };
         return false;
     };
@@ -114,11 +116,14 @@ pub const first_match = 1 << 4;
 pub const second_match = 1 << 5;
 
 pub var matched: Flag = .init(false);
+/// `hal.time.get_offset` at the last match.
+pub var matched_offset: u64 = 0;
 
 pub fn timer_interrupt() callconv(.c) void {
     const flags = timer.INTFLAG.raw & (first_match | second_match);
     timer.INTFLAG.write_raw(flags);
     if (flags & first_match == 0) return;
+    matched_offset = hal.time.get_offset();
     matched.store(true, .release);
 }
 
@@ -184,6 +189,8 @@ pub const accelerometer: hal.i2c.Address = @fromBackingInt(0x19);
 const ctrl_reg1 = 0x20;
 const ctrl_reg3 = 0x22;
 const ctrl_reg5 = 0x24;
+pub const ctrl_reg6 = 0x25;
+const out_x_l = 0x28;
 const fifo_ctrl_reg = 0x2e;
 
 pub fn write_accelerometer(register: u8, value: u8) Error!void {
@@ -196,6 +203,18 @@ pub fn start_accelerometer(samples: u5) Error!void {
     try write_accelerometer(fifo_ctrl_reg, 0x40 | @as(u8, samples)); // FIFO mode
     try write_accelerometer(ctrl_reg3, 0x04); // I1_WTM
     try write_accelerometer(ctrl_reg1, 0x5f); // 100 Hz, low power, all axes
+}
+
+/// Without the FIFO, in Hz. The interrupt pin rises with each sample and falls when it is read.
+pub fn start_samples(rate: enum(u8) { @"10" = 0x27, @"200" = 0x67, @"1344" = 0x97 }) Error!void {
+    try write_accelerometer(ctrl_reg3, 0x10); // I1_ZYXDA
+    try write_accelerometer(ctrl_reg1, @backingInt(rate));
+}
+
+pub fn read_sample() Error!void {
+    var sample: [6]u8 = undefined;
+    // With the bit for more than one byte.
+    Bus.write_then_read(accelerometer, &.{out_x_l | 0x80}, &sample, null) catch return error.Bus;
 }
 
 pub fn stop_accelerometer() Error!void {
