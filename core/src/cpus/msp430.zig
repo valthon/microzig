@@ -91,7 +91,7 @@ pub const interrupt = struct {
         asm volatile (
             \\DINT
             \\NOP
-            ::: .{});
+            ::: .{ .memory = true });
     }
 
     pub inline fn enable_interrupts() void {
@@ -99,7 +99,7 @@ pub const interrupt = struct {
         asm volatile (
             \\NOP
             \\EINT
-            ::: .{});
+            ::: .{ .memory = true });
     }
 };
 
