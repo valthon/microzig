@@ -14,9 +14,9 @@ const ecc_binding = @import("src/ecc_binding.zig");
 const esp_whole_multiply_record = [_]ecc_binding.Entry{
     // One entry for each qualifying run, after a comment that names its board.
     // ESP32-H2-Zero, ESP32-H2 v1.2: the `public` mode qualifies.
-    .{ .chip = .esp32_h2, .optimize = .small, .revision = 102, .public_max_us = 283_128 },
+    .{ .chip = .esp32_h2, .optimize = .small, .revision = 102, .public_max_us = 280_402 },
     // XIAO ESP32-C6, ESP32-C6 v0.1: the `public` mode qualifies.
-    .{ .chip = .esp32_c6, .optimize = .small, .revision = 1, .public_max_us = 320_783 },
+    .{ .chip = .esp32_c6, .optimize = .small, .revision = 1, .public_max_us = 325_374 },
 };
 
 /// The secret qualification record (`src/ecc_secret_record.zig`, which states its rules).

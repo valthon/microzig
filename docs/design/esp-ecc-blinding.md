@@ -57,11 +57,10 @@ include it". What each one means here:
    same classes, timings, t-tests and counter gate, and `secure_only` beside them (Qualification per
    value). The Secret policy has since decided the H2's default: `secure_only` from revision 1.2,
    where the TRM specifies the mode, and `blinded` below it (David, 2026-12-28, Default). Entries
-   are per policy: each configuration's passing H2 run in the new pass order is to be recorded as
-   its policy's entry (planned, Record and lookup). A missing entry no longer keeps OpenThread in
-   software (question 3), and a run that does not pass records nothing (the parent session's reading
-   of question 3a), so bench #20's H2 runs leave both blinded configurations with no record, run on
-   hardware (Open questions). Alternatives recorded: the security mode alone (ineligible under §5 as
+   are per policy: each configuration's passing H2 run in the new pass order is recorded as its
+   policy's entry (Record and lookup). A missing entry no longer keeps OpenThread in software
+   (question 3), and a run that does not pass records nothing (the parent session's reading of
+   question 3a), so a triple without a passing run has no record and runs on hardware (Values). Alternatives recorded: the security mode alone (ineligible under §5 as
    it stood, which required blinding; the §5 amendment, now decided, admits it), blinding alone,
    both.
 3. **ESP BLE SMP on the blinded path in this stack (David).** `smp_hardware.zig` `key_pair` and
@@ -1177,15 +1176,15 @@ the plan the rest of the implementation's evidence follows.
     side's timed pass followed its own counted pass, as in the new order; what changed is what
     precedes the counted passes, which feed only the printed inner t. Every class passed, with
     |t1| at most 1.56 and |t2| at most 1.62.
-  - F2 control: needs a rerun in the new order, recommended before the C6's qualification is
-    carried to it. In bench #20's order each timed pass followed a `Stream.add` and a term load;
-    in the new order each follows a timed pass. That changes the noise both sides' samples carry,
+  - F2 control: rerun in the new order in bench #25 and again in bench #26 (Qualification,
+    measured, bench #26). In bench #20's order each timed pass followed a `Stream.add` and a term
+    load; in the new order each follows a timed pass. That changes the noise both sides' samples carry,
     in a direction bench #20 cannot tell. The control met its target only at the target: 2,048
     cycles gave t1 2.87, 4,096 cycles 6.90.
 
   On the ESP32-H2, its G3 control failure was measured in the first order, which bench #23 shows
-  leaves the H2's second passes cold; the H2's gates and its F2 controls need a run in the new
-  order. The next qualification on either chip runs in the new order.
+  leaves the H2's second passes cold. Bench #26 ran the H2's gates and its F2 controls in the new
+  order (Qualification, measured, bench #26).
 - **F, C6 feasibility image, first.** Modes of the ESP ECC KAT image for the ESP32-C6, before any
   binding work, in ReleaseSmall. Two images, because F2 at the pair count below takes longer than
   everything else together: `openthread_ecc_feasibility` (mode `main`: G2, G3, F1, F3 and the
@@ -1364,12 +1363,49 @@ the plan the rest of the implementation's evidence follows.
     detected 2,048, t1 = 9.49), F3 and the holds. F3 means, against software: key generation
     34.3 ms (`blinded`) and 47.7 ms (`blinded_secure`) against 55.6, peer multiplication 34.2 and
     47.2 against 172.6, signing 51.2 and 64.5 against 72.4. `secret_max_us` would have been
-    205,869 µs (`blinded`) and 218,670 µs (`blinded_secure`). No H2 secret entry is recorded.
+    205,869 µs (`blinded`) and 218,670 µs (`blinded_secure`). This run recorded no H2 secret
+    entry.
     This run measured G3 in the first order. Bench #23's figures show that order leaving the H2's
     second passes cold: the moment update between a pair's two passes evicts Prepare from the
     cache, an inference from those figures, not measured apart (G3, Pass order; Why the first
-    order was wrong). G3's rules are unchanged and the H2's gates need a run in the new order
-    before either configuration can qualify (Open questions).
+    order was wrong). G3's rules are unchanged; bench #26 ran the H2's gates in the new order
+    (Qualification, measured, bench #26).
+- **Qualification, measured, bench #26.** One complete run of each image, built from the code
+  this design describes, ReleaseSmall, ending in its `DONE` line, with no abort and no stop; G3
+  and the F2 controls in the new order. `ECC_FORCE_CONST_TIME` read not burned on the H2 (the
+  C6 has no such eFuse).
+  - XIAO ESP32-C6, revision v0.1, `blinded`: qualifies. G3's base passed raw (t1 = −0.92) and
+    its control detected 4 cycles injected, its A/A step passing. Every F2 class passed at 5,120
+    pairs, largest |t1| 1.57, |t2| 2.33, inner |t| 3.03. F2's control detected 4,096 cycles
+    (t1 = 8.00), not 2,048 (3.94). `secret_max_us = 232,415`. Superseded by bench #27: the
+    C6's engine reset (`hal.ecc.pulse_reset`) compiled differently once a later change gave its
+    peripheral-reset helper a second caller, so the C6 was measured again.
+  - ESP32-H2-Zero, revision v1.2, `blinded` and `blinded_secure`: G3's control detected 8 cycles
+    injected raw (t1 = 5.35), within its 16-cycle bound, both A/A steps passing, and G3's base
+    passed (t1 = 1.19). Every F2 class of both configurations passed: largest |t1| 1.60, |t2|
+    1.44, inner |t| 1.84 for `blinded`; 0.53, 0.63 and 1.70 for `blinded_secure`.
+    `blinded_secure` qualifies: its F2 control detected 2,048 cycles (t1 = 27.60),
+    `secret_max_us = 219,208`. `blinded` does not qualify, on its F2 control alone: 2,048 cycles
+    gave t1 = 1.84, 4,096 gave 3.99 and 8,192 gave 7.04, so the smallest detected delay was twice
+    the target (Values).
+  - ESP32-H2-Zero, revision v1.2, `secure_only`: qualifies. F1's plain-engine control detected
+    every scalar class, and every `secure_only` F1 class passed (largest |t1| 1.51). The Q-window
+    wipe check passed. Every F2 class passed (largest |t1| 1.44, |t2| 1.85, inner |t| 2.06), and
+    F2's control detected 2,048 cycles (t1 = 16.59). `secret_max_us = 192,396`.
+  - The public qualifications of the KAT images on the same boards: ESP32-H2 v1.2 280,402 µs,
+    ESP32-C6 v0.1 319,282 µs (the C6's superseded by bench #27).
+- **Qualification, measured, bench #27.** The ESP32-C6 again, on the code this design describes,
+  ReleaseSmall, ending in its `DONE` line with no abort and no stop. The H2's timed functions are
+  the same code as bench #26's apart from the qualification harness's `gates`, where one addition
+  moved inside the masked section before the first counter read; the instructions between the
+  counter reads are unchanged, so bench #26's H2 entries stand (the reading of a function-by-function
+  comparison of the images, not a board result).
+  - XIAO ESP32-C6, revision v0.1, `blinded`: qualifies. G3's base passed raw (t1 = −0.04) and its
+    control detected 4 cycles injected, its A/A step passing. Every F2 class passed at 5,120
+    pairs, largest |t1| 1.36, |t2| 1.34, inner |t| 1.07. F2's control detected 4,096 cycles
+    (t1 = 6.24), not 2,048 (4.20). Longest blinded run 29,174 µs, longest hold with the injected
+    fault and its software retry 234,128 µs: `secret_max_us = 234,129`.
+  - The public qualification of the C6's KAT image: 325,374 µs.
 - **BLE SMP qualification (decision 3).** `dh` through `Provider.start`/`step` timed in cycles: the
   five classes on the private key against random keys, and the point class on the peer key;
   `key_pair` through a KAT-only hook that supplies the private-key draw, same classes. Gates G1 and
@@ -1465,9 +1501,9 @@ secret request uses.
 
 | Policy | Engine calls per request | Engine sees `k` | RNG draw per request | What protects the scalar's timing | OpenThread qualification runs (chip, revision): result, recorded |
 | --- | --- | --- | --- | --- | --- |
-| `blinded` (default where the documentation does not specify the mode) | 2, `SECURITY_MODE = 0` | no (`r`, then `s = k·r⁻¹`) | yes, the request's RNG | blinding (Scheme), on any engine; first- and second-order whole-call tests (Evidence) | ESP32-C6 v0.1: passed (bench #20, its F2 control rerun in the fixed order in bench #25), not recorded: both runs measured the HAL before this PR changed it, so it is rerun (Qualification). ESP32-H2 v1.2: inconclusive (bench #20: G3's control did not detect, G3 in the first order, which the new order supersedes), not recorded. G3 on the same chip and revision in bench #24's `secure_only` image, whose build predates the pass-order fix, so G3 ran in the first order too: Prepare's t at or over the threshold, with its control detected and its A/A steps passed. That is a first-order result, which the new order supersedes, so it does not say whether an H2 `blinded` run in the new order passes G3 (Gates per path) |
-| `blinded_secure` | 2, `SECURITY_MODE = 1` in both | no | yes | blinding, and the engine's constant latency under it | ESP32-H2 v1.2: inconclusive (bench #20, as `blinded`), not recorded; bench #24's first-order G3 bears on it as on `blinded` |
-| `secure_only` (default where the documentation specifies the mode) | 1, `SECURITY_MODE = 1` | yes | no | the engine's constant latency alone (Residual risk) | ESP32-H2 v1.2: passed under Gates per path (bench #24; the run's own verdict line, printed under the earlier rule that required G3, failed on G3 alone), and passed again in bench #25 with its own verdict line passing, not recorded: that run measured the HAL before this PR changed it, so it is rerun (Qualification) |
+| `blinded` (default where the documentation does not specify the mode) | 2, `SECURITY_MODE = 0` | no (`r`, then `s = k·r⁻¹`) | yes, the request's RNG | blinding (Scheme), on any engine; first- and second-order whole-call tests (Evidence) | ESP32-C6 v0.1: passed on this code (bench #27), recorded. ESP32-H2 v1.2: inconclusive on this code (bench #26), not recorded: every gate passed, G3 in the new order among them, and the whole-call t stayed under the threshold for every class, but F2's control did not detect the target delay, only twice that, so the run cannot say that a leak of the target size would have shown. At the same delay and pair count the control's t was about half that of bench #26's C6 run, from which we infer that the H2 `blinded` path's whole-call latency spreads about twice as wide as the C6's, and far wider than `blinded_secure`'s (an inference from the control t values; no run prints that spread). A run with more F2 pairs for this triple would settle it |
+| `blinded_secure` | 2, `SECURITY_MODE = 1` in both | no | yes | blinding, and the engine's constant latency under it | ESP32-H2 v1.2, `ECC_FORCE_CONST_TIME` not burned: passed on this code (bench #26), recorded |
+| `secure_only` (default where the documentation specifies the mode) | 1, `SECURITY_MODE = 1` | yes | no | the engine's constant latency alone (Residual risk) | ESP32-H2 v1.2, `ECC_FORCE_CONST_TIME` not burned: passed on this code (bench #26), recorded |
 | `none` | 1, `SECURITY_MODE = 0` | yes | no | nothing documented: the engine's latency follows `k` on the C6 (F1) and on the H2 v1.2 (bench #24's F1 control, `none`) | never qualified (`none`) |
 
 The last column lists measured results, not the status a start log prints, and says which of them
@@ -1475,8 +1511,7 @@ the record holds; it changes only with a qualification run. The start log's stat
 source, the record entry the consumer's lookup selects (Record and lookup): `qualified` where it
 selects an entry whose revision and eFuse state match the board, which is always a passing one,
 since only a passing run is recorded (the parent session's reading of question 3a), and `no
-record` where it selects none, a result listed here but not recorded included. So
-until a rerun on this code is recorded, every image logs its policy as `no record`. The status is per
+record` where it selects none, a result listed here but not recorded included. The status is per
 consumer: the record holds OpenThread's entries only, and the BLE SMP has none (Per consumer), so
 the SMP's status is `no record` on every board, whatever OpenThread's entry for the same triple
 says. A triple with no record runs on hardware all the same (questions 3 and 3a).
@@ -1838,21 +1873,21 @@ whose run did not pass, so it needs a cost no run measured. §5 says the descrip
 sentence of §5 changes with this section (§5 amendment, Code map for this amendment). What uses the
 cost today: `ecp_bridge.zig` refuses at compile time a zero cost and a descriptor with neither cost,
 and `microzig_ecp_has_multiply` reads it only as present or absent; no ESP image compares it with a
-limit yet. Every measured ESP secret cost is already above 200 ms, because the hold with its
-software retry dominates: bench #20 measured 232,690 µs for the ESP32-C6's `blinded` (longest run
-28,988 µs), and 205,869 µs and 218,670 µs would have been the ESP32-H2's `blinded` and
-`blinded_secure` (Evidence, Qualification, measured).
+limit yet. The recorded blinded ESP secret costs are above 200 ms, because the hold with its
+software retry dominates: 234,129 µs for the ESP32-C6's `blinded` (longest run 29,174 µs,
+bench #27) and 219,208 µs for the ESP32-H2's `blinded_secure`. The ESP32-H2's `secure_only`,
+192,396 µs, is under it (Evidence, Qualification, measured, benches #26 and #27).
 
 | Option | Cost a triple without an entry carries | Costs | Verdict |
 | --- | --- | --- | --- |
-| A bound from the HAL's poll limits | the engine's worst case: `ecc.zig` `run` polls at most 10,000,000 times per call, one or two calls per request | the limit is a count of register reads whose cycles are not measured, so it gives no microseconds without a measurement; it bounds the engine calls only, not Prepare, the checks or the software retry that §5 counts in the hold and that dominates it (28,988 µs run against a 232,689 µs hold on the C6) | no: not a bound of the hold |
+| A bound from the HAL's poll limits | the engine's worst case: `ecc.zig` `run` polls at most 10,000,000 times per call, one or two calls per request | the limit is a count of register reads whose cycles are not measured, so it gives no microseconds without a measurement; it bounds the engine calls only, not Prepare, the checks or the software retry that §5 counts in the hold and that dominates it (29,174 µs run against a 234,128 µs hold on the C6, bench #27) | no: not a bound of the hold |
 | The nearest measured entry | the same chip's entry for another policy, revision or eFuse state | can understate: `blinded_secure`'s cost exceeds `blinded`'s by 12,801 µs on the H2 v1.2 (bench #20); it is the borrowing the Timing budget forbids; the start log would print a figure no run of this triple measured | no |
 | No admission limit, with a log | a cost every admission accepts | the same today, since nothing on ESP compares the cost; once an ESP image gets §5's BLE coexistence admission, a hold no run measured is admitted beside an open BLE connection | no |
-| Unmeasured, refused by every admission limit | `ecc_binding.test_cost` (`maxInt(u32)`), the cost the KAT image binds so that "no admission accepts" it ([ESP OpenThread](esp-openthread.md) §9), with `secret_qualified = false` beside it for the log, both set by the provider at start | the request is served (the cost is present), and a future admission rule refuses it beside BLE, as it would refuse every measured ESP secret cost; the CLI's `P-256 binding:` line must print `unmeasured` rather than the number | recommended |
+| Unmeasured, refused by every admission limit | `ecc_binding.test_cost` (`maxInt(u32)`), the cost the KAT image binds so that "no admission accepts" it ([ESP OpenThread](esp-openthread.md) §9), with `secret_qualified = false` beside it for the log, both set by the provider at start | the request is served (the cost is present), and a future admission rule refuses it beside BLE, as it would refuse the recorded blinded ESP secret costs, while admitting the H2's `secure_only` entry; the CLI's `P-256 binding:` line must print `unmeasured` rather than the number | recommended |
 
 Recommendation, for David: unmeasured, refused by every admission limit. It keeps question 3 for
-serving and §5's hold rule for admission, and it costs nothing today: every measured ESP secret
-entry is over the BLE limit too. Whether question 3's optimism also covers admission beside an open
+serving and §5's hold rule for admission, and it costs nothing today, since no ESP image compares
+the cost with a limit yet. Whether question 3's optimism also covers admission beside an open
 BLE connection (the third row) is David's call.
 
 ### OpenThread §5 and the one-call values
@@ -1870,8 +1905,8 @@ The §5 amendment below admits `secure_only`, and only `secure_only`.
 
 Bench #24 is the H2 `secure_only` qualification: F1 on the path with its control, F2, F3 and the
 Q-window wipe on the ESP32-H2-Zero. G3 times Prepare, which the `secure_only` path never calls, so
-its result does not reach that configuration's verdict (Qualification per value, Gates per
-path).
+its result does not reach that configuration's verdict (Qualification per value, Gates per path).
+Its results are in Values; it makes the H2 v1.2 row of Default per chip a measured one.
 
 #### §5 amendment (decided)
 
@@ -1964,7 +1999,8 @@ steps (each value's verdict taking the gates its path runs, Gates per path), F2 
 F3, the holds with the injected fault, the same 4.5 threshold, the same pair counts and the same
 abort, time-limit and resting rules. Its configurations are a build-option list (`ecc_configs`), so
 one image can carry any subset of the values a chip can run, interleaved in one sitting. `none` is
-not qualified: on the C6, F1 is its measurement; on the H2 nothing has measured it (`none`). The
+not qualified: F1's plain-engine control is its measurement, on the C6 and on the H2 v1.2 (`none`).
+The
 one-call values add two parts:
 
 - **F1 on the policy's path.** F1's classes, 256 pairs each, timed on the one-call path with
@@ -1976,13 +2012,13 @@ one-call values add two parts:
   whichever path and side is first. Pass: every class of the secure path under 4.5 in both orders,
   and the plain engine showing at least one class at or over 4.5 (else the harness cannot see a
   known leak). This is the test that blinding made unnecessary for the blinded values and that
-  `secure_only` rests on. The control assumes that the H2's plain engine leaks. That is not
-  measured: F1 has run only on the C6 (bench #17), and no H2 F1 has run. The H2 TRM v1.2 §20.4.3
-  promises constant latency only with the security mode and says nothing of the plain engine's
-  latency. If the H2's plain engine shows no class at or over 4.5 at 256 pairs, or the board has
-  `EFUSE_ECC_FORCE_CONST_TIME` burned (then the "plain" engine runs in the security mode too), the
-  control fails and `secure_only` cannot qualify on that board: the rule fails safe. What to do then
-  (more pairs, or a control that injects a known delay as F2's does) is David's.
+  `secure_only` rests on. The control assumes that the H2's plain engine leaks. The H2 TRM v1.2
+  §20.4.3 promises constant latency only with the security mode and says nothing of the plain
+  engine's latency; on the ESP32-H2 v1.2 the control detected (bench #24), and each new chip or
+  revision measures it again. If the H2's plain engine shows no class at or over 4.5 at 256 pairs,
+  or the board has `EFUSE_ECC_FORCE_CONST_TIME` burned (then the "plain" engine runs in the security
+  mode too), the control fails and `secure_only` cannot qualify on that board: the rule fails safe.
+  What to do then (more pairs, or a control that injects a known delay as F2's does) is David's.
 - **Q-window wipe after the policy's path.** The wipe check run after one `secure_only` request, on
   the H2: the count of nonzero Q words after the release must be zero. The H2's mode 3 writes the
   Jacobian result there (H2 TRM v1.2 §20.4.2.3); under `secure_only` that is `k·P` itself, not a
@@ -2209,8 +2245,8 @@ software retry is OpenThread's only (the SMP has none).
 | --- | --- | --- |
 | One security-mode call (H2) | not documented: constant latency "for a given operation", at the maximum runtime; not yet measured alone | H2 TRM v1.2 §20.4.3; ESP-IDF v6.1.1 `esp_ecc.c`, "increases the time taken (by almost 50%)" |
 | Poll bound | the HAL's iteration bound per call; one wait for the one-call values, two for the blinded values | `ecc.zig:calculate` |
-| `secret_max_us` | per `(chip, optimize, policy)` entry, from that policy's own qualification, as defined above (Timing budget); never borrowed from another policy's entry. Measured on bench #20: ESP32-C6 v0.1 `blinded` 232,690 µs; ESP32-H2 v1.2 `blinded` 205,869 µs, `blinded_secure` 218,670 µs; none recorded, since the HAL has changed since | Evidence, Qualification, measured |
-| `secure_only` | measured for the ESP32-H2 v1.2 in bench #25's qualification, not recorded, since the HAL has changed since; on a documented-only row, unmeasured; without an entry the no-entry cost applies | Values, Default per chip |
+| `secret_max_us` | per `(chip, optimize, policy)` entry, from that policy's own qualification, as defined above (Timing budget); never borrowed from another policy's entry. Recorded: ESP32-C6 v0.1 `blinded` 234,129 µs (bench #27); ESP32-H2 v1.2 `blinded_secure` 219,208 µs (bench #26). ESP32-H2 v1.2 `blinded` has no entry (Values) | Evidence, Qualification, measured |
+| `secure_only` | recorded for the ESP32-H2 v1.2 from bench #26's qualification, 192,396 µs; on a documented-only row, unmeasured; without an entry the no-entry cost applies | Values, Default per chip |
 | A triple without an entry | the no-entry cost, set by the provider at start; recommended, open for David: `ecc_binding.test_cost`, refused by every admission limit, logged `cost unmeasured` | Cost without an entry |
 | `none` | no entry, so no cost; OpenThread runs `blinded` under it | — |
 | A board with `EFUSE_ECC_FORCE_CONST_TIME` burned | a `blinded` request runs as `blinded_secure`: an unforced `blinded` entry understates its hold by 12,801 µs on bench #20's figures; the eFuse check at start treats the entry as absent there, so the no-entry cost (recommended `test_cost`) applies | Residual risk |
@@ -2326,11 +2362,12 @@ does reach them: it changes the shared descriptor shape (`provider.Multiply`,
   per-request revision comparison, which moves to the provider's start and no longer declines, with
   its once-per-boot mismatch log; `Whole.run`, the public path, keeps declining on a revision
   mismatch. `ecc_secret_record.zig`: the secret entries, which only `build.zig` imports, with host
-  tests that look entries up as the build and the provider do, on test-local entries; it holds no
-  entry until the qualifications are rerun on this code. `openthread_cli.zig`, `bench_openthread_wifi.zig` and `thread_ble_commissioning.zig`: `main`
-  calls `ecc_provider.start()` after the 802.15.4 radio's init and before `node.init`, which
-  initialises the OpenThread instance; the `P-256 binding:` line of their `crypto` command prints `unmeasured` for the no-entry cost if it
-  is `test_cost`, and reads the cost after start. Done.
+  tests that look entries up as the build and the provider do, on test-local entries; it holds
+  the passing runs on this code (Values). `openthread_cli.zig`, `bench_openthread_wifi.zig` and
+  `thread_ble_commissioning.zig`: `main` calls `ecc_provider.start()` after the 802.15.4 radio's
+  init and before `node.init`, which initialises the OpenThread instance; the `P-256 binding:` line
+  of their `crypto` command prints `unmeasured` for the no-entry cost if it is `test_cost`, and
+  reads the cost after start. Done.
 - `modules/openthread/src/provider.zig` `Multiply` and `ecp_bridge.zig`: the secret cost read at
   run time, after the provider's start, in place of the comptime field `secret_max_us`, which
   `ecc_provider.zig` fills from the build option today; the bridge's comptime checks keep the
@@ -2374,10 +2411,11 @@ does reach them: it changes the shared descriptor shape (`provider.Multiply`,
   H2's second passes cold, an inference from those figures and not measured apart (G3, Pass order;
   Why the first order was wrong). Bench #24's `secure_only` image on the ESP32-H2 v1.2 was built
   before the pass-order fix, so it too ran G3 in the first order: its control detected and its A/A
-  steps passed, and Prepare's t was at or over the threshold (Values). Whether Prepare's time
-  follows its inputs on the H2, or that t is the first order's cold second passes, is open until G3
-  runs on the H2 in the new order; a passing new-order run of either blinded configuration is
-  recorded as its policy's entry.
+  steps passed, and Prepare's t was at or over the threshold (Values). Bench #26 ran G3 on the H2
+  in the new order and it passed (Qualification, measured, bench #26). The code changed between the
+  two runs as well as the order, so that this t was the first order's cold second passes is an
+  inference, not measured apart. `blinded_secure` is recorded. `blinded` is inconclusive on F2's
+  control alone and is not recorded; what is open is only a run with more F2 pairs for it.
 - If a key fails with blinding: software, fixed-time padding, or no secret service on that key.
   Under the Secret policy such a key is not recorded (the parent session's reading of question 3a,
   below) and its OpenThread requests run on hardware, logged `no record`, so this question is about

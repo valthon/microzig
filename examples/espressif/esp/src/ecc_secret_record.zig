@@ -10,10 +10,13 @@ const std = @import("std");
 const ecc_binding = @import("ecc_binding.zig");
 
 pub const entries = [_]ecc_binding.SecretEntry{
-    // One entry for each passing qualification, after a comment that names its board. None yet:
-    // the passing runs so far measured an earlier HAL, and a change that can move the figures
-    // reruns the qualification before its entry is recorded (docs/design/esp-ecc-blinding.md,
-    // Evidence).
+    // One entry for each passing qualification, after a comment that names its board.
+    // ESP32-H2-Zero, ESP32-H2 v1.2, ECC_FORCE_CONST_TIME not burned: `secure_only` qualifies.
+    .{ .chip = .esp32_h2, .optimize = .small, .policy = .secure_only, .revision = 102, .force_const_time = false, .secret_max_us = 192_396 },
+    // The same board: `blinded_secure` qualifies.
+    .{ .chip = .esp32_h2, .optimize = .small, .policy = .blinded_secure, .revision = 102, .force_const_time = false, .secret_max_us = 219_208 },
+    // XIAO ESP32-C6, ESP32-C6 v0.1: `blinded` qualifies.
+    .{ .chip = .esp32_c6, .optimize = .small, .policy = .blinded, .revision = 1, .force_const_time = false, .secret_max_us = 234_129 },
 };
 
 const testing = std.testing;
