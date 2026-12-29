@@ -10,7 +10,8 @@ HALs and register definitions for nrf5x devices
 
 Build with `zig build -Dexample=circuit_playground -Doptimize=ReleaseSmall`
 in this directory, or select an individual example below. Double-tap Reset and
-copy the UF2 to the bootloader drive. These images target the S140 v6 layout.
+copy the UF2 to the bootloader drive, or load it with
+[`uf2-upload`](../../../tools/uf2/README.md#load-a-uf2-file-onto-a-board). These images target the S140 v6 layout.
 Opening and closing the serial port of an example at 1200 baud also starts the
 bootloader, as on Arduino. `usb_cdc` and `selftest` do that on the line `uf2`
 instead, and `red_led` has no serial port.

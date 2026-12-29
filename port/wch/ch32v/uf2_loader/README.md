@@ -51,7 +51,8 @@ while (true) {
 | nothing: the image's host limit passes, 10 minutes by default | no byte arrives from the host |
 | press reset twice within half a second | always |
 
-Copy a UF2 file to the drive, and the new image starts. If the drive is still there or comes back, the
+Load a UF2 file with [`uf2-upload`](../../../../tools/uf2/README.md#load-a-uf2-file-onto-a-board) or copy it to the
+drive, and the new image starts. If the drive is still there or comes back, the
 image is not complete or does not run: copy it again. Ejecting the drive starts the
 image that is in flash.
 

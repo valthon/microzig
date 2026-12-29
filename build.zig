@@ -585,6 +585,27 @@ pub fn MicroBuild(port_select: PortSelect) type {
             return mb.builder.addInstallFileWithDir(fw.get_emitted_bin(format), .{ .custom = "firmware" }, basename);
         }
 
+        /// Creates a run that loads the firmware onto a board whose loader shows a USB drive for UF2 files,
+        /// and hands it the arguments after `--` on the command line. The target's binary format has to be UF2.
+        /// See `tools/uf2/README.md`.
+        ///
+        /// ```zig
+        /// const upload_step = b.step("upload", "Load the firmware onto a board");
+        /// upload_step.dependOn(&mb.add_upload(fw).step);
+        /// ```
+        pub fn add_upload(mb: *Self, fw: *Firmware) *Build.Step.Run {
+            std.debug.assert(mb == fw.mb);
+
+            const format = fw.target.preferred_binary_format orelse .elf;
+            if (format != .uf2)
+                std.debug.panic("{s}: only UF2 files can be uploaded, not {s}", .{ fw.exe.name, format.get_extension() });
+
+            return @import("tools/uf2").upload(
+                mb.dep.builder.dependency("tools/uf2", .{ .optimize = .safe }),
+                fw.get_emitted_bin(format),
+            );
+        }
+
         /// Declaration of a firmware build.
         pub const Firmware = struct {
             pub const EmittedFiles = std.AutoHashMap(BinaryFormat, LazyPath);
