@@ -53,7 +53,8 @@ while (true) {
 
 Copy a UF2 file to the drive, and the new image starts. If the drive is still there or comes back, the
 image is not complete or does not run: copy it again. Ejecting the drive starts the
-image that is in flash.
+image that is in flash. If Windows refuses the copy, eject the drive in Explorer or unplug the board,
+bring the board back into its loader, and copy again.
 
 ## Tests
 
