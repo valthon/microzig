@@ -70,6 +70,8 @@ pub const system = switch (compatibility.chip) {
     else => @import("hal/system.zig"),
 };
 pub const systimer = @import("hal/systimer.zig");
+const guard_config = @import("hal/systimer_guard_config.zig");
+pub const systimer_guard = if (guard_config.enabled) @import("hal/systimer_guard.zig") else @import("hal/systimer_guard.zig").Disabled;
 pub const timer = if (compatibility.chip == .esp32_s31) @import("hal/timer/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("timer") else @import("hal/timer.zig");
 pub const wdt = if (compatibility.has_clic) struct {
     pub const disable_at_boot = @import("hal/wdt.zig").disable_at_boot;
@@ -102,6 +104,7 @@ const S31_RadioOptions = struct {
 
 comptime {
     if (!builtin.is_test) {
+        _ = guard_config.enabled;
         const radios = microzig.options.hal.radio.radios;
         if (lp_companion_enabled) {
             if (compatibility.chip != .esp32_c6 or microzig.config.ram_image)
@@ -168,6 +171,11 @@ pub const HAL_Options = struct {
         version: []const u8 = "0.0.0",
     } = .{},
     rtos: if (compatibility.chip == .esp32_p4) S31_RtosOptions else rtos.Options = .{},
+    /// ESP32-C6: repair the SYSTIMER counters, which can lose bits while a radio transmits. `.auto` turns
+    /// it on with `rtos.enable` and a radio in `radio.radios`, where Wi-Fi is selected by default, unless
+    /// the image has an LP core companion. Such an image needs `.off` to write unit 0 itself. The RTOS
+    /// owns unit 1 either way. See docs/design/esp-systimer-guard.md.
+    systimer_guard: guard_config.Mode = .auto,
     radio: if (compatibility.has_clic) S31_RadioOptions else radio.Options = .{},
     /// Recover USB Serial/JTAG at startup after RWDT core reset on C6 or watchdog reset on H2.
     /// Disable when the application manages USB recovery itself.

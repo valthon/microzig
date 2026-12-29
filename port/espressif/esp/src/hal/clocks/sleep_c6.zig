@@ -59,6 +59,12 @@ pub const Saved = struct {
             // set; an XTAL caller gets its clock back and the error.
             if (pll) try calibration;
         }
+        // Exercise the failed clock handoff with the PLL calibrated, so
+        // USB can still reconnect while the CPU remains on XTAL.
+        const root = @import("root");
+        if (@hasDecl(root, "esp_systimer_guard_bench") and pll and
+            root.esp_systimer_guard_bench.fail_restore()) return error.Timeout;
+
         diag.milestone(0x23, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
         // On XTAL, slow AHB first, then CPU. Keep XTAL undivided while
         // preparing PLL: the saved LS fields are dormant on PLL and need

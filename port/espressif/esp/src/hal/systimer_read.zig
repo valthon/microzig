@@ -105,7 +105,7 @@ pub const State = struct {
         return (@as(u64, revolution) << 52) | value;
     }
 
-    inline fn fold(self: *State, value: u52) u64 {
+    pub inline fn fold(self: *State, value: u52) u64 {
         if (!self.seeded) {
             self.seeded = true;
         } else if (value -% self.last >= 1 << 51) {

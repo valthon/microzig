@@ -7,7 +7,7 @@ const companion = @import("lp_companion_config.zig");
 
 /// Snapshot count in LP_SLOW_CLK ticks, not microseconds. Sequence follows
 /// ESP-IDF rtc_timer_ll_get_cycle_count(0). Other snapshot users must serialize.
-pub fn now() u48 {
+pub inline fn now() u48 {
     if (comptime companion.enabled) return @import("lp_companion_rtc.zig").now(true);
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();

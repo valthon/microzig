@@ -336,6 +336,10 @@ fn enter(config: Config, deep: bool) Error!WakeCause {
     if (config.diagnostics) |d| d.* = .{};
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    const guard_enabled = @import("systimer_guard_config.zig").enabled;
+    const systimer_guard = @import("systimer_guard.zig");
+    if (comptime guard_enabled) systimer_guard.suspend_for_sleep();
+    defer if (comptime guard_enabled) systimer_guard.resume_after_sleep();
     // Sleep stops the engine's clock, and RSA calculates with interrupts enabled.
     if (rsa_owner.is_owned()) return error.Busy;
     const admission = try admit(config, deep);

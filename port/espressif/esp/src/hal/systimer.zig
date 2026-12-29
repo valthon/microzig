@@ -4,6 +4,8 @@ const SYSTIMER = microzig.chip.peripherals.SYSTIMER;
 const chip = @import("compatibility.zig").chip;
 const is_h2 = chip == .esp32_h2;
 
+const guard_enabled = @import("systimer_guard_config.zig").enabled;
+const guard = @import("systimer_guard.zig");
 const shared = @import("shared-registers");
 const snapshot = @import("systimer_read.zig");
 const system = @import("system.zig");
@@ -32,9 +34,18 @@ pub const Unit = enum(u1) {
         enabled,
     };
 
+    fn require_writable(comptime loading: bool, config: Config) void {
+        if (comptime !guard_enabled) return;
+        if (guard.owns_units() and (loading or config != .enabled))
+            @panic("the SYSTIMER guard owns both counters; with hal.systimer_guard = .off the application may write unit 0");
+    }
+
     // TODO: Not sure how this should be called.
     pub fn apply(self: Unit, config: Config) void {
         @import("primary_guard.zig").require_primary();
+        const cs = if (guard_enabled) microzig.interrupt.enter_critical_section() else {};
+        defer if (guard_enabled) cs.leave();
+        require_writable(false, config);
         if (chip == .esp32_s31) {
             @import("clocks/esp32_s31.zig").init_systimer();
         } else if (chip == .esp32_p4) {
@@ -97,26 +108,10 @@ pub const Unit = enum(u1) {
     /// Starts a new counter epoch. Serialize the load with all readers of this unit.
     pub fn write(self: Unit, value: u52) void {
         @import("primary_guard.zig").require_primary();
-        if (comptime timeline_test) {
-            read_states[@backingInt(self)].reset_last(microzig.interrupt, value);
-            return;
-        }
-        const LOAD: @TypeOf(&SYSTIMER.UNIT0_LOAD) = switch (self) {
-            .unit0 => &SYSTIMER.UNIT0_LOAD,
-            .unit1 => @ptrCast(&SYSTIMER.UNIT1_LOAD),
-        };
-        const LO: @TypeOf(&SYSTIMER.UNIT0_LOAD_LO) = switch (self) {
-            .unit0 => &SYSTIMER.UNIT0_LOAD_LO,
-            .unit1 => @ptrCast(&SYSTIMER.UNIT1_LOAD_LO),
-        };
-        const HI: @TypeOf(&SYSTIMER.UNIT0_LOAD_HI) = switch (self) {
-            .unit0 => &SYSTIMER.UNIT0_LOAD_HI,
-            .unit1 => @ptrCast(&SYSTIMER.UNIT1_LOAD_HI),
-        };
-
-        LO.write(.{ .TIMER_UNIT0_LOAD_LO = @truncate(value) });
-        HI.write(.{ .TIMER_UNIT0_LOAD_HI = @truncate(value >> 32) });
-        LOAD.write(.{ .TIMER_UNIT0_LOAD = 1 });
+        const cs = if (guard_enabled) microzig.interrupt.enter_critical_section() else {};
+        defer if (guard_enabled) cs.leave();
+        require_writable(true, .enabled);
+        if (comptime !timeline_test) @import("systimer_load.zig").load(self, value);
         read_states[@backingInt(self)].reset_last(microzig.interrupt, value);
     }
 

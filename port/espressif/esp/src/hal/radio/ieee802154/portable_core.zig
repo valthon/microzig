@@ -210,7 +210,7 @@ pub const PublicClock = struct {
         return self.now_us;
     }
 
-    fn rebase(self: *PublicClock, ticks: u52) void {
+    inline fn rebase(self: *PublicClock, ticks: u52) void {
         // Preserve the last public microsecond count, or use the usual
         // raw clock origin if no public sample has been accepted yet.
         // Future samples add their delta from this raw baseline.
@@ -226,20 +226,32 @@ inline fn clock_fault_pending(executor: anytype) bool {
 }
 
 pub inline fn extend_public_clock(executor: anytype, ticks: u52) u64 {
+    if (comptime std.meta.hasMethod(@TypeOf(executor), "check_public_clock")) {
+        if (executor.clock_fault) return executor.public_clock.now_us;
+        if (executor.public_clock.last == null) {
+            if (!recover_public_clock(executor)) executor.latch_clock_fault();
+            return executor.public_clock.now_us;
+        }
+    }
     return executor.public_clock.sample(ticks) catch {
         executor.latch_clock_fault();
         return executor.public_clock.now_us;
     };
 }
 
-pub inline fn recover_public_clock(executor: anytype) bool {
-    const before = executor.read_clock_ticks() catch return false;
+pub noinline fn recover_public_clock(executor: anytype) linksection(".iram1.esp154") bool {
+    const qualified = comptime std.meta.hasMethod(@TypeOf(executor), "check_public_clock");
+    const before: u52 = if (qualified) qualified_clock: {
+        const checked = executor.check_public_clock();
+        if (checked > std.math.maxInt(u52)) return false;
+        break :qualified_clock @truncate(checked);
+    } else executor.read_clock_ticks() catch return false;
     for (0..PublicClock.stall_reads) |_| {
         const ticks = executor.read_clock_ticks() catch return false;
         const delta = ticks -% before;
         if (delta == 0) continue;
         if (delta >= @as(u52, 1) << 51) return false;
-        executor.public_clock.rebase(ticks);
+        executor.public_clock.rebase(if (qualified) before else ticks);
         executor.clock_fault = false;
         return true;
     }
@@ -249,7 +261,15 @@ pub inline fn recover_public_clock(executor: anytype) bool {
 /// Whether `acquire` may run. Only Enable may clear a clock fault, and only
 /// once the clock advances. A failed recovery is published again.
 pub inline fn acquire_allowed(executor: anytype, enable: bool) bool {
-    if (!executor.clock_fault) return true;
+    if (!executor.clock_fault) {
+        if (comptime std.meta.hasMethod(@TypeOf(executor), "check_public_clock")) {
+            if (enable and executor.public_clock.last == null and !recover_public_clock(executor)) {
+                executor.latch_clock_fault();
+                return false;
+            }
+        }
+        return true;
+    }
     if (!enable) return false;
     if (recover_public_clock(executor)) return true;
     executor.clock_unpublished = true;
@@ -9001,6 +9021,128 @@ test "clock fault recovery accepts an advancing raw counter after restart" {
     try std.testing.expect(recover_public_clock(&first_clock));
     try std.testing.expectEqual(1_001, first_clock.public_clock.now_us);
     try std.testing.expectEqual(1_002, first_clock.clock());
+}
+
+const GuardedClockTest = struct {
+    // The guard hook returns the qualified baseline when one is available.
+    const Check = union(enum) { inconclusive, settling, conclusive: u52 };
+
+    public_clock: PublicClock = .{},
+    clock_fault: bool = false,
+    clock_unpublished: bool = false,
+    ticks: u52,
+    check: Check,
+    advancing: bool = true,
+
+    pub fn check_public_clock(self: *@This()) u64 {
+        if (self.check != .conclusive) return 1 << 52;
+        self.ticks = self.check.conclusive + @as(u52, if (self.advancing) 16 else 0);
+        return self.check.conclusive;
+    }
+
+    pub fn read_clock_ticks(self: *@This()) error{Timeout}!u52 {
+        defer if (self.advancing) {
+            self.ticks +%= 16;
+        };
+        return self.ticks;
+    }
+
+    pub fn latch_clock_fault(self: *@This()) void {
+        self.clock_fault = true;
+        self.clock_unpublished = true;
+    }
+
+    fn clock(self: *@This()) !u64 {
+        return extend_public_clock(self, try self.read_clock_ticks());
+    }
+};
+
+fn expect_guarded_clock_baseline(comptime first: bool, check: std.meta.Tag(GuardedClockTest.Check)) !void {
+    if (is_h2 or enhanced or !parking_enabled) return error.SkipZigTest;
+    const old_us = 7_200_000_000;
+    const lost_us = 3_600_000_000;
+    const repaired_us = old_us + 100;
+    var clock: GuardedClockTest = .{
+        .ticks = (old_us - lost_us) * 16,
+        .check = switch (check) {
+            .inconclusive => .inconclusive,
+            .settling => .settling,
+            .conclusive => .{ .conclusive = repaired_us * 16 },
+        },
+    };
+    if (!first) {
+        try std.testing.expectEqual(@as(u64, old_us), try clock.public_clock.sample(old_us * 16));
+        try std.testing.expectEqual(@as(u64, old_us), try clock.clock());
+        try std.testing.expect(clock.clock_fault);
+    }
+
+    const accepted = if (first) blk: {
+        _ = try clock.clock();
+        break :blk !clock.clock_fault;
+    } else acquire_allowed(&clock, true);
+    const fault_after_attempt = clock.clock_fault;
+    const baseline_after_attempt = clock.public_clock.last;
+    const time_after_attempt = clock.public_clock.now_us;
+
+    // Model the eventual successful hardware repair even when the driver
+    // has already accepted a baseline from an unqualified raw read.
+    if (check != .conclusive) {
+        clock.ticks = repaired_us * 16;
+        clock.check = .{ .conclusive = repaired_us * 16 };
+        try std.testing.expect(acquire_allowed(&clock, true));
+    }
+    clock.ticks = (repaired_us + 1) * 16;
+    const next_us = try clock.clock();
+
+    if (check == .conclusive) {
+        try std.testing.expect(accepted);
+        try std.testing.expectEqual(@as(?Cutoff, @fromBackingInt(@as(u52, repaired_us * 16))), baseline_after_attempt);
+        try std.testing.expectEqual(@as(u64, if (first) repaired_us else old_us), time_after_attempt);
+    } else {
+        try std.testing.expectEqual(false, accepted);
+        try std.testing.expect(fault_after_attempt);
+        const previous: ?Cutoff = if (first) null else @fromBackingInt(@as(u52, old_us * 16));
+        try std.testing.expectEqual(previous, baseline_after_attempt);
+        try std.testing.expectEqual(@as(u64, if (first) 0 else old_us), time_after_attempt);
+    }
+    try std.testing.expectEqual(@as(u64, if (first) repaired_us + 1 else old_us + 1), next_us);
+    try std.testing.expect(!clock.clock_fault);
+}
+
+test "recovery_defers_rebase_after_inconclusive_check (recovery, inconclusive)" {
+    try expect_guarded_clock_baseline(false, .inconclusive);
+}
+
+test "recovery_defers_rebase_after_inconclusive_check (recovery, settling)" {
+    try expect_guarded_clock_baseline(false, .settling);
+}
+
+test "recovery_defers_rebase_after_inconclusive_check (recovery, conclusive)" {
+    try expect_guarded_clock_baseline(false, .conclusive);
+}
+
+test "recovery_defers_rebase_after_inconclusive_check (first baseline, inconclusive)" {
+    try expect_guarded_clock_baseline(true, .inconclusive);
+}
+
+test "recovery_defers_rebase_after_inconclusive_check (first baseline, settling)" {
+    try expect_guarded_clock_baseline(true, .settling);
+}
+
+test "recovery_defers_rebase_after_inconclusive_check (first baseline, conclusive)" {
+    try expect_guarded_clock_baseline(true, .conclusive);
+}
+
+test "a conclusive baseline still needs an advancing unit 0" {
+    if (is_h2 or enhanced or !parking_enabled) return error.SkipZigTest;
+    var clock: GuardedClockTest = .{ .ticks = 0, .check = .{ .conclusive = 1600 }, .advancing = false };
+    try std.testing.expect(!acquire_allowed(&clock, true));
+    try std.testing.expect(clock.clock_fault);
+    try std.testing.expectEqual(null, clock.public_clock.last);
+
+    clock.advancing = true;
+    try std.testing.expect(acquire_allowed(&clock, true));
+    try std.testing.expectEqual(100, clock.public_clock.now_us);
 }
 
 test "teardown publishes clock faults from after the final snapshot through isolation" {
