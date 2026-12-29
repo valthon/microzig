@@ -30,6 +30,7 @@
 | `usb_cdc` is a USB serial port that sends back what it receives | yes | no |
 | `watchdog` recovers from a program that no longer feeds the watchdog | yes | no |
 | `watchdog_self_test` checks the watchdog's times and resets, and the reset cause | yes | no |
+| `rtc_self_test` checks the RTC's count, alarm and calibration, and that the date outlives resets | yes | no |
 | `usb_self_test` and `usb_self_test_interrupt` check the USB driver, polled and in the interrupt, with a script on the host | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
@@ -103,6 +104,7 @@ The first four bytes name the test:
 - `DA21`: audio output
 - `MI21`: microphone
 - `WD21`: watchdog
+- `RT21`: RTC
 - `US21`: USB
 
 ### Self-test console
@@ -123,11 +125,11 @@ the board opens the drive. `spi_flash_self_test` first puts back what it has cha
 
 `console` in the answer is the mode of the test:
 
-- `windows`: the console pauses while the test times something, and a command waits until then. All tests but the three
+- `windows`: the console pauses while the test times something, and a command waits until then. All tests but the four
   below have this mode.
 - `live`: the console always answers. `watchdog_self_test` starts it after its measurements, about one and a half seconds
   after the start, and stops it before its first reset. So the script reports that the test no longer answers, or finds
-  no port at all, and the result is in the record.
+  no port at all, and the result is in the record. `rtc_self_test` does the same from about five seconds after the start.
 - `off`: there is no console. `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
   script](#usb-self-test). With `-Dself-test-clock=osc8m` no test has a console, because USB needs the other clock.
 
@@ -459,6 +461,39 @@ The test keeps its progress in RAM that outlives a reset. Read the result as fol
 
 A reset that never comes does not hold up the test. It gives up after two seconds, notes the cause as 0xFFFFFFFF and goes
 on.
+
+## RTC self-test
+
+`rtc_self_test` compares the RTC's clock with the CPU clock, and checks the reads, alarms close to their moment, alarms
+that move with the date, an overflow of the counter, and the mark in the driver's record, which has to follow the count.
+Then it waits up to eight seconds for a USB host, and calibrates the RTC against the frames that the host sends. After that
+it resets the chip six times:
+
+- The date has to be there after the first two, a system reset request and `hal.watchdog.reset`. The driver has counted an
+  overflow before each, and the count has gone on by an eighth of its range. If it started again at the reset, hours would
+  be missing.
+- Before the third the counter overflows and the driver does not see it. The date may be there only if it is right.
+- Before each of the others, the test does something that makes the date worthless: it damages the driver's record in RAM,
+  starts the count again, or takes the clock away. The driver must notice, and start without a date.
+
+At the end it resets the chip shortly before an overflow until the driver has started at each of the 16 ticks before it. The
+driver then reads the count while the overflow comes, and the date has to be right after each start. This takes 17 resets.
+There are up to 40 if the time that the bootloader takes varies by several milliseconds. The test asks the bootloader to
+leave out its wait for a second press of the button. One that does not know this request takes up to about a second for
+each reset.
+
+It takes about twenty seconds until the drive opens, and a few more without a host. With a bootloader that waits at each
+reset it takes about twenty seconds more. The LED stays dark until the blinks at the end. Do not press the reset button and do
+not disconnect the board before the blinks. Without a USB host only the check of the calibration fails.
+
+At the end the test leaves a date. If the board keeps its power, the next run of the test finds it and notes the
+time since then in its record.
+
+Read the result as for the [watchdog self-test](#watchdog-self-test): slow blinks and a [record](#rtc-record) whose fail mask
+is zero, a fail mask that names the checks, a [hang record](#hang-record), or an empty row if the run did not get to its
+end.
+
+The test cannot press the reset button or take the power away, so it does not show what becomes of the date then.
 
 ## USB self-test
 
@@ -1171,6 +1206,85 @@ The synchronization is only measured. The data sheet disagrees with itself on CO
 and the driver is right with both answers. On the chip that was measured, CONFIG does not synchronize. The write of CTRL
 turns the watchdog on, which has to synchronize for about 5 to 6 cycles of the watchdog's clock. If CTRL has zeros
 here, the measurement does not work and says nothing about the other two.
+
+### RTC record
+
+A tick is one period of the RTC's clock, about 30 µs.
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `52 54 32 31` (`RT21`) |
+| 0x04 | Version, currently 3 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Byte: first error, 0 none, 1 `Timeout`, 2 `ChannelInUse`, 3 `ChannelLocked`, 4 `NotForeground`, 5 `NotRunning`, 6 `NotSet`, 7 `NoReference` |
+| 0x15 | Byte: PM.RCAUSE at the start of the test |
+| 0x16 | Byte: most rounds that one of 200 stamps took |
+| 0x17 | Byte: calls of `calibrate` |
+| 0x18 | Milliseconds since the end of an earlier run, or 0xFFFFFFFF if its date is gone |
+| 0x1C | 16 bits: rate of the RTC's clock in Hz, if the CPU clock has its nominal rate |
+| 0x1E | 16 bits: ticks from the start of an alarm in half a second to its callback |
+| 0x20 | CPU cycles of the same time |
+| 0x24, 0x26 | 16 bits each: CPU cycles of the shortest and the longest stamp |
+| 0x28, 0x29 | Bytes: alarms up to 3 ms ahead that came, of 80, and the largest delay in ms |
+| 0x2A | 16 bits: milliseconds until an alarm that had 100 left after `set_time` |
+| 0x2C | 16 bits: most ticks between two stamps in a row across the overflow |
+| 0x2E | 16 bits: ticks as in 0x1E, with the overflow before the alarm |
+| 0x30, 0x32 | 16 bits each: milliseconds of the date in 1,000 frames of the host, before and after the last `calibrate` |
+| 0x34–0x38 | Rate that the driver uses, in thousandths of a hertz, after `calibrate` and after the watchdog reset |
+| 0x3C–0xB3 | Six resets of 20 bytes, in the order of bits 9 to 14 |
+| 0xB4 | 16 bits: ticks from the write of the count to the end of `hal.init` after the reset, the last time |
+| 0xB6 | 16 bits: the positions of the starts around an overflow. Bit 0 stands for a start of the driver 16 ticks before it, bit 15 for one |
+| 0xB8, 0xB9 | Bytes: how many of these starts there were, and after how many the date was not right |
+| 0xBA | Signed byte: where the first of the latter was, in ticks after the overflow |
+| 0xBB | 0 |
+| 0xBC | CRC-32 |
+
+A value of 8 or 16 bits stops at its maximum. Each reset has the date on both sides of it, and the registers of the RTC as the
+startup code finds them:
+
+| Offset | Field |
+| --- | --- |
+| 0x00, 0x02 | 16 bits each: the date before and after the reset, in milliseconds since the date that the test sets, or 0xFFFF if there is none |
+| 0x04 | RTC.COMP0 |
+| 0x08 | 16 bits: GCLK.CLKCTRL of the RTC |
+| 0x0A | 16 bits: RTC.CTRL |
+| 0x0C | 16 bits: RTC.EVCTRL |
+| 0x0E | Byte: RTC.INTENSET |
+| 0x0F | Byte: RTC.INTFLAG |
+| 0x10 | Byte: RTC.FREQCORR |
+| 0x11 | Byte: RTC.DBGCTRL |
+| 0x12 | Byte: PM.RCAUSE |
+| 0x13 | Byte: 1 if RTC.COMP0 had the same value before the reset |
+
+| Bit | Check |
+| --- | --- |
+| 0 | The rate is in the range of the data sheet |
+| 1 | 200 stamps in a row go up by no more than their reads take, and each needs one round, or up to three at 8 MHz |
+| 2 | `calibrate` without a host gives `NoReference` |
+| 3 | An alarm in half a second comes once and on time, by the date, by the count and by the CPU clock |
+| 4 | Alarms 0 to 3 ms ahead, at 80 phases of the RTC's clock, come once each, never early and no more than 1 ms late, or 2 ms at 8 MHz |
+| 5 | An alarm follows a new date, comes at once if the new date has passed it, and does not come after it was cleared or replaced |
+| 6 | The count goes on across an overflow, and an alarm behind it comes on time |
+| 7 | A quarter of the counter's range moves the mark in the driver's record and sets the compare to the next one, without an alarm and after one was cleared |
+| 8 | After `calibrate`, 1,000 frames of the host take 996 to 1,004 ms of the date. With a CPU clock that does not follow the frames, `NoReference` |
+| 9 | The date and its rate outlive a system reset request, after an overflow that the driver has counted |
+| 10 | The same for a reset by the watchdog |
+| 11 | After a system reset request with an overflow that the driver has not seen, the date is right or there is none |
+| 12 | No date after one bit of the driver's record has changed |
+| 13 | No date if the counter has started again |
+| 14 | No date if the RTC had no clock at the reset |
+| 15 | The date is right after a start at each of the 16 ticks before an overflow, and stays right when the overflow has passed |
+
+Bits 9 to 14 also check the reset cause. The checks that compare the RTC with an earlier measurement of its rate allow 0.2 %
+and two ticks, since neither clock keeps its rate.
+
+If bit 15 fails and no start was without the right date, some of the positions had no start: the time from the write of the
+count to the end of `hal.init` varies too much.
+
+If bits 9 and 10 fail with no date after the reset, the registers show why. A running RTC with its clock has 0x4204 in
+GCLK.CLKCTRL, 0x0002 in RTC.CTRL, and zeros in RTC.EVCTRL, RTC.FREQCORR and RTC.DBGCTRL. The driver assumes nothing about
+RTC.COMP0, RTC.INTENSET and RTC.INTFLAG.
 
 ### USB record
 

@@ -70,6 +70,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-usb_self_test_interrupt", .file = "src/usb_self_test.zig", .self_test = true, .usb_dispatch = .interrupt },
         .{ .target = board, .name = "circuit_playground_express-watchdog", .file = "src/watchdog.zig" },
         .{ .target = board, .name = "circuit_playground_express-watchdog_self_test", .file = "src/watchdog_self_test.zig", .self_test = true, .ram_end = progress_address },
+        .{ .target = board, .name = "circuit_playground_express-rtc_self_test", .file = "src/rtc_self_test.zig", .self_test = true, .ram_end = progress_address },
     };
 
     for (available_examples) |example| {

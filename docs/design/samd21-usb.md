@@ -446,6 +446,7 @@ The modes:
 | NeoPixel, infrared, microphone | `.windows` | cycle-counted captures of pins, DMA deadlines |
 | touch | `.windows` | it compares the lengths of conversions, and looks for flags right after a write |
 | watchdog | `.off`, `.live`, then `.off` | it starts the console itself, after it has compared times that start-of-frames would change. The waits after that have margin, and an abort ends them. It detaches before the first reset that it causes, because the host would see each one as an unplugged cable |
+| RTC | `.off`, `.live`, then `.off` | as the watchdog's. The host's frames are also the reference for `calibrate` |
 | USB | `.off` | it tests the driver itself, and its script has the same ways to end it |
 
 No window is needed around a section that masks interrupts, since the handler cannot run there. Windows do not nest:
