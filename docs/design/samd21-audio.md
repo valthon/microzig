@@ -42,6 +42,9 @@ and no second microphone.
   The output needs at least 7.5 ms per half at the fastest clock, checked at compile time.
 - **The amplifier is on only while the DAC holds a level or plays.** It is off before the
   CPU writes to the DAC, and stays off if a step fails.
+- **No standby while the DAC holds its level.** It is off there (DS 35.6.6), and without a switch for the amplifier
+  that is heard. `init` holds one off and `deinit` releases it, also if the DAC's clock does not stop
+  ([low power](samd21-low-power.md#holds)). The microphone holds nothing: its DMA ring is enabled while it runs.
 - **Decimation runs in the foreground**, in `read`. It takes more than a millisecond per half, and a handler
   of that length would lose UART characters and infrared bits, since all handlers but USB's have one priority.
 - **The I2S is disabled when it is reset** (ER 1.10.5): a reset of the chip leaves it so, and `start` turns off

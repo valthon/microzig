@@ -214,6 +214,8 @@ pub fn Engine(comptime Io: type) type {
 
             const cs = self.io.enter_critical_section();
             defer cs.leave();
+            // Until the result is taken.
+            self.io.prevent_standby();
             self.address = transaction.address;
             self.addressing = true;
             self.write = .init(transaction.write);
@@ -269,6 +271,7 @@ pub fn Engine(comptime Io: type) type {
                 .failed => {
                     const result = self.result orelse return null;
                     self.fail();
+                    self.io.allow_standby();
                     return result;
                 },
             }
@@ -293,7 +296,10 @@ pub fn Engine(comptime Io: type) type {
                         if (expired) return self.abandon();
                     },
                     .failed => {
-                        if (self.result != null) self.fail();
+                        if (self.result != null) {
+                            self.fail();
+                            self.io.allow_standby();
+                        }
                         return;
                     },
                 }
@@ -425,6 +431,7 @@ pub fn Engine(comptime Io: type) type {
             self.result = null;
             self.phase = .idle;
             self.io.release();
+            self.io.allow_standby();
             return true;
         }
 
@@ -432,6 +439,7 @@ pub fn Engine(comptime Io: type) type {
             self.io.disable_interrupts();
             self.io.clear_flags();
             self.fail();
+            self.io.allow_standby();
         }
 
         /// The reset in `leave` lets go of the bus.

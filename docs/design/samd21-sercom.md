@@ -148,6 +148,10 @@ pads' bus must therefore have one host in an image that also uses the NeoPixels.
   are results, not errors of the block.
 - **DMA channels are claimed in `init`,** which can fail with `NoChannel` or `Timeout`, and kept until
   `deinit`: two for each SPI bus, one for the UART and one for the NeoPixels.
+- **I2C and UART hold off a standby while they need their clock** ([low power](samd21-low-power.md#holds)): the UART from
+  `init` to `deinit`, since bytes can arrive at any time, and I2C from the start of a transaction until its result is
+  taken. SPI holds nothing, because each call waits for its last bit. Nor do the NeoPixels: their DMA channel is enabled
+  while a frame is sent.
 - **Whole-register writes.** `INTFLAG` and `STATUS` are write-one-to-clear and never
   read-modify-written. I2C `STATUS` is written only to force the bus idle, right after enable, when
   there is no clock hold to disturb (ER 1.15.11).
@@ -670,7 +674,7 @@ checked at compile time.
 | Item | Handling |
 | --- | --- |
 | 1.5.1 APB clock stopped while the generic clock runs | gates stay open |
-| 1.5.3 outputs in standby | standby not offered |
+| 1.5.3 outputs in standby | no transfer runs there |
 | 1.13.2 PA07 is low at start-up (A to D) | pad SPI's MOSI is low until `init`; no action |
 | 1.15.1 `SEXTTOEN` and `MEXTTOEN` need `LOWTOUTEN` (A to D) | neither is used |
 | 1.15.2, 1.15.7 debug stop | `DBGSTOP` is 0. A halted CPU stretches I2C, and the SCL time-out can end that transaction |

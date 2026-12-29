@@ -4,6 +4,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const clocks = @import("clocks.zig");
 const dmac = @import("dmac.zig");
+const power_holds = @import("power_holds.zig");
 const rates = @import("sercom_rates.zig");
 const sercom = @import("sercom.zig");
 const time = @import("time.zig");
@@ -185,6 +186,14 @@ pub fn Port(comptime config: Config) type {
 
             fn enter_critical_section(_: Registers) microzig.interrupt.CriticalSection {
                 return microzig.interrupt.enter_critical_section();
+            }
+
+            fn prevent_standby(_: Registers) void {
+                power_holds.hold(.uart);
+            }
+
+            fn allow_standby(_: Registers) void {
+                power_holds.release(.uart);
             }
 
             fn acquire(_: Registers) error{Busy}!void {
@@ -404,8 +413,11 @@ pub fn Engine(comptime Io: type, comptime transmit_size: usize, comptime receive
 
         pub fn start_up(self: *Self) error{ Busy, Timeout }!void {
             try self.io.acquire();
+            // Bytes can arrive at any time.
+            self.io.prevent_standby();
             self.io.configure() catch |err| {
                 self.io.leave();
+                self.io.allow_standby();
                 return err;
             };
             self.phase = .on;
@@ -426,6 +438,7 @@ pub fn Engine(comptime Io: type, comptime transmit_size: usize, comptime receive
             self.used = false;
             self.errors = .{};
             self.phase = .off;
+            self.io.allow_standby();
         }
 
         pub fn write(self: *Self, bytes: []const u8, timeout_us: u32) Error!usize {

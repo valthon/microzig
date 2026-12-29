@@ -20,6 +20,7 @@ const Model = struct {
     const Event = enum { end, pause, bus_error };
 
     // The amplifier.
+    holds: usize = 0,
     has_direction: bool = false,
     is_loud: bool = true,
     amplifier_writes: usize = 0,
@@ -200,11 +201,21 @@ const Model = struct {
         std.debug.assert(!model.is_loud or model.amplifier_breaks_at != null);
     }
 
+    pub fn prevent_standby(model: *Model) void {
+        model.holds += 1;
+    }
+
+    pub fn allow_standby(model: *Model) void {
+        model.holds -= 1;
+    }
+
     pub fn open_buses(model: *Model) void {
+        std.debug.assert(model.holds == 1);
         model.buses_open = true;
     }
 
     pub fn close_dac_bus(model: *Model) void {
+        std.debug.assert(model.holds == 1);
         // ER 1.5.1.
         std.debug.assert(!model.dac_clock);
         model.buses_open = false;
@@ -414,6 +425,7 @@ const Bench = struct {
 
     fn expect_phase(bench: *const Bench, phase: dac_audio.Phase) !void {
         try testing.expectEqual(phase, bench.engine.status().phase);
+        try testing.expectEqual(@intFromBool(phase != .off), bench.model.holds);
     }
 
     fn expect_ready(bench: *Bench) !void {
@@ -843,6 +855,7 @@ test "a DAC clock that does not stop" {
     // The model asserts that the bus gate stays open.
     try testing.expectError(error.Timeout, bench.engine.deinit());
     try testing.expect(bench.model.buses_open);
+    try bench.expect_phase(.off);
     bench.model.dac_clock_never_stops = false;
     try bench.engine.init();
     try bench.engine.deinit();

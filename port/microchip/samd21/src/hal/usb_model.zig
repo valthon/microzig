@@ -69,6 +69,8 @@ pub const Model = struct {
     generic_clock: bool = false,
     pads_ready: bool = false,
     fault: enum { none, no_clock, reset_hangs, enable_hangs } = .none,
+    /// Against a standby.
+    holds: usize = 0,
 
     // Registers.
     enabled: bool = false,
@@ -510,6 +512,14 @@ pub const Model = struct {
 
     // `IO` of usb.zig
 
+    pub fn prevent_standby(model: *Model) void {
+        model.holds += 1;
+    }
+
+    pub fn allow_standby(model: *Model) void {
+        model.holds -= 1;
+    }
+
     pub fn open_clocks(model: *Model) error{ChannelInUse}!void {
         model.step();
         // ER 1.5.1.
@@ -594,6 +604,7 @@ pub const Model = struct {
             model.host.detached();
         }
         if (!was_attached and model.is_attached()) {
+            if (model.holds != 1) model.fail("attached without the hold against a standby");
             if (model.now - model.detached_at <= 2000 * us) model.fail("attached before the host can have seen the detach");
             if (!model.status[0].out_full or model.config[0].out != .control or model.config[0].in != .control)
                 model.fail("attached before EP0 was closed");

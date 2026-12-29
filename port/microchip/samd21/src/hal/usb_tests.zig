@@ -126,6 +126,7 @@ fn Fixture(comptime dispatch: Dispatch) type {
                 return error.RuleBroken;
             }
             if (model.masked_at != null) return error.LeftMasked;
+            if (model.holds != @intFromBool(f.device.phase == .live)) return error.WrongHold;
         }
 
         fn pass(f: *Self) !void {
@@ -336,6 +337,7 @@ test "a controller that does not start gives an error, and init can be called ag
         f.io().fault = case[0];
         try std.testing.expectError(case[1], f.device.init());
         try expect(!f.io().is_attached() and !f.io().line_enabled);
+        try expectEqual(0, f.io().holds);
         const accesses = f.io().accesses;
         try f.pass();
         try expectEqual(accesses, f.io().accesses);
@@ -2077,6 +2079,8 @@ test "stop is visible to the host, and init attaches again" {
         const start = f.io().now;
         f.device.stop();
         try expect(!f.io().is_attached() and !f.io().line_enabled);
+        try expectEqual(0, f.io().holds);
+        f.device.stop();
         try expect(f.io().now - start > 2_000_000);
         try expectEqual(.detached, f.device.interface.lifetime);
         try f.pass();

@@ -5,6 +5,7 @@ const clocks = @import("clocks.zig");
 const dmac = @import("dmac.zig");
 const eic = @import("eic.zig");
 const events = @import("events.zig");
+const power_holds = @import("power_holds.zig");
 const time = @import("time.zig");
 const Pin = @import("gpio.zig").Pin;
 const nec = microzig.drivers.ir.nec;
@@ -71,6 +72,14 @@ pub fn Transmitter(comptime options: struct {
 
             pub fn timeout(_: Registers, us: u32) time.Timeout {
                 return .init(us);
+            }
+
+            fn prevent_standby(_: Registers) void {
+                power_holds.hold(.infrared);
+            }
+
+            fn allow_standby(_: Registers) void {
+                power_holds.release(.infrared);
             }
 
             fn start_up(io: Registers) (clocks.Error || error{NoChannel})!void {
@@ -211,6 +220,14 @@ pub fn Receiver(comptime options: struct {
 
             fn enter_critical_section(_: Registers) microzig.interrupt.CriticalSection {
                 return microzig.interrupt.enter_critical_section();
+            }
+
+            fn prevent_standby(_: Registers) void {
+                power_holds.hold(.infrared);
+            }
+
+            fn allow_standby(_: Registers) void {
+                power_holds.release(.infrared);
             }
 
             fn start_up(_: Registers) eic.Error!void {
@@ -401,6 +418,8 @@ pub fn Sender(comptime Io: type, comptime pulse_width: u32) type {
                 .idle => return,
                 .sending => return error.Busy,
             }
+            self.io.prevent_standby();
+            errdefer self.io.allow_standby();
             try self.io.start_up();
             self.failed = false;
             self.phase = .idle;
@@ -463,6 +482,7 @@ pub fn Sender(comptime Io: type, comptime pulse_width: u32) type {
             };
             self.io.shut_down();
             self.phase = .off;
+            self.io.allow_standby();
         }
 
         fn require_idle(self: *Self) error{ Busy, NotReady }!void {
@@ -510,6 +530,8 @@ pub fn Listener(comptime Io: type, comptime Decoder: type, comptime timer_hz: u3
 
         pub fn init(self: *Self) eic.Error!void {
             if (self.on) return;
+            self.io.prevent_standby();
+            errdefer self.io.allow_standby();
             try self.io.start_up();
             self.decoder = .init;
             self.counts = .{};
@@ -529,6 +551,7 @@ pub fn Listener(comptime Io: type, comptime Decoder: type, comptime timer_hz: u3
                 self.frame = null;
             }
             self.io.shut_down();
+            self.io.allow_standby();
         }
 
         pub fn poll(self: *Self) ?Decoder.Result {

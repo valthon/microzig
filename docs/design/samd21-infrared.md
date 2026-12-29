@@ -64,6 +64,8 @@ use generator 0 as well.
   interval can carry the old mark, which cannot make a wrong frame: a bit is judged by its period alone, and a
   header needs mark, period and space to fit.
 - **A frame is delivered only if it is complete and its check byte matches.**
+- **Transmitter and receiver each hold off a standby** from `init` to `deinit`, since their timers and events stop there
+  ([low power](samd21-low-power.md#holds)).
 - **The image installs the handlers.** Without `hal.dmac.interrupt` or the receiver's `interrupt` it does not
   compile.
 - **An idle receiver costs nothing.** There is no interrupt without a mark.

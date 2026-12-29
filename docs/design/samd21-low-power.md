@@ -1,6 +1,6 @@
 # SAMD21 low power and RTC
 
-Covers: port/microchip/samd21/src/hal/power.zig, port/microchip/samd21/src/hal/power_steps.zig, port/microchip/samd21/src/hal/rtc.zig, examples/microchip/samd21/src/rtc_self_test.zig, examples/microchip/samd21/src/sleep_self_test.zig
+Covers: port/microchip/samd21/src/hal/power.zig, port/microchip/samd21/src/hal/power_steps.zig, port/microchip/samd21/src/hal/power_holds.zig, port/microchip/samd21/src/hal/rtc.zig, examples/microchip/samd21/src/rtc_self_test.zig, examples/microchip/samd21/src/sleep_self_test.zig
 
 Status: built in part, see [the order of the work](#order-of-the-work). Every number is cited, derived, chosen or
 measured, and says which.
@@ -679,7 +679,7 @@ Each row names the file in `hal/` that has its tests. A test without a file is p
 | `until` in idle | | `power_tests.zig`: never early, and late by no more than [above](#time-across-a-standby), at both ends of the range; no compare if a SysTick wrap comes first, also if it comes in `arming` |
 | `until` in standby | | reached on `hal.time` at both ends of the range, with a hold and a DMA channel that come and go in `arming` |
 | No standby with a write to the watchdog on its way | measured, see [Watchdog](#watchdog) | the model rejects it, with a feed by a handler at every step. With `until` and the guard changing during the wait, and with a bit that never clears: idle, `held_by.watchdog`, and every call returns |
-| Holds count | | two instances of a driver, one turned off; two application holds, one released; each failing `init`, each second `deinit`, a USB restart that fails, an I2C call that is refused, an audio `deinit` with an error |
+| Holds count | | `power_holds.zig`: each kind has its own count, down to 0 and up to its limit. `usb_tests.zig`, `uart_tests.zig`, `i2c_tests.zig`, `dac_audio_tests.zig` and `infrared_tests.zig`: each hold is there before the hardware starts and gone after the driver stops, also after an `init` or a USB restart that fails, a second `init` or `deinit`, an I2C call that is refused, and an audio `deinit` with an error |
 | Counter kept or not | DS Table 16-2 | `rtc_tests.zig`: a valid record with each condition of the table broken in turn gives `unset` and an erased record; so does the next start |
 | Count across resets, whether or not they take `INTFLAG` and `INTENSET` | measured, see [Record](#record) | `rtc_tests.zig`, with a model that drops them at a reset and one that keeps them: a reset at every access of every call and of the handler, with a wrap or a refresh at every point: the date is right or unset. The time away from 0 to 2 wraps against each phase of `mark`, with and without another reset in between: right or unset below three quarters of a wrap |
 | `mark` follows the count | | `rtc_tests.zig`: after every call, with another one from a handler between any two accesses, and after an alarm that was cleared, the compare still moves `mark` in each quarter |

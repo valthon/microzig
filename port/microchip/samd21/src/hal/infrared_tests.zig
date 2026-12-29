@@ -23,6 +23,8 @@ const Output = struct {
     in_handler: bool = false,
     fault: Fault = .none,
 
+    holds: usize = 0,
+
     /// Otherwise the pin is low.
     connected: bool = false,
     carrier_runs: bool = false,
@@ -154,8 +156,17 @@ const Output = struct {
         return .{ .model = model, .end = model.now + us };
     }
 
+    pub fn prevent_standby(model: *Output) void {
+        model.holds += 1;
+    }
+
+    pub fn allow_standby(model: *Output) void {
+        model.holds -= 1;
+    }
+
     pub fn start_up(model: *Output) (clocks.Error || error{NoChannel})!void {
         model.access();
+        std.debug.assert(model.holds == 1);
         if (model.fault == .no_clock) return error.ChannelInUse;
         std.debug.assert(!model.claimed);
         model.claimed = true;
@@ -164,6 +175,7 @@ const Output = struct {
     pub fn shut_down(model: *Output) void {
         model.access();
         std.debug.assert(model.claimed and model.envelope == null and !model.units_run and !model.connected);
+        std.debug.assert(model.holds == 1);
         model.claimed = false;
     }
 
@@ -424,9 +436,11 @@ test "calls of the transmitter in each phase" {
     sender.stop();
     try sender.deinit();
     try testing.expect(!bench.model.claimed);
+    try testing.expectEqual(0, bench.model.holds);
 
     try sender.init();
     try sender.init();
+    try testing.expectEqual(1, bench.model.holds);
     const too_long: [nec.max_units + 1]bool = @splat(true);
     try testing.expectError(error.TooLong, sender.send(&too_long));
     try sender.wait(0);
@@ -440,8 +454,10 @@ test "calls of the transmitter in each phase" {
     try sender.wait(frame_end_us);
     try bench.expect_rest();
 
+    try testing.expectEqual(1, bench.model.holds);
     try sender.deinit();
     try testing.expect(!bench.model.claimed);
+    try testing.expectEqual(0, bench.model.holds);
     try testing.expectError(error.NotReady, sender.send(&short_frame));
     try sender.init();
     try bench.expect_frame(&short_frame);
@@ -453,6 +469,7 @@ test "failures of the transmitter's hardware" {
     bench.model.fault = .no_clock;
     try testing.expectError(error.ChannelInUse, bench.sender.init());
     try testing.expectEqual(.off, bench.sender.phase);
+    try testing.expectEqual(0, bench.model.holds);
     bench.model.fault = .none;
     try bench.sender.init();
     for ([_]Output.Fault{ .stuck_at_start, .stuck_timers }) |fault| {
@@ -561,6 +578,7 @@ const Input = struct {
     /// From the interrupt to its handler.
     handler_delay: u64 = 0,
     line_taken: bool = false,
+    holds: usize = 0,
 
     edges: [600]Edge = undefined,
     edge_count: usize = 0,
@@ -663,8 +681,17 @@ const Input = struct {
         return .{ .model = model, .was_masked = model.masked };
     }
 
+    pub fn prevent_standby(model: *Input) void {
+        model.holds += 1;
+    }
+
+    pub fn allow_standby(model: *Input) void {
+        model.holds -= 1;
+    }
+
     pub fn start_up(model: *Input) eic.Error!void {
         model.access();
+        std.debug.assert(model.holds == 1);
         if (model.line_taken) return error.Busy;
         std.debug.assert(!model.running and !model.enabled);
         model.captured = @splat(false);
@@ -676,7 +703,7 @@ const Input = struct {
 
     pub fn shut_down(model: *Input) void {
         model.access();
-        std.debug.assert(!model.enabled);
+        std.debug.assert(!model.enabled and model.holds == 1);
         model.running = false;
         model.wraps_at = std.math.maxInt(u64);
     }
@@ -863,14 +890,17 @@ test "calls of the receiver in each phase" {
     bench.model.line_taken = true;
     try testing.expectError(error.Busy, listener.init());
     try testing.expect(!listener.on);
+    try testing.expectEqual(0, bench.model.holds);
     bench.model.line_taken = false;
 
     try listener.init();
     try listener.init();
+    try testing.expectEqual(1, bench.model.holds);
     bench.schedule(first, all_units, 1_000);
     bench.schedule(second, all_units, 1_000 + spacing_us);
     bench.model.run_until_us(2 * spacing_us);
     listener.deinit();
+    try testing.expectEqual(0, bench.model.holds);
     try testing.expectEqual(null, listener.poll());
     try bench.expect_status(0, 1);
 
