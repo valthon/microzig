@@ -14,6 +14,8 @@ pub const Image = struct {
     mode: @TypeOf(builtin.mode),
     /// The C6 shares its radio with Wi-Fi or BLE, the H2 with BLE.
     coexistence: bool,
+    /// It shares it with both at once.
+    triple: bool = false,
     /// The image keeps the first-fault record, whose bookkeeping runs in
     /// every service.
     fault_record: bool = false,
@@ -22,13 +24,19 @@ pub const Image = struct {
 
     /// Whether the budgets can hold in this image at all.
     pub fn qualified(image: Image) bool {
-        return image.mode == .small and ((!image.coexistence and !image.fault_record) or image.launch_bench);
+        const shared_too_far = image.triple or (image.is_h2 and image.coexistence);
+        return image.mode == .small and ((!image.fault_record and !shared_too_far) or image.launch_bench);
     }
 
     /// Whether they hold at this CPU clock. Null is a clock that cannot be read.
     pub fn offered(image: Image, cpu_hz: ?u32) bool {
         const hz = cpu_hz orelse return false;
-        return image.qualified() and if (image.is_h2) hz == 96_000_000 else hz >= 80_000_000;
+        return image.qualified() and if (image.is_h2)
+            hz == 96_000_000
+        else if (image.coexistence)
+            hz == 160_000_000
+        else
+            hz >= 80_000_000;
     }
 };
 
@@ -65,23 +73,47 @@ test "timed operations are offered only in a ReleaseSmall HAL" {
     };
 }
 
-test "a coexistence or fault record image offers timed operations only to the launch bench" {
-    var coexistence = c6;
-    coexistence.coexistence = true;
-    var recorded_c6 = c6;
-    recorded_c6.fault_record = true;
-    var recorded_h2 = h2;
-    recorded_h2.fault_record = true;
-    for ([_]Image{ coexistence, recorded_c6, recorded_h2 }) |unqualified| {
-        var image = unqualified;
-        try expect(!image.offered(96_000_000));
-        image.launch_bench = true;
-        try expect(image.offered(96_000_000));
-        // The bench is held to the other conditions.
-        try expect(!image.offered(null));
-        image.mode = .debug;
-        try expect(!image.offered(96_000_000));
+test "C6 coexistence requires 160 MHz and the bench exempts the fault record" {
+    for ([_]bool{ false, true }) |coexistence| {
+        for ([_]bool{ false, true }) |recording| {
+            for ([_]bool{ false, true }) |bench| {
+                var image = c6;
+                image.coexistence = coexistence;
+                image.fault_record = recording;
+                image.launch_bench = bench;
+                for ([_]u32{ 80_000_000, 120_000_000, 160_000_000 }) |hz| {
+                    const offered = (!coexistence or hz == 160_000_000) and (!recording or bench);
+                    try std.testing.expectEqual(offered, image.offered(hz));
+                }
+                try expect(!image.offered(null));
+                image.mode = .debug;
+                try expect(!image.offered(160_000_000));
+            }
+        }
     }
+    var recorded = h2;
+    recorded.fault_record = true;
+    try expect(!recorded.offered(96_000_000));
+    recorded.launch_bench = true;
+    try expect(recorded.offered(96_000_000));
+}
+
+test "an H2 shared with BLE offers timed operations only to the launch bench" {
+    var image = h2;
+    image.coexistence = true;
+    try expect(!image.offered(96_000_000));
+    image.launch_bench = true;
+    try expect(image.offered(96_000_000));
+}
+
+test "an image with all three radios offers timed operations only to the launch bench" {
+    var image = c6;
+    image.coexistence = true;
+    image.triple = true;
+    try expect(!image.offered(160_000_000));
+    image.launch_bench = true;
+    try expect(image.offered(160_000_000));
+    try expect(!image.offered(120_000_000));
 }
 
 test "the untimed vtable lacks the timed calls and keeps the rest" {

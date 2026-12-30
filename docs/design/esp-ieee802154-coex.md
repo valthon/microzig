@@ -1008,11 +1008,9 @@ non-reentry contract. They do not acquire or release a scheme vote in a callback
 
 The base `Radio.ieee802154_radio`, observation group and `fault_pending` stay
 observation-only. `set_deliver_bad_fcs` remains unsupported. `receive_at` and timed
-`transmit` are unsupported unless the image sets `ieee802154_enhanced`, and with it until
-GAP-launch has passed in coexistence images ([ESP OpenThread](esp-openthread.md) proposal 6,
-"Coexistence"). From then on, at a CPU clock of 160 MHz, they follow its proposals 6, 7 and 12, whose
-parks-and-pause table gives
-the Q and Rw cells of this table's shared-reset row and the association pause's. All settings
+`transmit` require `ieee802154_enhanced`, ReleaseSmall, 160 MHz and one partner, and no first-fault
+record unless the image is a launch bench. Proposals 6, 7 and 12 in [ESP OpenThread](esp-openthread.md)
+give the Q and Rw cells of this table's shared-reset row and the association pause's. All settings
 continue to publish for the next eligible arm. Deinit preserves the base backlog and
 quarantine checks before committing the permit. Port diagnostics never drain results or touch
 an off MAC. Serialize port lifecycle and interface calls on the same task. A callback only
@@ -1749,13 +1747,8 @@ resume notification. With `ieee802154_enhanced`, a receive window
 keeps one that has not started, a window that falls due while the pause holds
 opens no RX, and at release the continuation opens a still-due window for what
 remains. A queued timed TX ends `aborted` as under client Sleep
-([ESP OpenThread](esp-openthread.md) proposal 12). Without that option the C6
-has no admitted timed Receive. With it, a coexistence image still reports both
-timing capabilities false, and timed TX and `receive_at` are Unsupported in
-every phase, until such images have met the conditions that GAP-launch lists
-([ESP OpenThread](esp-openthread.md) proposal 6, "Coexistence"). The rules
-for them here and in the tables below apply from then on, and before that only
-to the images that measure.
+([ESP OpenThread](esp-openthread.md) proposal 12). The timed operations follow the image and
+clock requirements of proposal 6.
 
 `Radio.coex_pause_status` exposes read-only, masked coexistence status with
 admission phase, pause episode, transition timestamps and last release

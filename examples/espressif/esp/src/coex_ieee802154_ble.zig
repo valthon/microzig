@@ -3,6 +3,7 @@ const hal = @import("microzig").hal;
 const ble = hal.radio.bluetooth;
 var controller: ble.Controller = .{};
 var host: ble.host.Host = undefined;
+var pair_started = false;
 var observations: ble.host.Observations = .{
     .on_connection = report_parameters,
     .on_value_write = receive_echo,
@@ -12,11 +13,14 @@ var advertising_seq: u8 = 0;
 var echo: qualification.Echo = .{};
 const options = @import("pair_options");
 const qualification = @import("coex_qualification.zig");
+const root = @import("root");
+const connected_pair = @hasDecl(root, "connected_pair") and root.connected_pair;
 
 pub fn start(allocator: std.mem.Allocator) !void {
     errdefer qualification.mark_failure(@src().fn_name);
     try controller.start(allocator);
     host = .init_observing(controller.transport(), &observations);
+    if (connected_pair) pair_started = true;
     try host.initialize();
     try host.configure_advertising("MZ-COEX");
     try resume_link();
@@ -46,7 +50,16 @@ fn receive_echo(value: []const u8, received_us: ?u64) void {
     if (value.len != 4) return echo.record_failure(value, .ble);
     const tag = std.mem.readInt(u32, value[0..4], .little);
     if (tag > 0xffff or tag >> 8 != options.run) return;
+    const seq: u8 = @truncate(tag);
+    const new = connected_pair and echo.completion(options.run, seq) == null;
     echo.record(@intCast(tag), received_us);
+    if (new and echo.completion(options.run, seq) != null)
+        if (received_us) |at| root.partner_reply(at);
+}
+
+/// Read on the task that polls the host.
+pub fn connection_id() ?u32 {
+    return if (host.connection != null and host.server.?.subscribed) host.connection_epoch else null;
 }
 
 pub fn service() !void {
@@ -102,8 +115,40 @@ pub fn resume_link() !void {
 
 pub fn stop() !void {
     errdefer qualification.mark_failure(@src().fn_name);
+    if (connected_pair) {
+        if (!pair_started) return;
+        try release_pair(&controller, &host);
+        pair_started = false;
+        return;
+    }
     if (host.connection != null) try host.disconnect();
     try controller.stop_for_coex();
+}
+
+pub fn release_pair(device: *ble.Controller, link_host: *ble.host.Host) !void {
+    const deadline = now_us() + std.time.us_per_s;
+    while (true) {
+        stop_pair(device, link_host) catch |err| switch (err) {
+            error.Busy, error.WouldBlock => {
+                if (now_us() >= deadline) return err;
+                // A connection event can arrive as advertising stops.
+                link_host.poll(0) catch |poll_err| switch (poll_err) {
+                    error.Timeout => {},
+                    else => return poll_err,
+                };
+                hal.rtos.sleep(.from_ms(1));
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
+}
+
+fn stop_pair(device: *ble.Controller, link_host: *ble.host.Host) !void {
+    if (advertising_enabled()) try link_host.stop_advertising();
+    if (link_host.connection != null) try link_host.disconnect();
+    try device.stop_for_coex();
 }
 
 pub fn bench_start(allocator: std.mem.Allocator) !void {
