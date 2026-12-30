@@ -227,7 +227,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(coex_udp_loss_tests).step);
-    for ([_][]const u8{ "src/thread_border_router_control.zig", "src/thread_border_router_console.zig", "src/thread_wifi_startup.zig", "src/thread_wifi_search.zig" }) |source| {
+    for ([_][]const u8{ "src/thread_border_router_control.zig", "src/thread_border_router_console.zig", "src/thread_wifi_startup.zig", "src/thread_wifi_search.zig", "src/thread_router_dhcp.zig" }) |source| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(source),
             .target = b.graph.host,
@@ -2468,8 +2468,9 @@ pub fn build(b: *std.Build) void {
     add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size, antenna);
     add_openthread_examples(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker);
     add_thread_ble_commissioning(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, stack_depth_checker, stacks.interrupt(true, .small));
+    const service_heap_kib = b.option(u8, "service_heap_kib", "OpenThread services heap in KiB") orelse 48;
     inline for ([_]ThreadWifiImage{ .bench_openthread_wifi, .thread_border_router, .bench_border_router }) |image| {
-        add_openthread_wifi_image(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, wifi_ssid, wifi_password, wifi_auth, image);
+        add_openthread_wifi_image(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, wifi_ssid, wifi_password, wifi_auth, service_heap_kib, image);
     }
 }
 
@@ -2546,6 +2547,7 @@ fn add_openthread_wifi_image(
     wifi_ssid: []const u8,
     wifi_password: []const u8,
     wifi_auth: []const u8,
+    service_heap_kib: u8,
     comptime image: ThreadWifiImage,
 ) void {
     const optimize: std.builtin.OptimizeMode = .small;
@@ -2592,6 +2594,8 @@ fn add_openthread_wifi_image(
             .platform_printf = true,
             .image = b.fmt("{s}_{s}", .{ desc.prefix, name }),
             .border_router = routing,
+            .border_router_services = routing,
+            .service_heap_kib = @as(u8, if (!routing) 0 else service_heap_kib),
         }) catch return;
         fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
         if (!routing) fw.add_app_import("openthread_console", b.createModule(.{
@@ -2609,6 +2613,7 @@ fn add_openthread_wifi_image(
             .include_dir = include_dir,
             .c_macros = &[_][]const u8{"LWIP_RAW=1"},
         }).module("lwip");
+        if (routing) @import("thread_border_router").track_dhcp_dns(b, lwip);
         lwip.linkLibrary(b.dependency("foundation_libc", .{
             .target = target,
             .optimize = optimize,

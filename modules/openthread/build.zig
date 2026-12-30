@@ -7,9 +7,13 @@ const Features = struct {
     p256_multiply: bool = false,
     role: Role = .ftd,
     multiple: bool = false,
+    sample_heap: bool = false,
     commissioner: bool = false,
     cli: bool = false,
     border_router: bool = false,
+    border_router_services: bool = false,
+    discovery_proxy: bool = false,
+    service_heap_kib: u8 = 0,
     max_children: u16 = 10,
     platform_printf: bool = false,
     csl: bool = true,
@@ -22,20 +26,29 @@ pub fn build(b: *std.Build) void {
     const fixture_profile = b.option(u8, "test_profile", "Isolate the modules of each port's host fixture") orelse 0;
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const border_router = b.option(bool, "border_router", "Enable infrastructure IPv6 border routing (FTD only)") orelse false;
     const features: Features = .{
         .sha256_block = b.option(bool, "sha256_block", "Use the image's Crypto SHA-256 block hook") orelse false,
         .p256_multiply = b.option(bool, "p256_multiply", "Use the image's Crypto P-256 multiplication hook") orelse false,
         .role = b.option(Role, "role", "Thread device role") orelse .ftd,
+        .sample_heap = b.option(bool, "sample_heap", "Report host heap usage to the measurement harness") orelse false,
         .multiple = b.option(bool, "multiple_instances", "Enable multiple instances on the host") orelse false,
         .commissioner = b.option(bool, "commissioner", "Let the device admit joiners") orelse false,
         .cli = b.option(bool, "cli", "Include OpenThread's command line") orelse false,
-        .border_router = b.option(bool, "border_router", "Enable infrastructure IPv6 border routing (FTD only)") orelse false,
+        .border_router = border_router,
+        .border_router_services = b.option(bool, "border_router_services", "Build against the border router module's service sockets") orelse false,
+        .discovery_proxy = b.option(bool, "discovery_proxy", "Proxy DNS-SD discovery to infrastructure mDNS") orelse border_router,
+        .service_heap_kib = b.option(u8, "service_heap_kib", "Override the OpenThread services heap size in KiB") orelse 0,
         .max_children = b.option(u16, "max_children", "Children a router can hold (default: 10)") orelse 10,
         .platform_printf = b.option(bool, "platform_printf", "Use the image's snprintf and vsnprintf") orelse false,
         .csl = b.option(bool, "csl", "Coordinated sampled listening, which needs a radio with timed operations (default: on)") orelse true,
     };
 
     if (features.border_router and features.role != .ftd) @panic("border_router requires the FTD role");
+    if (features.border_router_services and !border_router) @panic("border_router_services requires border_router");
+    // Below 28 KiB no device can register: the border router keeps 24 KiB free for recovery and one update.
+    if (features.service_heap_kib != 0 and features.service_heap_kib < 28) @panic("service_heap_kib must be at least 28");
+    if (features.service_heap_kib > 63) @panic("service_heap_kib may be at most 63");
     const upstream = b.dependencyLazy("openthread", .{}) catch return;
     if (fixture_profile != 0) {
         // The adapter alone, for a port's host tests over its own driver. The
@@ -240,7 +253,6 @@ fn configure(
     const freestanding = target.result.os.tag == .freestanding;
     if (features.multiple and freestanding) @panic("OpenThread multiple instances are supported on the host");
 
-    configure_platform(b, module, sources.upstream, target, optimize, features);
     // Firmware gets the C and C++ code as an archive, so that a linker script can place it by name.
     const code = if (freestanding) b.createModule(.{
         .target = target,
@@ -250,6 +262,50 @@ fn configure(
         .strip = false,
         .unwind_tables = .none,
     }) else module;
+    if (features.border_router_services) {
+        // Start checks duplicates before allocating a cache or a callback.
+        const headers = b.addWriteFiles();
+        _ = headers.addCopyFile(edit_upstream_source(b, sources.upstream, "src/core/net/mdns.hpp", &.{
+            before("    typedef otMdnsRequestId        RequestId;", "    bool CanGrow(bool *aFreed = nullptr, bool aReceived = false);"),
+            before("    void      HandleCacheTimer(void);",
+                \\    template <typename Type> void DropPassive(OwningList<Type> &aList);
+                \\    void DropPassive(void);
+                \\    bool mWalkingCache = false;
+                \\    bool mDropPending = false;
+                \\    bool mExpiryPending = false;
+                \\    uint16_t mIteratorCount = 0;
+            ),
+            before("        // Base class for cache entries: `BrowseCache`, `mSrvCache`,", "        friend class Core;"),
+        }), "net/mdns.hpp");
+        _ = headers.addCopyFile(edit_upstream_source(b, sources.upstream, "src/core/utils/heap.hpp", &.{
+            .{ .old = "    size_t GetFreeSize(void) const { return mMemory.mFreeSize; }", .new =
+            \\    size_t GetFreeSize(void) const { return mMemory.mFreeSize; }
+            \\
+            \\    // The largest allocation of a pass: the TXT data of a registration has at most 512 bytes. A
+            \\    // received datagram can bring more in one record, up to all of its 1232 bytes.
+            \\    static constexpr uint16_t kLargestInPass   = 640;
+            \\    static constexpr uint16_t kLargestReceived = 1280;
+            \\
+            \\    // Whether allocations of aSize bytes in all, none above aLargest, fit into the free blocks as
+            \\    // they are. A block turns an allocation down only when it has less than that one's size left,
+            \\    // so each may waste up to aLargest. A single block of aSize wastes nothing.
+            \\    bool HasRoom(size_t aSize, uint16_t aLargest = kLargestInPass) const
+            \\    {
+            \\        Heap  &self  = *AsNonConst(this);
+            \\        size_t total = 0;
+            \\
+            \\        for (const Block *block = &self.BlockNext(self.BlockSuper()); block->IsFree(); block = &self.BlockNext(*block))
+            \\        {
+            \\            if (block->GetSize() >= aSize) return true;
+            \\            if (block->GetSize() > aLargest) total += block->GetSize() - aLargest;
+            \\        }
+            \\        return total >= aSize;
+            \\    }
+            },
+        }), "utils/heap.hpp");
+        code.addIncludePath(headers.getDirectory());
+    }
+    configure_platform(b, module, sources.upstream, target, optimize, features);
     if (freestanding) {
         add_includes(b, code, sources.upstream);
         code.linkLibrary(foundation_libc(b, target, optimize, features));
@@ -269,10 +325,17 @@ fn configure(
     code.addCMacro("OPENTHREAD_CONFIG_MULTIPLE_INSTANCE_ENABLE", if (features.multiple) "1" else "0");
     code.addCMacro("OPENTHREAD_CONFIG_MLE_MAX_CHILDREN", b.fmt("{d}", .{features.max_children}));
     code.addCMacro("OPENTHREAD_CONFIG_COMMISSIONER_ENABLE", if (features.commissioner) "1" else "0");
-    if (features.commissioner) {
-        // The commissioner is the DTLS server the joiner connects to.
+    if (features.commissioner or features.border_router_services) {
+        // The commissioner and the Border Agent accept DTLS connections.
         code.addCMacro("MBEDTLS_SSL_SRV_C", "1");
         code.addCMacro("MBEDTLS_SSL_COOKIE_C", "1");
+    }
+    if (features.border_router_services) {
+        code.addCMacro("MICROZIG_OPENTHREAD_BORDER_ROUTER_SERVICES", "1");
+        if (features.discovery_proxy) code.addCMacro("OPENTHREAD_CONFIG_DNSSD_DISCOVERY_PROXY_ENABLE", "1");
+        if (features.multiple) code.addCMacro("OPENTHREAD_CONFIG_MESSAGE_BUFFER_SIZE", "128");
+        const heap_kib = if (features.service_heap_kib == 0) 48 else features.service_heap_kib;
+        code.addCMacro("OPENTHREAD_CONFIG_HEAP_INTERNAL_SIZE", b.fmt("{d}", .{@as(u32, heap_kib) * 1024}));
     }
     if (features.cli) code.addCMacro("MICROZIG_OPENTHREAD_CLI", "1");
     code.addCMacro("MICROZIG_OPENTHREAD_CSL", if (features.csl) "1" else "0");
@@ -280,7 +343,631 @@ fn configure(
     code.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
     code.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
 
-    for (sources.core) |file| {
+    var core_files = sources.core;
+    if (features.border_router_services) {
+        // After a bind to ThreadInternal, the core skips platform close.
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "api/udp_api.cpp", &.{.{
+            .old = "    AsCoreType(aSocket).SetNetifId(MapEnum(aNetif));",
+            .new = "    if (aNetif == OT_NETIF_THREAD_INTERNAL)\n" ++
+                "    {\n" ++
+                "        otPlatUdpClose(aSocket);\n" ++
+                "    }\n" ++
+                "    AsCoreType(aSocket).SetNetifId(MapEnum(aNetif));",
+        }});
+        // Apply the native socket's interface check without building the
+        // Backbone Router feature, which also enables multicast routing.
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "net/udp6.cpp", &.{ .{
+            .old = "exit:\n    return error;\n}\n\nError Udp::Connect(",
+            .new = "exit:\n    if (error != kErrorNone)\n    {\n" ++
+                "        aSocket.mSockName = {};\n        IgnoreError(Plat::Close(aSocket));\n    }\n" ++
+                "    return error;\n}\n\nError Udp::Connect(",
+        }, .{
+            .old = "            aSocket.mSockName.mPort = GetEphemeralPort();",
+            .new = "            aSocket.mSockName.mPort = GetEphemeralPort();\n" ++
+                "            if (first == 0) first = aSocket.mSockName.mPort;\n" ++
+                "            else if (first == aSocket.mSockName.mPort) break;",
+        }, .{
+            .old = "    if (!aSocket.IsBound())\n    {\n        do",
+            .new = "    if (!aSocket.IsBound())\n    {\n        uint16_t first = 0;\n        do",
+        }, .{
+            .old = "        } while (error != kErrorNone);",
+            .new = "        } while (error == kErrorAlready);",
+        }, .{
+            .old = "#include \"udp6.hpp\"",
+            .new = "#include \"net/udp6.hpp\"",
+        }, .{
+            .old = "#if OPENTHREAD_FTD && OPENTHREAD_CONFIG_BACKBONE_ROUTER_ENABLE\n    if (aMessageInfo.IsHostInterface())",
+            .new = "    if (aMessageInfo.IsHostInterface())",
+        }, .{
+            .old = "VerifyOrExit(IsBackbone() || (GetNetifId() == kNetifUnspecified));",
+            .new = "VerifyOrExit(GetNetifId() == kNetifBackbone || GetNetifId() == kNetifUnspecified);",
+        }, .{
+            .old = "VerifyOrExit(!IsBackbone());\n    }\n#endif",
+            .new = "VerifyOrExit(GetNetifId() != kNetifBackbone);\n    }",
+        } });
+        // A backbone restart must still solicit routers with an empty heap.
+        // The only optional field is the padded link-layer address.
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "border_router/rx_ra_tracker.cpp", &.{
+            .{ .old = "#include \"rx_ra_tracker.hpp\"", .new = "#include \"border_router/rx_ra_tracker.hpp\"" },
+            .{ .old = "#endif // OPENTHREAD_CONFIG_BORDER_ROUTING_ENABLE", .new = "#endif\n" ++ comptime std.mem.cutPrefix(u8, @embedFile("src/rx_ra_tracker.cpp"), "#include \"border_router/rx_ra_tracker.cpp\"\n").? },
+            .{ .old = "    TxMessage                 rsMsg;\n    InfraIf::LinkLayerAddress linkAddr;\n    InfraIf::Icmp6Packet      packet;\n    Error                     error;\n\n    SuccessOrExit(error = rsMsg.Append(rsHdr));\n\n    if (Get<InfraIf>().GetLinkLayerAddress(linkAddr) == kErrorNone)\n    {\n        SuccessOrExit(error = rsMsg.AppendLinkLayerOption(linkAddr, Option::kSourceLinkLayerAddr));\n    }\n\n    rsMsg.GetAsPacket(packet);", .new =
+            \\    InfraIf::LinkLayerAddress linkAddr;
+            \\    InfraIf::Icmp6Packet packet;
+            \\    Error error;
+            \\    uint8_t bytes[sizeof(rsHdr) + sizeof(Option) + sizeof(linkAddr.mAddress) + 7] = {};
+            \\    uint16_t length = sizeof(rsHdr);
+            \\    memcpy(bytes, &rsHdr, length);
+            \\    if (Get<InfraIf>().GetLinkLayerAddress(linkAddr) == kErrorNone)
+            \\    {
+            \\        Option option;
+            \\        option.SetType(Option::kSourceLinkLayerAddr);
+            \\        option.SetSize(sizeof(option) + linkAddr.mLength);
+            \\        VerifyOrExit(length + option.GetSize() <= sizeof(bytes), error = kErrorNoBufs);
+            \\        memcpy(bytes + length, &option, sizeof(option));
+            \\        memcpy(bytes + length + sizeof(option), linkAddr.mAddress, linkAddr.mLength);
+            \\        length += option.GetSize();
+            \\    }
+            \\    packet.Init(bytes, length);
+            },
+        });
+        // Link-local DNS servers configured on the router belong to the LAN.
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "net/dns_client.cpp", &.{ .{
+            .old = "#include \"dns_client.hpp\"",
+            .new = "#include \"net/dns_client.hpp\"",
+        }, .{
+            .old = "        messageInfo.SetPeerPort(aInfo.mConfig.GetServerSockAddr().GetPort());",
+            .new = "        messageInfo.SetPeerPort(aInfo.mConfig.GetServerSockAddr().GetPort());\n" ++
+                "        messageInfo.SetIsHostInterface(messageInfo.GetPeerAddr().IsLinkLocalUnicast());",
+        } });
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "meshcop/border_agent_ephemeral_key.cpp", &.{
+            .{ .old = "#include \"border_agent_ephemeral_key.hpp\"", .new =
+            \\#include "meshcop/border_agent_ephemeral_key.hpp"
+            \\extern "C" bool microzig_room(bool);
+            \\extern "C" void microzig_retry_registration(otInstance *, unsigned, bool (*)(otInstance *));
+            },
+            .{ .old = "    RegisterOrUnregisterService(shouldRegister);", .new =
+            \\    if (shouldRegister && !microzig_room(true))
+            \\    {
+            \\        microzig_retry_registration(&GetInstance(), 0, [](otInstance *instance) {
+            \\            AsCoreType(instance).Get<Manager>().HandleDnssdPlatformStateChange();
+            \\            return false;
+            \\        });
+            \\        return;
+            \\    }
+            \\    RegisterOrUnregisterService(shouldRegister);
+            },
+        });
+        // DNS-SD readiness calls Manager::RegisterService, but the active
+        // ephemeral key otherwise publishes only on a key state transition.
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "meshcop/border_agent.cpp", &.{
+            .{
+                .old = "#include \"border_agent.hpp\"",
+                .new = "#include \"meshcop/border_agent.hpp\"\nextern \"C\" bool microzig_room(bool);\nextern \"C\" void microzig_service_no_buffer(otInstance *);\nextern \"C\" void microzig_retry_registration(otInstance *, unsigned, bool (*)(otInstance *));",
+            },
+            .{ .old = "    Get<TxtData>().PrepareWithVendorData(txtData);", .new =
+            \\    // TXT preparation asserts on allocation failure. Leave it until
+            \\    // the router reserve is available, even during rename.
+            \\    if (!microzig_room(true))
+            \\    {
+            \\        microzig_service_no_buffer(&GetInstance());
+            \\        microzig_retry_registration(&GetInstance(), 0, [](otInstance *instance) {
+            \\            AsCoreType(instance).Get<Manager>().RegisterService();
+            \\            return false;
+            \\        });
+            \\        return;
+            \\    }
+            \\    if (Get<EphemeralKeyManager>().ShouldRegisterService())
+            \\        Get<EphemeralKeyManager>().RegisterOrUnregisterService(true);
+            \\    Get<TxtData>().PrepareWithVendorData(txtData);
+            },
+        });
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "net/srp_server.cpp", &.{
+            .{ .old = "#include \"srp_server.hpp\"", .new = "#include \"net/srp_server.hpp\"\nextern \"C\" bool microzig_pending(otInstance *);\nextern \"C\" bool microzig_room(bool);\nextern \"C\" void microzig_service_no_buffer(otInstance *);" },
+            .{ .old = "        if (aMetadata.IsDirectRxFromClient())\n        {\n            SendResponse(aMetadata.mDnsHeader, ErrorToDnsResponseCode(error), *aMetadata.mMessageInfo);", .new =
+            \\        if (error == kErrorNoBufs) microzig_service_no_buffer(&GetInstance());
+            \\        if (aMetadata.IsDirectRxFromClient())
+            \\        {
+            \\            SendResponse(aMetadata.mDnsHeader, ErrorToDnsResponseCode(error), *aMetadata.mMessageInfo);
+            },
+            .{ .old = "    if (aMessageInfo != nullptr)\n    {\n        if (aError == kErrorNone)", .new =
+            \\    if (aError == kErrorNoBufs) microzig_service_no_buffer(&GetInstance());
+            \\    if (aMessageInfo != nullptr)
+            \\    {
+            \\        if (aError == kErrorNone)
+            },
+
+            .{ .old = "    host = Host::Allocate(GetInstance(), aMetadata.mRxTime);", .new =
+            \\    VerifyOrExit(aMessage.GetLength() - aMetadata.mOffset <= 1232 &&
+            \\                 aMetadata.mDnsHeader.GetUpdateRecordCount() <= 48,
+            \\                 error = kErrorNoBufs);
+            \\    host = Host::Allocate(GetInstance(), aMetadata.mRxTime);
+            },
+            .{ .old = "    HandleUpdate(*host, aMetadata);", .new =
+            \\    // The signed lease and names are only available after parsing.
+            \\    // Bound the union too: host deletion copies omitted services.
+            \\    {
+            \\        Host *old = mHosts.FindMatching(host->GetFullName());
+            \\        bool renewal = old && !old->IsDeleted() && !host->IsDeleted() &&
+            \\                       host->mAddresses.GetLength() <= old->mAddresses.GetLength();
+            \\        bool removal = old && host->IsDeleted();
+            \\        if (old && !old->IsDeleted() && !host->IsDeleted() && !host->mServices.IsEmpty())
+            \\        {
+            \\            removal = old->mAddresses.GetLength() == host->mAddresses.GetLength();
+            \\            for (const Ip6::Address &address : host->mAddresses)
+            \\                if (!old->mAddresses.Contains(address)) removal = false;
+            \\        }
+            \\        unsigned count = 0, subtypes = 0;
+            \\        VerifyOrExit(strlen(host->GetFullName()) <= 80, error = kErrorNoBufs);
+            \\        for (const Service &s : host->mServices)
+            \\        {
+            \\            ++count;
+            \\            subtypes += s.GetNumberOfSubTypes();
+            \\            const Service *previous = old ? old->FindService(s.GetInstanceName()) : nullptr;
+            \\            if (!s.IsDeleted() || !previous) removal = false;
+            \\            if (!previous || previous->IsDeleted() || s.GetTxtDataLength() > previous->GetTxtDataLength()) renewal = false;
+            \\            // mDNS keeps a replaced subtype until its goodbye, so a new name grows.
+            \\            for (uint16_t i = 0; renewal && i < s.GetNumberOfSubTypes(); i++)
+            \\                renewal = previous->HasSubTypeServiceName(s.GetSubTypeServiceNameAt(i));
+            \\            VerifyOrExit(strlen(s.GetServiceName()) <= 80 && s.GetTxtDataLength() <= 512, error = kErrorNoBufs);
+            \\        }
+            \\        if (old)
+            \\            for (const Service &s : old->mServices)
+            \\                if (!host->HasService(s.GetInstanceName())) { ++count; subtypes += s.GetNumberOfSubTypes(); }
+            \\        VerifyOrExit(count <= 6 && subtypes <= 10, error = kErrorNoBufs);
+            \\        if (!removal)
+            \\            VerifyOrExit(Get<AdvertisingProxy>().IsRunning() && !microzig_pending(&GetInstance()), error = kErrorNoBufs);
+            \\        if (removal || renewal)
+            \\        {
+            \\            VerifyOrExit(microzig_room(true), error = kErrorNoBufs);
+            \\        }
+            \\        else
+            \\        {
+            \\            VerifyOrExit(Get<Dns::Multicast::Core>().CanGrow(), error = kErrorNoBufs);
+            \\        }
+            \\    }
+            \\    HandleUpdate(*host, aMetadata);
+            },
+            before("            service = aHost.AddNewService(instanceName.AsCString(), instanceLabel, aMetadata.mRxTime);", "            VerifyOrExit(strlen(instanceServiceName) <= 80 && aHost.mServices.CountAllEntries() < 6, error = kErrorNoBufs);"),
+            before("            VerifyOrExit(aHost.AddIp6Address(aaaaRecord.GetAddress()) != kErrorNoBufs, error = kErrorNoBufs);", "            VerifyOrExit(aHost.mAddresses.GetLength() < 8, error = kErrorNoBufs);"),
+            .{ .old = "                Heap::String *newSubTypeLabel = service->mSubTypes.PushBack();", .new =
+            \\                unsigned total = 0;
+            \\                for (const Service &s : aHost.mServices) total += s.GetNumberOfSubTypes();
+            \\                VerifyOrExit(total < 10 && service->mSubTypes.GetLength() < 8, error = kErrorNoBufs);
+            \\                Heap::String *newSubTypeLabel = service->mSubTypes.PushBack();
+            },
+        });
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "net/srp_advertising_proxy.cpp", &.{
+            // A removal can cancel outstanding KEY IDs during Advertise.
+            before("        if (advPtr->IsCompleted())", "        UpdateAdvIdRangeOn(aHost);"),
+            before("void AdvertisingProxy::Start(void)", "template <> void AdvertisingProxy::UpdateAdvIdRangeOn(Host &aHost);"),
+            .{ .old = "    // Advertise all existing and committed entries on SRP sever.\n\n    for (Host &host : Get<Server>().mHosts)\n    {\n        LogInfo(\"Adv existing host '%s'\", host.GetFullName());\n        Advertise(host);\n    }", .new =
+            \\    if (!Get<Server>().mHosts.IsEmpty())
+            \\        microzig_retry_registration(&GetInstance(), 1, [](otInstance *instance) {
+            \\            auto &proxy = AsCoreType(instance).Get<AdvertisingProxy>();
+            \\            if (!proxy.IsRunning()) return false;
+            \\            for (Host &host : proxy.Get<Server>().mHosts)
+            \\            {
+            \\                for (const AdvInfo &adv : proxy.mAdvInfoList)
+            \\                    if (host.Matches(adv.mHost.GetFullName())) return true;
+            \\
+            \\                if ((!host.IsDeleted() && !proxy.IsRegisteredOrRegistering(host)) ||
+            \\                    (host.GetKeyLease() && !proxy.IsKeyRegisteredOrRegistering(host)))
+            \\                {
+            \\                    if (!microzig_room(true)) return true;
+            \\                    proxy.DecideToAdvertise(host, host.IsDeleted(), !host.GetKeyLease());
+            \\                    proxy.UpdateAdvIdRangeOn(host);
+            \\                    if (host.mShouldRegisterKey) proxy.RegisterKey(host);
+            \\                    if (host.mShouldAdvertise) proxy.RegisterHost(host);
+            \\                    return true;
+            \\                }
+            \\                for (Service &service : host.mServices)
+            \\                {
+            \\                    if ((host.IsDeleted() || service.IsDeleted() || proxy.IsRegisteredOrRegistering(service)) &&
+            \\                        (!host.GetKeyLease() || proxy.IsKeyRegisteredOrRegistering(service))) continue;
+            \\                    if (!microzig_room(true)) return true;
+            \\                    proxy.DecideToAdvertise(service, host.IsDeleted(), !host.GetKeyLease());
+            \\                    proxy.UpdateAdvIdRangeOn(host);
+            \\                    if (service.mShouldRegisterKey) proxy.RegisterKey(service);
+            \\                    if (service.mShouldAdvertise) proxy.RegisterService(service);
+            \\                    return true;
+            \\                }
+            \\            }
+            \\            return false;
+            \\        });
+            },
+            .{ .old = "    if (!aUnregisterKey && !IsKeyRegisteredOrRegistering(aEntry))", .new =
+            \\    // Only removals reach the update path during recovery.
+            \\    if (microzig_recovering(&GetInstance()))
+            \\    {
+            \\        if (!aUnregisterEntry && !aEntry.IsDeleted() && aEntry.mShouldAdvertise)
+            \\        {
+            \\            aEntry.mShouldAdvertise = false;
+            \\            aEntry.mAdvId = kInvalidRequestId;
+            \\        }
+            \\        return;
+            \\    }
+            \\    if (!aUnregisterKey && !IsKeyRegisteredOrRegistering(aEntry))
+            },
+
+            // Lease expiry can interrupt a deferred probe. Cancel its ID too.
+            .{ .old = "aHost.mShouldAdvertise = aHost.mIsRegistered;", .new = "aHost.mShouldAdvertise = IsRegisteredOrRegistering(aHost);" },
+            .{ .old = "service.mShouldAdvertise = service.mIsRegistered;", .new = "service.mShouldAdvertise = IsRegisteredOrRegistering(service);" },
+            .{ .old = "aService.mShouldAdvertise = aService.mIsRegistered;", .new = "aService.mShouldAdvertise = IsRegisteredOrRegistering(aService);" },
+            // A stop during probing invalidates pending KEY IDs too.
+            .{ .old = "        if (service.mIsKeyRegistered)\n        {\n            UnregisterKey(service);", .new = "        if (IsKeyRegisteredOrRegistering(service))\n        {\n            UnregisterKey(service);" },
+            .{ .old = "    if (aHost.mIsKeyRegistered)\n    {\n        UnregisterKey(aHost);", .new = "    if (IsKeyRegisteredOrRegistering(aHost))\n    {\n        UnregisterKey(aHost);" },
+
+            .{ .old = "#include \"srp_advertising_proxy.hpp\"", .new = "#include \"net/srp_advertising_proxy.hpp\"\nextern \"C\" bool microzig_recovering(otInstance *);\nextern \"C\" bool microzig_room(bool);\nextern \"C\" void microzig_service_no_buffer(otInstance *);\nextern \"C\" void microzig_retry_registration(otInstance *, unsigned, bool (*)(otInstance *));" },
+            .{ .old = "    VerifyOrExit(mState == kStateRunning);\n\n    advPtr = AdvInfo::Allocate(aHost, aMetadata, mAdvTimeout);\n    VerifyOrExit(advPtr != nullptr);", .new =
+            \\    // A pending commit can change the set of omitted services. Let
+            \\    // the client retry after it commits, before touching either host.
+            \\    for (const AdvInfo &pending : mAdvInfoList)
+            \\    {
+            \\        if (aHost.Matches(pending.mHost.GetFullName()))
+            \\        {
+            \\            Get<Server>().CommitSrpUpdate(kErrorNoBufs, aHost, aMetadata);
+            \\            return;
+            \\        }
+            \\    }
+            \\    VerifyOrExit(mState == kStateRunning);
+            \\    advPtr = AdvInfo::Allocate(aHost, aMetadata, mAdvTimeout);
+            \\    if (!advPtr)
+            \\    {
+            \\        Get<Server>().CommitSrpUpdate(kErrorNoBufs, aHost, aMetadata);
+            \\        return;
+            \\    }
+            },
+        });
+
+        const sample = features.multiple and features.sample_heap;
+        if (sample) code.addCMacro("MICROZIG_HEAP_TEST", "1");
+        if (sample or features.cli) {
+            code.addCMacro("MICROZIG_HEAP_STATS", "1");
+            const sampler = if (sample)
+                "extern \"C\" void microzig_heap_sample(unsigned, unsigned);"
+            else
+                "static unsigned lowest = ~0u;\n" ++
+                    "static void microzig_heap_sample(unsigned free, unsigned) { if (free < lowest) lowest = free; }\n" ++
+                    "extern \"C\" unsigned microzig_lowest_heap() { return lowest; }";
+            core_files = edit_core_source(b, code, sources.upstream, core_files, "utils/heap.cpp", &.{
+                .{ .old = "    mMemory.mFreeSize -= curr->GetSize();", .new =
+                \\    mMemory.mFreeSize -= curr->GetSize();
+                \\    microzig_heap_sample(mMemory.mFreeSize, size);
+                },
+                .{ .old = "    VerifyOrExit(curr->IsFree());", .new = "    VerifyOrExit(curr->IsFree(), microzig_heap_sample(0, 0));" },
+                .{
+                    .old = "#include \"heap.hpp\"",
+                    .new = b.fmt("#include \"utils/heap.hpp\"\n{s}", .{sampler}),
+                },
+            });
+        }
+        // Guard allocation passes before changing registration or cache state.
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "net/mdns.cpp", &.{
+            .{ .old = "void Core::ServiceEntry::Register(const Key &aKey, const Callback &aCallback)\n{\n    Entry::Register(aKey, aCallback);", .new =
+            \\void Core::ServiceEntry::Register(const Key &aKey, const Callback &aCallback)
+            \\{
+            \\    Entry::Register(aKey, aCallback);
+            \\    UpdateServiceTypes();
+            },
+            .{ .old = "    aIterator.mSubTypeArray.Free();", .new =
+            \\    aIterator.mSubTypeArray.Free();
+            \\    if (!mSubTypes.IsEmpty())
+            \\    {
+            \\        SuccessOrExit(error = aIterator.mSubTypeArray.ReserveCapacity(mSubTypes.CountAllEntries()));
+            \\    }
+            },
+
+            .{ .old = "            AppendPtrRecordTo(response, kAnswerSection, &subType);", .new = "            ++appended;\n            AppendPtrRecordTo(response, kAnswerSection, &subType);" },
+            .{ .old = "    for (SubType &subType : mSubTypes)\n    {\n        if (subType.mPtrRecord.ShouldAppendTo(aContext))", .new =
+            \\    // Removed subtypes remain until their goodbye announcements finish.
+            \\    // Leave unsent records pending for DetermineNextFireTime().
+            \\    unsigned appended = 0;
+            \\    for (SubType &subType : mSubTypes)
+            \\    {
+            \\        if (appended == 8) break;
+            \\        if (subType.mPtrRecord.ShouldAppendTo(aContext))
+            },
+            .{ .old = "    VerifyOrExit(aEnable != mIsEnabled);", .new =
+            \\    VerifyOrExit(aEnable != mIsEnabled);
+            \\    VerifyOrExit(!aEnable || mLocalHost.GetName() != nullptr, error = kErrorNoBufs);
+            },
+            .{ .old = "    if (aName == nullptr)\n    {\n        GenerateName();", .new =
+            \\    if (aName == nullptr)
+            \\    {
+            \\        VerifyOrExit(microzig_room(false), microzig_service_no_buffer(&GetInstance()); error = kErrorNoBufs);
+            \\        GenerateName();
+            },
+
+            // Processing an event now invalidates the old address arrays.
+            // Remove-all must not iterate them across a synchronous update.
+            .{ .old = "    for (const Ip6::Address &address : mIp4Addresses)\n    {\n        HandleAddressEvent(address, /* aAdded */ false, aInfraIfIndex);\n    }\n\n    for (const Ip6::Address &address : mIp6Addresses)\n    {\n        HandleAddressEvent(address, /* aAdded */ false, aInfraIfIndex);\n    }", .new =
+            \\    while (!mIp4Addresses.IsEmpty()) HandleAddressEvent(mIp4Addresses[0], false, aInfraIfIndex);
+            \\    while (!mIp6Addresses.IsEmpty()) HandleAddressEvent(mIp6Addresses[0], false, aInfraIfIndex);
+            },
+            .{ .old = "    if (!mEventTimer.IsRunning())\n    {\n        mEventTimer.Start(kGuardTimeToProcessAddrEvents);\n    }", .new =
+            \\    HandleEventTimer();
+            },
+
+            // Both A and AAAA stage one datagram. Commit applies flushes and goodbyes before this
+            // insertion, so record order cannot hide a freed slot.
+            .{ .old = "            mCommittedEntries.Push(*newEntry.Release());", .new =
+            \\            if (mCommittedEntries.CountAllEntries() < 16)
+            \\                mCommittedEntries.Push(*newEntry.Release());
+            },
+            before("    EntryContext context(GetInstance(), TxMessage::kMulticastResponse);", "    if (Get<MessagePool>().GetFreeBufferCount() < kPassBuffers) { mEntryTimer.Start(20); return; }"),
+            // Both the cursor and the last returned names borrow cache entries.
+            .{ .old = "Core::Iterator *Core::AllocateIterator(void) { return EntryIterator::Allocate(GetInstance()); }", .new =
+            \\Core::Iterator *Core::AllocateIterator(void)
+            \\{
+            \\    EntryIterator *iterator = EntryIterator::Allocate(GetInstance());
+            \\    if (iterator) ++mIteratorCount;
+            \\    return iterator;
+            \\}
+            },
+            .{ .old = "void Core::FreeIterator(Iterator &aIterator) { static_cast<EntryIterator &>(aIterator).Free(); }", .new =
+            \\void Core::FreeIterator(Iterator &aIterator)
+            \\{
+            \\    static_cast<EntryIterator &>(aIterator).Free();
+            \\    if (--mIteratorCount == 0 && (mDropPending || mExpiryPending)) mCacheTimer.Start(0);
+            \\}
+            },
+            before("    mBrowseCacheList.RemoveAndFreeAllMatching(expirationChecker);",
+                \\    mExpiryPending = mIteratorCount != 0;
+                \\    if (!mExpiryPending)
+                \\    {
+            ),
+            .{ .old = "    mRecordCacheList.RemoveAndFreeAllMatching(expirationChecker);", .new =
+            \\    mRecordCacheList.RemoveAndFreeAllMatching(expirationChecker);
+            \\    }
+            },
+            before("    CacheContext      context(GetInstance());",
+                \\    if (mDropPending && !mIteratorCount) DropPassive();
+                \\    if (Get<MessagePool>().GetFreeBufferCount() < kPassBuffers) { mCacheTimer.Start(20); return; }
+                \\    CacheWalk walk(mWalkingCache);
+            ),
+            before("        rxMessagePtr->ProcessResponse();", "        CacheWalk walk(mWalkingCache);"),
+            .{ .old = "    error = cacheEntry->Add(aBrowserOrResolver);", .new =
+            \\    {
+            \\        CacheWalk walk(mWalkingCache);
+            \\        error = cacheEntry->Add(aBrowserOrResolver);
+            \\    }
+            },
+            before("        mCacheTimer.Stop();", "        mDropPending = mExpiryPending = false;"),
+            .{ .old = "    OwningList<RxMsgEntry> expiredEntries;", .new =
+            \\    OwningList<RxMsgEntry> expiredEntries;
+            \\    if (Get<MessagePool>().GetFreeBufferCount() < kPassBuffers) { mTimer.Start(20); return; }
+            },
+            .{ .old = "    rxMessagePtr.Reset(RxMessage::AllocateAndInit(GetInstance(), messagePtr, aIsUnicast, aSenderAddress));", .new =
+            \\    {
+            \\        auto admitted = [&]() {
+            \\            if (!microzig_pending(&GetInstance()) && CanGrow(nullptr, true)) return true;
+            \\            Header header;
+            \\            uint16_t cursor = aMessage.GetOffset();
+            \\            if (!Instance::GetHeap().HasRoom(kRecovery, Utils::Heap::kLargestReceived) || aMessage.Read(cursor, header) != kErrorNone) return false;
+            \\            if (header.GetType() == Header::kTypeQuery)
+            \\                return !header.IsTruncationFlagSet() && header.GetQuestionCount() != 0;
+            \\            cursor += sizeof(header);
+            \\            for (unsigned i = header.GetQuestionCount(); i; --i)
+            \\            {
+            \\                if (Name::ParseName(aMessage, cursor) != kErrorNone) return false;
+            \\                cursor += sizeof(Dns::Question);
+            \\            }
+            \\            for (unsigned i = header.GetAnswerCount() + header.GetAuthorityRecordCount() + header.GetAdditionalRecordCount(); i; --i)
+            \\            {
+            \\                ResourceRecord rr;
+            \\                if (Name::ParseName(aMessage, cursor) != kErrorNone ||
+            \\                    aMessage.Read(cursor, rr) != kErrorNone || rr.GetTtl() != 0) return false;
+            \\                cursor += rr.GetSize();
+            \\            }
+            \\            return true;
+            \\        };
+            \\        if (Get<MessagePool>().GetFreeBufferCount() < kPassBuffers || !admitted())
+            \\        {
+            \\            microzig_service_no_buffer(&GetInstance());
+            \\            return;
+            \\        }
+            \\    }
+            \\    rxMessagePtr.Reset(RxMessage::AllocateAndInit(GetInstance(), messagePtr, aIsUnicast, aSenderAddress));
+            },
+            .{ .old = "        entry = MsgEntry::Allocate();\n        OT_ASSERT(entry != nullptr);", .new =
+            \\        entry = MsgEntry::Allocate();
+            \\        if (!entry) return; // Optional loopback history for an already sent packet.
+            },
+            before("        AppendKnownAnswer(aQuery, ptrEntry, aNow);", "        if (aQuery.SelectMessageFor(kQuestionSection).GetLength() + aQuery.SelectMessageFor(kAnswerSection).GetLength() >= 1100) break;"),
+
+            .{ .old = "    error = Register<HostEntry>(aHost, aRequestId, aCallback);", .new =
+            \\    VerifyOrExit(mIsEnabled, error = kErrorInvalidState);
+            \\    VerifyOrExit(aHost.mAddressesLength <= 8, microzig_service_no_buffer(&GetInstance()); error = kErrorNoBufs);
+            \\    error = Register<HostEntry>(aHost, aRequestId, aCallback);
+            },
+            .{ .old = "    error = Register<ServiceEntry>(aService, aRequestId, aCallback);", .new =
+            \\    VerifyOrExit(mIsEnabled, error = kErrorInvalidState);
+            \\    VerifyOrExit(strlen(aService.mServiceType) <= 80 &&
+            \\                 strlen(aService.mHostName ? aService.mHostName : mLocalHost.GetName()) <= 80 &&
+            \\                 aService.mTxtDataLength <= 512 && aService.mSubTypeLabelsLength <= 8, microzig_service_no_buffer(&GetInstance()); error = kErrorNoBufs);
+            \\    error = Register<ServiceEntry>(aService, aRequestId, aCallback);
+            },
+            .{ .old = "    error = IsKeyForService(aKey) ? Register<ServiceEntry>(aKey, aRequestId, aCallback)", .new =
+            \\    VerifyOrExit(mIsEnabled, error = kErrorInvalidState);
+            \\    VerifyOrExit(aKey.mKeyDataLength <= 128, microzig_service_no_buffer(&GetInstance()); error = kErrorNoBufs);
+            \\    error = IsKeyForService(aKey) ? Register<ServiceEntry>(aKey, aRequestId, aCallback)
+            },
+            .{ .old = "    if (cacheEntry == nullptr)\n    {\n        cacheEntry = CacheType::AllocateAndInit(GetInstance(), aBrowserOrResolver);", .new =
+            \\    VerifyOrExit(!cacheEntry || !cacheEntry->FindCallbackMatching(ResultCallback(aBrowserOrResolver.mCallback)),
+            \\                 error = kErrorAlready);
+            \\    {
+            \\        bool freed = false;
+            \\        const bool passive = cacheEntry && !cacheEntry->IsActive();
+            \\        VerifyOrExit(!microzig_pending(&GetInstance()) && CanGrow(&freed),
+            \\                     microzig_service_no_buffer(&GetInstance()); error = kErrorNoBufs);
+            \\        if (freed && passive) cacheEntry = nullptr;
+            \\    }
+            \\    if (cacheEntry == nullptr)
+            \\    {
+            \\        cacheEntry = CacheType::AllocateAndInit(GetInstance(), aBrowserOrResolver);
+            },
+
+            .{ .old = "        SuccessOrAssert(aAddrArray.ReserveCapacity(addrCount));", .new =
+            \\        if (aAddrArray.ReserveCapacity(addrCount) != kErrorNone) return;
+            },
+            .{ .old = "        SuccessOrAssert(mName.Set(aName));", .new = "        error = mName.Set(aName);" },
+            .{ .old = "    SuccessOrAssert(mName.Set(name));", .new =
+            \\    IgnoreError(mName.Set(name));
+            },
+            .{ .old = "    // We process record types in a specific order to ensure correct", .new =
+            \\    if (mRecordCounts.GetFor(kAnswerSection) + mRecordCounts.GetFor(kAdditionalDataSection) >
+            \\        (Get<Core>().mRecordCacheList.IsEmpty() ? 12 : 8))
+            \\        return microzig_service_no_buffer(&GetInstance());
+            \\    // We process record types in a specific order to ensure correct
+            },
+            .{ .old = "RegisterLogModule(\"MulticastDns\");", .new =
+            \\RegisterLogModule("MulticastDns");
+            \\
+            \\extern "C" void microzig_service_no_buffer(otInstance *);
+            \\// Probe and reply can coexist. Each has a main and extra chain.
+            \\// Send copies the extra chain before handing off the message.
+            \\// A service contributes at most 512 TXT + 128 KEY + 8*80
+            \\// subtype PTRs + 8*28 addresses + 240 name bytes + 304
+            \\// bytes of headers, pointers and NSEC. Cap pending goodbyes too.
+            \\// Four heads plus 60 continuations of at least 120 bytes cover
+            \\// three 2 KiB entries (probe, reply, candidate or copy) with 1056
+            \\// bytes for rounding, the legacy question and headers.
+            \\static constexpr unsigned kPassBuffers = 64;
+            \\
+            \\#if defined(MICROZIG_HEAP_STATS)
+            \\extern "C" unsigned microzig_heap_capacity() { return Instance::GetHeap().GetCapacity(); }
+            \\extern "C" unsigned microzig_free_heap() { return Instance::GetHeap().GetFreeSize(); }
+            \\#endif
+            \\// 12 KiB recovery + 10152 bytes for one pass + 2272 for local records.
+            \\static constexpr size_t kGrowth   = 24712;
+            \\static constexpr size_t kRecovery = 12288;
+            \\
+            \\extern "C" bool microzig_room(bool recovery)
+            \\{
+            \\    return Instance::GetHeap().HasRoom(recovery ? kRecovery : kGrowth);
+            \\}
+            \\
+            \\// A callback can synchronously start another resolver or register a service.
+            \\struct CacheWalk
+            \\{
+            \\    explicit CacheWalk(bool &aFlag) : flag(aFlag), saved(aFlag) { flag = true; }
+            \\    ~CacheWalk() { flag = saved; }
+            \\    bool &flag;
+            \\    bool saved;
+            \\};
+            \\
+            \\template <typename Type> void Core::DropPassive(OwningList<Type> &aList)
+            \\{
+            \\    Type *prev = nullptr;
+            \\    for (Type *entry = aList.GetHead(); entry; )
+            \\    {
+            \\        Type *next = entry->GetNext();
+            \\        if (entry->IsActive()) prev = entry;
+            \\        else aList.PopAfter(prev);
+            \\        entry = next;
+            \\    }
+            \\}
+            \\
+            \\void Core::DropPassive(void)
+            \\{
+            \\    mDropPending = false;
+            \\    DropPassive(mBrowseCacheList);
+            \\    DropPassive(mSrvCacheList);
+            \\    DropPassive(mTxtCacheList);
+            \\    DropPassive(mIp6AddrCacheList);
+            \\    DropPassive(mIp4AddrCacheList);
+            \\    DropPassive(mRecordCacheList);
+            \\}
+            \\
+            \\bool Core::CanGrow(bool *aFreed, bool aReceived)
+            \\{
+            \\    const uint16_t largest = aReceived ? Utils::Heap::kLargestReceived : Utils::Heap::kLargestInPass;
+            \\
+            \\    if (Instance::GetHeap().HasRoom(kGrowth, largest)) return true;
+            \\    if (!mIsEnabled) return false;
+            \\    if (mWalkingCache || mIteratorCount)
+            \\    {
+            \\        mDropPending = true;
+            \\        if (!mIteratorCount) mCacheTimer.Start(0);
+            \\        return false;
+            \\    }
+            \\    size_t before = Instance::GetHeap().GetFreeSize();
+            \\    DropPassive();
+            \\    if (aFreed) *aFreed = Instance::GetHeap().GetFreeSize() > before;
+            \\    return Instance::GetHeap().HasRoom(kGrowth, largest);
+            \\}
+            },
+            .{ .old = "(GetState() == kRegistered) && mPtrRecord.CanAnswer()", .new = "(GetState() == kRegistered || GetState() == kProbing) && mPtrRecord.CanAnswer()" },
+            .{ .old = "    VerifyOrExit(mRxMsgEntries.CountAllEntries() < kMaxRxMsgEntries);", .new =
+            \\    VerifyOrExit(mRxMsgEntries.CountAllEntries() < kMaxRxMsgEntries, microzig_service_no_buffer(&GetInstance()));
+            },
+            .{ .old = "    VerifyOrExit(newEntry != nullptr);", .new =
+            \\    VerifyOrExit(newEntry != nullptr, microzig_service_no_buffer(&GetInstance()));
+            },
+            .{ .old = "    VerifyOrExit(mRxMessages.CountAllEntries() < kMaxNumMessagesPerEntry);", .new =
+            \\    VerifyOrExit(mRxMessages.CountAllEntries() < kMaxNumMessagesPerEntry, microzig_service_no_buffer(&GetInstance()));
+            },
+            .{ .old = "    SuccessOrExit(error = mQuestions.ReserveCapacity(mRecordCounts.GetFor(kQuestionSection)));", .new =
+            \\    VerifyOrExit(mRecordCounts.GetFor(kQuestionSection) <= 16 &&
+            \\                 mQuestions.ReserveCapacity(mRecordCounts.GetFor(kQuestionSection)) == kErrorNone,
+            \\                 microzig_service_no_buffer(&GetInstance()); error = kErrorNoBufs);
+            },
+            .{ .old = "    VerifyOrExit(mServicesPtr.CanAnswer());", .new =
+            \\    bool active = false;
+            \\    for (const ServiceEntry &entry : Get<Core>().mServiceEntries)
+            \\        if (entry.GetState() == Entry::kRegistered && entry.mIsAddedInServiceTypes && Matches(entry.mServiceType)) active = true;
+            \\    VerifyOrExit(active && mServicesPtr.CanAnswer());
+            },
+            .{ .old = "void Core::ServiceType::HandleTimer(EntryContext &aContext)\n{", .new =
+            \\void Core::ServiceType::HandleTimer(EntryContext &aContext)
+            \\{
+            \\    bool active = false;
+            \\    for (const ServiceEntry &entry : Get<Core>().mServiceEntries)
+            \\        if (entry.GetState() == Entry::kRegistered && entry.mIsAddedInServiceTypes && Matches(entry.mServiceType)) active = true;
+            \\    if (!active) return;
+            },
+            .{
+                .old = "#include \"mdns.hpp\"",
+                .new = "#include \"net/mdns.hpp\"\nextern \"C\" bool microzig_pending(otInstance *);",
+            },
+        });
+        // Validate before SetEnabled writes either the mode or the index.
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "api/mdns_api.cpp", &.{
+            .{ .old = "bool otMdnsIsEnabled(otInstance *aInstance) { return AsCoreType(aInstance).Get<Dns::Multicast::Core>().IsEnabled(); }", .new =
+            \\extern "C" bool microzig_pending(otInstance *);
+            \\extern "C" void microzig_service_no_buffer(otInstance *);
+            \\static bool CanRegister(otInstance *instance)
+            \\{
+            \\    if (!otMdnsIsEnabled(instance) || (!microzig_pending(instance) && AsCoreType(instance).Get<Dns::Multicast::Core>().CanGrow())) return true;
+            \\    microzig_service_no_buffer(instance);
+            \\    return false;
+            \\}
+            \\bool otMdnsIsEnabled(otInstance *aInstance) { return AsCoreType(aInstance).Get<Dns::Multicast::Core>().IsEnabled(); }
+            },
+            .{ .old = "    return AsCoreType(aInstance).Get<Dns::Multicast::Core>().RegisterHost(*aHost, aRequestId, aCallback);", .new =
+            \\    if (!CanRegister(aInstance)) return OT_ERROR_NO_BUFS;
+            \\    return AsCoreType(aInstance).Get<Dns::Multicast::Core>().RegisterHost(*aHost, aRequestId, aCallback);
+            },
+            .{ .old = "    return AsCoreType(aInstance).Get<Dns::Multicast::Core>().RegisterService(*aService, aRequestId, aCallback);", .new =
+            \\    if (!CanRegister(aInstance)) return OT_ERROR_NO_BUFS;
+            \\    return AsCoreType(aInstance).Get<Dns::Multicast::Core>().RegisterService(*aService, aRequestId, aCallback);
+            },
+            .{ .old = "    return AsCoreType(aInstance).Get<Dns::Multicast::Core>().RegisterKey(*aKey, aRequestId, aCallback);", .new =
+            \\    if (!CanRegister(aInstance)) return OT_ERROR_NO_BUFS;
+            \\    return AsCoreType(aInstance).Get<Dns::Multicast::Core>().RegisterKey(*aKey, aRequestId, aCallback);
+            },
+            .{
+                .old = "    return AsCoreType(aInstance).Get<Dns::Multicast::Core>().SetEnabled(aEnable, aInfraIfIndex);",
+                .new = "    auto &infra = AsCoreType(aInstance).Get<BorderRouter::InfraIf>();\n" ++
+                    "    if (aEnable && (!infra.IsInitialized() || aInfraIfIndex != infra.GetIfIndex()))\n" ++
+                    "    {\n" ++
+                    "        return OT_ERROR_INVALID_ARGS;\n" ++
+                    "    }\n" ++
+                    "    return AsCoreType(aInstance).Get<Dns::Multicast::Core>().SetEnabled(aEnable, aInfraIfIndex);",
+            },
+        });
+    }
+    for (core_files) |file| {
         const source = if (features.border_router and std.mem.eql(u8, file, "border_router/rx_ra_tracker.cpp"))
             b.path("src/rx_ra_tracker.cpp")
         else
@@ -330,6 +1017,7 @@ fn configure_platform(
     options.addOption(bool, "cli", features.cli);
     options.addOption(bool, "csl", features.csl);
     options.addOption(bool, "border_router", features.border_router);
+    options.addOption(bool, "border_router_services", features.border_router_services);
     options.addOption(bool, "sha256_block", features.sha256_block);
     options.addOption(bool, "p256_multiply", features.p256_multiply);
     module.addOptions("openthread_options", options);
@@ -422,7 +1110,7 @@ fn configure_rcp(
         // This inactive provider includes the TLS and PSA headers before testing CRYPTO_LIB.
         if (std.mem.eql(u8, file, "crypto/crypto_platform_psa.cpp")) continue;
         const source = if (std.mem.eql(u8, file, "mac/sub_mac.cpp"))
-            edit_rcp_source(b, upstream, "src/core/mac/sub_mac.cpp", &.{
+            edit_upstream_source(b, upstream, "src/core/mac/sub_mac.cpp", &.{
                 .{ .old = "#include \"sub_mac.hpp\"", .new = "#include \"mac/sub_mac.hpp\"\nextern \"C\" bool microzig_ot_rcp_radio_available(otInstance *);" },
                 .{
                     .old = "exit:\n    SuccessOrAssert(error);\n    return error;\n}\n\nError SubMac::Disable",
@@ -452,7 +1140,7 @@ fn configure_rcp(
         const source = if (std.mem.eql(u8, file, "ncp_base.cpp"))
             rcp_ncp_base(b, upstream)
         else if (std.mem.eql(u8, file, "ncp_base_radio.cpp"))
-            edit_rcp_source(b, upstream, "src/ncp/ncp_base_radio.cpp", &.{
+            edit_upstream_source(b, upstream, "src/ncp/ncp_base_radio.cpp", &.{
                 .{ .old = "#include \"ncp_base.hpp\"", .new = "#include \"ncp/ncp_base.hpp\"\nextern \"C\" bool microzig_ot_rcp_radio_available(otInstance *);" },
                 .{ .old = "    frame = otLinkRawGetTransmitBuffer(mInstance);", .new = "    VerifyOrExit(microzig_ot_rcp_radio_available(mInstance), error = OT_ERROR_FAILED);\n    frame = otLinkRawGetTransmitBuffer(mInstance);" },
             })
@@ -475,7 +1163,7 @@ fn configure_rcp(
 const SourceEdit = struct { old: []const u8, new: []const u8 };
 
 fn rcp_changed_props(b: *std.Build, upstream: *std.Build.Dependency) std.Build.LazyPath {
-    return edit_rcp_source(b, upstream, "src/ncp/changed_props_set.cpp", &.{
+    return edit_upstream_source(b, upstream, "src/ncp/changed_props_set.cpp", &.{
         .{ .old = "#include \"changed_props_set.hpp\"", .new = "#include \"ncp/changed_props_set.hpp\"" },
         .{
             // A reset with TID zero reports its error through this set.
@@ -487,7 +1175,7 @@ fn rcp_changed_props(b: *std.Build, upstream: *std.Build.Dependency) std.Build.L
 }
 
 fn rcp_ncp_base(b: *std.Build, upstream: *std.Build.Dependency) std.Build.LazyPath {
-    return edit_rcp_source(b, upstream, "src/ncp/ncp_base.cpp", &.{
+    return edit_upstream_source(b, upstream, "src/ncp/ncp_base.cpp", &.{
         .{
             .old = "#include \"ncp_base.hpp\"",
             .new = "#include \"ncp/ncp_base.hpp\"\n" ++
@@ -558,14 +1246,36 @@ fn rcp_ncp_base(b: *std.Build, upstream: *std.Build.Dependency) std.Build.LazyPa
     });
 }
 
-fn edit_rcp_source(b: *std.Build, upstream: *std.Build.Dependency, file: []const u8, edits: []const SourceEdit) std.Build.LazyPath {
+fn before(comptime line: []const u8, comptime check: []const u8) SourceEdit {
+    return .{ .old = line, .new = check ++ "\n" ++ line };
+}
+
+fn edit_core_source(
+    b: *std.Build,
+    module: *std.Build.Module,
+    upstream: *std.Build.Dependency,
+    files: []const []const u8,
+    path: []const u8,
+    edits: []const SourceEdit,
+) []const []const u8 {
+    const index = for (files, 0..) |file, i| {
+        if (std.mem.eql(u8, file, path)) break i;
+    } else @panic("OpenThread core source missing");
+    module.addCSourceFile(.{
+        .file = edit_upstream_source(b, upstream, b.fmt("src/core/{s}", .{path}), edits),
+        .flags = cxx_flags,
+    });
+    return std.mem.concat(b.allocator, []const u8, &.{ files[0..index], files[index + 1 ..] }) catch @panic("out of memory");
+}
+
+fn edit_upstream_source(b: *std.Build, upstream: *std.Build.Dependency, file: []const u8, edits: []const SourceEdit) std.Build.LazyPath {
     const path = upstream.builder.root.joinString(b.graph.arena, file) catch @panic("out of memory");
-    var source = std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.graph.arena, .limited(128 * 1024)) catch |err|
-        std.debug.panic("reading RCP source: {t}", .{err});
+    var source = std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.graph.arena, .limited(256 * 1024)) catch |err|
+        std.debug.panic("reading OpenThread source: {t}", .{err});
     // A dependency upgrade must preserve each edited command or status.
     for (edits) |edit| {
-        const index = std.mem.indexOf(u8, source, edit.old) orelse @panic("RCP source changed");
-        if (std.mem.indexOf(u8, source[index + edit.old.len ..], edit.old) != null) @panic("ambiguous RCP source edit");
+        const index = std.mem.indexOf(u8, source, edit.old) orelse @panic("OpenThread source changed");
+        if (std.mem.indexOf(u8, source[index + edit.old.len ..], edit.old) != null) @panic("ambiguous OpenThread source edit");
         source = b.fmt("{s}{s}{s}", .{ source[0..index], edit.new, source[index + edit.old.len ..] });
     }
     return b.addWriteFiles().add(std.fs.path.basename(file), source);

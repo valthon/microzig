@@ -131,6 +131,7 @@ fn netif_init(ptr: [*c]c.netif) callconv(.c) c.err_t {
     nif.output_ip6 = c.ethip6_output;
     nif.mtu = 1500;
     nif.flags = c.NETIF_FLAG_BROADCAST | c.NETIF_FLAG_ETHARP | c.NETIF_FLAG_ETHERNET | c.NETIF_FLAG_MLD6;
+    if (openthread.border_router_services) nif.flags |= c.NETIF_FLAG_IGMP;
     @memcpy(&nif.hwaddr, &hal.radio.read_mac(.sta));
     nif.hwaddr_len = 6;
     c.netif_set_default(nif);
@@ -184,7 +185,7 @@ noinline fn attach_heap(heap: []align(16) u8) !void {
     try hal.radio.attach_shared_heap(&shared_heap);
 }
 
-pub fn setup(heap: []align(16) u8, stack_len: usize, priority: rtos.Priority, config: hal.radio.wifi.InitConfig, comptime service: ?fn (bool) void) !void {
+pub fn setup(heap: []align(16) u8, stack_len: usize, priority: rtos.Priority, config: hal.radio.wifi.InitConfig, comptime service: ?fn (bool) void, comptime interval_ms: u32) !void {
     const bottom = @intFromPtr(microzig.utilities.end_of_stack) - stack_len;
     if (bottom < @intFromPtr(&microzig_heap_start)) return error.MainStackOverlapsStaticRam;
     stack = .paint(bottom);
@@ -207,7 +208,7 @@ pub fn setup(heap: []align(16) u8, stack_len: usize, priority: rtos.Priority, co
     });
     _ = try rtos.spawn(allocator, struct {
         fn run(wifi_config: hal.radio.wifi.InitConfig) void {
-            station(wifi_config, service) catch |err| failure.store(@intFromError(err), .release);
+            station(wifi_config, service, interval_ms) catch |err| failure.store(@intFromError(err), .release);
         }
     }.run, .{config}, .{ .name = "station", .priority = priority, .stack_size = 6144 });
     try Startup.wait_for_driver(struct {
@@ -230,7 +231,7 @@ pub fn setup(heap: []align(16) u8, stack_len: usize, priority: rtos.Priority, co
     while (Startup.wait(initial.load(.acquire), now_us(), deadline)) rtos.sleep(.from_ms(10));
 }
 
-fn station(config: hal.radio.wifi.InitConfig, comptime service: ?fn (bool) void) !void {
+fn station(config: hal.radio.wifi.InitConfig, comptime service: ?fn (bool) void, comptime interval_ms: u32) !void {
     const allocator = shared_heap.heap.allocator();
     try wifi.init(allocator, config);
     const credentials: hal.radio.wifi.Config.Station = .{
@@ -284,7 +285,7 @@ fn station(config: hal.radio.wifi.InitConfig, comptime service: ?fn (bool) void)
             set_link(true);
             while (connected.load(.acquire) and wanted.load(.acquire) and !is_absent()) {
                 if (service) |poll| poll(true);
-                rtos.sleep(.from_ms(if (service != null) 1 else 10));
+                rtos.sleep(.from_ms(interval_ms));
             }
             set_link(false);
             if (service) |poll| poll(false);

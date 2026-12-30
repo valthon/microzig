@@ -117,3 +117,11 @@ Thread technology. Shipping a product requires its own assessment of those
 rights and of the Thread Group's certification and trademark requirements.
 This package makes no certification claim and uses no Thread certification
 mark. [OpenThread notice](https://github.com/openthread/openthread/blob/v2026.12.0/NOTICE)
+
+For the Thread border router module, set `.border_router = true` and
+`.border_router_services = true` on the OpenThread dependency. The latter
+selects the platform socket APIs supplied by the module. `.discovery_proxy`
+defaults to the value of `.border_router` and controls the DNS-SD discovery
+proxy in the services build. `.service_heap_kib` sets the size of the OpenThread
+heap of a services image, 48 KiB by default. The build refuses less than 28 KiB:
+no device could register. 40 KiB hold a Matter device in five fabrics.

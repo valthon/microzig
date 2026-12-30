@@ -120,6 +120,13 @@ pub fn sync_addresses(router: *Router) void {
 }
 
 pub fn send_to_mesh(router: *Router, bytes: []const u8) bool {
+    var info: ot.otBufferInfo = undefined;
+    ot_call(ot.otMessageGetBufferInfo, .{ router.instance, &info });
+    // One head for metadata, then 128 bytes less the link pointer per
+    // continuation. Keep a full mDNS pass free (kPassBuffers in mdns.cpp).
+    const data_bytes = 128 - @sizeOf(usize);
+    const packet_buffers = 1 + (bytes.len + data_bytes - 1) / data_bytes;
+    if (info.mFreeBuffers < 64 + packet_buffers) return false;
     const message = ot_call(ot.otIp6NewMessageFromBuffer, .{ router.instance, bytes.ptr, @as(u16, @intCast(bytes.len)), null }) orelse return false;
     // The C API takes ownership even when it returns an error.
     return ot_call(ot.otIp6Send, .{ router.instance, message }) == ot.OT_ERROR_NONE;

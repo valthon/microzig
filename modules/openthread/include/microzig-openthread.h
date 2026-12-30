@@ -1,8 +1,17 @@
 // The OpenThread C API an application sees as `openthread.c`.
 #include <openthread/instance.h>
 #include <openthread/border_routing.h>
+#include <openthread/border_agent.h>
+#include <openthread/border_agent_ephemeral_key.h>
+#include <openthread/dnssd_server.h>
+#include <openthread/srp_server.h>
 #include <openthread/netdata.h>
 #include <openthread/platform/infra_if.h>
+#include <openthread/platform/mdns_socket.h>
+#include <openthread/mdns.h>
+#include <openthread/platform/dns.h>
+#include <openthread/platform/udp.h>
+#include <openthread/random_crypto.h>
 #include <openthread/dataset.h>
 #include <openthread/commissioner.h>
 #include <openthread/dataset_ftd.h>
