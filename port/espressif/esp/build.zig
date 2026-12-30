@@ -1233,6 +1233,7 @@ pub fn build(b: *std.Build) void {
     reference_options.addOption(bool, "is_h2", false);
     for ([_][]const u8{
         "src/hal/rtos_fp_s31.zig",
+        "src/hal/clocks/rc_slow.zig",
         "src/hal/systimer_guard_logic.zig",
         "src/hal/radio/coex_lifecycle_mailbox.zig",
         "src/hal/radio/coex_reset_transaction.zig",

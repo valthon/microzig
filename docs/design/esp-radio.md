@@ -42,7 +42,9 @@ chip values. Standalone portable 802.15.4 also supports H2.
 **Acquire from a task.** Enable the RTOS and install the radio handler. Each acquire checks for
 the PLL CPU clock (C6 TRM v1.2 §8.2.4.4, as cited at `port/espressif/esp/src/hal/radio.zig:init`).
 The first starts the timer worker, installs a reserved PHY timer, sets up power and clocks, maps
-interrupts and calibrates the slow clock on C6. Coex startup registers the adapter and reserves
+interrupts and calibrates the slow clock. On C3 it also selects the RTC slow clock as the
+radio's low-power clock, which otherwise stays on RC_FAST divided by 256. Coex startup registers
+the adapter and reserves
 its scheme timer before calling pre-init, whose synchronous `setfn` takes the reservation.
 In a portable 802.15.4 coexistence image the common owner also acquires the arbiter clock before
 pre-init and verifies the vote after the blob returns. It keeps the gate through

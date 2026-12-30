@@ -8,6 +8,7 @@ const peripherals = microzig.chip.peripherals;
 const is_h2 = @import("../compatibility.zig").chip == .esp32_h2;
 const master = peripherals.I2C_ANA_MST;
 const companion = @import("../lp_companion_config.zig");
+const radio_slow_clock = @import("../clocks/radio_slow_clock.zig");
 
 inline fn guard_lp_clocks() void {
     if (comptime companion.enabled) @import("../lp_companion_hp.zig").require_hp_owned_lp_access();
@@ -244,7 +245,6 @@ var bb_clock_refs: u32 = 0;
 var phy_clock_refs: u32 = 0;
 var analog_clock_owned = false;
 var radio_calibrating = false;
-var slowclk_period: u32 = 0;
 var ieee802154_clocks_owned = false;
 const coex_enabled = microzig.options.hal.radio.radios.coexistence();
 const ClockUsers = @import("../radio/shared_clocks.zig").Users;
@@ -427,42 +427,8 @@ pub fn calibrate_slow_clock() error{SlowClockCalibrationTimeout}!void {
     const cs = if (companion.enabled) microzig.interrupt.enter_critical_section() else {};
     defer if (companion.enabled) cs.leave();
     guard_lp_clocks();
-    const timg = peripherals.TIMG0;
-    const time = @import("../time.zig");
-    const clocks = @import("../clocks.zig");
-    // Also stops the MWDT0 flash-boot protection that leaving reset re-arms.
-    @import("../timer.zig").Group.timg0.enable_clock();
-    const deadline = microzig.drivers.time.Deadline.init_relative(time.get_time_since_boot(), .from_ms(100));
-    if (timg.RTCCALICFG.read().RTC_CALI_START_CYCLING != 0) {
-        timg.RTCCALICFG2.modify(.{ .RTC_CALI_TIMEOUT_THRES = 1 });
-        while (timg.RTCCALICFG.read().RTC_CALI_RDY == 0 and timg.RTCCALICFG2.read().RTC_CALI_TIMEOUT == 0) {
-            if (deadline.is_reached_by(time.get_time_since_boot())) return error.SlowClockCalibrationTimeout;
-        }
-    }
-    const cycles = 1024;
-    timg.RTCCALICFG.modify(.{
-        .RTC_CALI_START_CYCLING = 0,
-        .RTC_CALI_START = 0,
-        .RTC_CALI_CLK_SEL = 0, // RC_SLOW, which also drives WIFI_LP_CLK.
-        .RTC_CALI_MAX = cycles,
-    });
-    timg.RTCCALICFG2.modify(.{ .RTC_CALI_TIMEOUT_THRES = cycles << 10 });
-    timg.RTCCALICFG.modify(.{ .RTC_CALI_START = 1 });
-    defer timg.RTCCALICFG.modify(.{ .RTC_CALI_START = 0 });
-    while (timg.RTCCALICFG.read().RTC_CALI_RDY == 0) {
-        if (timg.RTCCALICFG2.read().RTC_CALI_TIMEOUT != 0 or
-            deadline.is_reached_by(time.get_time_since_boot())) return error.SlowClockCalibrationTimeout;
-    }
-    const xtal_cycles: u64 = timg.RTCCALICFG1.read().RTC_CALI_VALUE;
-    if (xtal_cycles == 0) return error.SlowClockCalibrationTimeout;
-    const divider: u64 = (clocks.xtal_clk_freq / 1_000_000) * cycles;
-    slowclk_period = @intCast(((xtal_cycles << 19) + divider / 2 - 1) / divider);
-    LP_AON.STORE1.modify(.{ .LP_AON_STORE1 = slowclk_period });
-}
-
-/// RTC slow clock period in microseconds with 12 fractional bits.
-pub fn slowclk_cal() u32 {
-    return slowclk_period >> (19 - 12);
+    // RC_SLOW also drives WIFI_LP_CLK.
+    LP_AON.STORE1.modify(.{ .LP_AON_STORE1 = try radio_slow_clock.calibrate() });
 }
 
 pub const FallibleWriteError = Error || error{DrainTimeout};

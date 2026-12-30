@@ -1671,11 +1671,15 @@ Wi-Fi is initialized, including stop and STA-to-AP_STA changes; coexistence foll
 Calibration temporarily owns APB/BB/44M clocks too. FE clocks are never disabled. The analog
 I2C clock retains the SAR helpers' ownership after `analog.enable()`, so a later PHY stop
 does not require re-enabling analog helpers. Concurrent PHY/SAR register access is unsupported.
+C3 radio initialization clocks the radio's low-power timer from the RTC slow clock and measures
+that clock against XTAL using TIMG0 calibration (C3 TRM v1.4 §11.3.4), as ESP-IDF v6.1.1 does at
+boot. The Wi-Fi library uses the measured period during modem sleep. A calibration timeout returns
+`SlowClockCalibrationTimeout`.
 C6 radio initialization measures its RC_SLOW source against XTAL using TIMG0 calibration
 (C6 TRM v1.2 §14.3.6, registers 14.18–14.20), writes the resulting Q19 period to STORE1 and
 keeps its own copy for Wi-Fi. It never trusts a retained value from another application;
-calibration timeout returns `SlowClockCalibrationTimeout`. These lifecycle changes ran in the
-Wi-Fi runs above.
+calibration timeout returns `SlowClockCalibrationTimeout`. These C6 lifecycle changes ran in
+the Wi-Fi runs above.
 C6 startup follows ESP-IDF v6.0.2 `bootloader_init_mem`: it disables the HP_APM,
 LP_APM0 and LP_APM access-path filters and puts all implemented HP masters and the
 LP CPU in TEE mode (C6 TRM v1.2 §§16.3.1, 16.3.2.3, 16.4). This covers Wi-Fi M4

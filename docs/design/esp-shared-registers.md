@@ -127,6 +127,7 @@ other bits belong to the same owner), whose owner serialises its own calls.
 | `SYSTIMER.UNITn_LOAD*`, unit disable | unit n | `Unit.write`, `Unit.apply(.disabled)` | caller-owned: changing unit n while another context reads it breaks rule 7; `hal.time` never changes unit 0 after `init` |
 | SYSTIMER synthetic state and revolution count | unit n | `Unit.read`, `Unit.read_resident`, `Unit.read_or_fallback`, `Unit.read_extended`, the RTOS tick ISR's timeline fold (unit 0, rule 9); `Unit.write` resets the seed | section (rules 6 and 9) |
 | C3 `SYSTEM.PERIP_CLK_EN0/1`, `PERIP_RST_EN0/1` | every peripheral | `system` helpers from most peripherals' init; `usb_serial_jtag.zig`, `aes.zig` and `sha.zig` directly (already inside a section) | one section per helper call covering both words; `peripheral_reset` holds one section for set and clear (rule 2) |
+| C3 `SYSTEM.BT_LPCK_DIV_INT`, `BT_LPCK_DIV_FRAC` | the radio's low-power clock | `clocks/rc_slow.zig:select_for_c3_radio` | radio init's section |
 | C3 `SYSTEM.CPU_PERI_CLK_EN`, `CPU_PERI_RST_EN` | dedicated GPIO, assist-debug | `dedicated_gpio.zig` | section |
 | C6 and H2 `PCR.*_CONF` with several writers: `TIMERGROUPn_CONF` (timer, `clocks/sleep_c6.zig`, `clocks/sleep_h2.zig`), `MODEM_APB_CONF` (analog, `pmu_analog_c6.zig`), `SYSTIMER_FUNC_CLK_CONF` (each `Unit.apply`), `PARL_IO_CONF` (`parl_io.zig`), `TSENS_CLK_CONF` (temperature), `SARADC_CONF` (ADC, temperature, sleep, `write_bit`), `AES_CONF`, `SHA_CONF`, `DS_CONF`, `HMAC_CONF`, on the H2 `ECDSA_CONF` (`aes.zig`, `sha.zig`, `rsa.zig`, `ecc.zig`; `radio/ieee802154/ack_aes.zig`, from the ACK ISR) | one peripheral, several modules | `write_bit` and direct `.modify` | section in `write_bit` (and `peripheral_reset`'s pulse), and at each direct writer not already inside one. `ecc.zig` needs none for `ECDSA_CONF`: every writer of that register only clears `ECDSA_RST_EN`. The owner of the RSA engine alone writes `RSA_CONF` ([ESP RSA accelerator](esp-rsa.md)) |
 | H2 `PCR.SEC_CONF` (crypto clock source) | peripheral-wide clock configuration | `clocks/esp32_h2.zig:Config.apply`, `clocks/sleep_h2.zig` | the section both hold, which also covers their check that no task owns ECC or RSA |
@@ -148,7 +149,8 @@ callers in `sleep_c6.zig` and `clocks/sleep_c6.zig:Saved.restore`),
 the sleep paths), `wdt.zig:C6_SleepGuard`. `analog/esp32_c6.zig:write_mask` holds its own section.
 
 Caller-owned: the slow-clock calibration sequence on `TIMG0.RTCCALICFG*`, run by
-`analog/esp32_c6.zig:calibrate_slow_clock` during radio init and by sleep entry. Radio init sets
+`clocks/radio_slow_clock.zig:calibrate` during radio init (C3 and C6) and by
+`clocks/sleep_c6.zig:calibrate` during C6 sleep entry. On C6, radio init sets
 a calibration-in-progress flag before releasing its clock setup section. `sleep_blocked`
 checks the flag, and radio init clears it when calibration returns or fails.
 Not shared, so unchanged: `LP_AON.STORE1` (one 32-bit field);
