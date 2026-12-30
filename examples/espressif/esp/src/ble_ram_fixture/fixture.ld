@@ -9,8 +9,11 @@ MEMORY
 SECTIONS
 {
   .flash.rodata : { KEEP(*(.flash.rodata*)) *(.rodata*) *(.srodata*) } > IROM
-  .flash.text : { *(.text*) } > IROM
+  .flash.vendor_strings : { *(.vendor_string) } > IROM
+  .flash.text : { __wifi_flash_start = DEFINED(missing_wifi_bounds) ? 0 : .; *(.wifislpiram.*)
+    __wifi_flash_end = DEFINED(missing_wifi_bounds) ? 0 : .; *(.text*) } > IROM
   .ram.ieee802154.coex : { KEEP(*(.ram.ieee802154.coex)) } > IRAM
+  .ram.ieee802154.const : { KEEP(*(.paired_constant)) } > IRAM
   .ram.text : { KEEP(*(.ram_text.decoded)) KEEP(*(.ram_text)) } > IRAM
   .unexpected : { KEEP(*(.unexpected)) } > IRAM
   .orphan_irom : { KEEP(*(.orphan_irom)) } > IROM

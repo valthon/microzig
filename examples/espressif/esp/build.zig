@@ -1728,7 +1728,7 @@ pub fn build(b: *std.Build) void {
     });
     @TypeOf(esp).paired_ram_fixtures(b, b.path("src"), mz_dep.path("port/espressif/esp/tools/ble_ram_layout.zig"), ram_placement_checker, &.{ test_step, ram_placement_step });
     for (std.enums.values(Case)) |case| {
-        if (case == .wifi_arbitration_flash or case == .wifi_table_flash or case == .missing_hci_drop_aliases) continue;
+        if (case == .wifi_arbitration_flash or case == .wifi_table_flash or case == .missing_hci_drop_aliases or case == .masked_sleep_call or case == .preloaded_vendor_string or case == .masked_vendor_string or case == .missing_radio_irq or case == .missing_wifi_bounds) continue;
         const options = b.addOptions();
         options.addOption(Case, "case", case);
         const fixture = b.addExecutable(.{
@@ -2576,7 +2576,7 @@ fn add_openthread_wifi_image(
         const desc = target_enum.get_target_desc(mb);
         const fw = mb.add_firmware(.{
             .name = b.fmt("{s}_{s}", .{ desc.prefix, name }),
-            .target = mb.ports.esp.with_portable_ieee802154_coex(desc.target),
+            .target = mb.ports.esp.with_portable_ieee802154_coex_options(desc.target, .{ .power_save = routing, .receive = routing }),
             .optimize = optimize,
             .root_source_file = b.path("src/" ++ name ++ ".zig"),
         });
