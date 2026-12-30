@@ -1,3 +1,4 @@
+#include "flash.h"
 #include "upload.h"
 
 // Word positions in a UF2 block (https://github.com/microsoft/uf2).
@@ -30,10 +31,13 @@ void upload_init(struct upload *u) {
     u->complete = false;
 }
 
+// The flash operations here take no deadline: a controller that stays busy ends in the
+// watchdog reset.
+
 // The image area counts as empty from here until the first page is programmed.
 static bool begin(struct upload *u, uint32_t total) {
     u->total = 0;
-    if (!flash_erase(IMAGE_BASE))
+    if (!flash_erase(IMAGE_BASE, 0, 0))
         return false;
     u->received = 0;
     u->has_first_page = false;
@@ -47,8 +51,8 @@ static bool finish(struct upload *u) {
     u->total = 0;
     if (!u->has_first_page)
         return false;
-    if (!flash_program(IMAGE_BASE, u->first_page)) {
-        flash_erase(IMAGE_BASE);
+    if (!flash_program(IMAGE_BASE, u->first_page, 0, 0)) {
+        flash_erase(IMAGE_BASE, 0, 0);
         return false;
     }
     u->complete = true;
@@ -103,7 +107,7 @@ enum upload_result upload_sector(struct upload *u, const uint32_t *sector, uint3
         for (uint32_t i = 0; i < PAGE_WORDS; i++)
             u->first_page[i] = data[i];
         u->has_first_page = true;
-    } else if (!flash_erase(address) || !flash_program(address, data)) {
+    } else if (!flash_erase(address, 0, 0) || !flash_program(address, data, 0, 0)) {
         return UPLOAD_FAILED;
     }
     u->last_ms = now_ms;

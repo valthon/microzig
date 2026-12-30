@@ -1,6 +1,7 @@
 // USB side of the loader: a polled USBD driver and a mass storage device with a
 // synthesized FAT16 volume. Derived from wch-uf2, see README.md.
 
+#include "flash.h"
 #include "hardware.h"
 #include "info.h"
 #include "upload.h"
@@ -481,6 +482,9 @@ static void wait_ms(uint32_t ms) {
     while (R32_STK_CNTL - start < ms * TICKS_PER_MS) {}
 }
 
+// The loader runs at 96 MHz from here on.
+const uint32_t flash_reset_kilopolls = FLASH_RESET_KILOPOLLS_LOADER;
+
 __attribute__((noreturn)) static void leave(void) {
     // Let the host finish with the status it collected.
     wait_ms(50);
@@ -491,6 +495,8 @@ __attribute__((noreturn)) static void leave(void) {
 }
 
 __attribute__((noreturn)) void usb_run(void) {
+    // Nothing zeroes the loader's RAM, and an image keeps all of it until loader mode.
+    flash_launched = false;
     // PLL setup: system clock 96 MHz
     R32_EXTEN_CTR |= (1 << 4);  // HSI to the PLL undivided
     R32_RCC_CFGR0 = (R32_RCC_CFGR0 & ~0xff0000) | (0b01101000 << 16);

@@ -4,10 +4,24 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "flash.h"
 #include "policy.h"
 
 #define REG(address) (*(volatile uint32_t *)(address))
 #define REG16(address) (*(volatile uint16_t *)(address))
+
+// flash.c reaches the hardware through these, so that the host tests can stand in for it.
+#ifdef HOST_IO
+uint32_t io_read32(volatile uint32_t *address);
+void io_write32(volatile uint32_t *address, uint32_t value);
+uint16_t io_read16(volatile uint16_t *address);
+void io_write16(volatile uint16_t *address, uint16_t value);
+#else
+static inline uint32_t io_read32(volatile uint32_t *address) { return *address; }
+static inline void io_write32(volatile uint32_t *address, uint32_t value) { *address = value; }
+static inline uint16_t io_read16(volatile uint16_t *address) { return *address; }
+static inline void io_write16(volatile uint16_t *address, uint16_t value) { *address = value; }
+#endif
 
 // IWDG registers take halfword accesses (CH32FV2x_V3xRM Table 7-1).
 #define R16_IWDG_CTLR       REG16(0x40003000)
@@ -64,8 +78,7 @@ static inline void watchdog_feed(void) {
 
 __attribute__((noreturn)) static inline void reset_with_request(uint32_t request) {
     R16_BKP_DATAR10 = request;
-    R32_PFIC_CFGR = 0xbeef0080;
-    while (1) { __asm__ volatile(""); }
+    flash_reset();
 }
 
 __attribute__((noreturn)) void usb_run(void);
