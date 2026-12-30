@@ -4,6 +4,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const calibration = @import("calibration.zig");
 const clocks = @import("clocks.zig");
+const power_holds = @import("power_holds.zig");
 const time = @import("time.zig");
 const Pin = @import("gpio.zig").Pin;
 const usb = microzig.core.usb;
@@ -242,6 +243,9 @@ pub fn Device(comptime IO: type, comptime config: Config) type {
         pub fn init(self: *Self) Error!void {
             assert(self.phase == .off or self.phase == .stopped);
             self.phase = .stopped;
+            // The clock stops there, and with it the bus.
+            self.io.prevent_standby();
+            errdefer self.io.allow_standby();
             // ER 1.5.1: a register access without the bus clock can stop the bus.
             try self.io.open_clocks();
             try self.set_up();
@@ -292,6 +296,7 @@ pub fn Device(comptime IO: type, comptime config: Config) type {
             self.control = .{ .detach = true };
             self.io.write_control(self.control);
             self.io.delay_us(detach_us);
+            self.io.allow_standby();
         }
 
         /// Gives the host some frames to finish its last request, then calls `stop`. Call it in the dispatch
@@ -363,6 +368,7 @@ pub fn Device(comptime IO: type, comptime config: Config) type {
             self.set_up() catch {
                 self.phase = .stopped;
                 if (config.dispatch == .interrupt) self.io.disable_line();
+                self.io.allow_standby();
                 return;
             };
             self.reset_core(controller);
@@ -946,6 +952,14 @@ fn Registers(comptime config: Config) type {
         /// DS 32.8.5 and 32.14.
         descriptors: [count][2]Generated.DEVICE_DESC_BANK align(4) = undefined,
         buffers: [count][2][max_packet]u8 align(4) = undefined,
+
+        fn prevent_standby(_: *IO) void {
+            power_holds.hold(.usb);
+        }
+
+        fn allow_standby(_: *IO) void {
+            power_holds.release(.usb);
+        }
 
         fn open_clocks(_: *IO) clocks.Error!void {
             if (comptime clocks.config.source != .dfll48m_usb)

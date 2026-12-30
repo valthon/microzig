@@ -32,6 +32,8 @@
 | `watchdog_self_test` checks the watchdog's times and resets, and the reset cause | yes | no |
 | `rtc_self_test` checks the RTC's count, alarm and calibration, and that the date outlives resets | yes | no |
 | `sleep_self_test` checks that the CPU wakes from Idle 0 on time and that no interrupt is slept over | yes | no |
+| `standby_self_test` checks the same for Standby, and that `hal.time` is right after it | yes | no |
+| `standby_driver_self_test` uses the drivers before and after a standby, and asks for one while they work | yes | no |
 | `usb_self_test` and `usb_self_test_interrupt` check the USB driver, polled and in the interrupt, with a script on the host | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
@@ -107,6 +109,8 @@ The first four bytes name the test:
 - `WD21`: watchdog
 - `RT21`: RTC
 - `LP21`: sleep (low power)
+- `SB21`: standby
+- `SD21`: drivers and the standby
 - `US21`: USB
 
 ### Self-test console
@@ -127,13 +131,15 @@ the board opens the drive. `spi_flash_self_test` first puts back what it has cha
 
 `console` in the answer is the mode of the test:
 
-- `windows`: the console pauses while the test times something, and a command waits until then. All tests but the five
+- `windows`: the console pauses while the test times something, and a command waits until then. All tests but those
   below have this mode.
 - `live`: the console always answers. `watchdog_self_test` starts it after its measurements, about one and a half seconds
   after the start, and stops it before its first reset. So the script reports that the test no longer answers, or finds
   no port at all, and the result is in the record. `rtc_self_test` does the same from about five seconds after the start.
   `sleep_self_test` starts it for its last check, after about half a minute, and keeps it to the end.
-- `off`: there is no console. `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
+  `standby_self_test` starts it after about a minute, only until it has calibrated the RTC.
+- `off`: there is no console. `standby_driver_self_test` has none, because USB prevents a standby.
+  `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
   script](#usb-self-test). With `-Dself-test-clock=osc8m` no test has a console, because USB needs the other clock.
 
 Nothing answers if a test hangs with interrupts masked or in an interrupt handler. Then the watchdog ends it.
@@ -518,6 +524,51 @@ board is not on USB, and the LED stays dark. No check needs a host.
 Read the result as for the [watchdog self-test](#watchdog-self-test): slow blinks and a [record](#sleep-record) whose
 fail mask is zero, a fail mask that names the checks, or a [hang record](#hang-record). The test does not measure a
 current.
+
+## Standby self-test
+
+`standby_self_test` calls `power.sleep` with `.standby`. SysTick and all timers stand still then, so the RTC measures how
+long a sleep was:
+
+- Around a standby of a second the RTC, SysTick and TC4 are read. Only the RTC may have counted. The same with Idle 0 is
+  the control: there all three count.
+- An alarm, a time, the interrupt pin of the accelerometer and the watchdog's early warning each end a standby alone. A
+  wake line is tried at both levels, also next to a line with an edge.
+- An alarm, a sample of the accelerometer, a match of TC4 and the interrupt of SysTick come at one moment after another
+  while a call is about to stop the clocks. None may be slept over.
+- Sleeps until a time have many lengths. They may not end early, and `hal.time` may not be ahead of the RTC after them.
+- The accelerometer has an oscillator of its own. Five of its samples have to take as many ticks of the RTC in standby as
+  awake.
+- A standby begins at each moment after a feed of the watchdog, which must count on in it.
+- The date has to be there after a system reset request, and after a reset by the watchdog in a standby.
+- Then USB comes on, and must keep the sleep at Idle 0. The RTC is calibrated against the frames of the host, USB goes
+  off, and the sleeps until a time come once more.
+
+It takes one to two minutes until the drive opens. The board is on USB only for some seconds after the first minute, and
+the LED stays dark. No check needs a host, but without one the last sleeps have the rate from before. Let the board lie
+still, and do not press the reset button or disconnect the board before the blinks. Nothing may be connected to the pads A4
+and A5.
+
+Read the result as for the [watchdog self-test](#watchdog-self-test): slow blinks and a [record](#standby-record) whose
+fail mask is zero, a fail mask that names the checks, a [hang record](#hang-record), or an empty row if the run did not get
+to its end. A sleep whose own end never comes is ended by the early warning of the watchdog after about eight seconds, or
+by an alarm. If neither does, the watchdog resets the chip, and there is a hang record.
+
+At the end the test leaves a date, as the [RTC self-test](#rtc-self-test) does.
+
+## Standby driver self-test
+
+`standby_driver_self_test` uses I2C, SPI, DMA, the ADC, touch, an external interrupt, the UART, the audio output and the
+infrared transmitter, then again after each of ten standbys. Those that prevent a standby are off in it, the others stay
+on. After that it asks for a standby while DMA, I2C, the UART, the audio output, and the infrared transmitter and receiver
+work, and for one with a hold of the application and one that is too short. Each has to be an idle that names its reason,
+the transfer has to be whole, and the next standby has to work.
+
+It takes about ten seconds until the drive opens. The board is not on USB, and the LED stays dark. The test turns the
+amplifier of the speaker off. Nothing may touch the board or be connected to the pads A1, A4 and TX.
+
+Read the result as for the [watchdog self-test](#watchdog-self-test): slow blinks and a [record](#standby-driver-record)
+whose fail mask is zero, a fail mask that names the checks, or a [hang record](#hang-record).
 
 ## USB self-test
 
@@ -1377,6 +1428,137 @@ many rounds stops after 20 bad ones. A sweep has five fields:
 | 16 | A sleep that an alarm ends before its time is judged as early |
 | 17 | A sleep of a second with USB on is not early, and the host's frames were counted through it. Without a host only the former |
 | 18 | After every call interrupts are on, the interrupt enables are as before, and the RTC driver has no end of a sleep left |
+
+### Standby record
+
+A tick is one period of the RTC's clock, about 30 µs.
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `53 42 32 31` (`SB21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Rate of the RTC's clock in Hz, if the CPU clock has its nominal rate |
+| 0x18 | Byte: first error, as in the [sleep record](#sleep-record), and 12 `NoReference` |
+| 0x19 | Byte: PM.RCAUSE at the start of the test |
+| 0x1A | 16 bits: calls after which a mask, a sleep mode or the RTC driver was not as before |
+| 0x1C | Calls of `power.sleep` |
+| 0x20–0x28 | A standby until an alarm in a second: ticks of the RTC, CPU cycles by SysTick, CPU cycles by TC4 in steps of 1,024 |
+| 0x2C–0x34 | The same for an idle |
+| 0x38 | 16 bits: ticks of the first standby |
+| 0x3A | 16 bits: ticks until the end by an alarm in 100 ms |
+| 0x3C | 16 bits: ticks until the end by a time in 100 ms. The sleep itself may take up to 3,804 before a calibration, and the way in and out comes on top |
+| 0x3E | 16 bits: ticks until the accelerometer had 10 samples and ended the standby |
+| 0x40 | 16 bits: ticks until the watchdog's early warning after 128 of its cycles ended the standby |
+| 0x42 | 16 bits: a bit for each wake line that did not do what it should, below |
+| 0x44 | A match of TC4 at each CPU cycle around the entry, below |
+| 0x50 | A match of TC4 at random moments |
+| 0x5C | An alarm around the entry, below |
+| 0x64 | A sample of the accelerometer around the entry |
+| 0x6C | A feed of the watchdog around the entry, and the early warning after it |
+| 0x74 | The interrupt of SysTick around the entry: 16 bits each for the rounds, those in which it came before the clocks stopped, those with a wrong time afterwards, and the CPU cycles before it at which the two meet |
+| 0x7C | Sleeps until a time that is within some ticks of an alarm, below |
+| 0x84 | Sleeps until a time from 0 to 3 s away |
+| 0x8C | The same after the calibration |
+| 0x94, 0x96 | 16 bits each: ticks in which the accelerometer had five samples, awake and in standby |
+| 0x98 | 16 bits: most rounds that a stamp right after a sleep took |
+| 0x9A | 16 bits: most CPU cycles of the last round of such a stamp |
+| 0x9C | Milliseconds since the end of an earlier run, or 0xFFFFFFFF if its date is gone |
+| 0xA0–0xA6 | 16 bits each: the date before and after the system reset request, then before and after the watchdog reset, in milliseconds since the date that the test sets |
+| 0xA8 | Rate of the RTC's clock by the frames of the host, in thousandths of a hertz, or zero without a host |
+| 0xAC | Milliseconds from the end of USB to the end of the test. A host can compare them with its own clock |
+| 0xB0 | Signed: as at 0x88 of the [sleep record](#sleep-record) |
+| 0xB4–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+A value of 16 bits stops at its maximum. The bits at 0x42, for a wake line on pad A5 whose level comes from its own pull
+resistor:
+
+| Bit | Case |
+| --- | --- |
+| 0, 1 | A line for the low level, with the pin low and high |
+| 2, 3 | A line for the high level, with the pin low and high |
+| 4, 5 | A line for the low and for the high level, with the pin high, while pad A4 makes an edge for a callback |
+| 6 | A line for the low level that the accelerometer drives |
+
+A match of TC4 has six fields of 16 bits: rounds, rounds that the match has ended, rounds that went on until their time,
+rounds that went on although the handler of the match had run, the latest match that has ended a round, and the earliest
+that has not. TC4 stops with the clocks, so a match that comes after them does not count as lost.
+
+An event around the entry has four fields of 16 bits: rounds, rounds in which it came after the test's last look, rounds in
+which it was slept over, and most ticks from it to the return. Sleeps until a time have four too: how many, how many ended
+early, in how many `hal.time` was ahead of the RTC or too far behind, and most ticks after the time that the driver
+guarantees. A check of many rounds stops after some bad ones.
+
+| Bit | Check |
+| --- | --- |
+| 0 | `RtcNotRunning` before `rtc.init`, and `NotForeground` with interrupts masked and in a handler |
+| 1 | The first standby ends. An alarm, the accelerometer and the early warning would each end it |
+| 2 | Only the RTC counts through a standby. SysTick and TC4 count less than 4 ms, or 7 ms at 8 MHz |
+| 3 | All three count through an idle |
+| 4 | An alarm ends a standby on time |
+| 5 | A time ends a standby, not early and on time by the guarantee |
+| 6 | The interrupt pin of the accelerometer ends a standby, and `Slept.lines` names it |
+| 7 | The early warning of the watchdog ends a standby on time |
+| 8 | A wake line ends a standby at its level and only there, and a line with an edge next to it calls back once |
+| 9 | No match of TC4 around the entry is slept over, and matches came before and after the clocks stopped |
+| 10 | The same for a match at a random moment of the call |
+| 11 | No alarm around the entry is slept over |
+| 12 | A time and an alarm next to each other: neither early nor lost |
+| 13 | No sample of the accelerometer around the entry is slept over |
+| 14 | A wrap of SysTick around the entry is counted once, whether it comes before or after the clocks stop |
+| 15 | Sleeps until a time are never early, `hal.time` is never ahead, and both are late by no more than the driver allows |
+| 16 | The samples of the accelerometer take the same time awake and in standby, to 2 % |
+| 17 | The watchdog counts on in a standby that begins at any moment after a feed |
+| 18 | A standby goes on when the RTC driver moves the mark of its record, at each quarter of the counter's range |
+| 19 | An overflow of the counter ends a call, and the time that the program waits for stays right |
+| 20 | The date outlives a system reset request, after an overflow in a standby |
+| 21 | The same for a reset by the watchdog in a standby |
+| 22 | With USB on the sleep is an idle that names USB, and without it a standby again |
+| 23 | As bit 15 after the calibration. Without a host with the rate from before |
+| 24 | After every call the interrupt enables, the sleep mode, SysTick and the wake lines are as before, and the RTC driver has no end of a sleep left |
+
+### Standby driver record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `53 44 32 31` (`SD21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Byte: first error of the sleep and of its sources, as in the [standby record](#standby-record) |
+| 0x15 | Byte: first error of another driver, 0 none, 1 any other, 2 `Busy`, 3 `Timeout`, 4 `NoChannel`, 5 `NotReady`, 6 `BusError`, 7 `DmaFailed`, 8 `Overrun`, 9 `NotPlaying`, 10 `ChannelInUse`, 11 `ChannelLocked` |
+| 0x16 | 16 bits: calls after which a mask, a sleep mode or the RTC driver was not as before |
+| 0x18 | Calls of `power.sleep` |
+| 0x1C, 0x1E | 16 bits each: the drivers that did not work before the first standby, and after one. Bits 0 to 8 are I2C, SPI, DMA, ADC, touch, external interrupt, UART, audio, infrared |
+| 0x20 | Standbys after which all drivers were used |
+| 0x24–0x2C | A standby until an alarm in a second, after all this: ticks of the RTC, CPU cycles by SysTick and by TC4 |
+| 0x30 | Touch: 16 bits each for the reading before the standbys, the lowest and the highest after one |
+| 0x36 | The same for a quarter of the supply, read by the ADC |
+| 0x3C | The same for the level of the DAC while the audio output plays |
+| 0x42 | Zero |
+| 0x44–0x8B | Calls for a standby while something works, 8 bytes each: DMA, I2C, UART, audio, audio that plays nothing, infrared transmitter, infrared receiver, application, too short |
+| 0x8C–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+A value of 16 bits stops at its maximum. Calls while something works have four of them: how many, how many were a standby or
+an idle for another reason, all reasons that they gave as the bits of `power.Holds`, and the milliseconds of the work.
+
+| Bit | Check |
+| --- | --- |
+| 0 | Every driver works before the first standby |
+| 1 | Every driver works after each standby, without a new setup of those that were on |
+| 2 | Only the RTC counts through a standby after the DMA transfers and the audio output's ring |
+| 3 | An enabled DMA channel keeps the sleep at Idle 0, and the transfer is whole |
+| 4 | An I2C transaction does, until its result is taken |
+| 5 | The UART does, and the bytes arrive |
+| 6 | The audio output does, while it plays and while it does not, and it plays without a gap |
+| 7 | The infrared transmitter does, and the frame has its length |
+| 8 | The infrared receiver does |
+| 9 | A hold of the application does, until the last one is released |
+| 10 | A time less than 2 ms away does |
+| 11 | After every call the masks, the sleep mode, SysTick, the wake lines and the RTC driver are as before |
 
 ### USB record
 

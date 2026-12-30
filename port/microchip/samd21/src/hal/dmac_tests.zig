@@ -1460,6 +1460,50 @@ const Halves = struct {
     }
 };
 
+test "an enabled channel is seen until its transfer has ended or it has stopped" {
+    var bench: Bench = .{};
+    bench.init();
+    // Without a claim the bus gate may be closed, so there is only the critical section.
+    try testing.expect(!bench.controller.has_enabled_channel());
+    try testing.expectEqual(1, bench.model.accesses);
+    for (0..claimable) |_| {
+        const channel = try bench.claim();
+        try testing.expect(!bench.controller.has_enabled_channel());
+        try bench.controller.start(channel, transfer(5, null));
+        try testing.expect(bench.controller.has_enabled_channel());
+        try testing.expect(!bench.model.masked);
+        // It has disabled itself, and its owner has not looked yet.
+        bench.model.end(channel, .complete);
+        try testing.expect(!bench.controller.has_enabled_channel());
+        try testing.expectEqual(.done, bench.controller.poll(channel));
+    }
+    try bench.controller.start(5, transfer(5, null));
+    bench.model.never = .channel_disabled;
+    try testing.expectError(error.Timeout, bench.controller.stop(5));
+    try testing.expect(bench.controller.has_enabled_channel());
+    bench.model.never = null;
+    try bench.controller.stop(5);
+    try testing.expect(!bench.controller.has_enabled_channel());
+}
+
+test "a ring is enabled from its start to its stop, whatever its halves do" {
+    for (0..2) |number| {
+        var bench: Bench = .{};
+        bench.init();
+        for (0..number) |_| _ = try bench.controller.claim_ring();
+        const ring = try bench.controller.claim_ring();
+        try testing.expect(!bench.controller.has_enabled_channel());
+        var halves: Halves = .{ .controller = &bench.controller, .ring = ring };
+        try bench.controller.start_ring(ring, stream(5, &halves));
+        for (0..4) |_| {
+            try testing.expect(bench.controller.has_enabled_channel());
+            try bench.run_halves(&halves, 1);
+        }
+        try bench.controller.stop_ring(ring);
+        try testing.expect(!bench.controller.has_enabled_channel());
+    }
+}
+
 test "claims of rings and of channels do not mix" {
     var bench: Bench = .{};
     bench.init();

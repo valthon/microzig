@@ -357,9 +357,6 @@ pub fn Controller(comptime Io: type) type {
             var control_c = try self.read(.CTRLC);
             control_c.INIT = 1;
             try self.write(.CTRLC, control_c);
-            var control_a = try self.read(.CTRLA);
-            control_a.RUNSTDBY = 1;
-            try self.write(.CTRLA, control_a);
             try self.write(.INTENCLR, .{ .EOC = 1, .WCO = 1 });
             // Written only here, because nobody says whether the enabled block takes it.
             try self.write(.YENABLEL, .{ .LINES = @truncate(self.lines) });

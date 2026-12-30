@@ -64,6 +64,8 @@ use generator 0 as well.
   interval can carry the old mark, which cannot make a wrong frame: a bit is judged by its period alone, and a
   header needs mark, period and space to fit.
 - **A frame is delivered only if it is complete and its check byte matches.**
+- **Transmitter and receiver each hold off a standby** from `init` to `deinit`, since their timers and events stop there
+  ([low power](samd21-low-power.md#holds)).
 - **The image installs the handlers.** Without `hal.dmac.interrupt` or the receiver's `interrupt` it does not
   compile.
 - **An idle receiver costs nothing.** There is no interrupt without a mark.
@@ -260,6 +262,7 @@ A header is recognized at any time. If a frame breaks off and a new one follows,
 | Item | Revisions | Handling |
 | --- | --- | --- |
 | 1.16.4 an old TCC overflow flag starts a DMA transfer | A | flag cleared before the channel is enabled; a beat too early would only shorten the lead-in |
+| 1.16.7 synchronization bits of a TCC stay set after a standby, until its reset | A to D | before it resets a TCC, `init` waits only for `SYNCBUSY.SWRST` and `ENABLE`, which the item does not name |
 | 1.16.14 TCC captures give the period twice | E | TC3 captures |
 | 1.16.20 `PATTB` does not update `PATT` | E and later | buffered compare values instead of patterns |
 | 1.17.1 spurious TC overflow and capture events | A to D | the interrupts are used, not the events |
@@ -294,7 +297,8 @@ Host tests of the port part (`hal/infrared_tests.zig`), over models of the timer
 capture: the value of each beat, and the number of pulses at the pin and their length, with nothing before the first
 beat and after the last; a late `on_done` and the old overflow flag that it leaves; a frame that ends before `send`
 returns; `stop` at any time, with and without interrupts, and a whole frame after it; a bus error at each beat; a
-channel and timers that do not answer; every entry point in every phase; frames and gaps; a handler that comes late
+channel and timers that do not answer; the reset of a TCC whose other synchronization bits are set; every entry point in
+every phase; frames and gaps; a handler that comes late
 by up to several marks, which gives the right frame or none; noise; `deinit` with a frame that completes meanwhile.
 
 `ir_self_test` (record magic `IR21`) runs on the board without wiring. It checks that:

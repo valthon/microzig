@@ -3,6 +3,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const clocks = @import("clocks.zig");
+const power_holds = @import("power_holds.zig");
 const rates = @import("sercom_rates.zig");
 const sercom = @import("sercom.zig");
 const steps = @import("i2c_steps.zig");
@@ -146,6 +147,14 @@ pub fn Bus(comptime config: Config) type {
 
             pub fn enter_critical_section(_: Registers) microzig.interrupt.CriticalSection {
                 return microzig.interrupt.enter_critical_section();
+            }
+
+            pub fn prevent_standby(_: Registers) void {
+                power_holds.hold(.i2c);
+            }
+
+            pub fn allow_standby(_: Registers) void {
+                power_holds.release(.i2c);
             }
 
             pub fn acquire(_: Registers) error{Busy}!sercom.Acquired {

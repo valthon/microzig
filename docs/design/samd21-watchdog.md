@@ -11,7 +11,8 @@ errata DS80000760M, both for device variant A.
 mode, whatever an earlier image, a bootloader or the NVM user row left running. `hal.reset` says why the chip last
 reset and requests a reset. The cause covers every kind of reset, so it is not part of the watchdog.
 
-Nothing here feeds the watchdog on its own, measures the rate of its clock, or manages it in the standby mode.
+Nothing here feeds the watchdog on its own, measures the rate of its clock, or manages it in standby, where it goes
+on. [Low power](samd21-low-power.md#watchdog) says how to keep it fed there.
 
 ## Code map
 
@@ -213,7 +214,7 @@ warning or `has_warned`, which run on the watchdog's own clock.
 | Do not read a register while it synchronizes | DS 14.3.1.2 | `CTRL` and `CONFIG` are read after a read of `SYNCBUSY` |
 | Never set `ALWAYSON` without a running clock | DS 18.6.3.1 | step 5 before 8, and the lock |
 | Change a channel's generator only while its users are off | DS 15.6.3.3 | step 4 before 5 |
-| Standby: a watchdog whose source runs goes on | DS 18.5.2 | not handled. A power driver has to leave time for the sleep or call `stop`, and to apply ER 1.14.2 |
+| Standby: a watchdog whose source runs goes on | DS 18.5.2 | none here. `power.sleep` does not enter standby while a write is on its way, since the watchdog would not count until the wake ([low power](samd21-low-power.md#watchdog)) |
 
 ## Prior art
 

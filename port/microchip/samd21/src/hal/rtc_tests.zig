@@ -63,6 +63,8 @@ pub const Model = struct {
 
     /// CPU cycles.
     now: u64 = 0,
+    /// How far `hal.time` is ahead of that, in CPU cycles.
+    ahead: i64 = 0,
     access_cycles: u32 = 48,
     /// Thousandths of a hertz.
     rate: u64 = rtc.nominal_rate,
@@ -402,7 +404,11 @@ pub const Model = struct {
         model.access();
         model.read_at = model.accesses;
         model.seen = .{ .count = model.kept.count, .ticked_at = model.ticked_at };
-        return model.now;
+        return model.time();
+    }
+
+    pub fn time(model: *const Model) u64 {
+        return @intCast(@as(i64, @intCast(model.now)) + model.ahead);
     }
 
     pub fn main_hz(_: *Model) u32 {
@@ -622,6 +628,7 @@ test "a stamp has its count at the same age, whenever a handler delays it" {
             const stamp = try state.stamp();
             try testing.expectEqual(model.seen.count - age, stamp.count);
             try testing.expect(stamp.cycles >= model.seen.ticked_at and stamp.cycles - model.seen.ticked_at <= 20 * cpu_hz / 1_000_000);
+            try testing.expect(stamp.cycles - stamp.delay <= model.seen.ticked_at);
             try testing.expect(stamp.rounds <= 2);
             if (model.acted) continue;
             try testing.expectEqual(1, stamp.rounds);
@@ -637,6 +644,7 @@ test "a stamp on a slow CPU ends after three rounds" {
     try start(&state, &model);
     const stamp = try state.stamp();
     try testing.expectEqual(3, stamp.rounds);
+    try testing.expect(stamp.cycles - stamp.delay <= model.seen.ticked_at);
     try testing.expect(!model.masked);
 }
 

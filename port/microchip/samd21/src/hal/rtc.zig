@@ -92,13 +92,19 @@ pub fn slowest_rate() u32 {
     return state.clock.slowest;
 }
 
+/// The highest one.
+pub fn fastest_rate() u32 {
+    return state.clock.fastest;
+}
+
 /// Whether the RTC's interrupt is pending for nothing but the end of a sleep or the driver's own upkeep. Only with
 /// interrupts masked.
 pub fn is_early_compare() bool {
     return state.is_early_compare();
 }
 
-/// Install it as `microzig_options.interrupts.RTC`.
+/// Install it as `microzig_options.interrupts.RTC`. It can take 0.7 ms, for each alarm and the end of a sleep. Other handlers
+/// wait for it unless `cpu.interrupt.set_priority` gives it a lower priority than theirs. A UART that receives needs that.
 pub fn interrupt() callconv(.c) void {
     state.interrupt();
 }
@@ -110,6 +116,8 @@ pub const Stamp = struct {
     /// `hal.time.get_ticks`, at most 20 µs after the synchronization of the count in the first two rounds. The later ones
     /// take as long as the CPU needs, which at 8 MHz is more.
     cycles: u64,
+    /// By how many cycles that can be after the end of the count's synchronization at most.
+    delay: u64,
     /// How often the stamp began.
     rounds: u8,
 };
@@ -223,6 +231,7 @@ pub fn State(comptime Io: type) type {
             overflowed: bool,
             clock: Clock,
             cycles: u64,
+            delay: u64,
             rounds: u8,
 
             fn is_past(moment: Moment, mark: u32) bool {
@@ -458,7 +467,7 @@ pub fn State(comptime Io: type) type {
         pub fn stamp(self: *Self) (Timeout || error{NotRunning})!Stamp {
             if (self.phase == .off) return error.NotRunning;
             const moment = try self.read(.stamp);
-            return .{ .count = moment.count, .cycles = moment.cycles, .rounds = moment.rounds };
+            return .{ .count = moment.count, .cycles = moment.cycles, .delay = moment.delay, .rounds = moment.rounds };
         }
 
         /// Runs for the compare, for an overflow, and when `choose` was too late. It does whatever is due.
@@ -572,13 +581,15 @@ pub fn State(comptime Io: type) type {
             const cycles = if (what == .stamp) self.io.cycles() else 0;
             // DS 19.6.3.1. The flag comes a tick after the overflow. A new count is later than that.
             if (low < 2 and !overflowed) return null;
+            const delay = cycles -% busy_at;
             if (what == .stamp and round < 3 and
-                cycles -% busy_at > stamp_limit_us * @as(u64, self.io.main_hz()) / 1_000_000) return null;
+                delay > stamp_limit_us * @as(u64, self.io.main_hz()) / 1_000_000) return null;
             return .{
                 .count = joined(self.high + @intFromBool(overflowed and low < 1 << 31), low),
                 .overflowed = overflowed,
                 .clock = self.clock,
                 .cycles = cycles,
+                .delay = delay,
                 .rounds = @intCast(round),
             };
         }

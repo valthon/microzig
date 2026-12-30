@@ -4,6 +4,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const clocks = @import("clocks.zig");
 const dmac = @import("dmac.zig");
+const power_holds = @import("power_holds.zig");
 const time = @import("time.zig");
 const Digital_IO = microzig.drivers.base.Digital_IO;
 const Pin = @import("gpio.zig").Pin;
@@ -133,6 +134,14 @@ pub fn Output(comptime options: Options) type {
             const pin: Pin = .{ .port = .a, .number = 2 };
             const dac = microzig.chip.peripherals.DAC;
             const timer = &microzig.chip.peripherals.TC5.COUNT16;
+
+            pub fn prevent_standby(_: Registers) void {
+                power_holds.hold(.audio_output);
+            }
+
+            pub fn allow_standby(_: Registers) void {
+                power_holds.release(.audio_output);
+            }
 
             pub fn open_buses(_: Registers) void {
                 clocks.open_bus(.tc5);
@@ -319,8 +328,11 @@ pub fn Engine(comptime Io: type, comptime frames: u16, comptime queue_frames: u3
                 try self.switch_amplifier(false);
                 try amplifier.enable.set_direction(.output);
             }
+            // A standby takes the output away from mid-scale (DS 35.6.6), which is heard.
+            self.io.prevent_standby();
             self.start_up() catch |err| {
                 self.shut_down() catch {};
+                self.io.allow_standby();
                 return err;
             };
             self.phase = .ready;
@@ -333,6 +345,7 @@ pub fn Engine(comptime Io: type, comptime frames: u16, comptime queue_frames: u3
                 .playing => return error.Busy,
             }
             self.phase = .off;
+            defer self.io.allow_standby();
             self.queue.discard();
             try self.shut_down();
         }

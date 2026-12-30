@@ -95,6 +95,7 @@ const Model = struct {
     ours: bool = false,
     other: union(enum) { none, holds, frame: usize } = .none,
     leaves: usize = 0,
+    holds: usize = 0,
 
     /// Runs once, before the access with this number that comes with interrupts on.
     preempt_at: ?usize = null,
@@ -197,6 +198,13 @@ const Model = struct {
 
         pub fn leave(cs: CriticalSection) void {
             cs.model.masked = cs.was_masked;
+            // From the first event of a transaction until its result is taken.
+            const has_transaction = switch (cs.model.engine.phase) {
+                .off, .idle => false,
+                .writing, .reading, .stopping => true,
+                .failed => cs.model.engine.result != null,
+            };
+            std.debug.assert(cs.model.holds == @intFromBool(has_transaction));
             cs.model.dispatch();
         }
     };
@@ -204,6 +212,14 @@ const Model = struct {
     pub fn enter_critical_section(model: *Model) CriticalSection {
         defer model.masked = true;
         return .{ .model = model, .was_masked = model.masked };
+    }
+
+    pub fn prevent_standby(model: *Model) void {
+        model.holds += 1;
+    }
+
+    pub fn allow_standby(model: *Model) void {
+        model.holds -= 1;
     }
 
     pub fn acquire(model: *Model) error{Busy}!sercom.Acquired {
@@ -470,6 +486,7 @@ pub const Bench = struct {
 
     fn expect_released(bench: *Bench) !void {
         try testing.expect(!bench.model.owned and !bench.model.enabled and !bench.model.masked);
+        try testing.expectEqual(0, bench.model.holds);
         try testing.expectEqual(null, bench.engine.poll());
     }
 
@@ -953,6 +970,7 @@ test "a result waits for its owner" {
         try testing.expectError(error.Busy, bench.engine.run(mixed, 1_000));
         try testing.expectError(error.Busy, bench.engine.recover());
         try testing.expectEqual(phase, bench.engine.phase);
+        try testing.expectEqual(1, model.holds);
         const result = bench.engine.poll().?;
         if (fails) try testing.expectError(error.BusError, result) else try result;
         try testing.expectEqual(null, bench.engine.poll());
@@ -1161,6 +1179,7 @@ test "init, deinit and init again" {
         bench.engine.deinit();
         try testing.expectEqual(steps.Phase.off, bench.engine.phase);
         try testing.expect(!model.owned and !model.ours and !model.configured and !model.enabled);
+        try testing.expectEqual(0, model.holds);
         try bench.engine.init();
         bench.forget_transfer();
     }

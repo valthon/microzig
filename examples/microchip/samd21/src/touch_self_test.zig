@@ -234,8 +234,8 @@ fn registers_hold_values() bool {
     inline for (pads) |pad| lines |= 1 << pad.line;
     expect(.YENABLEL, @truncate(lines));
     expect(.YENABLEH, lines >> 8);
-    // ENABLE and RUNSTDBY.
-    expect(.CTRLA, 6);
+    // ENABLE.
+    expect(.CTRLA, 2);
     return record.register_mismatch == 0;
 }
 

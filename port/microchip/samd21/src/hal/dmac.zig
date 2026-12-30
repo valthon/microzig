@@ -157,6 +157,12 @@ pub fn claim() error{ NoChannel, Timeout }!Channel {
     return .{ .number = try controller.claim() };
 }
 
+/// Whether the DMAC has work on any channel: a transfer, a ring, or a channel that did not stop. A channel that is only
+/// claimed has none.
+pub fn has_enabled_channel() bool {
+    return controller.has_enabled_channel();
+}
+
 /// Install it as `microzig_options.interrupts.DMAC`.
 pub fn interrupt() callconv(.c) void {
     controller.interrupt();
@@ -407,6 +413,18 @@ pub fn Controller(comptime Io: type) type {
                 .running, .stuck => {},
             }
             try self.halt_ring(ring);
+        }
+
+        pub fn has_enabled_channel(self: *Self) bool {
+            const cs = self.io.enter_critical_section();
+            defer cs.leave();
+            // Startup has turned the controller off, and only `set_up` turns it on.
+            if (!self.ready) return false;
+            for (0..rules.channel_count) |channel| {
+                self.io.select_channel(@intCast(channel));
+                if (!self.io.reached(.channel_disabled, @intCast(channel))) return true;
+            }
+            return false;
         }
 
         pub fn interrupt(self: *Self) void {

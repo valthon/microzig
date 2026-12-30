@@ -57,6 +57,8 @@ host tests), and `../scripts/self_test_console.py` drives it.
 - **Bus clock before generic clock.** A register read with the generic clock running and the bus clock off can
   freeze the bus (ER 1.5.1). `clocks.enable_bus` runs first, and `disable_bus` last.
 - **`PCLKSR` and the DFLL's status are never read** in this clock mode (ER 1.2.3, DS 17.6.7.2.2).
+- **No standby while the device is attached.** `init` holds one off before the pull-up, and whatever stops the device
+  releases it as its last step: `stop`, an `init` that fails, a restart that fails ([low power](samd21-low-power.md#holds)).
 - **The bootloader is entered from outside the driver.** `board.reset_to_bootloader` does not know about USB.
   Whoever calls it stops the device first.
 
@@ -267,8 +269,8 @@ register keeps step with them, so a level read beside a flag could contradict it
   the host's `SOF` ends `waking`.
 
 LPM stays off (`LPMHDSK` = 0). The clocks stay on, so an idle device does not meet the suspend current of the
-specification by itself. The application lowers the current in `on_suspend`. Standby needs a wake design of its
-own (ER 1.5.7, 1.5.8, 1.14.2).
+specification by itself. The application lowers the current in `on_suspend`. The driver keeps the chip out of Standby,
+which would stop its clock.
 
 The board has no way to see VBUS on a pin. An unplugged cable on battery power looks like suspend, and the next
 plug-in like a bus reset.
@@ -605,7 +607,7 @@ disabled.
 | 1.2.2 false out-of-bounds interrupt of the DFLL | all | its interrupts are not used |
 | 1.2.3 DFLL status wrong in USB recovery mode after a suspend | all | status never read |
 | 1.5.1 register read without the bus clock | all | order of the clocks |
-| 1.5.7, 1.5.8 standby; 1.14.2 wake from idle 1 and 2, standby | all; A to C | no sleep in this driver |
+| 1.5.7, 1.5.8 standby; 1.14.2 wake from idle 1 and 2, standby | all; A to C | no sleep in this driver, and no standby while it is attached |
 | 1.13.1, 1.13.4 PA24 and PA25 as GPIO | A to D; A to E | not used as GPIO |
 | 1.13.3 pulls stay on under an alternate function, "with the exception for USB" | all | switched off anyway |
 | 1.18.1 frame length correction | A | host mode only |

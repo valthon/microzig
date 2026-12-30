@@ -186,11 +186,11 @@ test "init runs the sequence of the design with the enable last" {
         wrote(.UNNAMED, 0xa0),
         wrote(.FREQCTRL, 0x80),
         wrote(.CTRLC, 1),
-        wrote(.CTRLA, 4),
         wrote(.INTENCLR, 3),
         wrote(.YENABLEL, 0x08),
         wrote(.YENABLEH, 0x40),
-        wrote(.CTRLA, 6),
+        // Without `RUNSTDBY`.
+        wrote(.CTRLA, 2),
     }, &model);
     try testing.expectEqual(.idle, controller.phase);
     // The caller finds the block synchronized.
@@ -343,7 +343,7 @@ test "deinit disables, resets and closes, and can run again" {
     try controller.init();
     model.step_count = 0;
     try controller.deinit();
-    try expect_steps(&.{ wrote(.CTRLA, 4), wrote(.CTRLA, 1), .close }, &model);
+    try expect_steps(&.{ wrote(.CTRLA, 0), wrote(.CTRLA, 1), .close }, &model);
     try controller.deinit();
     try testing.expectError(error.NotReady, controller.measure(pad_a, .{}));
     try controller.init();

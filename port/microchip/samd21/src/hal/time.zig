@@ -6,10 +6,13 @@ const peripherals = microzig.cpu.peripherals;
 const systick = peripherals.systick;
 
 var epoch: u32 = 0;
+/// Microseconds that passed while SysTick stood still.
+var offset: u64 = 0;
 
 /// Called with interrupts masked and the inherited counter stopped.
 pub fn reset_epoch() void {
     epoch = 0;
+    offset = 0;
 }
 
 /// Called with interrupts masked by startup.
@@ -22,7 +25,25 @@ pub fn init() void {
 }
 
 pub fn interrupt() callconv(.c) void {
+    count_wrap();
+}
+
+/// For a wrap that came while the interrupt was off, with interrupts masked.
+pub fn count_wrap() void {
     epoch +%= 1;
+}
+
+/// Moves the time forward, with interrupts masked. For a caller that knows how long SysTick stood still at least.
+pub fn advance(us: u64) void {
+    offset += us;
+}
+
+/// How far the wraps of SysTick are from the multiples of its period, in microseconds of `get_time_since_boot`. It only
+/// grows.
+pub fn get_offset() u64 {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    return offset;
 }
 
 fn require_systick() void {
@@ -36,7 +57,9 @@ fn sample() Counter {
     defer cs.leave();
     const current = systick.VAL.read().CURRENT;
     const pending = peripherals.scb.ICSR.read().PENDSTSET != 0;
-    return Counter.sample(epoch, if (pending) systick.VAL.read().CURRENT else current, pending);
+    var counter: Counter = .sample(epoch, if (pending) systick.VAL.read().CURRENT else current, pending);
+    counter.offset = offset;
+    return counter;
 }
 
 pub fn get_ticks() u64 {

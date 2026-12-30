@@ -7,11 +7,12 @@ errata DS80000760M, both for device variant A.
 
 ## Purpose
 
-One owner for the 16 lines of the external interrupt controller. It calls a function on an edge of a pin, or
-turns the level of a pin into an event for a timer. On the Circuit Playground Express the first form is for
+One owner for the 16 lines of the external interrupt controller. It calls a function on an edge of a pin,
+turns the level of a pin into an event for a timer, or lets the level of a pin end a sleep of `hal.power`. On the Circuit Playground Express the first form is for
 the interrupt pin of the LIS3DH and the buttons, and the second for the infrared receiver.
 
-It does not offer level interrupts, the hardware filter, the NMI, or wake-up from standby.
+It does not offer level interrupts, the hardware filter, or the NMI. Edges are not seen in standby: they need
+`GCLK_EIC`, and generator 0 stops there.
 
 ## Code map
 
@@ -23,7 +24,10 @@ In `port/microchip/samd21/src/hal/eic.zig`:
 - `attach(comptime pin, Edge, Callback) Error!void`, with `Edge` `rising`, `falling` or `both`.
 - `attach_event(comptime pin, Level) Error!void`, with `Level` `low` or `high`: the line gives an event while
   the pin has that level, and no interrupt.
+- `attach_wake(comptime pin, Level) Error!void`: the level ends a sleep, and does nothing while the chip is awake. It
+  has no callback, and the image does not need the handler.
 - `detach(comptime pin) void`. The pin is a GPIO afterwards.
+- `arm_wake_lines()` and `take_wake_lines() u16`: the two ends of a sleep, for `hal.power` alone.
 - `Callback`: a function and its context. It is not the type of [`hal.dmac`](samd21-dmac.md), whose function
   takes the result of a transfer and whose `init` looks for the DMAC's handler.
 - `interrupt`: the EIC handler. `Callback.init` does not compile unless the image installs it.
@@ -40,13 +44,13 @@ In `port/microchip/samd21/src/hal/eic.zig`:
   one: the callback learns that there was an edge, not how many.
 - **Callbacks run in the handler**, at the priority that all drivers of this port but USB share. They
   are short, as those of the DMAC are.
-- **Interrupts are edges only.** A level interrupt sets its flag again at once while the level lasts (DS
+- **Handlers see edges only.** The interrupt of a line that wakes is on only while interrupts are masked. A level interrupt sets its flag again at once while the level lasts (DS
   21.6.3), so a callback that cannot remove the cause would never leave the handler. A user that needs
   the level reads the pin after attaching and at the end of each service.
 - **No filter.** Three samples at 48 MHz reject pulses below 0.1 µs, which helps neither a bouncing button nor
   a noisy cable, and with it ER 1.9.1 gives a spurious flag. A button is debounced in software
   (`drivers/src/input/debounced_button.zig`).
-- **Shared registers are changed in critical sections**: `CONFIGn`, `EVCTRL`.
+- **Shared registers are changed in critical sections**: `CONFIGn`, `EVCTRL`, `WAKEUP`.
 - **The driver never disables the block.** The first `attach` enables it, and later lines are set up while it
   runs: `CONFIGn` and `EVCTRL` are not enable-protected (DS 21.8.5, 21.8.10).
 
@@ -82,40 +86,45 @@ them can be attached together.
 
 | Phase | Hardware | Entered by | Left by | Owner of the transition |
 | --- | --- | --- | --- | --- |
-| `free` | sense none, interrupt and event off, flag clear | reset, `detach` | `attach`, `attach_event` | caller |
+| `free` | sense none, interrupt and event off, flag clear | reset, `detach` | `attach`, `attach_event`, `attach_wake` | caller |
 | `edge` | edge detection, interrupt on | `attach` | `detach` | caller |
 | `level` | level detection, event on, interrupt off | `attach_event` | `detach` | caller |
+| `wake`, chip awake | function A, sense none, interrupt and event off, flag clear | `attach_wake`; `take_wake_lines` | `detach`; `arm_wake_lines` | caller; `hal.power` |
+| `wake`, during a sleep | level detection, `WAKEUP` and interrupt on, the block's line on in the NVIC, interrupts masked | `arm_wake_lines` | `take_wake_lines` | `hal.power` |
 
 ### Ownership
 
 | Field | Written by | Read by | Guard |
 | --- | --- | --- | --- |
-| `table[16]`: pin and callback, or null | `attach`, `attach_event`, `detach` | handler, which copies the callback | critical section |
-| `CONFIGn`, `EVCTRL` | same | hardware | critical section |
+| `table[16]`: pin, callback and the sense of a line that wakes, or null | `attach`, `attach_event`, `attach_wake`, `detach` | handler, which copies the callback; `arm_wake_lines`, `take_wake_lines` | critical section |
+| `CONFIGn`, `EVCTRL`, `WAKEUP` | same, and `arm_wake_lines`, `take_wake_lines` | hardware | critical section |
 | `INTENSET`, `INTENCLR`, `INTFLAG` | all contexts | handler | one bit per line; the registers set, clear and acknowledge by ones |
+| the block's enable and pending bits in the NVIC | first `attach`, in an image with the handler; `arm_wake_lines` turns the enable on, and `take_wake_lines` gives it back the value it had | hardware | critical section |
 | the block and its clock | first `attach` | hardware | critical section |
 
 ### Events × phases
 
-| Event | `free` | `edge` | `level` |
-| --- | --- | --- | --- |
-| Selected edge | ignored | flag, handler, callback | n/a |
-| Selected level begins or lasts | ignored | n/a | the event line follows the pin. The flag sets too, and nobody reads it |
-| Edge while the callback runs | n/a | flag sets again; another round of the handler | n/a |
-| Edge while interrupts are masked | n/a | the flag waits. Two edges give one call | n/a: the event does not need the CPU |
-| Flag left by a line's former use or by the change of `SENSE` | cleared by `detach` | cleared by `attach` before it enables the interrupt | not used |
-| `detach` while the flag is pending | n/a | the flag is dropped: the critical section of `detach` clears the enable, the sense, the flag, then the table entry | same |
-| Handler entry without an enabled flag | returns | returns | returns |
+| Event | `free` | `edge` | `level` | `wake` |
+| --- | --- | --- | --- | --- |
+| Selected edge | ignored | flag, handler, callback | n/a | n/a |
+| Selected level begins or lasts | ignored | n/a | the event line follows the pin. The flag sets too, and nobody reads it | awake: nothing. During a sleep: flag, the WFI ends, and `take_wake_lines` returns the line, also if the level has gone |
+| Selected level is there already | ignored | n/a | the event is on at once | awake: nothing. `arm_wake_lines` sets the flag by turning the sense on (measured), so the WFI ends at once |
+| Edge while the callback runs | n/a | flag sets again; another round of the handler | n/a | n/a |
+| Edge while interrupts are masked | n/a | the flag waits. Two edges give one call | n/a: the event does not need the CPU | n/a |
+| Flag left by a line's former use or by the change of `SENSE` | cleared by `detach` | cleared by `attach` before it enables the interrupt | not used | cleared by `attach_wake`, and by `take_wake_lines` after it has turned the sense off |
+| `detach` while the flag is pending | n/a | the flag is dropped: the critical section of `detach` clears the enable, the sense, the flag, then the table entry | same | n/a: awake there is no flag |
+| Handler entry without an enabled flag | returns | returns | returns | returns |
 
 ### Entry points × phases
 
-| Call | `free` | `edge`, `level` |
-| --- | --- | --- |
-| `attach`, `attach_event` | runs | `Busy`, also for the same pin |
-| `detach` | returns | runs, if the line belongs to this pin; otherwise returns |
-| `interrupt` | skips the line | one callback per flag, lowest line first |
+| Call | `free` | `edge`, `level` | `wake` |
+| --- | --- | --- | --- |
+| `attach`, `attach_event`, `attach_wake` | runs | `Busy`, also for the same pin | same |
+| `detach` | returns | runs, if the line belongs to this pin; otherwise returns | same |
+| `interrupt` | skips the line | one callback per flag, lowest line first | skips the line: its interrupt is off whenever a handler can run |
+| `arm_wake_lines`, `take_wake_lines` | skip the line | skip the line | with interrupts masked from the first call to the second |
 
-All calls work in the foreground, in a callback and with interrupts masked. A callback can detach its own
+The other calls work in the foreground, in a callback and with interrupts masked. A callback can detach its own
 line or another one: before each call the handler looks again, in a critical section, whether the line's
 flag and enable are still set. One entry of the handler makes one
 pass over the flags that are set when it starts; the NVIC runs it again for later ones, so no line can hold
@@ -136,6 +145,15 @@ clear the flag; enable the interrupt. An edge during these steps can be lost, so
 level reads the pin after `attach`.
 
 `attach_event` does the same with a level, sets the line's bit in `EVCTRL` and enables no interrupt.
+
+`attach_wake` does the same and leaves the sense off, since the flag of a level comes back as long as the level lasts.
+
+`arm_wake_lines` writes, for each line that wakes, its `SENSE`, `WAKEUP` and `INTENSET`, notes whether the NVIC lets
+the block's interrupt through, and lets it through. It clears no flag: a flag is a level that was there. `take_wake_lines`
+reads the flags, turns `INTENSET`, `WAKEUP` and `SENSE` off, waits the 8 cycles and clears the flags of these lines. The
+NVIC keeps the interrupt pending without the flag (measured), so it clears that too, and sets it again if an enabled
+flag of another line is left. Then the enable in the NVIC gets its old value, so an image without the handler never
+enters it. Without a line that wakes neither call touches a register, since the block may have no clock.
 
 ### Timing budget
 
@@ -177,7 +195,9 @@ level reads the pin after `attach`.
 Host tests (`hal/eic_tests.zig`), over a register model of `SENSE`, flags and enables: the line of every pin
 of DS Table 7-1; `Busy` for two pins on a line; a flag raised by the `SENSE` change; an edge before, during and
 after the callback; `detach` with a pending flag and from inside a callback; first `attach` with a `SYNCBUSY`
-that never clears.
+that never clears. For the lines that wake: either level, there before the sleep, coming at every access and gone
+again; an edge of another line at every access; an image without the handler; an edge that a former use of the line has
+left.
 
 `eic_self_test` (record magic `EI21`) runs on the board without wiring. It checks that:
 
@@ -195,4 +215,4 @@ The test has passed on a Circuit Playground Express with silicon revision D, wit
 earlier form of the clock set-up below it. So the pull of a pin stays on under function A, which the buttons
 need; the data sheet's pin table (DS Table 23-2) does not mention the peripheral multiplexer.
 
-Unproven by this: the buttons, which need a finger.
+Unproven by this: the buttons, which need a finger, and the lines that wake, which it does not use.

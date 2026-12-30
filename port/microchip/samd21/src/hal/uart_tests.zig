@@ -29,6 +29,7 @@ const Model = struct {
     other_owner: bool = false,
     configure_fails: bool = false,
     leaves: usize = 0,
+    holds: usize = 0,
     seat: ?Seat = null,
 
     // The DMA channel.
@@ -189,6 +190,14 @@ const Model = struct {
         return .{ .model = model, .was_masked = model.masked };
     }
 
+    pub fn prevent_standby(model: *Model) void {
+        model.holds += 1;
+    }
+
+    pub fn allow_standby(model: *Model) void {
+        model.holds -= 1;
+    }
+
     pub fn acquire(model: *Model) error{Busy}!void {
         if (model.other_owner) return error.Busy;
         if (model.seat) |seat| std.debug.assert(try seat.acquire() == .configure);
@@ -197,7 +206,7 @@ const Model = struct {
     }
 
     pub fn leave(model: *Model) void {
-        std.debug.assert(model.owned and !model.enabled);
+        std.debug.assert(model.owned and !model.enabled and model.holds == 1);
         // The channel must not write to a block that another driver takes.
         std.debug.assert(!model.running or model.stuck);
         if (model.seat) |seat| seat.leave();
@@ -214,7 +223,7 @@ const Model = struct {
     }
 
     pub fn configure(model: *Model) error{Timeout}!void {
-        std.debug.assert(model.owned);
+        std.debug.assert(model.owned and model.holds == 1);
         if (model.configure_fails) return error.Timeout;
         model.configured = true;
         if (model.seat) |seat| seat.configure();
@@ -601,7 +610,9 @@ test "the end of a port, at any time" {
         _ = try bench.machine.write(text[0..10], 0);
         for (0..delay) |_| model.access();
         model.stop_fails = stop_fails;
+        try testing.expectEqual(1, model.holds);
         bench.machine.shut_down();
+        try testing.expectEqual(0, model.holds);
         try testing.expect(!model.owned and !model.configured and !model.enabled and !model.masked);
         try testing.expectEqual(1, model.leaves);
         const starts = model.starts;
@@ -635,10 +646,12 @@ test "a port that does not start" {
     bench.model.other_owner = true;
     try testing.expectError(error.Busy, bench.machine.start_up());
     try testing.expectEqual(0, bench.model.leaves);
+    try testing.expectEqual(0, bench.model.holds);
     bench.model.other_owner = false;
     bench.model.configure_fails = true;
     try testing.expectError(error.Timeout, bench.machine.start_up());
     try testing.expectEqual(1, bench.model.leaves);
+    try testing.expectEqual(0, bench.model.holds);
     try testing.expect(!bench.model.owned and !bench.model.enabled);
     try testing.expectError(error.NotConnected, bench.machine.write("a", 0));
     bench.model.configure_fails = false;
