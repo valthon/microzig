@@ -1,8 +1,9 @@
 # SAMD21 low power and RTC
 
-Covers: port/microchip/samd21/src/hal/power.zig, port/microchip/samd21/src/hal/power_steps.zig, port/microchip/samd21/src/hal/rtc.zig
+Covers: port/microchip/samd21/src/hal/power.zig, port/microchip/samd21/src/hal/power_steps.zig, port/microchip/samd21/src/hal/rtc.zig, examples/microchip/samd21/src/rtc_self_test.zig
 
-Status: design, nothing is implemented. Every number is cited, derived, chosen or measured, and says which.
+Status: the RTC driver is built, without the end of a sleep. Sleep, its holds and the wake lines are design. Every number
+is cited, derived, chosen or measured, and says which.
 
 Citations are those of [`samd21.md`](samd21.md): "DS" is the data sheet DS40001882L, "ER" the silicon errata
 DS80000760M, both for device variant A. "Measured" means on an ATSAMD21G18A revision D at room temperature: it shows
@@ -36,19 +37,26 @@ Not covered:
 
 ## Code map
 
+Built:
+
+- `hal/rtc.zig`: `init`, `get_time`, `set_time`, `is_set`, `set_alarm`, `clear_alarm`, `calibrate`, `interrupt`, and
+  `stamp`, which `calibrate` uses. `hal/rtc_tests.zig` runs it against a model of the RTC.
+- `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start ([Startup](#startup)).
+- `examples/microchip/samd21/src/rtc_self_test.zig` checks the driver on a board ([Evidence](#evidence)).
+
 Planned:
 
 - `hal/power.zig`: `sleep`, `Slept`, `Hold`, `Holds`, `hold`, `release`.
 - `hal/power_steps.zig`: the order of the steps over a hardware type, so that it runs on the host against a model.
-- `hal/rtc.zig`: `init`, `get_time`, `set_time`, `is_set`, `set_alarm`, `clear_alarm`, `calibrate`, `interrupt`, and
-  for `power` alone `stamp`, `set_sleep_end`, `clear_sleep_end`.
+- `hal/rtc.zig` gains `set_sleep_end` and `clear_sleep_end` for `power`. Until then the compare has only
+  the alarm and the refresh as its targets.
 - `hal/eic.zig` gains `attach_wake`, `hal/time.zig` an offset, and `hal/dmac.zig` a function that says whether any
-  channel is enabled. `hal.init` changes in two places ([Startup](#startup)).
+  channel is enabled. `hal.init` writes another `SLEEPPRM` ([Startup](#startup)).
 - `hal/usb.zig`, `hal/uart.zig`, `hal/i2c.zig` with `hal/i2c_steps.zig`, `hal/dac_audio.zig` and `hal/infrared.zig`
   call `hold` and `release` ([Holds](#holds)).
 - `hal/infrared.zig` also waits for less before it resets a TCC ([Errata](#errata)), and `hal/ptc.zig` no longer sets
   `RUNSTDBY` ([What sleep does to the port](#what-sleep-does-to-the-port)).
-- `examples/microchip/samd21/src/rtc_self_test.zig`, `sleep_self_test.zig`.
+- `examples/microchip/samd21/src/sleep_self_test.zig`.
 
 `rtc` uses `hal.reset.cause`. `power` reads one status bit of the watchdog and calls nothing of its driver
 ([`samd21-watchdog.md`](samd21-watchdog.md)).
@@ -648,8 +656,11 @@ A program keeps the watchdog fed in one of two ways:
 ### Spec rules
 
 The host tests run `power_steps`, `rtc` and the EIC's state machine against models, as the other drivers of the port do.
+The tests of the rows on `SYNCBUSY`, the match, the age of a count, the disabled RTC, the counter kept or not, the count
+across resets, `mark` and the alarm exist in `hal/rtc_tests.zig`, except for what they say about a sleep. The others are
+planned.
 
-| Rule | Source | Planned test |
+| Rule | Source | Test |
 | --- | --- | --- |
 | A pending interrupt ends WFI with `PRIMASK` set | DS 16.6.2.8.2 | an interrupt raised at every step is never slept over |
 | `TICKINT` off and nothing pending at standby | ER 1.5.7 | wrap at every step: the model rejects a standby with either, and `hal.time` counts each wrap once |
@@ -723,9 +734,47 @@ ER 1.14.2 and DS 22.5.1 do not fit together: the data sheet says that flash ente
 
 ## Evidence
 
-There is no code yet, so no property of the driver is proven. The hardware properties that are marked as measured above
-have been measured one by one with register code. Planned on the Circuit Playground Express, with USB as the only
-connection:
+The hardware properties that are marked as measured above have been measured one by one with register code. No code of
+`power` exists.
+
+**RTC on the host.** The model of the RTC in `hal/rtc_tests.zig` fails a test at each access that would hold the bus or
+that the hardware would discard. It raises the RTC's interrupt, other callers and resets at every access. A reset takes
+`INTFLAG` and `INTENSET`, or keeps them. A count is four ticks old, and in the tests around a wrap, an alarm and a stamp
+also of other ages up to a whole synchronization. The tests cover the count across wraps, how `mark` follows it, the
+alarm around its moment, the calibration at both ends of the oscillator's range, each condition of a valid record, and a
+clock that stops. `hal/tests.zig` covers the RTC's clock in startup.
+
+**RTC on a board.** `rtc_self_test` needs a Circuit Playground Express and no hand; the
+[README](../../examples/microchip/samd21/README.md#rtc-self-test) has its checks and its record. All checks have passed on
+that board, also run after run, where the test finds the date that the run before has left.
+
+- It compares times of the RTC and of the CPU clock only while USB is off, since the frames of a host move the
+  rate of the CPU clock. After that the frames are the reference, for `calibrate`.
+- It moves the count to just before an overflow, so that nobody waits for one.
+- It goes through a software and a watchdog reset with the date set and an overflow counted since. The count is an eighth
+  of its range past the overflow, so that hours are missing if it starts again at the reset. Before the third reset comes
+  an overflow that no handler has counted. Then it damages the record, starts the count again, and takes the clock away,
+  each before a reset of its own.
+- It resets the chip many times shortly before an overflow with the date set, so that the driver starts at each of the
+  16 ticks before the overflow. In some of these starts the count of `init` is from before the overflow and its flag is
+  there. The date has to be right after each start. After the reset the test reads the count itself and waits for the
+  position before it calls `init`, which cannot tell this from a longer bootloader. So the check depends neither on the time
+  of the bootloader nor on the age of a count.
+- It keeps what startup found of the RTC and its channel after each reset, flags and enables too. If the date is lost,
+  that says why.
+- It does not press the reset pin or cut the power. Both need a hand ([open questions](#open-questions)).
+
+**An emulator run** of `rtc_self_test`, by hand, on a model of the RTC from the data sheet: the synchronization, the
+accesses that it stalls or discards, the read request, the compare, the overflow, and what each reset leaves. The test
+passes at both ends of the oscillator's range, with a CPU clock that changes its rate when the frames of a host arrive,
+with all three clocks of the self-tests, with counts of no age and of four and five ticks, and whether a reset takes
+`INTFLAG` and `INTENSET` or keeps them. No access stalls or is discarded. With counts of four ticks, a driver whose
+`init` reads the count only once fails at the starts around an overflow. Then the model does one thing wrong at a time,
+and the run fails there: the rate, a lost match, a late match, a lost overflow, a count that starts again on a reset, a
+record that a reset damages, and a clock that a reset takes away. After a hang or a panic in any step the image returns
+to the bootloader. This proves the test and the logic of the driver, not the chip.
+
+**Sleep.** Planned on the Circuit Playground Express, with USB as the only connection:
 
 **Proof of a standby.** Around one sleep the image reads three counters: the RTC, SysTick, and TC4 on generator 0
 without `RUNSTDBY`.
@@ -783,7 +832,7 @@ without one are no proof. On this board the loads outside the chip decide what a
 
 It needs `hal.watchdog` and `hal.reset`. Each step is one pull request and updates the documents with it.
 
-1. RTC driver, its channel in startup, the reserved RAM, `rtc_self_test`. Useful alone. [`samd21.md`](samd21.md):
+1. Built: RTC driver, its channel in startup, the reserved RAM, `rtc_self_test`. Useful alone. [`samd21.md`](samd21.md):
    startup step 6, the owners of generator 2, the memory layout with the last 8 bytes of RAM.
 2. `.idle` with guard and `until`; `SLEEPPRM` in startup. [`samd21.md`](samd21.md): steps 3 and 10, the owner of
    `CTRLB`, the row for ER 1.14.2.

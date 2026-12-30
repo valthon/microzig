@@ -7,12 +7,13 @@ const MicroBuild = microzig.MicroBuild(.{
 
 const ClockSource = enum { osc8m, dfll48m, dfll48m_usb };
 const result_row = 0x3ff00;
-const trace_address = 0x2000_7fc0;
+/// Directly below the RTC's record.
+const trace_address = 0x2000_7f80;
 const trace_size = 56;
 /// What `spi_flash_self_test` keeps across a reset: a sector and four words.
 const backup_size = 4096 + 16;
 const backup_address = trace_address - backup_size;
-/// What `watchdog_self_test` keeps across its resets.
+/// What a self-test with planned resets keeps across them.
 const progress_size = 256;
 const progress_address = trace_address - progress_size;
 
@@ -69,6 +70,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-usb_self_test_interrupt", .file = "src/usb_self_test.zig", .self_test = true, .usb_dispatch = .interrupt },
         .{ .target = board, .name = "circuit_playground_express-watchdog", .file = "src/watchdog.zig" },
         .{ .target = board, .name = "circuit_playground_express-watchdog_self_test", .file = "src/watchdog_self_test.zig", .self_test = true, .ram_end = progress_address },
+        .{ .target = board, .name = "circuit_playground_express-rtc_self_test", .file = "src/rtc_self_test.zig", .self_test = true, .ram_end = progress_address },
     };
 
     for (available_examples) |example| {

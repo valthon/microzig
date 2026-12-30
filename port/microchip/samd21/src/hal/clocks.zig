@@ -88,6 +88,15 @@ fn set_bus(comptime bus: Bus, enabled: u1) void {
 
 var channels: clock_channels.Channels = .{};
 
+/// Written by startup alone.
+var rtc_kept: bool = false;
+
+/// Whether the RTC had its clock when startup looked, and has it again since. Another image, or a loss of power,
+/// can have stopped its count otherwise.
+pub fn rtc_kept_its_clock() bool {
+    return rtc_kept;
+}
+
 /// Opens the gate of a peripheral and removes a write protection. An image that started without a reset
 /// can inherit one (DS 11.6.2).
 pub fn open_bus(comptime bus: Bus) void {
@@ -169,7 +178,7 @@ const ChannelRegisters = struct {
 };
 
 /// Configure an image-owned generator before connecting any channels to it.
-/// GCLK0 belongs to startup and GCLK2 to the watchdog and the I2C time-outs. The generator
+/// GCLK0 belongs to startup and GCLK2 to the watchdog, the RTC and the I2C time-outs. The generator
 /// must run at `clock.min_generator_hz` or more: the time-outs here assume it. `ChannelLocked` if an
 /// earlier image has locked the generator with other settings.
 pub fn configure_generator(comptime generator: Generator, comptime source: Source, comptime divider: u8) Error!void {
@@ -354,6 +363,17 @@ pub const StartupRegisters = struct {
     pub fn reset_gclk(_: @This()) void {
         gclk.CTRL.write(.{ .SWRST = 1 });
         channels.forget();
+    }
+    /// The clock that `hal.rtc` gives it.
+    pub fn rtc_has_clock(_: @This()) bool {
+        const channel = (ChannelRegisters{}).read(@backingInt(Channel.RTC));
+        return channel.enabled and channel.generator == @backingInt(Generator.GCLK2) and
+            (generator_has(.GCLK2, .OSCULP32K, 1) catch false);
+    }
+    /// The counter stands still since the reset of GCLK.
+    pub fn reconnect_rtc(_: @This()) void {
+        connect(.RTC, .GCLK2) catch return;
+        rtc_kept = true;
     }
     /// Divide by one and report a change. DS 16.6.2.5 and 16.8.13 describe
     /// CKRDY only for a changed divider, so an unchanged one has nothing to wait for.

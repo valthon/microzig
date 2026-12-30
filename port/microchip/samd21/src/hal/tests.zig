@@ -39,6 +39,8 @@ test {
     _ = @import("reset.zig");
     _ = @import("watchdog.zig");
     _ = @import("watchdog_tests.zig");
+    _ = @import("rtc.zig");
+    _ = @import("rtc_tests.zig");
 }
 
 const Fake = struct {
@@ -69,6 +71,8 @@ const Fake = struct {
     main_source: startup.MainSource = .osc8m,
     dfll: startup.Dfll = .off,
     failed_wait: ?startup.Wait = null,
+    /// Its channel is on with the clock that `hal.rtc` gives it.
+    rtc_channel: bool = false,
     /// One that was started before `hal.init`, and the step that takes so long that its warning comes.
     watchdog: ?*watchdog_tests.Model = null,
     long_step: usize = 0,
@@ -93,6 +97,7 @@ const Fake = struct {
         .flash_rws = 3,
         .main_source = .dfll,
         .dfll = .usb_recovery,
+        .rtc_channel = true,
     };
 
     fn record(model: *Fake, event: []const u8) void {
@@ -226,7 +231,19 @@ const Fake = struct {
     pub fn reset_gclk(model: *Fake) void {
         std.debug.assert(model.main_source == .osc8m);
         if (model.watchdog) |running| running.reset_clocks();
+        model.rtc_channel = false;
         model.record("GCLK reset");
+    }
+    pub fn rtc_has_clock(model: *Fake) bool {
+        // An access to GCLK while it synchronizes would hold the bus.
+        std.debug.assert(std.mem.eql(u8, model.events[model.count - 1], "handoff_sync"));
+        model.record("look at the RTC's clock");
+        return model.rtc_channel;
+    }
+    pub fn reconnect_rtc(model: *Fake) void {
+        std.debug.assert(std.mem.eql(u8, model.events[model.count - 1], "gclk_reset"));
+        model.rtc_channel = true;
+        model.record("reconnect RTC");
     }
     pub fn set_bus_divider(model: *Fake, comptime bus: startup.BusDivider) bool {
         // DS 16.6.2.4. No APB clock may run faster than the CPU.
@@ -271,7 +288,7 @@ const Fake = struct {
 
 const prefix = [_][]const u8{ "mask", "stop tick", "clear tick", "clear system pending", "reset SCR", "disable NVIC", "clear NVIC", "reset priorities", "vectors", "unlock PM", "ahb mask", "apba mask", "apbb mask", "apbc mask", "unlock startup peripherals", "disable DMAC", "dmac_disabled", "nvm_ready", "reset PM sleep", "disable startup IRQ sources", "read RWS" };
 const handoff = [_][]const u8{ "handoff_before", "DFLL demand", "handoff_after" };
-const reset_gclk = [_][]const u8{ "main OSC8M", "handoff_sync", "GCLK reset", "gclk_reset" };
+const reset_gclk = [_][]const u8{ "main OSC8M", "handoff_sync", "look at the RTC's clock", "GCLK reset", "gclk_reset" };
 const reset_dividers = [_][]const u8{ "cpu /1", "cpu_ready", "apba /1", "apbb /1", "apbc /1", "apb_ready" };
 const open_loop = [_][]const u8{ "DFLL open loop", "dfll_enable" };
 const calibrate = [_][]const u8{ "DFLL calibration", "dfll_value" };
@@ -302,7 +319,7 @@ test "reset startup in open loop, USB recovery and OSC8M modes" {
 test "inherited startup clears exceptions and keeps the higher flash setting until handoff" {
     var model = Fake.inherited;
     try startup.run(&model, .{ .source = .osc8m }, true);
-    try expect_trace(model, &(prefix ++ .{ "RWS 3", "OSC8M /1", "osc8m", "gclk_idle", "select/read gen0" } ++ handoff ++ reset_gclk ++ reset_dividers ++ open_loop ++ .{ "DFLL off", "RWS 0", "clear NVIC", "start tick", "WDT line", "unmask" }));
+    try expect_trace(model, &(prefix ++ .{ "RWS 3", "OSC8M /1", "osc8m", "gclk_idle", "select/read gen0" } ++ handoff ++ reset_gclk ++ .{"reconnect RTC"} ++ reset_dividers ++ open_loop ++ .{ "DFLL off", "RWS 0", "clear NVIC", "start tick", "WDT line", "unmask" }));
     try std.testing.expect(!model.masked and model.tick_running and !model.tick_pending);
 }
 
@@ -362,6 +379,15 @@ test "handoff restores inherited CPU, clock access and dividers" {
     try std.testing.expectEqual([4]u32{ 0x7f, 0x7f, 0x7f, 0x10000 }, model.gates);
     try std.testing.expectEqual([2]u32{ 0, 0 }, model.startup_pac_bits);
     try std.testing.expectEqual(@as([4]u3, @splat(0)), model.dividers);
+}
+
+test "the RTC has its clock after startup only if it had it before" {
+    for ([_]bool{ false, true }) |before| {
+        var model = Fake.inherited;
+        model.rtc_channel = before;
+        try startup.run(&model, .{}, true);
+        try std.testing.expectEqual(before, model.rtc_channel);
+    }
 }
 
 var watched: *watchdog_tests.State = undefined;
