@@ -1075,6 +1075,7 @@ pub fn build(b: *std.Build) void {
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
                 .{ "ISR queue send and yield are silent with OSI debug logging enabled", "" },
                 .{ "RTOS task info is logged with interrupts enabled", "" },
+                .{ "ending a radio timer that is not set up is silent", "" },
                 .{ "blob malloc returns null, sets the record and logs once per episode", "" },
             };
             // Probes whose third word is the runner's scenario: `record ...`

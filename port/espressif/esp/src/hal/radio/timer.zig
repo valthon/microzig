@@ -10,8 +10,6 @@ const rtos = @import("../rtos.zig");
 const hal_time = @import("../time.zig");
 const get_time_since_boot = hal_time.get_time_since_boot;
 
-const log = std.log.scoped(.esp_radio_timer);
-
 pub const CallbackFn = *const fn (?*anyopaque) callconv(.c) void;
 
 /// Where the worker keeps a node. Worker lists are guarded by the timer mutex
@@ -258,7 +256,8 @@ pub fn arm(
     }
 }
 
-// ESP-IDF v6.1.1 ets_timer_legacy.c allows disarm/done on an uninitialized timer.
+// ESP-IDF v6.1.1 ets_timer_legacy.c ignores disarm/done on an uninitialized timer. The Wi-Fi
+// library relies on it: it ends a timer before it sets it up, and all of a connection's timers when it leaves.
 // Disarm never wakes the worker: a stale ordered entry costs at most one early wake.
 pub fn disarm(ets_timer: *c.ets_timer) linksection(if (pair_selected) ".iram1.esp154" else ".text.hal.radio.timer.disarm") void {
     const cs = enter_critical_section();
@@ -284,7 +283,7 @@ pub fn done(gpa: std.mem.Allocator, ets_timer: *c.ets_timer) void {
         registrations.remove(&node.node);
         break :blk node;
     };
-    if (timer) |node| gpa.destroy(node) else if (!pair_selected) log.warn("done: timer not found based on ets_timer", .{});
+    if (timer) |node| gpa.destroy(node);
 }
 
 fn unpublish(key: *c.ets_timer) ?*Timer {
@@ -1556,6 +1555,27 @@ test "setfn and done run while the worker waits or sleeps, without a give" {
         try std.testing.expectEqual(0, TestCount.calls);
         done(gpa, &Lifecycle.fresh);
     }
+}
+
+test "ending a radio timer that is not set up is silent" {
+    const root = @import("root");
+    if (!@hasDecl(root, "timer_logs")) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    // The vendor library also ends timers that it never set up.
+    for ([_]u8{ 0, 0xaa }) |content| {
+        var never: c.ets_timer = undefined;
+        @memset(std.mem.asBytes(&never), content);
+        const before = never;
+        done(gpa, &never);
+        try std.testing.expectEqual(before, never);
+    }
+    var key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &key, TestCount.run, null);
+    done(gpa, &key);
+    done(gpa, &key);
+    try std.testing.expectEqual(null, find(&key));
+    try std.testing.expectEqual(0, root.timer_logs);
 }
 
 test "done takes a queued node off the pending stack before the free" {
