@@ -25,6 +25,11 @@ pub fn init() void {
 }
 
 pub fn interrupt() callconv(.c) void {
+    count_wrap();
+}
+
+/// For a wrap that came while the interrupt was off, with interrupts masked.
+pub fn count_wrap() void {
     epoch +%= 1;
 }
 

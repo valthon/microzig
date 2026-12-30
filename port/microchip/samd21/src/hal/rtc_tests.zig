@@ -63,6 +63,8 @@ pub const Model = struct {
 
     /// CPU cycles.
     now: u64 = 0,
+    /// How far `hal.time` is ahead of that, in CPU cycles.
+    ahead: i64 = 0,
     access_cycles: u32 = 48,
     /// Thousandths of a hertz.
     rate: u64 = rtc.nominal_rate,
@@ -402,7 +404,11 @@ pub const Model = struct {
         model.access();
         model.read_at = model.accesses;
         model.seen = .{ .count = model.kept.count, .ticked_at = model.ticked_at };
-        return model.now;
+        return model.time();
+    }
+
+    pub fn time(model: *const Model) u64 {
+        return @intCast(@as(i64, @intCast(model.now)) + model.ahead);
     }
 
     pub fn main_hz(_: *Model) u32 {

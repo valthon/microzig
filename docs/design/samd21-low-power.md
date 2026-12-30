@@ -42,32 +42,34 @@ Built:
 - `hal/rtc.zig`: `init`, `get_time`, `set_time`, `is_set`, `set_alarm`, `clear_alarm`, `calibrate`, `interrupt`, and
   `stamp`, which `calibrate` uses. `hal/rtc_tests.zig` runs it against a model of the RTC.
 - `hal/rtc.zig` also has what `power` needs: `is_running`, `set_sleep_end`, `clear_sleep_end`, `has_sleep_end`,
-  `slowest_rate` and `is_early_compare`.
+  `fastest_rate`, `slowest_rate` and `is_early_compare`.
 - `hal/dmac.zig`: `has_enabled_channel`, for a standby that DMA has to prevent.
+- `hal/power_holds.zig`: `Hold`, `Holds`, and the counters behind `hold` and `release`. `hal/usb.zig`, `hal/uart.zig`, `hal/i2c.zig` with
+  `hal/i2c_steps.zig`, `hal/dac_audio.zig` and `hal/infrared.zig` use them ([Holds](#holds)).
 - `hal/infrared.zig` waits for less before it resets a TCC ([Errata](#errata)).
 - `hal/ptc.zig` leaves `RUNSTDBY` at 0 ([What sleep does to the port](#what-sleep-does-to-the-port)).
-- `hal/power.zig`: `sleep` with `.idle`, `Slept`, `Error`. `hal/power_steps.zig`: the order of its steps over a hardware
-  type, which `hal/power_tests.zig` runs against a model.
+- `hal/power.zig`: `sleep`, `Mode`, `Slept`, `Error`, `Hold`, `Holds`, `hold`, `release`. `hal/power_steps.zig`: the
+  order of the steps of `sleep` over a hardware type, which `hal/power_tests.zig` runs against a model.
 - `hal/eic.zig`: `attach_wake`, and the two calls with which `power` turns the lines on and off ([Pins](#pins)).
+- `hal/time.zig`: the offset of `hal.time` ([Time across a standby](#time-across-a-standby)). `.idle` counts it when it
+  looks for the next wrap of SysTick.
 - `hal/startup.zig` and `hal/clocks.zig`: the RTC's clock across a start, and `SLEEPPRM` ([Startup](#startup)).
 - `examples/microchip/samd21/src/rtc_self_test.zig` checks the driver on a board ([Evidence](#evidence)).
 - `examples/microchip/samd21/src/sleep_self_test.zig` checks `.idle` on a board ([Evidence](#evidence)).
 
 Planned:
 
-- `hal/power.zig` gains `.standby`, the wake by a pin and the holds: `Mode.standby`, which does not compile without them,
-  `Hold`, `Holds`, `hold`, `release`, the reason `pin`, and the fields `lines` and `held_by` of `Slept`.
 - `examples/microchip/samd21/src/sleep_self_test.zig` gains the steps for a standby.
 
 `rtc` uses `hal.reset.cause`. `power` reads one status bit of the watchdog and calls nothing of its driver
 ([`samd21-watchdog.md`](samd21-watchdog.md)).
 
-The whole API of `power`, with the planned parts:
+The API of `power`:
 
 ```zig
 pub const Mode = enum { idle, standby };
 pub const Slept = struct {
-    reason: enum { ready, deadline, pin, interrupt },
+    reason: enum { ready, pin, deadline, interrupt },
     /// Mode of the last WFI, null if there was none. It is what was asked of the chip; an interrupt that was
     /// already pending ends either at once.
     depth: ?Mode,
@@ -183,12 +185,13 @@ The steps:
    up its time.
 3. For a standby: if `WDT.STATUS.SYNCBUSY` is 1, wait with interrupts on until it is 0, the guard is ready, or `until`
    has passed. Then return the reason, or go back to step 2, since *left* is shorter now. All these waits of one call
-   together take 10 ms at most. If the bit is still set then, the rest of the call sleeps in Idle 0 with
-   `held_by.watchdog`, where the write can still arrive. The next call waits afresh.
+   together take 10 ms at most, so handlers that feed all the time do not keep the call here. If the bit is still set then, the rest of the call sleeps in Idle 0 with `held_by.watchdog`, where the
+   write can still arrive. The next call waits afresh.
 4. With `until`: if handlers have run past it by now, go back to step 2. Otherwise compute the
    [end](#time-across-a-standby) from a stamp and hand it to `set_sleep_end`. For idle, only if `until` comes before the
    next SysTick wrap, which ends the sleep anyway. No end of an earlier round is left, since each round clears its own.
-5. For a standby: take the [stamp](#rtc) (*C0*, *E*), an RTC count and `hal.time`.
+5. For a standby: take the [stamp](#rtc) (*C0*, *E*, *D*): an RTC count, `hal.time`, and by how much that can be after
+   the synchronization of the count at most.
 
 **Deciding**, with interrupts masked.
 
@@ -196,7 +199,7 @@ The steps:
 7. Arm again if
    - the end of the sleep was set and is gone, since the RTC handler has seen it pass;
    - an idle has no end, and `until` now comes before the next SysTick wrap;
-   - step 2 would now choose another depth, because a hold came or went or a DMA channel was enabled or finished;
+   - a hold came or went, or a DMA channel was enabled or finished, and step 2 would now choose another depth;
    - for a standby, the watchdog synchronizes again.
 8. Switch the wake lines on.
 9. For a standby: read `SysTick.CTRL`, which clears `COUNTFLAG` (ARM B3.3). Write it with `TICKINT` 0. If a SysTick
@@ -232,16 +235,18 @@ The correction is
 
 - *M* = (*C1* − *C0* − 1) / *fastest*, rounded down: the least time that can lie between the two stamps, and 0 if
   that is negative;
-- *S* = *X* − *E*: what SysTick counted between them. Step 11 keeps it from being negative;
+- *S* = *X* − *E* + *D*, rounded up: what SysTick counted from the synchronization of the first count on. Step 11 keeps
+  *X* − *E* from being negative. Without *D*, a first stamp whose `hal.time` came long after that, as at
+  [8 MHz](#rtc), would let `hal.time` run ahead;
 - the offset grows by *M* − *S* if that is positive, and stays otherwise.
 
-`hal.time` then advances by the larger of *S* and *M* between the stamps. *S* is what it would have done awake. *M* is
-never more than the time that has passed, whatever WFI did: it may have returned at once, SysTick may have gone on
-under a debugger and lost several wraps, or the chip may have slept for hours. A count is some ticks older than the
-`hal.time` of its stamp ([Stamp](#rtc)). *C1* − *C0* does not have this age as long as it is the same in both stamps. The
-one tick covers a difference: *M* is right while *C1* is younger than *C0* by at most one tick. A `Timeout` counts
-CPU cycles against the fastest CPU clock, and the offset adds only the nominal number of cycles for each microsecond, so
-it still never expires early.
+Between the stamps `hal.time` then advances by *M* − *D*, or by *X* − *E* if that is more, which is what it would have
+done awake. *M* is never more than the time that has passed, whatever WFI did: it may have returned at once, SysTick may
+have gone on under a debugger and lost several wraps, or the chip may have slept for hours. A count is some ticks older
+than the `hal.time` of its stamp ([Stamp](#rtc)). *C1* − *C0* does not have this age as long as it is the same in both
+stamps. The one tick covers a difference: *M* is right while *C1* is younger than *C0* by at most one tick. A `Timeout`
+counts CPU cycles against the fastest CPU clock, and the offset adds only the nominal number of cycles for each
+microsecond, so it still never expires early.
 
 *fastest* is the highest rate that the RTC's clock may have:
 
@@ -256,14 +261,17 @@ caller's statement of how far the rate can move until the next calibration. The 
 
 The price is that `hal.time` falls behind real time in standby by the ratio of *fastest* to the actual rate: 16 % at
 32,768 Hz and 49 % on the slowest chip without a calibration, and up to twice the sum of drift and 0.4 % after one. It
-also loses up to two ticks for each standby.
+also loses up to two ticks and *D* for each standby.
 
 The end of a sleep, in ticks after the count of the stamp of step 4, with *left* = `until` − `hal.time`:
 
 | Depth | End | Why |
 | --- | --- | --- |
-| standby | *left* × *fastest*, rounded up, plus 2 | `hal.time` has reached `until` when the compare wakes the chip, or is short of it by a part of the time that handlers took between steps 4 and 5; `sleep` arms again then. In real time the sleep is longer by the ratio above |
+| standby | *left* × *fastest*, rounded up, plus 2 | `hal.time` has reached `until` when the compare wakes the chip, or is short of it by a part of the time that handlers took between steps 4 and 5, and by a tick if the ages of the two counts differ; `sleep` arms again then. In real time the sleep is longer by the ratio above |
 | idle | *left* × *slowest*, rounded down | SysTick runs, is more accurate, and decides. The compare is never late in real time, and `sleep` arms again for the rest |
+
+*left* counts for at most 2^38 µs here, so that the products fit into 64 bits. That is longer than a wrap of the RTC,
+which ends the sleep.
 
 In idle at most 37 % of *left* remain after the first compare: 25,559 Hz against 38,011 Hz, with a CPU clock that is
 6.25 % slow. The next one has at most 37 % of that, until it is less than `min_idle`. A count is some ticks old when it
@@ -455,7 +463,8 @@ each count has to have the same age, so the stamp begins again if more than 20 �
 distance to the edge of the RTC's clock within about 1 µs; together with the 20 µs, two ages differ by less than the
 tick that *M* gives away, which lasts at least 26.3 µs. At 8 MHz the limit is 160 CPU cycles, and the way through the
 code takes more. The third round counts all the same, so each stamp there takes three rounds, and its count can be a
-tick older. `calibrate` never runs at 8 MHz.
+tick older. The stamp says by how much, and a [standby](#time-across-a-standby) takes that off. `calibrate` never runs at
+8 MHz.
 
 **Compare.** Its targets, in the 64-bit count, are `alarm`, `sleep_end` and `refresh`, the count at which the `mark` of the
 [record](#record) has to move. `refresh` exists in every phase but `off`, and is at most half a wrap after `mark`. So
@@ -627,10 +636,12 @@ A program keeps the watchdog fed in one of two ways:
 - **By time.** `times(config).feed_before_us` of `hal.watchdog` counts at 38,011 Hz, on the same oscillator as the
   RTC. Read `hal.time` before a feed, and let `until` be at most that time plus 80 % of `feed_before_us`, then feed
   and sleep again. This is safe at every rate of the oscillator, although `hal.time` falls behind: in standby it
-  advances by at least one second for each 38,011 ticks, less at most 2 ticks for each sleep; awake and in idle the
-  CPU clock can be 6.25 % slow (DS Table 37-52). A standby with `until` is awake for five synchronizations of 5 ticks
-  or more, so the 2 ticks are at most 8 %, and both together at most 14 %. A sleep can also end late by the wake path,
-  under 1 ms, so `feed_before_us` should not be below 20 ms.
+  advances by at least one second for each 38,011 ticks, less at most 2 ticks and the delay *D* of the stamp for each
+  sleep; awake and in idle the CPU clock can be 6.25 % slow (DS Table 37-52). A standby with `until` is awake for five
+  synchronizations of 5 ticks or more. At 48 MHz the 2 ticks and the 20 µs of *D* are less than 3 ticks together, so at
+  most 12 % of that time, and with the CPU clock at most 19 %. At 8 MHz *D* is longer, but a stamp then takes three
+  rounds, which keeps the chip awake for longer still. A sleep can also end late by the wake path, under 1 ms, so
+  `feed_before_us` should not be below 20 ms.
 - **By the warning.** With `early_warning` and its callback, the watchdog ends the sleep itself. The callback feeds or
   makes the guard ready. `has_warned` alone does not end a sleep, since only a callback turns the interrupt on.
 
@@ -653,38 +664,40 @@ A program keeps the watchdog fed in one of two ways:
 | CPU clock right after a standby, open loop | within 0.4 % of its value before | measured, without USB frames. Standby needs USB off, so this is the only case | `hal.time` after the wake |
 | Interrupts masked by a standby | the wake and one synchronization, about 0.25 ms | the stamp of step 12 | latency of the interrupt that woke the chip |
 | Same in idle | the wake and some registers | no stamp | |
-| RTC handler | one read of the count, 0.24 ms, and two more synchronizations if it chooses a compare: up to 0.71 ms | [RTC](#rtc) | latency of the other handlers, once for each alarm, sleep end, refresh and wrap |
+| RTC handler | one read of the count, 0.24 ms, and two more synchronizations if it chooses a compare: up to 0.71 ms | [RTC](#rtc) | latency of the other handlers, once for each alarm, sleep end, refresh and wrap. It works at any priority. A UART at 115,200 baud has room for two bytes, 0.17 ms, so its handler needs a higher one |
 | `set_time`, `set_alarm` | three synchronizations and two: up to 0.71 and 0.47 ms | a read, a compare and its check; no read for the alarm | |
 | Time between two refreshes | 7.8 to 11.7 h, and twice that with the wrap between them | a quarter of a wrap | a standby is awake for one handler and one arming each time |
-| `hal.time` for each standby | behind by up to 2 ticks, and by the ratio of the rates. Never ahead | [above](#time-across-a-standby) | tested |
+| `hal.time` for each standby | behind by up to 2 ticks, by the 20 µs of a stamp or what its third round takes, and by the ratio of the rates. Never ahead | [above](#time-across-a-standby) | tested |
 | Longest `sleep` in standby without `until` | one wrap, 46.7 h or less | overflow interrupt, which ends it | the count stays unambiguous |
 | RAM for all images | 64 bytes | [Record](#record) | |
 
 ### Spec rules
 
 The host tests run `power_steps`, `rtc` and the EIC's state machine against models, as the other drivers of the port do.
-Each row names the file in `hal/` that has its tests. A test without a file is planned.
+Each row names the file in `hal/` that has its tests.
 
 | Rule | Source | Test |
 | --- | --- | --- |
 | A pending interrupt ends WFI with `PRIMASK` set | DS 16.6.2.8.2 for Standby, measured in both modes | `power_tests.zig`: an interrupt raised at every access is never slept over |
-| `TICKINT` off and nothing pending at standby | ER 1.5.7 | wrap at every step: the model rejects a standby with either, and `hal.time` counts each wrap once |
-| `SLEEPPRM` 3 | ER 1.5.8, 1.14.2 | `tests.zig`: startup writes 3 both times, after a reset and after another image. Planned: the model rejects a standby with another value |
+| `TICKINT` off and nothing pending at standby | ER 1.5.7 | `power_tests.zig`: wrap at every step: the model rejects a standby with either, and `hal.time` counts each wrap once |
+| `SLEEPPRM` 3 | ER 1.5.8, 1.14.2 | `tests.zig`: startup writes 3 both times, after a reset and after another image. `power_tests.zig`: the model rejects a standby with another value |
 | No access while `SYNCBUSY` | DS 19.6.8 | `rtc_tests.zig`: the model fails on any; also with a handler that reads or sets the alarm between any two accesses |
 | A match sets its flag one tick later, and only if the count reaches the value after the write | DS 19.6.3.1 | `rtc_tests.zig`: target at, before and after the count and across a wrap; match and handler between any two steps |
 | A count is up to one synchronization old, a flag is not | derived and measured, see [RTC](#rtc) | `rtc_tests.zig`: counts of several ages, from none to a whole synchronization: a reset at each quarter of a tick around a wrap keeps the right date unless the flag is gone; counts across a wrap, stamps and alarms are right |
 | `MODE`, `PRESCALER`, `MATCHCLR`, `EVCTRL` need a disabled RTC | DS 19.6.2.1 | `rtc_tests.zig`: order of the writes in `init`; none when it keeps the counter |
 | `WAKEUP` needs `INTENSET` | DS 21.6.8 | `eic_tests.zig`: for each wake line; both off while awake |
 | A level flag returns while the level lasts | DS 21.6.3 | `eic_tests.zig`: step 14 turns the sense off before it clears the flag; an edge of another line at every access of steps 8 and 14 still gives its callback |
-| Time across a sleep never early | | a `Timeout`, a deadline and `sleep_us` against real time with the RTC at both ends of its range and the CPU clock at both of its own; many immediate returns; early wakes; a wrap at every step |
+| Time across a sleep never early | | `power_steps.zig`: the bound of the correction. `power_tests.zig`: a `Timeout` and a deadline against real time with the RTC at both ends of its range and the CPU clock at both of its own; stamps of a slow CPU; many immediate returns; early wakes; a wrap at every step; clocks that go on under a debugger |
 | `until` in idle | | `power_tests.zig`: never early, and late by no more than [above](#time-across-a-standby), at both ends of the range; no compare if a SysTick wrap comes first, also if it comes in `arming` |
-| `until` in standby | | reached on `hal.time` at both ends of the range, with a hold and a DMA channel that come and go in `arming` |
-| No standby with a write to the watchdog on its way | measured, see [Watchdog](#watchdog) | the model rejects it, with a feed by a handler at every step. With `until` and the guard changing during the wait, and with a bit that never clears: idle, `held_by.watchdog`, and every call returns |
+| `until` in standby | | `power_tests.zig`: reached on `hal.time` at both ends of the range, with and without a calibration, and with a hold and a DMA channel that come and go in `arming` |
+| No standby with a write to the watchdog on its way | measured, see [Watchdog](#watchdog) | `power_tests.zig`: the model rejects it, with a feed by a handler at every step. With `until` and the guard changing during the wait, and with a bit that never clears: idle, `held_by.watchdog`, and every call returns |
+| A hold or a DMA channel keeps a standby at idle | | `power_tests.zig`: each one alone, and one that comes, goes or changes at every access: the depth fits what holds at the WFI, and `held_by` names it |
+| A level of a wake line | DS 21.6.3 | `power_tests.zig`: there before the call, and one that comes and goes at each moment around the entry and the wake: `pin` with its line, or no trace |
 | Holds count | | `power_holds.zig`: each kind has its own count, down to 0 and up to its limit. `usb_tests.zig`, `uart_tests.zig`, `i2c_tests.zig`, `dac_audio_tests.zig` and `infrared_tests.zig`: each hold is there before the hardware starts and gone after the driver stops, also after an `init` or a USB restart that fails, a second `init` or `deinit`, an I2C call that is refused, and an audio `deinit` with an error |
 | Counter kept or not | DS Table 16-2 | `rtc_tests.zig`: a valid record with each condition of the table broken in turn gives `unset` and an erased record; so does the next start |
 | Count across resets, whether or not they take `INTFLAG` and `INTENSET` | measured, see [Record](#record) | `rtc_tests.zig`, with a model that drops them at a reset and one that keeps them: a reset at every access of every call and of the handler, with a wrap or a refresh at every point: the date is right or unset. The time away from 0 to 2 wraps against each phase of `mark`, with and without another reset in between: right or unset below three quarters of a wrap |
 | `mark` follows the count | | `rtc_tests.zig`: after every call, with another one from a handler between any two accesses, and after an alarm that was cleared, the compare still moves `mark` in each quarter |
-| A refresh does not end a sleep | | `power_tests.zig`: an idle goes on after it. Planned: a standby that is longer than a quarter of a wrap goes on after it; an alarm, a pin and `until` at the same moment still end it |
+| A refresh does not end a sleep | | `power_tests.zig`: an idle goes on after it, and a standby through three of them until the overflow; an alarm, a pin and `until` around the same moment still end it |
 | The synchronization bits of a TCC stick after a standby | ER 1.16.7 | `infrared_tests.zig`: the reset at the start of `init` succeeds on a model with these bits set |
 | Alarm | | `rtc_tests.zig`: `calibrate` to a faster and a slower rate, and `set_time` to both sides of it, move the compare |
 | A sleep leaves the alarm | | `power_tests.zig`: one that ends early leaves it armed or arms it at the old end |
@@ -750,11 +763,12 @@ also of other ages up to a whole synchronization. The tests cover the count acro
 alarm around its moment, the calibration at both ends of the oscillator's range, each condition of a valid record, and a
 clock that stops. `hal/tests.zig` covers the RTC's clock in startup.
 
-**Sleep on the host.** `hal/power_tests.zig` runs the steps of `.idle` with the RTC driver on the same model, to which it
-adds SysTick and a WFI that ends as the data sheet says. At every access an interrupt comes, or the RTC loses its clock. The
-guard is asked in each phase, the masks are as before after every call, and `until` is tried against five rates of the
-RTC, next to the wrap of SysTick, together with the alarm, a refresh and an overflow, in the past and far beyond the
-counter.
+**Sleep on the host.** `hal/power_tests.zig` runs the steps with the RTC driver on the same model, to which it adds
+SysTick, the watchdog's synchronization, a pin, and a WFI that ends as the data sheet says and stops SysTick in a standby.
+At every access an interrupt comes, or the RTC loses its clock. The guard is asked in each phase, the masks are as before
+after every call, and `until` is tried against several rates of the RTC, next to the wrap of SysTick, together with the
+alarm, a refresh and an overflow, in the past and far beyond the counter, and with an offset of `hal.time`. After every call
+of any test `hal.time` is not ahead of the model's time, and the wraps of SysTick are counted once.
 
 **RTC on a board.** `rtc_self_test` needs a Circuit Playground Express and no hand; the
 [README](../../examples/microchip/samd21/README.md#rtc-self-test) has its checks and its record. All checks have passed on
@@ -889,8 +903,7 @@ It needs `hal.watchdog` and `hal.reset`. Each step is one pull request and updat
    sequence of `init`. [`samd21-watchdog.md`](samd21-watchdog.md): what it says about standby, in its purpose and its
    spec rules. [USB](samd21-usb.md), [SERCOM](samd21-sercom.md), [audio](samd21-audio.md) and
    [infrared](samd21-infrared.md): their holds and what they say about standby. [DMAC](samd21-dmac.md): the new entry
-   point. `.idle` looks for the wraps of SysTick at multiples of 262,144 µs of `hal.time`. The offset moves them, so
-   `.idle` has to count it too, with a test of `until` in an idle after a standby.
+   point.
 
 ## Decisions
 

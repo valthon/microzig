@@ -125,7 +125,8 @@ instance's name.
   so a channel that is on can read as off until its peripheral asks for the clock. The HAL therefore keeps
   its own record of the channels it connected, and no code waits for `CLKEN` to read 1.
 - **Delays use the fastest clock.** `sleep_us` and `sleep_ms` count for the highest rate
-  the data sheet gives the selected clock, so a delay is not short. Timestamps use the nominal rate.
+  the data sheet gives the selected clock, so a delay is not short. Timestamps use the nominal rate, but for the time of a
+  [standby](samd21-low-power.md#time-across-a-standby), whose least possible length they gain.
 - **SysTick priority is 0.** The SysTick handler runs at the highest maskable priority, so no
   interrupt can observe a wrap that hardware has acknowledged and the handler has not counted.
   NMI and HardFault handlers must not read time.
@@ -155,12 +156,12 @@ instance's name.
 
 | State | Writer | Reader | Rule |
 | --- | --- | --- | --- |
-| Generator 0 and the DFLL | `hal.init` | hardware | later writes only through a future power driver |
+| Generator 0 and the DFLL | `hal.init` | hardware | nothing writes them later, also not for a [sleep](samd21-low-power.md#what-sleep-does-to-the-port) |
 | Generators 1, 3 to 8 | the image, through `clocks` | drivers | generator 1 is kept for a crystal reference; a driver takes a generator as a parameter. With a DFLL clock, they can select OSC8M as a 1 MHz source |
 | Generator 2 | hardware reset (32 kHz, for the watchdog) | WDT, RTC, SERCOM time-outs | the software reset in step 6 restores its reset setting, unless an earlier image locked it until the next power-up; the HAL leaves it |
 | Record of connected channels | `clocks.connect`, `disconnect`; startup step 6 clears it | `clocks` | starts empty with RAM, before a root `init` runs; only inside a critical section |
 | SysTick | `time` when `time_base = .systick` | `time` | an image that installs its own SysTick handler must select `.none`; otherwise a compile error |
-| `epoch` | the SysTick handler | `time`, any context | word-sized; read inside a critical section together with the counter |
+| `epoch` | the SysTick handler; `power`, for a wrap that came around a standby while the interrupt was off | `time`, any context | word-sized; read inside a critical section together with the counter |
 | Offset of the time | `time.advance`, only upward; step 1 clears it | `time`, any context | critical section, the same as for `epoch` |
 | `NVMCTRL.CTRLB` | `hal.init` | hardware | whole-register write, twice in startup and nowhere else. `SLEEPPRM` is `DISABLED` each time |
 | `NVMCTRL` page buffer and command | `flash` | `flash` | one caller at a time; load, command and wait are one critical section |
@@ -263,7 +264,8 @@ that is not a count of register reads therefore uses one helper:
 - `Timeout.since` counts from an earlier value of `get_ticks`. Until its first check it can miss lost wraps,
   which only makes the wait longer.
 
-The sum never runs ahead of real time, so a wait never ends early. It ends with interrupts masked for any
+The sum never runs ahead of real time, so a wait never ends early. The offset does not change that, since a standby adds no
+more than has passed. It ends with interrupts masked for any
 length, in a critical section, an ISR or a panic handler. It misses time only if two checks are more than
 a period, 262 ms, apart while interrupts are masked, and then the wait is longer. Waits check in a loop,
 so this needs a foreign mask or a halt of that length. Drivers with such waits need
@@ -272,7 +274,8 @@ so this needs a foreign mask or a halt of that length. Drivers with such waits n
 Alternatives considered: TC4 with TC5 is the only 32-bit timer pair on the 48-pin package, and the
 Circuit Playground Express needs TC5 for audio pacing. The RTC counts at most
 32 kHz and each read crosses clock domains. Both can become another `time_base` value if a
-board needs time to run in standby, where SysTick stops.
+board needs `hal.time` to run in standby by itself. SysTick stops there, and `power.sleep` corrects the time from the
+RTC afterwards.
 
 ### Events × phases
 
@@ -327,7 +330,7 @@ With `time_base = .none`, the `time` functions are compile errors that name the 
 | `NVMCTRL.ADDR` counts 16-bit units | DS 22.6.4.5.1 | `flash` |
 | After loading the page buffer and issuing Write Page, read once from flash as the AHB0 barrier; clear the page buffer before loading it | DS 22.6.4.3.1, 22.6.4.4 | `flash` |
 | Clear `PROGE`, `LOCKE` and `NVME` before a command and check them after it | DS 22.8 | `flash`, as separate errors, then a read-back |
-| Disable the SysTick interrupt before entering Standby; run the sleep instruction from RAM or with `SLEEPPRM` 3 | ER 1.5.7, 1.5.8 | `SLEEPPRM` in startup steps 3 and 10. The SysTick interrupt is left to the code that enters Standby, since the time base keeps it on |
+| Disable the SysTick interrupt before entering Standby; run the sleep instruction from RAM or with `SLEEPPRM` 3 | ER 1.5.7, 1.5.8 | `SLEEPPRM` in startup steps 3 and 10. `power` turns the SysTick interrupt off around a standby and nothing else enters one |
 | `SLEEPPRM` must be 3 before the Idle 1, Idle 2 or Standby modes | ER 1.14.2 | startup steps 3 and 10, on every revision. The item does not name Idle 0, the mode of a bare WFI |
 
 ### GPIO bias and sampling
