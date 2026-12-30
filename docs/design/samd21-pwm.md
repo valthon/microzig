@@ -1,8 +1,9 @@
 # SAMD21 PWM
 
-Covers: port/microchip/samd21/src/hal/pwm.zig, port/microchip/samd21/src/hal/control_timers.zig, port/microchip/samd21/src/hal/pwm_tests.zig, examples/microchip/samd21/src/pwm_self_test.zig, examples/microchip/samd21/src/servo.zig
+Covers: port/microchip/samd21/src/hal/pwm.zig, port/microchip/samd21/src/hal/control_timers.zig, port/microchip/samd21/src/hal/pwm_tests.zig, examples/microchip/samd21/src/pwm_self_test.zig, examples/microchip/samd21/src/servo.zig, examples/microchip/samd21/src/stopping_panic.zig, examples/shared/servo_pulse.zig, port/silabs/efr32/src/hal/timer_servo_test.zig
 
 Status: the driver is there and its host tests pass.
+`pwm_self_test` passes on the chip in revision D. [Evidence](#evidence) names what that proves.
 
 "DS" is the data sheet DS40001882L, "ER" the errata DS80000760M. The chip is the ATSAMD21G18A, which exists in the
 silicon revisions A, B, C, D and H. Tables name the revisions that they depend on; everything else holds for all five.
@@ -518,22 +519,24 @@ needs it should bring the interface, with a trace of its own calls.
   the EFR32 port run it with `hal.timer.Timer` on the registers of its model.
 
 **On a bare Circuit Playground Express, over USB, without wires** (`pwm_self_test`, started and read from the
-console as the other self-tests). The input buffer of a pad works while a peripheral drives it, and `PORT.IN` then
-has the level at the pin (DS 23.8.13). `ir_self_test` already measures the carrier of TCC0 on PA23 so. The test
-masks interrupts and samples `IN` in a loop of equal steps against SysTick. Each masked section is at most 200 ms long,
-two periods of the slowest rate that it samples, so it stays below the 262 ms of a SysTick period and the time base
-loses nothing. A longer check has several of them. `start` has turned the input buffers on. The test covers the red LED
-(TCC2) and A1, A2 and A3 (TCC0, TCC1), with nothing connected to these pads:
+console as the other self-tests). The input buffer of a pad works while a
+peripheral drives it, and `PORT.IN` then has the level at the pin (DS 23.8.13). `ir_self_test` already measures the
+carrier of TCC0 on PA23 so. The test masks interrupts and samples `IN` in a loop of equal steps against SysTick. The
+longest masked section samples a little more than two periods of the slowest rate, 210 ms, so it stays below the 262 ms
+of a SysTick period and the time base loses nothing. A longer check has several of them. `start` has turned the input
+buffers on. The test covers the red LED (TCC2) and A1, A2 and A3 (TCC0, TCC1), with nothing connected to these pads:
 
 | Check | Proves |
 | --- | --- |
+| `stop` with each prescaler on each timer | no write to the protected prescaler, which would be a hard fault |
 | length and high time of each period at 50 Hz, 1 kHz and 20 kHz, several duties | pad table, prescaler, `PER`, `CC` |
 | duty 0 and `period_ticks`: no edge over many periods | the two ends |
-| at 10 Hz on TCC2, with a tick of 5.3 µs, much longer than a step of the loop: duties 0, 1, `period_ticks - 1` and `period_ticks` | the ends to one tick, and that a match at the last tick makes a gap |
+| at 10 Hz on each timer, with a tick of 5.3 µs, much longer than a step of the loop: duties 0, 1, `period_ticks - 1` and `period_ticks` | the ends to one tick, and that a match at the last tick makes a gap |
 | `set_duty` at each of many positions in a period, up to its last clocks: every pulse has the old or the new width, in that order | whole pulses, buffer |
 | `set_duties` on A2 and A3 in the same way. Both pins are bits of one read of `IN`. `STATUS.UFS` is 0 afterwards | the lock, no Update Fault |
-| `set_duty` twice in a row, and from a handler that interrupts the foreground's calls | waiting before a write, critical sections |
-| the longest time that `set_duty` and `set_duties` take, with all channels in use | the critical sections in the timing budget |
+| `set_duty` twice in a row, with the calls at every cycle around the end of a period, many times each | that a write which meets the end is not lost |
+| `set_duty` and `set_duties` from a handler that interrupts the foreground's calls | critical sections |
+| the longest time that `set_duty` and `set_duties` take, with all channels in use | the critical sections in the timing budget. The check fails at 50 µs, a period at 20 kHz, and the record has the times |
 | the longest wait for `SYNCBUSY` at the prescalers 1 and 1024, the second at 2 Hz on TCC2 | that the prescaler does not lengthen the critical sections |
 | the pad during `start` with `inverted` equal to `idle_high`, both ways: no edge until the first pulse, which is whole | handover |
 | the same with the two different, both ways: one edge from idle to inactive, then none until the first pulse | handover |
@@ -544,6 +547,9 @@ loses nothing. A longer check has several of them. `start` has turned the input 
 
 The record has the silicon revision from the DSU, as the errata table needs it to say what was tested. A revision
 that no board has stays unproven.
+
+While `start` runs, an interrupt of TC4 looks at the pad every 5 µs, because the foreground is in the call. The critical
+section of step 7 holds it off, so an edge that comes and goes within that section can escape the test.
 
 What does not work as a measurement on the same pad: an external interrupt or a capture by a timer, since both need
 the pad's one multiplexer for themselves, and an event of the TCC shows the timer and not the pad. The ADC wants
@@ -558,11 +564,14 @@ step of the loop, so spikes of a few clocks can escape it; rise times and levels
 The low level of A3 during start-up comes before any code runs. A dimmed red LED can be seen, but the test does not
 need that.
 
-**One reading of the data sheet to settle first:** DS 31.6.2.5.5 gives no result for `CC` above `PER`. That there is
-then no match, and so no inactive edge, is a conclusion from the text. The probe is the 10 Hz line of the table, at
-duty `period_ticks`. If the pad shows a gap, a full duty needs `DRVCTRL` or the pattern generator, and the update of
-that output changes; nothing else in this design does. Duty 0 is already in use: the infrared carrier rests
-at a `CC` of 0.
+**What the data sheet leaves open, and the chip has answered** (revision D, all three timers):
+
+- DS 31.6.2.5.5 gives no result for `CC` above `PER`. There is then no match, and so no inactive edge: at duty
+  `period_ticks` the pad stays high over whole periods, in the 10 Hz line of the table. The model takes that as given.
+- DS 31.6.2.6 does not say what becomes of a `CCB` that is written in the clock in which a period ends. It is lost,
+  whether an earlier duty waits or not (without one, tried on TCC1 only). Under `LUPD` it is not lost.
+- A write that changes the prescaler of a running timer is a hard fault, also if the same write takes `ENABLE` away.
+  DS 11.7 says so of protected registers in general, and DS 31.6.2.1 calls the prescaler protected.
 
 ## Decisions
 

@@ -18,6 +18,7 @@
 | `light_and_temperature` shows the light sensor and the thermistor on the NeoPixels | yes | no |
 | `motion` shows which side is up, taps and falls, which the accelerometer reports by interrupt | yes | no |
 | `servo` turns a servo on pad A2 to one side and back | yes | no |
+| `pwm_self_test` checks the PWM driver on pads A1 to A3 and the red LED | yes | no |
 | `infrared` sends and receives remote-control commands and shows how near an object is | yes | no |
 | `ir_self_test` checks the infrared transmitter and receiver | yes | no |
 | `touch` shows on the NeoPixels which of the pads A1 to A7 are touched | yes | no |
@@ -109,6 +110,7 @@ The first four bytes name the test:
 - `AD21`: ADC
 - `EI21`: external interrupts
 - `IR21`: infrared
+- `PW21`: PWM
 - `TO21`: touch
 - `FL21`: flash chip
 - `DA21`: audio output
@@ -139,7 +141,7 @@ the board opens the drive. `spi_flash_self_test` first puts back what it has cha
 `console` in the answer is the mode of the test:
 
 - `windows`: the console pauses while the test times something, and a command waits until then. All tests but those
-  below have this mode.
+  below have this mode. `pwm_self_test` is off USB during its last two checks, and is back when its record is written.
 - `live`: the console always answers. `watchdog_self_test` starts it after its measurements, about one and a half seconds
   after the start, and stops it before its first reset. So the script reports that the test no longer answers, or finds
   no port at all, and the result is in the record. `rtc_self_test` does the same from about five seconds after the start.
@@ -152,7 +154,7 @@ the board opens the drive. `spi_flash_self_test` first puts back what it has cha
 Nothing answers if a test hangs with interrupts masked or in an interrupt handler. Then the watchdog ends it.
 
 Many of the tests take less than a second, so they are done before a host has opened the port. Only `audio_self_test`,
-`dma_self_test`, `microphone_self_test` and `touch_self_test` run for longer. The timed parts of a test can also make
+`dma_self_test`, `microphone_self_test`, `pwm_self_test` and `touch_self_test` run for longer. The timed parts of a test can also make
 the host lose the enumeration, and it may then have no port for some seconds or until the board returns. If one of the
 short tests hangs after that, the host may be unable to abort it. The watchdog ends it after about 16 seconds.
 
@@ -390,6 +392,39 @@ during the carrier than without it.
 
 Then the receiver listens to four frames. The light of the LED reaches it directly on this board. A run without any
 received frame passes too, so look at the counts at 0x44 of the record. Other remote controls must be silent.
+
+## PWM self-test
+
+`pwm_self_test` reads the pads of the PWM with the CPU, which a pad allows while a timer drives it. The red LED, A1, A2 and
+A3 have a PWM in it, so nothing may be connected to these pads. For most checks it masks interrupts and reads the port in a
+loop against SysTick:
+
+- First `stop` ends a PWM with each prescaler, on each of the three timers. A `stop` that writes the prescaler of a running
+  timer raises a hard fault, and the test ends with a [hang record](#hang-record).
+- Then come the ends of a duty at 10 Hz, on each timer: the whole period, one tick less, one tick, and 0. A tick is much
+  longer than a step of the loop, so a gap or a spike of one tick shows. **The data sheet does not say whether a duty of
+  the whole period has a gap.** The first line of each timer in the record answers it: 0 edges and the level 1 mean no gap.
+- Periods and pulse widths at 50 Hz, 1 kHz and 20 kHz, and no edge at duty 0 and at the whole period.
+- `set_duty` and `set_duties` at many moments of a period, most of them around its end. Each pulse has to have the old or
+  the new width, in this order, and A2 and A3 have to change together. The same again with a timer interrupt that also
+  changes them. Two duties in a row have many more rounds, at every cycle around the end of the period, as a write that
+  meets the end can go wrong only now and then.
+- `start` and `stop` with each combination of `inverted` and `idle_high`. During `start` a timer interrupt reads the pad. An
+  edge that is gone again before the next look is not seen.
+- A timer interrupt calls `stop` during `set_duties` and during `start`, at one moment after another.
+- PWM and infrared refuse a timer that the other one has. Then the red LED has a PWM while a frame goes from the infrared
+  LED to the receiver. Other remote controls must be silent.
+- A PWM keeps a standby at Idle 0 and goes on in it. After `stop` the chip enters standby, and the PWM works again after it.
+- At last the test panics while A2 and A3 are high. The root's panic handler is the one of `servo`, which calls `stop`. It
+  then reads the pads and resets the chip.
+
+It takes about half a minute until the drive opens. The red LED lights up and flickers during the checks. The test
+does not measure a rate against another clock, and it cannot see a spike that is shorter than a step of its loop. No motor
+or servo takes part.
+
+Read the result as for the [watchdog self-test](#watchdog-self-test): slow blinks and a [record](#pwm-record) whose fail
+mask is zero, a fail mask that names the checks, a [hang record](#hang-record), or an empty row if the run did not get to its
+end.
 
 ## Touch self-test
 
@@ -1052,6 +1087,61 @@ error, and 255 not run.
 
 Results are 0 for none, 1 `Busy`, 2 `NotReady`, 3 `Timeout`, 4 `TooLong`, 5 `BusError`, 6 `NoChannel`,
 7 `ChannelInUse` and 8 `ChannelLocked`.
+
+### PWM record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `50 57 32 31` (`PW21`) |
+| 0x04 | Version, currently 2 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | `DSU.DID`. Bits 8 to 11 are the revision of the silicon, 0 for A |
+| 0x18–0x19 | One byte each: the first error, 0 none, 1 any other, 2 `Busy`, 3 `InvalidDuty`, 4 `InvalidRate`, 5 `Stopped`, 6 `Timeout`, 7 `WrongMode`, 8 `ChannelInUse`, 9 `ChannelLocked`, and its step in the order of `Step` in the source |
+| 0x1A | 16 bits: CPU cycles from one read of the pads to the next, at most |
+| 0x1C–0x63 | The ends of a duty at 10 Hz in a period of 18,750 ticks, 6 bytes for each duty: first A1 (TCC0) with the duties 18,750, 18,749, 1 and 0, then the same for A2 (TCC1) and the red LED (TCC2) |
+| 0x64–0x87 | A1, A2 and the red LED, each at 50 Hz, 1 kHz and 20 kHz. 16 bits each: CPU cycles by which a period, and the width of a pulse, was off at most |
+| 0x88 | 16 bits: measurements at these rates with a wrong period or width |
+| 0x8A | 16 bits: edges at duty 0 and at the whole period |
+| 0x8C | `set_duty`, 16 bits each: calls at one moment after another, calls with a wrong pulse, calls that came too late for the next period |
+| 0x92 | The same for `set_duties` |
+| 0x98 | The same for two duties in a row, of which only the last one may stay. The test stops at 20 wrong ones |
+| 0x9E–0xA2 | Two callers at once, 16 bits each: pulses, those with the duties of the interrupt handler, those that nobody has asked for |
+| 0xA4–0xA6 | 16 bits each: CPU cycles that `set_duty` and `set_duties` took at most |
+| 0xA8–0xAA | 16 bits each: CPU cycles until the timer had a written register at most, with a prescaler of 1 and of 1024 |
+| 0xAC–0xAF | One byte each: edges during `start`. The pad rests low, inverted and high, high, inverted and low |
+| 0xB0–0xB1 | One byte each: which of these four had a wrong `start`, and a wrong `stop`, a bit each |
+| 0xB2 | 16 bits: calls of `start` that a handler has stopped |
+| 0xB4 | 16 bits: rounds in which a pad did not stay at rest after the handler's `stop`, or a call returned the wrong result |
+| 0xB6 | Byte: 1 if TCC1 had an Update Fault after `set_duties` |
+| 0xB7 | Byte: infrared frames of 4 that came back during the PWM of the red LED |
+| 0xB8 | 16 bits: what has kept the sleeps at Idle 0, as the bits of `power.Holds` |
+| 0xBA | Byte: the levels of A2 and A3 after the panic handler's `stop`, in bits 0 and 1. 0xFF if the handler did not get there |
+| 0xBB | Byte: edges of both in two periods after it |
+| 0xBC | CRC-32 |
+
+A value of 8 or 16 bits stops at its maximum. An end of a duty has a byte with the edges in a little more than two periods, a
+byte with the level at the first read, and in 16 bits each the shortest high and the shortest low part between two edges in
+ticks, 0 without edges.
+
+| Bit | Check |
+| --- | --- |
+| 0 | The ends of a duty are exact to one tick, and the whole period has no gap |
+| 1 | Periods and widths |
+| 2 | No edge at duty 0 and at the whole period |
+| 3 | `set_duty` makes whole pulses, first the old one and then the new one |
+| 4 | `set_duties` does, changes both pads together, and makes no Update Fault |
+| 5 | Of two duties in a row the last one stays |
+| 6 | Duties from a handler and from the foreground make whole pulses, and the last one stays |
+| 7 | `set_duty` and `set_duties` take less than 50 µs |
+| 8 | A written register does not take longer with a prescaler |
+| 9 | `start` makes at most the edge from the idle level to the inactive one before the first pulse, which is whole |
+| 10 | `stop` brings the pad to its idle level at once, and no edge comes after it |
+| 11 | `stop` in an interrupt handler does too, during `set_duties` and `start`, and both return what they should |
+| 12 | PWM and infrared exclude each other on one timer, and work side by side on two |
+| 13 | A PWM keeps a standby at Idle 0 and goes on. After `stop` the chip enters it, and the PWM works again |
+| 14 | A panic handler that calls `stop` leaves both pads low |
+| 15 | `stop` works with each prescaler on each timer |
 
 ### Touch record
 
