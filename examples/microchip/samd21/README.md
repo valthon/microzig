@@ -17,6 +17,7 @@
 | `eic_self_test` checks the external interrupt driver and a timer capture of a pin | yes | no |
 | `light_and_temperature` shows the light sensor and the thermistor on the NeoPixels | yes | no |
 | `motion` shows which side is up, taps and falls, which the accelerometer reports by interrupt | yes | no |
+| `servo` turns a servo on pad A2 to one side and back | yes | no |
 | `infrared` sends and receives remote-control commands and shows how near an object is | yes | no |
 | `ir_self_test` checks the infrared transmitter and receiver | yes | no |
 | `touch` shows on the NeoPixels which of the pads A1 to A7 are touched | yes | no |
@@ -50,6 +51,11 @@ The board target keeps the board's UF2 bootloader and needs no debug probe:
 PA17 is the red LED. In `buttons`, button A turns it on, B
 blinks it fast, and A with B blinks it slowly. Moving the slide switch to "+" swaps on
 and off.
+
+For `servo`, connect the servo's signal to A2 and its ground to the board's. It needs a supply of its own, since the
+current of a moving servo is too much for the board. A panic ends the pulses, as `stopping_panic.zig` shows, and after
+a hang the watchdog resets the board. An image that moves something needs both, because the hardware goes on with the
+last pulse width when the CPU stops.
 
 In `infrared`, each press of button A sends an NEC command to address 4, starting with 1. The first
 eight NeoPixels show the last command that the receiver heard, one bit each in blue. It hears the board's own

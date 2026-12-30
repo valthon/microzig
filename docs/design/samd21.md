@@ -470,6 +470,7 @@ These examples show the devices at work on the board:
 
 | Example | Shows |
 | --- | --- |
+| `servo` | a servo on pad A2, that stops after a panic and after a hang |
 | `infrared` | sending and receiving a frame, proximity |
 | `spi_flash` | identity and size, a read, and a write to a spare sector |
 | `light_and_temperature` | the light sensor and, by the portable `BetaThermistor`, the thermistor |
