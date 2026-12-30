@@ -17,5 +17,5 @@ comptime {
 pub fn main() void {
     const rf_switch = microzig.board.antenna;
     rf_switch.apply(@field(rf_switch.Selection, @tagName(antenna)));
-    example.run(options.sleepy);
+    example.run(@field(example.Kind, options.kind));
 }

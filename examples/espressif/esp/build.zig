@@ -2552,6 +2552,7 @@ fn add_zigbee_examples(
         .{ .name = "zigbee_api_selftest_coordinator", .role = .zczr },
         .{ .name = "zigbee_api_selftest_sleepy", .role = .zed },
         .{ .name = "zigbee_coordinator", .role = .zczr },
+        .{ .name = "zigbee_router", .role = .zczr },
         .{ .name = "zigbee_end_device", .role = .zed },
         .{ .name = "zigbee_crypto_selftest", .role = .zczr, .radio = false },
     };
@@ -2584,7 +2585,7 @@ fn add_zigbee_examples(
             if (is_xiao) {
                 add_antenna_option(b, fw, antenna);
                 const options = b.addOptions();
-                options.addOption(bool, "sleepy", example.role == .zed);
+                options.addOption([]const u8, "kind", example.name["zigbee_".len..]);
                 fw.exe.root_module.addOptions("zigbee_options", options);
             }
             install_image(mb, fw, app_partition_size);

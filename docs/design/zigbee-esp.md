@@ -163,8 +163,10 @@ opt-in `foundation-newlib` archive, with declarations in `foundation/newlib.h`. 
 Zigbee images, `qsort` resolves to the ROM alias in `esp32c6.rom.libc.ld`, and `_ctype_` is absent.
 In the ESP32-H2 images, neither symbol survives link-time garbage collection.
 
-The ESP build produces `zigbee_coordinator`, `zigbee_end_device` and `zigbee_crypto_selftest` for
-both bare chips, plus `xiao_esp32_c6_zigbee_coordinator` and `xiao_esp32_c6_zigbee_end_device`.
+The ESP build produces `zigbee_coordinator`, `zigbee_router`, `zigbee_end_device` (sleepy) and
+`zigbee_crypto_selftest` for both bare chips, and the three role images for the XIAO ESP32-C6 too
+(`xiao_esp32_c6_zigbee_coordinator` and so on). The coordinator is an On/Off switch; the router and
+the end device are On/Off lights.
 It installs ELFs and ESP app images using the same slot-size check as the other ESP examples, including
 `-Dapp_partition_size` for custom partition tables. The role examples use the standalone portable
 802.15.4 target and the IRQ layout from the ESP 802.15.4 interface self-test. The C6 enables the
@@ -184,8 +186,8 @@ halts through the MicroZig panic handler.
 The examples use an unflagged data partition named `zigbee` with subtype `0x40` in the ESP-IDF
 partition table. Table validation rejects overlap with any other partition. The HAL bounds all
 store writes to the requested part of that partition and checks it against the running image.
-The examples open five sectors (20 KiB) for the coordinator and three (12 KiB) for the sleepy end
-device, using the compile-time geometry check for table 6. Erase the dataset partition when
+The examples open five sectors (20 KiB) for the coordinator and the router and three (12 KiB) for the
+sleepy end device, using the compile-time geometry check for table 6. Erase the dataset partition when
 changing roles or starting a fresh network.
 
 The examples submit commissioning and permit-join requests in the foreground after processing SDK
