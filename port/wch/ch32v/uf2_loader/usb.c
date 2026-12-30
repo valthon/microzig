@@ -3,6 +3,7 @@
 
 #include "hardware.h"
 #include "upload.h"
+#include "volume.h"
 
 typedef struct USBD_descriptor {
     uint32_t addr_tx;
@@ -145,46 +146,11 @@ const uint8_t BOOT_SECTOR[0x3e] __attribute__((aligned(2))) = {
     0x80,                                       // "drive number"
     0x00,                                       // reserved
     0x29,                                       // magic
-    0xde, 0xad, 0xbe, 0xef,                     // serial number
+    0xde, 0xad, 0xbe, 0xef,                     // volume ID (BS_VolID): 0xefbeadde little-endian, shown as EFBE-ADDE
     'Q', 'T', 'P', 'Y', '2', '0', '3', 'B', 'O', 'O', 'T',      // volume label
     'F', 'A', 'T', '1', '6', ' ', ' ', ' ',     // fs type
     // note that the trailing 55 aa is generated in code
     // (seemingly also required for auto-mount on some OSes)
-};
-
-const uint8_t INFO_UF2[] __attribute__((aligned(2))) = "UF2 Bootloader v1.0.0\nModel: QT Py CH32V203\nBoard-ID: CH32V203G6-QTPy\n";
-const uint8_t INDEX_HTM[] __attribute__((aligned(2))) = "<!doctype html>\n<html><body><script>location.replace(\"https://learn.adafruit.com/adafruit-qt-py-ch32v203\")</script></body></html>\n";
-
-// FAT16 root directory entries
-// Most of these parameters *cannot* be changed,
-// as synthesize_block assumes a particular layout
-const uint8_t ROOT_DIR[32 * 3] __attribute__((aligned(2))) = {
-    'Q', 'T', 'P', 'Y', '2', '0', '3', 'B', 'O', 'O', 'T',      // name
-    0x08,                                                       // attributes (volume label)
-    0x00, 0x00,                                                 // reserved
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,                         // timestamps
-    0x00, 0x00,                                                 // reserved
-    0x00, 0x00, 0x00, 0x00,                                     // timestamps
-    0x00, 0x00,                                                 // start cluster
-    0x00, 0x00, 0x00, 0x00,                                     // file size
-
-    'I', 'N', 'F', 'O', '_', 'U', 'F', '2', 'T', 'X', 'T',      // name
-    0x01,                                                       // attributes (RO)
-    0x00, 0x00,                                                 // reserved
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,                         // timestamps
-    0x00, 0x00,                                                 // reserved
-    0x00, 0x00, 0x00, 0x00,                                     // timestamps
-    0x02, 0x00,                                                 // start cluster
-    (sizeof(INFO_UF2) - 1), (sizeof(INFO_UF2) - 1) >> 8, (sizeof(INFO_UF2) - 1) >> 16, (sizeof(INFO_UF2) - 1) >> 24,
-
-    'I', 'N', 'D', 'E', 'X', ' ', ' ', ' ', 'H', 'T', 'M',      // name
-    0x01,                                                       // attributes (RO)
-    0x00, 0x00,                                                 // reserved
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,                         // timestamps
-    0x00, 0x00,                                                 // reserved
-    0x00, 0x00, 0x00, 0x00,                                     // timestamps
-    0x03, 0x00,                                                 // start cluster
-    (sizeof(INDEX_HTM) - 1), (sizeof(INDEX_HTM) - 1) >> 8, (sizeof(INDEX_HTM) - 1) >> 16, (sizeof(INDEX_HTM) - 1) >> 24,
 };
 
 #define ESIG_UNIID(x)       (*(volatile uint8_t*)(0x1FFFF7E8 + (x)))
