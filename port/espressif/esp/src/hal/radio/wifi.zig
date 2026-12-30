@@ -104,7 +104,7 @@ pub const InitError = radio.InitError || PowerSaveError || error{
     UnsupportedRadioProtocol,
     WifiRollbackPending,
     WifiSessionBusy,
-} || if (wifi_transition_enabled) error{ Busy, Timeout } else error{};
+} || (if (wifi_transition_enabled) error{ Busy, Timeout } else error{}) || (if (callbacks.host_test or pause.shared) error{SupplicantTableMismatch} else error{});
 
 /// In a coexistence image, `Wifi.init` on the running owner returns success without
 /// reading this configuration; the session keeps the first init's settings.
@@ -736,7 +736,7 @@ pub const Wifi = struct {
 
     /// Non-blocking. Without a station in the mode this returns `error.WifiMode`; while `stop`
     /// runs, or `deinit`, `error.WifiStopping`. It takes no lock, so `on_event` may call it.
-    /// With the C6 association pause, the request becomes eligible at publication or at the
+    /// With .whole the pause is eligible at publication, with .shared at CONNECTING, or at the
     /// end of the last blocking 802.15.4 client, peer or RF turn, whichever is later.
     /// Scanning may start with 802.15.4 active during that turn. The pause adds no wait
     /// to connect. The bound follows the existing turn, including `Wifi.start`'s RF lock
@@ -1095,13 +1095,13 @@ pub const Wifi = struct {
     }
 };
 
-const InitStep = enum { radio, coex, adapter, driver, mode, supplicant, tx, rx_ap, rx_sta, country, power_save };
+const InitStep = enum { radio, coex, adapter, driver, mode, supplicant, key_frames, tx, rx_ap, rx_sta, country, power_save };
 
 fn start_session(state: *osi.WifiShutdown, backend: anytype) InitError!void {
     if (state.stage != .off) return error.WifiSessionBusy;
     try backend.run(.radio);
     state.stage = .release;
-    inline for (.{ .coex, .adapter, .driver, .mode, .supplicant, .tx, .rx_ap, .rx_sta, .country, .power_save }) |step| {
+    inline for (.{ .coex, .adapter, .driver, .mode, .supplicant, .key_frames, .tx, .rx_ap, .rx_sta, .country, .power_save }) |step| {
         run_init_step(backend, step) catch |err| {
             if (pair_selected) log_init_failure(step, err);
             backend.rollback() catch return error.WifiRollbackPending;
@@ -1131,6 +1131,19 @@ fn run_init_step(backend: anytype, comptime step: InitStep) InitError!void {
 
 extern var wpa_cb: ?*anyopaque;
 extern fn eloop_destroy() void;
+extern fn wpa_sm_rx_eapol(source: [*c]u8, frame: [*c]u8, len: u32) callconv(.c) c_int;
+
+fn rx_eapol(source: [*c]u8, frame: [*c]u8, len: u32) callconv(.c) c_int {
+    pause.key_frame();
+    return wpa_sm_rx_eapol(source, frame, len);
+}
+
+// ESP-IDF esp_wifi_driver.h, struct wpa_funcs.wpa_sta_rx_eapol.
+fn install_key_frames(table: ?*anyopaque, original: *const anyopaque, wrapper: *const anyopaque) InitError!void {
+    const entries: *[6]?*const anyopaque = @ptrCast(@alignCast(table orelse return error.SupplicantTableMismatch));
+    if (entries[5] != original) return error.SupplicantTableMismatch;
+    entries[5] = wrapper;
+}
 
 // ESP-IDF v6.1 esp_wpa_main.c esp_supplicant_init allocates wpa_cb. When
 // esp_supplicant_common_init fails it frees wpa_cb itself, clears the slot, and leaves the
@@ -1166,6 +1179,7 @@ const InitBackend = struct {
                 defer osi.eloop_reservation.finish();
                 try c_err(c.esp_supplicant_init());
             },
+            .key_frames => if (pause.shared) try install_key_frames(wpa_cb, @ptrCast(&wpa_sm_rx_eapol), @ptrCast(&rx_eapol)),
             .tx => try c_err(c.esp_wifi_set_tx_done_cb(tx_done_cb)),
             .rx_ap => try c_err(c.esp_wifi_internal_reg_rxcb(c.WIFI_IF_AP, recv_cb_ap)),
             .rx_sta => try c_err(c.esp_wifi_internal_reg_rxcb(c.WIFI_IF_STA, recv_cb_sta)),
@@ -2617,6 +2631,7 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
         radio_ref: bool = false,
         driver: bool = false,
         registered_wpa: ?*anyopaque = null,
+        supplicant_deinits: usize = 0,
         next_step: usize = 0,
         joins: usize = 0,
 
@@ -2660,6 +2675,8 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
                 // The blob takes the static lock on the first init and keeps it for the boot.
                 eloop_lock = reservation.take_mutex(&self.caller) orelse eloop_lock;
             }
+            if (step == .key_frames and self.fail_step == step)
+                return install_key_frames(self.registered_wpa, &self.driver, &self.radio_ref);
             if (self.fail_step == step) return error.WifiOther;
             switch (step) {
                 .radio => self.radio_ref = true,
@@ -2714,6 +2731,7 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
         }
         pub fn deinit_supplicant(self: *@This()) InternalError!void {
             assert(self.driver and self.registered_wpa != null);
+            self.supplicant_deinits += 1;
             destroy_eloop();
             try self.unregister_wpa();
         }
@@ -2747,7 +2765,10 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
             var accounting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
             route.reroute(accounting.allocator());
             host = .{ .fail_step = step, .manual_delete = manual };
-            try std.testing.expectError(error.WifiOther, start_session(&host.state, &host));
+            if (step == .key_frames) {
+                try std.testing.expectError(error.SupplicantTableMismatch, start_session(&host.state, &host));
+                try std.testing.expectEqual(1, host.supplicant_deinits);
+            } else try std.testing.expectError(error.WifiOther, start_session(&host.state, &host));
             try std.testing.expectEqual(@backingInt(step) + 1, host.next_step);
             try std.testing.expectEqual(@intFromBool(@backingInt(step) >= @backingInt(InitStep.driver)), host.joins);
             try std.testing.expect(host.state.stage == .off and !host.radio_ref);
@@ -3166,6 +3187,16 @@ test "Wi-Fi sleeps by default only beside IEEE 802.15.4" {
     const radios = microzig.options.hal.radio.radios;
     if (!radios.wifi) return error.SkipZigTest;
     try std.testing.expectEqual(if (radios.ieee802154) PowerSaveMode.min else PowerSaveMode.none, (InitConfig{}).power_save_mode);
+}
+
+test "a connect is shared by default, and the key frame wrapper takes the supplicant's slot" {
+    const t = std.testing;
+    const options: radio.Options = .{};
+    try t.expect(options.wifi_connect_pause == .shared);
+    var entries: [6]?*const anyopaque = @splat(null);
+    entries[5] = &options;
+    try install_key_frames(&entries, &options, &entries);
+    try t.expectEqual(@as(?*const anyopaque, &entries), entries[5]);
 }
 
 test "public Wi-Fi init validates options before acquiring a session" {

@@ -917,6 +917,16 @@ for the supported workloads and resource requirements, and the
 [ESP32-H2 one](../../../docs/design/esp32-h2-ieee802154-coex.md) for what differs there.
 `hal.radio.wifi` configures Wi-Fi and `hal.radio.interrupt` selects the
 common radio interrupt line.
+
+On C6 with Wi-Fi and portable IEEE 802.15.4, leave
+`microzig_options.hal.radio.wifi_connect_pause` at `.shared` to keep hearing
+Thread neighbours during the Wi-Fi scan and a slow handshake. The MAC pauses
+from CONNECTING through association, then for 150 ms after association and
+each key frame. While waiting it listens for 50 ms every 105 ms. A missed key
+frame can cost a retry of about a second. Choose `.whole` for the shortest
+Wi-Fi connection or to qualify uninterrupted association. It pauses the MAC
+from the connect request through the scan and handshake.
+
 The C6 and H2 coexistence adapter provides shared clock and baseband ownership,
 and higher-priority radio timer and BLE callout tasks for coexistence.
 

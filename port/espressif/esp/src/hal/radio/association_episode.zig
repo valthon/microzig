@@ -13,7 +13,7 @@ pub inline fn observes(kind: u32, mask: u32) bool {
 }
 
 pub const Phase = enum { available, entering, paused, resuming, fault_cleanup, expired };
-pub const Outcome = enum { cleared, connect_failed, stopped, expired, client_retired, fault };
+pub const Outcome = enum { cleared, connect_failed, stopped, expired, client_retired, fault, shared };
 pub const Release = struct { sequence: u64, outcome: Outcome, at_us: u64 };
 pub const Episode = struct {
     session: u64,
@@ -99,6 +99,9 @@ const Observations = struct {
 };
 
 pub const State = struct {
+    shared: bool = false,
+    wait: ?struct { event: u64, end: u64 } = null,
+
     installed: bool = false,
     session: u64 = 0,
     sequence: u64 = 0,
@@ -113,9 +116,36 @@ pub const State = struct {
     restore_idle: bool = false,
     trace: if (trace_enabled) Trace else void = if (trace_enabled) .{} else {},
 
+    const key_quiet_us = 150_000;
+    const share_period_us = 105_000;
+    const share_open_us = 50_000;
+    const Gate = struct { open: bool = false, next: ?u64 = null };
+
+    fn gate(self: *const State, now: u64) Gate {
+        if (!self.shared) return .{};
+        if (!self.connecting_asserted) return .{ .open = true };
+        const wait = self.wait orelse return .{};
+        if (!before(now, wait.end)) return .{};
+        const first = wait.event +% key_quiet_us;
+        if (before(now, first)) return .{ .next = if (before(first, wait.end)) first else null };
+        const offset = (now -% first) % share_period_us;
+        const open = offset < share_open_us;
+        const next = now +% (@as(u64, if (open) share_open_us else share_period_us) - offset);
+        return .{ .open = open, .next = if (before(next, wait.end)) next else wait.end };
+    }
+
+    pub fn worker_deadline(self: *const State, now: u64) ?Deadline {
+        var target = self.next_deadline() orelse return null;
+        if (self.gate(now).next) |change| {
+            if (before(change, target.at_us)) target.at_us = change;
+        }
+        return target;
+    }
+
     pub inline fn install(self: *State) void {
         self.session +%= 1;
         self.installed = true;
+        self.wait = null;
         self.connect_request = null;
         self.live = false;
         self.connecting_asserted = false;
@@ -137,6 +167,7 @@ pub const State = struct {
     /// episode before the vendor returns. A later API request has its own key.
     pub fn request_connect(self: *State, at: u64, station_idle: bool, connect_pending: bool) ?u64 {
         if (!self.can_request_connect(station_idle, connect_pending)) return null;
+        self.wait = null;
         self.begin_episode(at);
         self.connecting_asserted = false;
         self.connect_request = self.sequence;
@@ -148,6 +179,7 @@ pub const State = struct {
     pub fn fail_connect(self: *State, at: u64, request: ?u64) void {
         if (!self.installed) return;
         if (request) |key| if (self.connect_request != key) return;
+        self.wait = null;
         self.connect_request = null;
         self.live = false;
         self.successor_clear_started = null;
@@ -157,7 +189,8 @@ pub const State = struct {
     }
 
     pub inline fn station_connected(self: *State) bool {
-        const requested = self.connect_request != null;
+        const requested = self.connect_request != null or self.wait != null;
+        self.wait = null;
         self.connect_request = null;
         return requested;
     }
@@ -203,6 +236,7 @@ pub const State = struct {
     }
 
     pub inline fn stop(self: *State, at: u64) void {
+        self.wait = null;
         self.connect_request = null;
         self.live = false;
         self.successor_clear_started = null;
@@ -220,7 +254,7 @@ pub const State = struct {
         if (!self.live or self.status.phase != .available) return false;
         const episode = self.latest.?;
         if (self.expire(episode, now)) return false;
-        if (!eligible) return false;
+        if (!eligible or self.gate(now).open) return false;
         self.status = .{
             .phase = .entering,
             .episode = episode,
@@ -299,9 +333,12 @@ pub const State = struct {
             if (!self.status.episode.?.matches(key.episode)) return true;
             // A clear can publish an earlier target before the worker gets
             // to rearm. The old expiry still belongs to this hold.
-            if (key.at_us != key.episode.deadline() and self.clear_target() != key.at_us) return true;
+            if (key.at_us != key.episode.deadline() and self.clear_target() != key.at_us)
+                return !self.shared or !before(now, key.at_us);
         } else {
             if (!self.live or self.status.phase != .available or !self.latest.?.matches(key.episode)) return true;
+            // A late share alarm leaves expiry to the worker.
+            if (self.shared and key.at_us != key.episode.deadline()) return !before(now, key.at_us);
         }
         if (before(now, key.at_us)) return false;
         self.observe_due(key.episode, now);
@@ -314,7 +351,10 @@ pub const State = struct {
         if (!self.held()) return null;
         const episode = self.status.episode.?;
         self.observe_due(episode, now);
-        const result = self.observations.winner(episode.sequence) orelse return null;
+        const result = self.observations.winner(episode.sequence) orelse {
+            if (!self.gate(now).open) return null;
+            return .{ .sequence = episode.sequence, .outcome = .shared, .at_us = now };
+        };
         if ((self.live or self.successor_clear_started != null) and !episode.matches(self.latest.?)) {
             self.status.last_release = result;
             self.status.episode = self.latest;

@@ -14,6 +14,7 @@ const enhanced = if (host_test) false else @import("ieee802154/portable_enhanced
 const builtin = @import("builtin");
 
 pub const selected = @import("radios.zig").association_pause_selected;
+pub const shared = selected and microzig.options.hal.radio.wifi_connect_pause == .shared;
 pub const Status = episode.Status;
 pub const Trace = episode.Trace;
 pub const trace_enabled = episode.trace_enabled;
@@ -88,6 +89,7 @@ pub fn join(gpa: std.mem.Allocator) void {
 }
 
 pub inline fn install_locked() void {
+    state.shared = shared;
     state.install();
 }
 
@@ -117,6 +119,28 @@ pub fn connect_failed_locked(request: ?u64) void {
 pub fn station_connected_locked() void {
     bench_station_event_locked(true);
     if (state.station_connected()) signal_locked();
+}
+
+pub inline fn handshake_started_locked(now: u64, end: u64) void {
+    if (!running or !state.installed) return;
+    state.wait = .{ .event = now, .end = end };
+    signal_locked();
+}
+
+pub inline fn handshake_ended_locked() void {
+    if (state.wait == null) return;
+    state.wait = null;
+    signal_locked();
+}
+
+pub fn key_frame() void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    const wait = state.wait orelse return;
+    const now = ingress_clock_locked() orelse return;
+    if (!episode.before(now, wait.end)) return;
+    state.wait.?.event = now;
+    signal_locked();
 }
 
 pub fn observe_status(set: bool, kind: u32, mask: u32) linksection(".iram1.esp154") void {
@@ -353,6 +377,7 @@ noinline fn run() void {
 fn service_locked() void {
     const mac = Radio.pause_incumbent_locked();
     const blocked = client_turns != 0 or !admission.pause_transition_available_locked();
+    var sampled: u64 = 0;
     if (pinned != null or (state.live and state.status.phase == .available)) {
         const now = timer.PauseDeadline.now() orelse {
             if (pinned != null) fatal.panic("association pause service clock failed");
@@ -360,6 +385,7 @@ fn service_locked() void {
             timer.PauseDeadline.disarm_locked();
             return;
         };
+        sampled = now;
         const eligible = if (mac) |handle| !blocked and handle.pause_eligible_locked() else false;
         if (wiring.claim_locked(&state, now, eligible, mac)) {
             const handle = mac.?;
@@ -373,7 +399,8 @@ fn service_locked() void {
         }
         if (pinned) |handle| {
             const previous = state.status.episode.?;
-            if (state.release_due(live_clock())) |result| {
+            sampled = live_clock();
+            if (state.release_due(sampled)) |result| {
                 if (!blocked) {
                     state.status.phase = .resuming;
                     timer.PauseDeadline.disarm_locked();
@@ -384,11 +411,13 @@ fn service_locked() void {
                 }
             } else if (!state.status.episode.?.matches(previous)) {
                 handle.pause_notify_locked();
+                // A successor can already be in its scan or an open share.
+                if (state.shared) signal_locked();
             }
         }
     }
 
-    if (state.next_deadline()) |target| timer.PauseDeadline.arm_locked(target) else timer.PauseDeadline.disarm_locked();
+    if (state.worker_deadline(sampled)) |target| timer.PauseDeadline.arm_locked(target) else timer.PauseDeadline.disarm_locked();
 }
 
 // Stand in for the MAC hardware. The test runs the production admission
@@ -459,7 +488,7 @@ const TestRadio = struct {
     }
 
     pub fn pause_cleanup_rf(_: *TestRadio) void {
-        unreachable;
+        std.debug.assert(state.status.phase == .fault_cleanup);
     }
 };
 
@@ -963,4 +992,176 @@ test "the end of a Wi-Fi session ends the scan it was in" {
     remove_locked();
     try t.expectEqual(.idle, try TestWorker.run_until_wait());
     try TestWorker.expect_calls(&.{.released});
+}
+
+fn expect_gate(at: u64, paused: bool, next: u64) !void {
+    const t = std.testing;
+    TestWorker.set_time(at);
+    if (timer.PauseDeadline.TestAlarm.deadline()) |key| {
+        if (at >= key.at_us) try t.expect(deadline_prompt_locked(key, at));
+    }
+    _ = try TestWorker.run_until_wait();
+    try t.expectEqual(if (paused) episode.Phase.paused else episode.Phase.available, state.status.phase);
+    const target = timer.PauseDeadline.TestAlarm.deadline() orelse return error.MissingAlarm;
+    try t.expectEqual(next, target.at_us);
+}
+
+test "shared connect admits scans, holds through authentication and follows the association clock" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    var worker: TestWorker = .{};
+    worker.init();
+    defer worker.deinit();
+    state.shared = true;
+    _ = connect_requested_locked(true, false).?;
+    observe_status(true, 0, 1);
+    observe_status(false, 0, 3);
+    try expect_gate(0, false, episode.hold_us);
+    try t.expectEqual(0, worker.mac.sleeps);
+    observe_status(true, 0, 2);
+    try expect_gate(0, true, episode.hold_us);
+    try expect_gate(300_000, true, episode.hold_us);
+    try t.expectEqual(0, worker.mac.resumes);
+    handshake_started_locked(300_000, 10_300_000);
+    observe_status(false, 0, 2);
+    observe_status(true, 0, 2);
+    const seq = state.sequence;
+    try expect_gate(300_000, true, 450_000);
+    for (0..4) |i| {
+        const start = 450_000 + i * 105_000;
+        try expect_gate(start - 1, true, start);
+        try expect_gate(start, false, start + 50_000);
+        const release = status_locked(&worker.mac).last_release.?;
+        try t.expectEqual(episode.Outcome.shared, release.outcome);
+        try t.expectEqual(seq, release.sequence);
+        try t.expect(state.live);
+        try t.expectEqual(i == 0, worker.mac.restored_idle.?);
+        worker.mac.idle = false;
+        try expect_gate(start + 49_999, false, start + 50_000);
+        try expect_gate(start + 50_000, true, start + 105_000);
+    }
+    begin_client();
+    try expect_gate(870_000, true, 920_000);
+    TestWorker.set_time(890_000);
+    end_client();
+    try expect_gate(890_000, false, 920_000);
+    try expect_gate(1_044_000, true, 1_080_000);
+}
+
+test "key frames close a share immediately and restart quiet even just before opening" {
+    if (!host_test) return error.SkipZigTest;
+    var worker: TestWorker = .{};
+    worker.init();
+    defer worker.deinit();
+    state.shared = true;
+    observe_status(true, 0, 2);
+    handshake_started_locked(0, 2_000_000);
+    try expect_gate(0, true, 150_000);
+    try expect_gate(150_000, false, 200_000);
+    for ([_]u64{ 160_000, 309_999, 310_000 }) |at| {
+        TestWorker.set_time(at);
+        key_frame();
+        try expect_gate(at, true, at + 150_000);
+    }
+    try expect_gate(460_000, false, 510_000);
+}
+
+test "only the handshake timer opens shares and every end prevents a stale wait on reconnect" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const End = enum { disarm, done, connected, disconnect, stop, remove, timeout, failure };
+    const other = struct {
+        fn callback(_: ?*anyopaque) callconv(.c) void {}
+    };
+    for (std.enums.values(End)) |end| {
+        var worker: TestWorker = .{};
+        worker.init();
+        defer worker.deinit();
+        state.shared = true;
+        const request = connect_requested_locked(true, false).?;
+        observe_status(true, 0, 2);
+        var key = std.mem.zeroes(@import("esp-wifi-driver").ets_timer);
+        var unrelated = std.mem.zeroes(@import("esp-wifi-driver").ets_timer);
+        try timer.setfn(t.allocator, &key, timer.Handshake.test_timeout, null);
+        defer timer.done(t.allocator, &key);
+        try timer.setfn(t.allocator, &unrelated, other.callback, null);
+        defer timer.done(t.allocator, &unrelated);
+        timer.arm(&unrelated, .from_ms(10), false);
+        try t.expect(state.wait == null);
+        timer.arm(&key, .from_ms(180), false);
+        timer.disarm(&unrelated);
+        try expect_gate(0, true, 150_000);
+        try expect_gate(150_000, false, 180_000);
+        switch (end) {
+            .disarm => timer.disarm(&key),
+            .done => {
+                timer.done(t.allocator, &key);
+                try t.expect(state.wait == null);
+                try timer.setfn(t.allocator, &key, other.callback, null);
+                timer.arm(&key, .from_ms(500), false);
+            },
+            .connected => station_connected_locked(),
+            .disconnect => connect_failed_locked(null),
+            .failure => connect_failed_locked(request),
+            .stop => station_stopped_locked(),
+            .remove => remove_locked(),
+            .timeout => try expect_gate(180_000, true, episode.hold_us),
+        }
+        if (end != .timeout) try t.expect(state.wait == null);
+        key_frame();
+        if (end == .connected) try t.expect(state.wait == null);
+        if (end == .timeout) try t.expectEqual(0, state.wait.?.event);
+        if (end == .disarm or end == .done or end == .connected)
+            try expect_gate(150_000, true, episode.hold_us);
+        if (end == .remove) install_locked() else connect_failed_locked(null);
+        state.shared = true;
+        _ = connect_requested_locked(true, false).?;
+        observe_status(true, 0, 2);
+        _ = try TestWorker.run_until_wait();
+        try t.expectEqual(episode.Phase.paused, state.status.phase);
+        try t.expectEqual(state.latest.?.deadline(), timer.PauseDeadline.TestAlarm.deadline().?.at_us);
+    }
+}
+
+test "a share keeps expiry and terminal outcomes precede an opening" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    for ([_]episode.Outcome{ .cleared, .stopped, .connect_failed, .expired, .shared, .client_retired, .fault }) |outcome| {
+        var worker: TestWorker = .{};
+        worker.init();
+        defer worker.deinit();
+        state.shared = true;
+        observe_status(true, 0, 2);
+        try expect_gate(0, true, episode.hold_us);
+        const open: u64 = episode.hold_us - @as(u64, if (outcome == .expired) 0 else 20_000);
+        TestWorker.set_time(open - 150_000);
+        handshake_started_locked(open - 150_000, open + 350_000);
+        try expect_gate(open - 150_000, true, open);
+        if (outcome == .cleared) {
+            TestWorker.set_time(open - 1_000);
+            observe_status(false, 0, 2);
+        }
+        TestWorker.set_time(open);
+        switch (outcome) {
+            .stopped => station_stopped_locked(),
+            .connect_failed => connect_failed_locked(null),
+            .client_retired => worker.retire_mac(),
+            .fault => {
+                fault_locked(&worker.mac);
+                try TestWorker.step();
+                try t.expectEqual(outcome, state.status.last_release.?.outcome);
+                continue;
+            },
+            else => signal_locked(),
+        }
+        _ = try TestWorker.run_until_wait();
+        try t.expectEqual(outcome, state.status.last_release.?.outcome);
+        if (outcome == .shared) {
+            try t.expectEqual(episode.hold_us, timer.PauseDeadline.TestAlarm.deadline().?.at_us);
+            TestWorker.set_time(episode.hold_us);
+            try t.expect(deadline_prompt_locked(timer.PauseDeadline.TestAlarm.deadline().?, episode.hold_us));
+            _ = try TestWorker.run_until_wait();
+            try t.expectEqual(episode.Phase.expired, state.status.phase);
+        }
+    }
 }

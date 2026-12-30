@@ -77,7 +77,9 @@ In C6 portable coexistence, init keeps an incumbent 802.15.4 receiver armed.
 The [association pause](esp-ieee802154-coex.md#wi-fi-association-pause)
 uses the `CONNECTING` scheme bit from the Wi-Fi OS adapter in those
 images, independently of the handle's `sta_connecting` flag. The port
-also requests pause before the connect handler can start scanning. The pause
+publishes the request before the connect handler can start scanning.
+`.whole` can claim immediately. The default [shared connect](esp-ieee802154-coex.md#shared-connect)
+first claims at CONNECTING and reopens admission during a slow key exchange. The pause
 build submits the same synchronous C6 connect ioctl with a port callback
 around the vendor handler. That callback reads station state on the Wi-Fi
 task, after any older queued station transitions. It issues a pause request

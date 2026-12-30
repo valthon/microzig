@@ -89,6 +89,7 @@ pub const interrupt = struct {
 };
 
 pub const cpu = struct {
+    pub const Interrupt = enum { interrupt30 };
     pub const interrupt = struct {
         pub const Source = enum(u7) { _ };
     };
