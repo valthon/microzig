@@ -2,6 +2,7 @@
 //! measures. See docs/design/samd21-infrared.md. "DS" is DS40001882L.
 const microzig = @import("microzig");
 const clocks = @import("clocks.zig");
+const control_timers = @import("control_timers.zig");
 const dmac = @import("dmac.zig");
 const eic = @import("eic.zig");
 const events = @import("events.zig");
@@ -25,7 +26,7 @@ pub fn Transmitter(comptime options: struct {
         /// Valid in every phase but `off`.
         var channel: dmac.Channel = undefined;
 
-        /// Does nothing if the transmitter is already on. `Busy` while it sends.
+        /// Does nothing if the transmitter is already on. `Busy` while it sends, or if a PWM has one of its timers.
         pub fn init() (clocks.Error || error{ Busy, NoChannel })!void {
             try sender.init();
         }
@@ -74,6 +75,14 @@ pub fn Transmitter(comptime options: struct {
                 return .init(us);
             }
 
+            fn claim_timers(_: Registers) error{Busy}!void {
+                try control_timers.claim(control_timers_used);
+            }
+
+            fn release_timers(_: Registers) void {
+                control_timers.release(control_timers_used);
+            }
+
             fn prevent_standby(_: Registers) void {
                 power_holds.hold(.infrared);
             }
@@ -87,13 +96,13 @@ pub fn Transmitter(comptime options: struct {
                 clocks.open_bus(.tcc1);
                 try clocks.connect(.TCC0_TCC1, .GCLK0);
 
-                try reset_control_timer(io, carrier);
+                try control_timers.reset(io, carrier);
                 carrier.WAVE.write_raw(2); // Normal PWM.
                 carrier.PER.write_raw(carrier_clocks - 1);
-                try reset_control_timer(io, unit_timer);
+                try control_timers.reset(io, unit_timer);
                 unit_timer.PER.write_raw(unit_clocks - 1);
-                try synchronize_control_timer(io, carrier);
-                try synchronize_control_timer(io, unit_timer);
+                try control_timers.synchronize(io, carrier, control_timers.all_bits);
+                try control_timers.synchronize(io, unit_timer, control_timers.all_bits);
 
                 channel = try dmac.claim();
                 pin.put(0);
@@ -116,12 +125,12 @@ pub fn Transmitter(comptime options: struct {
 
             /// The buffer first, or it could still change the compare value.
             fn clear_pulse(io: Registers) error{Timeout}!void {
-                try synchronize_control_timer(io, carrier);
+                try control_timers.synchronize(io, carrier, control_timers.all_bits);
                 carrier.CCB[1].write_raw(0);
-                try synchronize_control_timer(io, carrier);
+                try control_timers.synchronize(io, carrier, control_timers.all_bits);
                 carrier.CC[1].write_raw(0);
-                try synchronize_control_timer(io, carrier);
-                try synchronize_control_timer(io, unit_timer);
+                try control_timers.synchronize(io, carrier, control_timers.all_bits);
+                try control_timers.synchronize(io, unit_timer, control_timers.all_bits);
             }
 
             fn clear_overflow(_: Registers) void {
@@ -157,9 +166,9 @@ pub fn Transmitter(comptime options: struct {
 
             fn stop_timers(io: Registers) error{Timeout}!void {
                 // They can have started just now.
-                try synchronize_control_timer(io, unit_timer);
+                try control_timers.synchronize(io, unit_timer, control_timers.all_bits);
                 unit_timer.CTRLA.write_raw(0);
-                try synchronize_control_timer(io, carrier);
+                try control_timers.synchronize(io, carrier, control_timers.all_bits);
                 carrier.CTRLA.write_raw(0);
             }
         };
@@ -346,13 +355,13 @@ const unit_clocks = clocks.main_hz / 1_000_000 * nec.unit_ns / 1_000;
 /// The DMA trigger of an overflow of TCC1, DS 20.8.19.
 const unit_overflow: dmac.Trigger = @fromBackingInt(0x12);
 
+/// The carrier and its envelope.
+pub const control_timers_used: []const control_timers.Timer = &.{ .tcc0, .tcc1 };
+
 const event_channel = events.infrared;
 /// Of `EXTINT0`, DS Table 24-3. The lines follow it.
 const first_line_event = 0x0c;
 const capture_prescaler = 16;
-
-/// Far above the few clock periods of a synchronization (DS 14.3.1.7).
-const synchronization_timeout_us = 1_000;
 
 /// `timer` is a TC in 16-bit mode. An image that started without a reset can inherit a running one.
 fn reset_timer(timer: anytype) error{Timeout}!void {
@@ -365,34 +374,9 @@ fn reset_timer(timer: anytype) error{Timeout}!void {
 }
 
 fn synchronize_timer(timer: anytype) error{Timeout}!void {
-    var timeout: time.Timeout = .init(synchronization_timeout_us);
+    var timeout: time.Timeout = .init(control_timers.synchronization_timeout_us);
     var expired = false;
     while (timer.STATUS.read().SYNCBUSY != 0) {
-        if (expired) return error.Timeout;
-        expired = timeout.expired();
-    }
-}
-
-/// `timer` is a TCC. `io` makes the time-outs, as in `Sender`.
-pub fn reset_control_timer(io: anytype, timer: anytype) error{Timeout}!void {
-    // DS 31.6.2.2 wants it disabled first. After a standby the other bits can stay set until this reset (ER 1.16.7).
-    const swrst_and_enable = 0b11;
-    try wait_for_bits(io, timer, swrst_and_enable);
-    timer.CTRLA.write_raw(0);
-    try wait_for_bits(io, timer, swrst_and_enable);
-    timer.CTRLA.write_raw(1); // SWRST
-    try wait_for_bits(io, timer, swrst_and_enable);
-}
-
-fn synchronize_control_timer(io: anytype, timer: anytype) error{Timeout}!void {
-    try wait_for_bits(io, timer, 0xffff_ffff);
-}
-
-/// Until these bits of `SYNCBUSY` are 0.
-fn wait_for_bits(io: anytype, timer: anytype, bits: u32) error{Timeout}!void {
-    var timeout = io.timeout(synchronization_timeout_us);
-    var expired = false;
-    while (timer.SYNCBUSY.raw & bits != 0) {
         if (expired) return error.Timeout;
         expired = timeout.expired();
     }
@@ -418,6 +402,8 @@ pub fn Sender(comptime Io: type, comptime pulse_width: u32) type {
                 .idle => return,
                 .sending => return error.Busy,
             }
+            try self.io.claim_timers();
+            errdefer self.io.release_timers();
             self.io.prevent_standby();
             errdefer self.io.allow_standby();
             try self.io.start_up();
@@ -483,6 +469,7 @@ pub fn Sender(comptime Io: type, comptime pulse_width: u32) type {
             self.io.shut_down();
             self.phase = .off;
             self.io.allow_standby();
+            self.io.release_timers();
         }
 
         fn require_idle(self: *Self) error{ Busy, NotReady }!void {

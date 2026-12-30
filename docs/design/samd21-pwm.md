@@ -28,18 +28,18 @@ does not make tones of a changing rate, dead time, one-shot pulses or fades, and
 - `pwm.zig:Output`: `pin`, `inverted = false`, `idle_high = false`.
 - `pwm.zig:Driver(timer, outputs, Io)`: all of that without registers. `Pwm` is this over the registers, and the host
   tests run it over a model.
-- `control_timers.zig`: who has TCC0, TCC1 and TCC2, and the bounded reset and synchronization that `infrared.zig` has
-  today as `reset_control_timer` and `synchronize_control_timer`. Infrared and PWM both use it:
+- `control_timers.zig`: who has TCC0, TCC1 and TCC2, and the bounded reset and synchronization of a TCC. Infrared and
+  PWM both use it. `io` makes the time-outs, so that a host test can run them on a model:
 
 ```zig
 pub const Timer = enum { tcc0, tcc1, tcc2 };
 /// All of them or none, in one critical section.
 pub fn claim(comptime timers: []const Timer) error{Busy}!void
 pub fn release(comptime timers: []const Timer) void
-/// Turns the timer off and resets it. Waits for `SWRST` and `ENABLE` only.
-pub fn reset(registers: anytype) error{Timeout}!void
+/// Turns the timer off, with the other bits of `CTRLA` as they are, and resets it. Waits for `SWRST` and `ENABLE` only.
+pub fn reset(io: anytype, registers: anytype) error{Timeout}!void
 /// Waits until these bits of `SYNCBUSY` are 0.
-pub fn synchronize(registers: anytype, busy: u32) error{Timeout}!void
+pub fn synchronize(io: anytype, registers: anytype, busy: u32) error{Timeout}!void
 ```
 
 Infrared calls `claim(&.{ .tcc0, .tcc1 })`, a `Pwm` claims its one timer.
@@ -223,7 +223,8 @@ cannot mix their duties, and `stop` cannot come between.
 1. In one critical section, by the phase. `running`: change it to `stopping`, set each latch to the idle level and take
    the pads back from the timer. `stuck`: change it to `stopping`, and write the pads as step 4 of `start` does.
    `starting`: write the pads in the same way, set `stop_requested` and return. `off` and `stopping`: return.
-2. Disable and reset the timer.
+2. Disable and reset the timer. The write that takes `ENABLE` away leaves the prescaler as it is, since that is
+   protected until the timer is off (DS 31.6.2.1).
 3. In one critical section: release the claim and the hold, and change the phase to `off`. If step 2 has timed out,
    change it to `stuck` instead and return `Timeout`.
 
@@ -463,7 +464,7 @@ needs it should bring the interface, with a trace of its own calls.
 - [EFR32 peripherals](efr32mg24-peripherals.md): the smallest prescaler that fits, room in the compare register for
   a full duty, and pads that stay in the GPIO until the timer's output is at rest. Reused as they are.
 - [SAMD21 infrared](samd21-infrared.md): the reset of a TCC, bounded waits, the pad's way between GPIO and TCC0, and a
-  state machine over an `Io` for host tests. The first two move to `control_timers.zig`. Its DMA is not needed: a duty
+  state machine over an `Io` for host tests. The first two are in `control_timers.zig`. Its DMA is not needed: a duty
   changes far more rarely than once per period.
 - `port/microchip/samd21/src/hal/sercom.zig`: a claim at run time for blocks that several drivers can use.
 - [ESP32-S31 peripherals](esp32-s31-peripherals.md): update without a wait, callable from a handler.

@@ -49,6 +49,10 @@ share a generic clock channel each (DS 15.8.3). The drivers here connect all of 
 `connect` finds the channel as it wants it whatever the order, and an application that uses TC4 or TCC2 must
 use generator 0 as well.
 
+The transmitter claims TCC0 and TCC1 in `hal/control_timers.zig` from `init` to `deinit`, both or neither. `init` returns
+`Busy` before it touches anything if one of them belongs to another driver. That file also has the reset of a TCC and
+the wait for its synchronization, which every driver of these timers uses ([PWM](samd21-pwm.md)).
+
 ## Invariants
 
 - **The LED is dark unless a frame is sent.** PA23 is a GPIO output at 0 outside a frame. The last entry of every
@@ -141,7 +145,7 @@ the application takes longer than the frame, and then it finds everything in pla
 
 | Call | `off` | `idle` | `sending` |
 | --- | --- | --- | --- |
-| `init` | runs | returns | `Busy` |
+| `init` | runs. `Busy` if TCC0 or TCC1 is claimed | returns | `Busy` |
 | `send` | `NotReady` | runs and returns at once. `TooLong` for more units than the buffer has. Forgets an old bus error | `Busy` |
 | `wait` | `NotReady` | returns, with `BusError` if the last frame had one, once | waits for `idle`, or `Timeout`; the frame goes on |
 | `stop` | returns | returns | in one critical section: ends the DMA transfer, pin low, timers stopped |
@@ -283,6 +287,7 @@ A header is recognized at any time. If a frame breaks off and a new one follows,
 
 ## Shared patterns
 
+- [SAMD21 PWM](samd21-pwm.md): who has a TCC, and its reset.
 - [SAMD21 DMA controller](samd21-dmac.md): one ordinary channel and its `on_done`.
 - [SAMD21 external interrupts](samd21-eic.md): the event line.
 - [SAMD21 ADC](samd21-adc.md): the proximity reading, with and without the carrier.
@@ -293,11 +298,14 @@ Host tests of `nec.zig`: every address and every command goes through `encode`, 
 of each window; a stretched mark; a wrong check byte; a repeat frame; a frame that breaks off at each bit,
 followed by a good one; noise before a header.
 
+Host tests in `hal/control_timers.zig`: the reset of a TCC whose other synchronization bits are set, and claims of
+several timers.
+
 Host tests of the port part (`hal/infrared_tests.zig`), over models of the timers, the DMA channel and the
 capture: the value of each beat, and the number of pulses at the pin and their length, with nothing before the first
 beat and after the last; a late `on_done` and the old overflow flag that it leaves; a frame that ends before `send`
 returns; `stop` at any time, with and without interrupts, and a whole frame after it; a bus error at each beat; a
-channel and timers that do not answer; the reset of a TCC whose other synchronization bits are set; every entry point in
+channel and timers that do not answer; a claim of one of the two timers by someone else; every entry point in
 every phase; frames and gaps; a handler that comes late
 by up to several marks, which gives the right frame or none; noise; `deinit` with a frame that completes meanwhile.
 

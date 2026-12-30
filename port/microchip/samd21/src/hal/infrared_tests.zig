@@ -2,6 +2,7 @@
 //! "DS" is DS40001882L, "ER" DS80000760M.
 const std = @import("std");
 const clocks = @import("clocks.zig");
+const control_timers = @import("control_timers.zig");
 const dmac = @import("dmac.zig");
 const eic = @import("eic.zig");
 const infrared = @import("infrared.zig");
@@ -24,6 +25,7 @@ const Output = struct {
     fault: Fault = .none,
 
     holds: usize = 0,
+    timers: control_timers.Claims = .{},
 
     /// Otherwise the pin is low.
     connected: bool = false,
@@ -156,6 +158,17 @@ const Output = struct {
         return .{ .model = model, .end = model.now + us };
     }
 
+    pub fn claim_timers(model: *Output) error{Busy}!void {
+        // `Busy` comes before anything else.
+        std.debug.assert(model.holds == 0 and !model.claimed);
+        try model.timers.take(infrared.control_timers_used);
+    }
+
+    pub fn release_timers(model: *Output) void {
+        std.debug.assert(!model.claimed);
+        model.timers.give_back(infrared.control_timers_used);
+    }
+
     pub fn prevent_standby(model: *Output) void {
         model.holds += 1;
     }
@@ -166,7 +179,7 @@ const Output = struct {
 
     pub fn start_up(model: *Output) (clocks.Error || error{NoChannel})!void {
         model.access();
-        std.debug.assert(model.holds == 1);
+        std.debug.assert(model.holds == 1 and !model.timers.taken.eql(.empty));
         if (model.fault == .no_clock) return error.ChannelInUse;
         std.debug.assert(!model.claimed);
         model.claimed = true;
@@ -458,9 +471,31 @@ test "calls of the transmitter in each phase" {
     try sender.deinit();
     try testing.expect(!bench.model.claimed);
     try testing.expectEqual(0, bench.model.holds);
+    try testing.expect(bench.model.timers.taken.eql(.empty));
     try testing.expectError(error.NotReady, sender.send(&short_frame));
     try sender.init();
     try bench.expect_frame(&short_frame);
+}
+
+test "the transmitter needs both of its timers" {
+    for ([_]control_timers.Timer{ .tcc0, .tcc1 }) |timer| {
+        var bench: OutputBench = .{};
+        bench.connect();
+        try bench.model.timers.take(&.{timer});
+        const accesses = bench.model.now;
+        try testing.expectError(error.Busy, bench.sender.init());
+        // Those of the critical section that looks at the phase.
+        try testing.expectEqual(accesses + 1, bench.model.now);
+        try testing.expectEqual(.off, bench.sender.phase);
+        try testing.expectEqual(0, bench.model.holds);
+        try testing.expect(bench.model.timers.taken.eql(.initOne(timer)));
+
+        bench.model.timers.give_back(&.{timer});
+        try bench.sender.init();
+        try testing.expectError(error.Busy, bench.model.timers.take(&.{timer}));
+        try bench.model.timers.take(&.{.tcc2});
+        try bench.expect_frame(&short_frame);
+    }
 }
 
 test "failures of the transmitter's hardware" {
@@ -470,6 +505,7 @@ test "failures of the transmitter's hardware" {
     try testing.expectError(error.ChannelInUse, bench.sender.init());
     try testing.expectEqual(.off, bench.sender.phase);
     try testing.expectEqual(0, bench.model.holds);
+    try testing.expect(bench.model.timers.taken.eql(.empty));
     bench.model.fault = .none;
     try bench.sender.init();
     for ([_]Output.Fault{ .stuck_at_start, .stuck_timers }) |fault| {
@@ -488,78 +524,6 @@ test "failures of the transmitter's hardware" {
     try testing.expect(bench.model.carrier_runs);
     bench.model.fault = .none;
     try bench.expect_frame(&short_frame);
-}
-
-/// The two registers of a TCC that a reset uses. A write to `CTRLA` takes some looks at the clock to synchronize.
-const ControlTimer = struct {
-    const swrst = 1 << 0;
-    const enable = 1 << 1;
-    /// Of all other registers.
-    const others = 0x7_fffc;
-
-    CTRLA: struct {
-        fn timer(control: *@This()) *ControlTimer {
-            return @alignCast(@fieldParentPtr("CTRLA", control));
-        }
-
-        pub fn write_raw(control: *@This(), value: u32) void {
-            const self = control.timer();
-            std.debug.assert(self.SYNCBUSY.raw & (swrst | enable) == 0);
-            // DS 31.6.2.2.
-            if (value & swrst != 0) std.debug.assert(!self.enabled);
-            self.enabled = value & enable != 0;
-            self.resetting = value & swrst != 0;
-            self.SYNCBUSY.raw |= value & swrst | enable;
-            self.looks = 3;
-        }
-    } = .{},
-    SYNCBUSY: struct { raw: u32 },
-    enabled: bool = true,
-    resetting: bool = false,
-    looks: u32 = 0,
-    resets: u32 = 0,
-    /// A bit that never clears.
-    stuck: u32 = 0,
-
-    pub fn timeout(self: *ControlTimer, us: u32) Timeout {
-        return .{ .timer = self, .left = us };
-    }
-
-    const Timeout = struct {
-        timer: *ControlTimer,
-        left: u32,
-
-        pub fn expired(self: *Timeout) bool {
-            self.left -= 1;
-            const timer = self.timer;
-            timer.looks -|= 1;
-            if (timer.looks == 0) {
-                if (timer.resetting) {
-                    timer.resetting = false;
-                    timer.resets += 1;
-                    timer.SYNCBUSY.raw = 0;
-                }
-                timer.SYNCBUSY.raw = timer.SYNCBUSY.raw & ~@as(u32, enable) | timer.stuck;
-            }
-            return self.left == 0;
-        }
-    };
-};
-
-test "a control timer whose synchronization bits stick after a standby can be reset" {
-    // ER 1.16.7: until the reset.
-    for ([_]u32{ 0, 1 << 2, 1 << 7, ControlTimer.others }) |sticking| {
-        var timer: ControlTimer = .{ .SYNCBUSY = .{ .raw = sticking } };
-        try infrared.reset_control_timer(&timer, &timer);
-        try testing.expectEqual(1, timer.resets);
-        try testing.expectEqual(0, timer.SYNCBUSY.raw);
-    }
-    // These two bits belong to the reset itself.
-    for ([_]u32{ ControlTimer.swrst, ControlTimer.enable }) |bit| {
-        var timer: ControlTimer = .{ .SYNCBUSY = .{ .raw = bit }, .stuck = bit };
-        try testing.expectError(error.Timeout, infrared.reset_control_timer(&timer, &timer));
-        try testing.expectEqual(0, timer.resets);
-    }
 }
 
 /// Ticks of the capturing timer in a microsecond.

@@ -43,7 +43,7 @@ Not covered:
 - `hal/dmac.zig`: `has_enabled_channel`, for a standby that DMA has to prevent.
 - `hal/power_holds.zig`: `Hold`, `Holds`, and the counters behind `hold` and `release`. `hal/usb.zig`, `hal/uart.zig`, `hal/i2c.zig` with
   `hal/i2c_steps.zig`, `hal/dac_audio.zig` and `hal/infrared.zig` use them ([Holds](#holds)).
-- `hal/infrared.zig` waits for less before it resets a TCC ([Errata](#errata)).
+- `hal/control_timers.zig` waits for less before it resets a TCC ([Errata](#errata)).
 - `hal/ptc.zig` leaves `RUNSTDBY` at 0 ([What sleep does to the port](#what-sleep-does-to-the-port)).
 - `hal/power.zig`: `sleep`, `Mode`, `Slept`, `Error`, `Hold`, `Holds`, `hold`, `release`. `hal/power_steps.zig`: the
   order of the steps of `sleep` over a hardware type, which `hal/power_tests.zig` runs against a model.
