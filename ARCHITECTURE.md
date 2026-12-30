@@ -142,6 +142,7 @@ maps.
 Shared Zig libraries: _foundation-libc/_ (minimal libc), _freertos/_ (RTOS integration), _lwip/_
 (TCP/IP stack), _rtt/_ (Segger Real-Time Transfer for debug output), _network/_ (networking
 abstractions), _dhcp-server/_ (DHCPv4 server for an access point), _openthread/_ (OpenThread wrapper),
+_thread-border-router/_ (IPv6 routing between OpenThread and an lwIP backbone),
 _zigbee/_ (Zigbee application API and its ESP backend), _fusion/_ (attitude estimation from an IMU),
 _virtual-io/_, _bounded-array/_, _riscv32-common/_.
 

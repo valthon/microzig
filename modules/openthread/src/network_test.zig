@@ -130,11 +130,15 @@ const Device = struct {
     }
 
     fn send_ping(self: *Device, peer: *Device, size: u16, timeout_ms: u16) !void {
+        return self.send_ping_to(c.otThreadGetMeshLocalEid(peer.node.instance).*, size, timeout_ms);
+    }
+
+    fn send_ping_to(self: *Device, destination: c.otIp6Address, size: u16, timeout_ms: u16) !void {
         const scope = self.node.enter();
         defer scope.leave();
         self.reply = null;
         try ok(c.otPingSenderPing(self.node.instance, &.{
-            .mDestination = c.otThreadGetMeshLocalEid(peer.node.instance).*,
+            .mDestination = destination,
             .mReplyCallback = ping_reply,
             .mCallbackContext = self,
             .mSize = size,
@@ -299,6 +303,47 @@ test "dataset join exchanges small and fragmented IPv6 echo in both directions" 
     for ([_]u16{ 16, 512 }) |size| {
         try network.ping(leader, child, size);
         try network.ping(child, leader, size);
+    }
+    try network.audit();
+}
+
+extern fn microzig_test_publish_prefix(instance: *c.otInstance) c.otError;
+extern fn microzig_test_routed_address(instance: *c.otInstance, found: *c.otIp6Address) bool;
+
+test "listening and sleepy children take a reachable address in a border router's prefix" {
+    var devices: [3]Device = undefined;
+    var network: Network = undefined;
+    network.init(&devices, 11);
+    defer network.deinit();
+    const leader = &devices[0];
+    try network.form(leader);
+    try attach(&network, &devices[1], true);
+    try attach(&network, &devices[2], false);
+    {
+        const scope = devices[2].node.enter();
+        defer scope.leave();
+        try ok(c.otLinkSetPollPeriod(devices[2].node.instance, 1000));
+    }
+    {
+        const scope = leader.node.enter();
+        defer scope.leave();
+        try ok(microzig_test_publish_prefix(leader.node.instance));
+    }
+    for (devices[1..]) |*child| {
+        const end = network.medium.now_us + 20 * second;
+        var address: c.otIp6Address = undefined;
+        while (!microzig_test_routed_address(child.node.instance, &address)) {
+            if (network.medium.now_us >= end) return error.NoRoutedAddress;
+            try network.step(end);
+        }
+        // The child then registers the address with its parent.
+        try network.run(5 * second);
+        try leader.send_ping_to(address, 512, 20_000);
+        const answered = network.medium.now_us + 21 * second;
+        while (leader.reply == null and network.medium.now_us < answered) try network.step(answered);
+        const reply = leader.reply orelse return error.NoEchoReply;
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&address), std.mem.asBytes(&reply.mSenderAddress));
+        try network.run(second);
     }
     try network.audit();
 }

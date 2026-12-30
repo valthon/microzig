@@ -40,10 +40,13 @@ export fn otPlatCryptoAesEncrypt(raw: ?*c.otCryptoContext, input: *const [16]u8,
         return microzig_ot_aes_encrypt(context, input, output);
     const key = key_storage(context) orelse return c.OT_ERROR_INVALID_ARGS;
     const block = input.*;
-    encrypt(key, &block, output) catch {
-        std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(output, &block);
-    };
+    encrypt(key, &block, output) catch software_encrypt(key, &block, output);
     return c.OT_ERROR_NONE;
+}
+
+// Its key schedule takes over 3 KiB of stack, which the hardware path must not reserve.
+noinline fn software_encrypt(key: *const [16]u8, block: *const [16]u8, output: *[16]u8) void {
+    std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(output, block);
 }
 
 export fn otPlatCryptoAesFree(raw: ?*c.otCryptoContext) c.otError {
