@@ -119,8 +119,12 @@ fn on_event(event: hal.radio.wifi.Event) void {
 }
 
 fn receive(comptime _: hal.radio.wifi.Interface, bytes: []const u8) void {
-    if (!attached.load(.acquire)) return;
-    if (lwip_input.deliver(&netif, bytes) != c.ERR_OK) _ = counters.dropped.fetchAdd(1, .monotonic);
+    if (!attached.load(.acquire)) {
+        if (openthread.multicast_forwarding) lwip_input.Station.refuse(&station_rx.phase, bytes);
+        return;
+    }
+    const result = if (openthread.multicast_forwarding) lwip_input.post(&station_rx, &netif, bytes, submit_frame) else lwip_input.deliver(&netif, bytes);
+    if (result != c.ERR_OK) _ = counters.dropped.fetchAdd(1, .monotonic);
 }
 
 fn netif_init(ptr: [*c]c.netif) callconv(.c) c.err_t {
@@ -356,4 +360,22 @@ fn set_link(up: bool) void {
     defer c.UNLOCK_TCPIP_CORE();
     if (up) c.netif_set_link_up(&netif) else c.netif_set_link_down(&netif);
     carrier.store(up, .release);
+}
+
+// This station outlives router stop and restart, including posted input.
+pub var station_rx: lwip_input.Station = .{};
+extern fn ethernet_input(p: [*c]c.pbuf, n: [*c]c.netif) c.err_t;
+fn station_input(p: [*c]c.pbuf, n: [*c]c.netif) callconv(.c) c.err_t {
+    const cost = lwip_input.charge(@as([*]const u8, @ptrCast(p.*.payload))[0..p.*.len], p.*.tot_len);
+    defer _ = station_rx.outstanding.fetchSub(cost, .monotonic);
+    const r = @import("thread_border_router").router_for(n) orelse return ethernet_input(p, n);
+    const old = r.services.multicast.physical_input;
+    r.services.multicast.physical_input = p;
+    defer r.services.multicast.physical_input = old;
+    return ethernet_input(p, n);
+}
+
+fn submit_frame(p: *c.pbuf, n: *c.netif) c.err_t {
+    if (c.LWIP_TCPIP_CORE_LOCKING_INPUT != 0 or c.PBUF_POOL_BUFSIZE != 256) @compileError("station input requires queued 256-byte buffers");
+    return c.tcpip_inpkt(p, n, station_input);
 }

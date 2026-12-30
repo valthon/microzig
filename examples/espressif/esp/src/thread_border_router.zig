@@ -201,12 +201,11 @@ pub fn start() !void {
     const txt = [1]u8{vendor_txt.len} ++ vendor_txt ++ [1]u8{model_txt.len} ++ model_txt;
     ot.otBorderAgentSetVendorTxtData(node.instance, txt, txt.len);
     retry_start_ms = null;
-    router.start() catch |err| switch (err) {
-        error.NoBuffers, error.PortInUse => {
+    router.start() catch |err| {
+        if (err == error.NoBuffers or err == error.PortInUse or (thread.multicast_forwarding and err == error.Port61631InUse)) {
             std.log.warn("router start deferred ({s})", .{@errorName(err)});
             retry_start_ms = now_ms(null) + 250;
-        },
-        else => return err,
+        } else return err;
     };
 }
 

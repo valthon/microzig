@@ -41,7 +41,7 @@ pub const c = struct {
     pub const NETIF_FLAG_IGMP = 32;
     pub const NETIF_FLAG_MLD6 = 64;
 
-    pub const struct_pbuf = extern struct { tot_len: u16 = 1, payload: [32]u8 = undefined };
+    pub const struct_pbuf = extern struct { tot_len: u16 = 1, payload: [1514]u8 = undefined };
     pub const PBUF_RAW = 0;
     pub const PBUF_POOL = 1;
     pub const struct_netconn = extern struct { unused: u8 = 0 };

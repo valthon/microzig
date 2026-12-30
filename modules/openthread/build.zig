@@ -12,6 +12,8 @@ const Features = struct {
     cli: bool = false,
     border_router: bool = false,
     border_router_services: bool = false,
+    multicast_forwarding: bool = false,
+    multicast_registration: bool = false,
     nat64: bool = false,
     prefix_delegation: bool = false,
     discovery_proxy: bool = false,
@@ -29,16 +31,20 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const border_router = b.option(bool, "border_router", "Enable infrastructure IPv6 border routing (FTD only)") orelse false;
+    const services = b.option(bool, "border_router_services", "Build against the border router module's service sockets") orelse false;
+    const role = b.option(Role, "role", "Thread device role") orelse .ftd;
     const features: Features = .{
         .sha256_block = b.option(bool, "sha256_block", "Use the image's Crypto SHA-256 block hook") orelse false,
         .p256_multiply = b.option(bool, "p256_multiply", "Use the image's Crypto P-256 multiplication hook") orelse false,
-        .role = b.option(Role, "role", "Thread device role") orelse .ftd,
+        .role = role,
         .sample_heap = b.option(bool, "sample_heap", "Report host heap usage to the measurement harness") orelse false,
         .multiple = b.option(bool, "multiple_instances", "Enable multiple instances on the host") orelse false,
         .commissioner = b.option(bool, "commissioner", "Let the device admit joiners") orelse false,
         .cli = b.option(bool, "cli", "Include OpenThread's command line") orelse false,
         .border_router = border_router,
-        .border_router_services = b.option(bool, "border_router_services", "Build against the border router module's service sockets") orelse false,
+        .border_router_services = services,
+        .multicast_forwarding = b.option(bool, "multicast_forwarding", "Forward multicast as primary backbone router") orelse (border_router and services),
+        .multicast_registration = b.option(bool, "multicast_registration", "Register the node's multicast groups with the backbone router (default: on, except in an RCP)") orelse (role != .rcp),
         .nat64 = b.option(bool, "nat64", "Translate IPv4 on the backbone") orelse border_router,
         .prefix_delegation = b.option(bool, "prefix_delegation", "Request a DHCPv6 prefix") orelse border_router,
         .discovery_proxy = b.option(bool, "discovery_proxy", "Proxy DNS-SD discovery to infrastructure mDNS") orelse border_router,
@@ -53,6 +59,8 @@ pub fn build(b: *std.Build) void {
     if (features.border_router_services and !border_router) @panic("border_router_services requires border_router");
     // Below 28 KiB no device can register: the border router keeps 24 KiB free for recovery and one update.
     if (features.service_heap_kib != 0 and features.service_heap_kib < 28) @panic("service_heap_kib must be at least 28");
+    if (features.multicast_registration and features.role == .rcp) @panic("multicast_registration requires the FTD or MTD role");
+    if (features.multicast_forwarding and !features.border_router_services) @panic("multicast_forwarding requires border_router_services");
     if (features.service_heap_kib > 63) @panic("service_heap_kib may be at most 63");
     const upstream = b.dependencyLazy("openthread", .{}) catch return;
     if (fixture_profile != 0) {
@@ -345,6 +353,13 @@ fn configure(
     if (features.cli) code.addCMacro("MICROZIG_OPENTHREAD_CLI", "1");
     code.addCMacro("MICROZIG_OPENTHREAD_CSL", if (features.csl) "1" else "0");
     if (features.border_router) code.addCMacro("MICROZIG_OPENTHREAD_BORDER_ROUTER", "1");
+    if (features.multicast_registration) code.addCMacro("OPENTHREAD_CONFIG_MLR_ENABLE", "1");
+    if (features.multicast_forwarding) {
+        code.addCMacro("OPENTHREAD_CONFIG_BACKBONE_ROUTER_ENABLE", "1");
+        code.addCMacro("OPENTHREAD_CONFIG_BACKBONE_ROUTER_MULTICAST_ROUTING_ENABLE", "1");
+        code.addCMacro("OPENTHREAD_CONFIG_MAX_MULTICAST_LISTENERS", "75");
+        if (features.multiple and features.sample_heap and target.result.os.tag != .freestanding) code.addCMacro("OPENTHREAD_CONFIG_REFERENCE_DEVICE_ENABLE", "1");
+    }
     if (features.nat64) {
         code.addCMacro("OPENTHREAD_CONFIG_NAT64_TRANSLATOR_ENABLE", "1");
         code.addCMacro("OPENTHREAD_CONFIG_NAT64_BORDER_ROUTING_ENABLE", "1");
@@ -385,6 +400,13 @@ fn configure(
             .{ .old = "#include \"network_data_tlvs.hpp\"", .new = "#include \"thread/network_data_tlvs.hpp\"" },
             before("    const NetworkDataTlv *tlv = NetworkDataTlv::Find(mStart, mEnd, aType);", "    if (mStart == mEnd) return nullptr;"),
             before("    const NetworkDataTlv *tlv = NetworkDataTlv::Find(mStart, mEnd, aType, aStable);", "    if (mStart == mEnd) return nullptr;"),
+        });
+    }
+    if (features.multicast_forwarding) {
+        // BindToNetif cannot identify TMF yet. Scope its reservation to this synchronous open.
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "backbone_router/backbone_tmf.cpp", &.{
+            .{ .old = "#include \"backbone_tmf.hpp\"", .new = "#include \"backbone_router/backbone_tmf.hpp\"\nextern \"C\" void microzig_tmf_starting(bool);" },
+            .{ .old = "    SuccessOrExit(error = Coap::Start(kBackboneUdpPort, Ip6::kNetifBackbone));", .new = "    microzig_tmf_starting(true);\n    error = Coap::Start(kBackboneUdpPort, Ip6::kNetifBackbone);\n    microzig_tmf_starting(false);\n    SuccessOrExit(error);" },
         });
     }
     if (features.border_router_services) {
@@ -881,8 +903,8 @@ fn configure(
             \\extern "C" unsigned microzig_heap_capacity() { return Instance::GetHeap().GetCapacity(); }
             \\extern "C" unsigned microzig_free_heap() { return Instance::GetHeap().GetFreeSize(); }
             \\#endif
-            \\// 12 KiB recovery + 10152 bytes for one pass + 2272 for local records.
-            \\static constexpr size_t kGrowth   = 24712;
+            \\// 12 KiB recovery + 10152 bytes for one pass + 2368 for local records.
+            \\static constexpr size_t kGrowth   = 24808;
             \\static constexpr size_t kRecovery = 12288;
             \\
             \\extern "C" bool microzig_room(bool recovery)
@@ -1061,6 +1083,7 @@ fn configure_platform(
     options.addOption(bool, "csl", features.csl);
     options.addOption(bool, "border_router", features.border_router);
     options.addOption(bool, "border_router_services", features.border_router_services);
+    options.addOption(bool, "multicast_forwarding", features.multicast_forwarding);
     options.addOption(bool, "nat64", features.nat64);
     options.addOption(bool, "prefix_delegation", features.prefix_delegation);
     options.addOption(bool, "sha256_block", features.sha256_block);

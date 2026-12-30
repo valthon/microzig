@@ -34,6 +34,12 @@ fn receive(context: ?*anyopaque, _: [*c]c.raw_pcb, p: [*c]c.pbuf, _: [*c]const c
     const len = p.*.tot_len - offset;
     const kind = c.pbuf_try_get_at(p, offset);
     if (kind != 133 and kind != 134 and kind != 136) return 0;
+    var group = all_routers;
+    if (kind != 133) group[15] = 1;
+    if (!std.mem.eql(u8, &hdr.destination, &group) and !lw.has_address(router.backbone, hdr.destination)) {
+        router.drops.invalid +%= 1;
+        return 0;
+    }
     if (hdr.hop_limit != 255 or !packet.link_local(hdr.source) or len < 8 or len > max_payload) {
         router.drops.invalid +%= 1;
         return 0;
@@ -270,9 +276,10 @@ pub fn output(netif: [*c]c.netif, p: [*c]c.pbuf, dest: [*c]const c.ip6_addr_t) c
 
 export fn microzig_thread_ip6_input(p: [*c]c.pbuf, netif: [*c]c.netif) c_int {
     const self = thread_netif.router_for(null) orelse return 0;
-    if (netif == &self.thread) return 0;
+    if (!openthread.multicast_forwarding and netif == &self.thread) return 0;
     const on_backbone = netif == self.backbone;
     if (on_backbone and !self.backbone_record.open()) {
+        if (openthread.multicast_forwarding and c.pbuf_try_get_at(p, 24) == 255) self.services.multicast.inbound.counts.phase +%= 1;
         self.drops.closed +%= 1;
         _ = c.pbuf_free(p);
         return 1;
@@ -280,8 +287,16 @@ export fn microzig_thread_ip6_input(p: [*c]c.pbuf, netif: [*c]c.netif) c_int {
     var bytes: [packet.header_length]u8 = undefined;
     const length = c.pbuf_copy_partial(p, &bytes, bytes.len, 0);
     if (packet.Header.parse(bytes[0..length])) |hdr| {
+        if (openthread.multicast_forwarding and netif == &self.thread) return local_input(self, p, netif, hdr);
         if (!packet.blocked(&self.table, hdr, on_backbone and lw.has_address(&self.thread, hdr.source), lw.has_address(netif, hdr.destination))) {
             if (!on_backbone) return 0;
+            if (openthread.multicast_forwarding and hdr.destination[0] == 255) {
+                const physical = if (@hasDecl(c, "MICROZIG_MULTICAST")) self.services.multicast.physical_input == p else p.*.flags & c.PBUF_FLAG_LLMCAST != 0;
+                if (physical) {
+                    @import("multicast.zig").forward(self, p, true);
+                } else self.services.multicast.inbound.counts.filter +%= 1;
+                return local_input(self, p, netif, hdr);
+            }
             const total = @as(u32, std.mem.readInt(u16, bytes[4..6], .big)) + packet.header_length;
             const loopback = @as([15]u8, @splat(0)) ++ .{1};
             if (total <= packet.mtu or total > p.*.tot_len or p.*.len < packet.header_length or
@@ -308,6 +323,7 @@ export fn microzig_thread_ip6_input(p: [*c]c.pbuf, netif: [*c]c.netif) c_int {
             return 1;
         }
     }
+    if (openthread.multicast_forwarding and on_backbone and length > 24 and bytes[24] == 255) self.services.multicast.inbound.counts.filter +%= 1;
     self.drops.filtered +%= 1;
     _ = c.pbuf_free(p);
     return 1;
@@ -382,4 +398,14 @@ fn set_checksum(p: *c.pbuf, src: *const c.ip6_addr_t, dest: *const c.ip6_addr_t)
     const bytes: [2]u8 = @bitCast(ip6_chksum_pseudo(p, icmp6, p.tot_len, src, dest));
     c.pbuf_put_at(p, 2, bytes[0]);
     c.pbuf_put_at(p, 3, bytes[1]);
+}
+
+// Distinguish a hook refusal from a later lwIP discard in host tests.
+pub var test_local_refusals: usize = 0;
+
+fn local_input(r: *Router, p: [*c]c.pbuf, n: *c.netif, h: packet.Header) c_int {
+    if (@import("multicast.zig").local(r, p, n, h)) return 0;
+    if (@import("builtin").is_test) test_local_refusals += 1;
+    _ = c.pbuf_free(p);
+    return 1;
 }

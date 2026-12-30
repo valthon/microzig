@@ -12,11 +12,12 @@ const mtu = @import("packet.zig").mtu;
 const Address = @import("routes.zig").Address;
 
 pub const max_payload = mtu - 40 - 8;
-pub const payload_capacity = 4096;
+// One entry and one full payload more keep room for a second endpoint.
+pub const payload_capacity = 4096 + if (openthread.multicast_forwarding) max_payload else 0;
 const mdns_port = 5353;
 const dns_port = 53;
 const dns_header = 12;
-pub const reserved_udp_endpoints = 4; // DNS-SD, DNS client and both Border Agents.
+pub const reserved_udp_endpoints = if (openthread.multicast_forwarding) 5 else 4; // DNS-SD, DNS client, both Border Agents and optional TMF.
 pub const application_udp_endpoints = 4;
 const mdns_v6: Address = .{ 0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb };
 const mdns_v4 = ip4(.{ 224, 0, 0, 251 });
@@ -82,8 +83,9 @@ pub const Services = struct {
     maintenance_at: u64 = 0,
     queries: [4]Query = @splat(.{}),
     preferred_dns: u8 = 0,
-    groups: [4]?Group = @splat(null),
-    entries: [10]Datagram = undefined,
+    groups: [reserved_udp_endpoints]?Group = @splat(null),
+    multicast: if (openthread.multicast_forwarding) @import("multicast.zig").State else void = undefined,
+    entries: [if (openthread.multicast_forwarding) 11 else 10]Datagram = undefined,
     head: usize = 0,
     count: usize = 0,
     remaining: usize = 0,
@@ -98,7 +100,17 @@ pub const Services = struct {
     registration_retry: [2]?RegistrationRetry = @splat(null),
     counts: Counters = .{},
 
-    pub fn reserve(self: *Services, router: *Router) error{ NoBuffers, PortInUse }!void {
+    pub noinline fn init(self: *Services) void {
+        // Initialize each field in place so the RAM linker never materializes
+        // an aggregate containing both the datagram and listener tables.
+        inline for (comptime std.meta.fieldNames(Services)) |name| {
+            @field(self, name) = comptime @field(@as(Services, .{}), name);
+        }
+        self.multicast.init();
+    }
+
+    pub const ReserveError = if (openthread.multicast_forwarding) error{ NoBuffers, PortInUse, Port61631InUse } else error{ NoBuffers, PortInUse };
+    pub fn reserve(self: *Services, router: *Router) ReserveError!void {
         for (self.udp[0..reserved_udp_endpoints]) |*entry| {
             entry.owner = router;
             entry.reserved = true;
@@ -106,6 +118,11 @@ pub const Services = struct {
         }
         const any = lw.ip6_as_ip(std.mem.zeroes(c.ip6_addr_t));
         if (c.udp_bind(self.udp[0].pcb, &any, dns_port) != c.ERR_OK) return error.PortInUse;
+        if (openthread.multicast_forwarding) {
+            const pcb = self.udp[4].pcb;
+            c.udp_bind_netif(pcb, router.backbone);
+            if (c.udp_bind(pcb, &any, 61631) != c.ERR_OK) return error.Port61631InUse;
+        }
     }
 
     fn sync_addresses(self: *Services, router: *Router, retry: bool) void {
@@ -169,6 +186,40 @@ pub const Services = struct {
         return if (need <= first) 0 else null;
     }
 
+    fn accepts(self: *Services, endpoint: *Endpoint, dest: Address) bool {
+        switch (endpoint.kind) {
+            .dns, .pd => return false,
+            .mdns => return self.mdns_wanted and (std.mem.eql(u8, &dest, &mdns_v6) or std.mem.eql(u8, &dest, &from_ip(&mdns_v4).mFields.m8)),
+            .udp => for (&self.groups) |*slot| {
+                const g = slot.* orelse continue;
+                if (g.socket == endpoint.socket and g.joined and g.netif == endpoint.owner.backbone and std.mem.eql(u8, &dest, &lw.bytes(&g.address))) return true;
+            },
+        }
+        return false;
+    }
+
+    pub fn tmf_ready(self: *Services) bool {
+        const e = &self.udp[4];
+        const g = self.groups[4] orelse return false;
+        return e.socket == g.socket and g.joined and e.pcb != null and e.pcb.*.local_port == 61631;
+    }
+
+    // Flooding one socket must not shut out Backbone TMF or mDNS. An endpoint
+    // with queued input leaves room for a full datagram to another endpoint.
+    fn admit(self: *Services, endpoint: *Endpoint, length: u16) ?u16 {
+        const offset = self.offset_for(length) orelse return null;
+        if (!openthread.multicast_forwarding) return offset;
+        for (0..self.count) |i| {
+            if (self.entries[(self.head + i) % self.entries.len].endpoint == endpoint) break;
+        } else return offset;
+        const next = &self.entries[(self.head + self.count) % self.entries.len];
+        next.offset = offset;
+        next.len = length;
+        self.count += 1;
+        defer self.count -= 1;
+        return if (self.offset_for(max_payload) == null) null else offset;
+    }
+
     pub fn drain(self: *Services, router: *Router) void {
         router.lock_core();
         defer router.unlock_core();
@@ -193,6 +244,10 @@ pub const Services = struct {
             datagram.losses != router.backbone_record.losses)
         {
             self.counts.closed +%= 1;
+            return;
+        }
+        if (openthread.multicast_forwarding and !datagram.unicast and !self.accepts(endpoint, datagram.info.mSockAddr.mFields.m8)) {
+            self.counts.invalid +%= 1;
             return;
         }
         router.unlock_core();
@@ -460,7 +515,22 @@ fn receive(context: ?*anyopaque, pcb: [*c]c.udp_pcb, p: [*c]c.pbuf, source: [*c]
         services.counts.mesh_copy +%= 1;
         return;
     }
-    const offset = services.offset_for(length) orelse {
+    if (openthread.multicast_forwarding) {
+        const group = multicast(destination);
+        const tmf = endpoint == &services.udp[4];
+        const local = if (ipv6) (lw.has_address(router.backbone, dest) or (endpoint.kind == .udp and lw.has_address(&router.thread, dest))) else destination.*.u_addr.ip4.addr == router.backbone.ip_addr.u_addr.ip4.addr;
+        const bound = from_ip(&pcb.*.local_ip).mFields.m8;
+        const wildcard = if (ipv6) std.mem.allEqual(u8, &bound, 0) else pcb.*.local_ip.u_addr.ip4.addr == 0;
+        if ((!wildcard and !std.mem.eql(u8, &bound, &dest)) or
+            (if (group) !services.accepts(endpoint, dest) else !local) or
+            (tmf and (!backbone or !@import("packet.zig").link_local(from_ip(source).mFields.m8) or (!group and !@import("packet.zig").link_local(dest)))) or
+            (pcb.*.remote_port != 0 and (port != pcb.*.remote_port or !std.mem.eql(u8, &from_ip(source).mFields.m8, &from_ip(&pcb.*.remote_ip).mFields.m8))))
+        {
+            services.counts.invalid +%= 1;
+            return;
+        }
+    }
+    const offset = services.admit(endpoint, length) orelse {
         services.counts.full +%= 1;
         return;
     };
@@ -590,6 +660,13 @@ fn claim(entries: []Endpoint, router: *Router, socket: *ot.otUdpSocket) ?*Endpoi
     return null;
 }
 
+export fn microzig_tmf_starting(starting: bool) void {
+    if (openthread.multicast_forwarding) {
+        const router = udp_router() orelse return;
+        router.services.multicast.tmf_starting = starting;
+    }
+}
+
 export fn otPlatUdpSocket(socket: *ot.otUdpSocket) ot.otError {
     socket.mHandle = null;
     const router = udp_router() orelse {
@@ -600,15 +677,34 @@ export fn otPlatUdpSocket(socket: *ot.otUdpSocket) ot.otError {
     router.lock_core();
     defer router.unlock_core();
     if (router.phase == .stopping) return ot.OT_ERROR_INVALID_STATE;
+    if (openthread.multicast_forwarding and socket.mNetifId == ot.OT_NETIF_BACKBONE and router.services.multicast.tmf_starting) {
+        const tmf = &router.services.udp[4];
+        if (tmf.socket == socket) {
+            socket.mHandle = tmf;
+            return ot.OT_ERROR_NONE;
+        }
+        _ = claim(router.services.udp[4..5], router, socket) orelse return ot.OT_ERROR_NO_BUFS;
+        return ot.OT_ERROR_NONE;
+    }
     if (socket.mNetifId != ot.OT_NETIF_UNSPECIFIED) return ot.OT_ERROR_NONE;
     if (!router.active) return ot.OT_ERROR_INVALID_STATE;
-    _ = claim(router.services.udp[0..reserved_udp_endpoints], router, socket) orelse return ot.OT_ERROR_NO_BUFS;
+    _ = claim(router.services.udp[0..4], router, socket) orelse return ot.OT_ERROR_NO_BUFS;
     return ot.OT_ERROR_NONE;
 }
 
 fn retire(router: *Router, socket: *ot.otUdpSocket) void {
     router.services.leave_groups(socket);
     const entry = endpoint_of(socket) orelse return;
+    if (openthread.multicast_forwarding and entry == &router.services.udp[4]) {
+        entry.generation +%= 1;
+        c.udp_recv(entry.pcb, null, null);
+        c.udp_disconnect(entry.pcb);
+        c.udp_bind_netif(entry.pcb, router.backbone);
+        router.services.multicast.revoke();
+        entry.socket = null;
+        socket.mHandle = null;
+        return;
+    }
     close(entry);
     entry.socket = null;
     socket.mHandle = null;
@@ -635,6 +731,8 @@ fn netif_for(router: *Router, id: ot.otNetifIdentifier) ?*c.netif {
 fn bind_socket(entry: *Endpoint) ot.otError {
     const socket = entry.socket.?;
     const router = entry.owner;
+    if (openthread.multicast_forwarding and entry == &router.services.udp[4] and
+        (socket.mNetifId != ot.OT_NETIF_BACKBONE or socket.mSockName.mPort != 61631)) return ot.OT_ERROR_INVALID_ARGS;
     const peer = to_ip(socket.mPeerName.mAddress, router.backbone);
     if (peer.type != c.IPADDR_TYPE_V6) return ot.OT_ERROR_INVALID_ARGS;
     const result = bind_pcb(entry, router, .{
@@ -679,7 +777,7 @@ export fn otPlatUdpBind(socket: *ot.otUdpSocket) ot.otError {
     defer router.unlock_core();
     // The DNS client can open before DNS-SD. Keep 53 bound throughout.
     if (entry.reserved and entry.pcb.*.local_port == dns_port and socket.mSockName.mPort != dns_port) {
-        for (router.services.udp[0..reserved_udp_endpoints]) |*other| {
+        for (router.services.udp[0..4]) |*other| {
             if (other.socket == null) {
                 std.mem.swap([*c]c.udp_pcb, &entry.pcb, &other.pcb);
                 break;
@@ -778,7 +876,22 @@ export fn otPlatUdpJoinMulticastGroup(socket: *ot.otUdpSocket, id: ot.otNetifIde
     router.lock_core();
     defer router.unlock_core();
     if (address.mFields.m8[0] != 0xff) return ot.OT_ERROR_INVALID_ARGS;
-    for (&router.services.groups) |*slot| {
+    const tmf = openthread.multicast_forwarding and router.services.udp[4].socket == socket;
+    const groups = if (tmf) router.services.groups[4..] else router.services.groups[0..4];
+    if (openthread.multicast_forwarding) for (groups) |*slot| {
+        if (slot.*) |*g| {
+            if (g.socket == socket and g.netif == netif and std.mem.eql(u8, &lw.bytes(&g.address), &address.mFields.m8)) {
+                g.ensure(router);
+                return ot.OT_ERROR_NONE;
+            }
+            if (tmf) {
+                router.services.multicast.revoke();
+                router.services.udp[4].generation +%= 1;
+                router.services.leave_groups(socket);
+            }
+        }
+    };
+    for (groups) |*slot| {
         if (slot.* != null) continue;
         if (!router.active or router.phase == .stopping) return ot.OT_ERROR_INVALID_STATE;
         slot.* = .{ .socket = socket, .netif = netif, .address = ip };
@@ -796,11 +909,15 @@ export fn otPlatUdpLeaveMulticastGroup(socket: *ot.otUdpSocket, id: ot.otNetifId
     for (&router.services.groups) |*slot| {
         const group = slot.* orelse continue;
         if (group.socket != socket or group.netif != netif or !std.mem.eql(u8, &lw.bytes(&group.address), &address.mFields.m8)) continue;
+        if (openthread.multicast_forwarding and router.services.udp[4].socket == socket) router.services.multicast.revoke();
         if (group.joined and lw.mld6_leavegroup_netif(netif, &group.address) != c.ERR_OK) return ot.OT_ERROR_FAILED;
+        if (openthread.multicast_forwarding) if (endpoint_of(socket)) |e| {
+            e.generation +%= 1;
+        };
         slot.* = null;
         return ot.OT_ERROR_NONE;
     }
-    return ot.OT_ERROR_NOT_FOUND;
+    return if (openthread.multicast_forwarding) ot.OT_ERROR_NONE else ot.OT_ERROR_NOT_FOUND;
 }
 
 export fn otPlatMdnsSetListeningEnabled(instance: *ot.otInstance, enabled: bool, index: u32) ot.otError {

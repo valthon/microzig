@@ -11,6 +11,7 @@ pub const Crypto = @import("crypto_hooks.zig").Crypto;
 pub const c = @import("c");
 pub const border_router_enabled = options.border_router;
 pub const border_router_services = options.border_router_services;
+pub const multicast_forwarding = options.multicast_forwarding;
 pub const nat64 = options.nat64;
 pub const prefix_delegation = options.prefix_delegation;
 
