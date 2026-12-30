@@ -1,9 +1,10 @@
-//! The pinned C6 coexistence ABI used by portable IEEE 802.15.4.
+//! The pinned C6 and H2 coexistence ABI used by portable IEEE 802.15.4.
 const microzig = @import("microzig");
 const systimer = @import("../systimer.zig");
 const std = @import("std");
 const c = @import("esp-wifi-driver");
 const fatal = @import("fatal.zig");
+const chip = @import("coex_chip.zig");
 
 pub const PtiScene = enum(c.ieee802154_coex_event_t) {
     middle = c.IEEE802154_MIDDLE,
@@ -17,6 +18,8 @@ extern var coex_pti_tab_ptr: ?*const anyopaque;
 extern var coex_pti_tab: [48]u8;
 
 pub fn table_ready() bool {
+    // The H2 table is data in libcoexist.a, not a ROM pointer.
+    if (chip.is_h2) return true;
     const table = @intFromPtr(coex_pti_tab_ptr orelse return false);
     // C6 TRM, System and Memory, Internal SRAM.
     return table == @intFromPtr(&coex_pti_tab) and table >= 0x40800000 and table + coex_pti_tab.len <= 0x40880000;
@@ -130,6 +133,9 @@ pub const Diagnostics = struct {
     park_hold_retirements: u32 = 0,
     /// Shared reset bench: when the last park began, on the radio's public clock.
     park_start_us: u64 = 0,
+    /// Longest time from the sample that found our own ACK's terminal to its
+    /// STOP command. `ack_stop_limit_us` is the limit.
+    ack_stop_max_us: u32 = 0,
     park_process: u32 = 0,
     park_packet_latches: u13 = 0,
     isolate_fault: u8 = 0,
@@ -387,7 +393,7 @@ pub noinline fn report_park_diagnostics() void {
     };
     if (samples[0]) |sample| std.log.err("COEX park {f}", .{sample});
     if (samples[2]) |ticks| std.log.err("COEX park overrun late_us={d} count={d} max_us={d}", .{ saturated_us(ticks), samples[3].count, saturated_us(samples[3].max_ticks) });
-    if (trace) if (samples[1]) |sample| std.log.info("COEX BTBB reg=0x600a08fc before=0x{x} after=0x{x} blob_field=0xc800", .{ sample.before, sample.after });
+    if (trace) if (samples[1]) |sample| std.log.info("COEX BTBB reg=0x600a08fc before=0x{x} after=0x{x} blob_field=0x{x}", .{ sample.before, sample.after, chip.values.btbb_field.expected });
 }
 
 // u32 shares the image's existing integer formatter.
@@ -731,6 +737,8 @@ pub fn time_us() linksection(".iram1.esp154") callconv(.c) i64 {
 }
 
 pub fn run_break(comptime bench_enabled: bool, force_launch: bool) linksection(".iram1.esp154") struct { status: BreakStatus, launched: bool } {
+    // The H2 archive's notification is an empty function.
+    if (chip.is_h2) return .{ .status = .ready, .launched = false };
     clock = .{ .active = true, .last = clock.last };
     if (bench_enabled and force_launch) {
         if (!bench_launch_entry_matches()) {

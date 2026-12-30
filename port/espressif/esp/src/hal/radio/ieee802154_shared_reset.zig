@@ -1,4 +1,4 @@
-//! Shared BTBB/APB reset for an isolated C6 radio domain.
+//! Shared BTBB/APB reset for an isolated C6 or H2 radio domain.
 const microzig = @import("microzig");
 const std = @import("std");
 const park_clock = @import("ieee802154_coex.zig");
@@ -157,8 +157,8 @@ noinline fn verify(step: []const u8, ok: bool) bool {
     return ok;
 }
 
-// ESP-IDF v6.1.1 esp32c6/include/modem/modem_syscon_reg.h: BTBB
-// APB is bit 17. Bit 16 is BTMAC, a different reset domain.
+// ESP-IDF v6.1.1 modem/modem_syscon_reg.h of the C6 and the H2: BTMAC is a
+// different reset domain from BTBB.
 const ResetFields = @TypeOf(p.MODEM_SYSCON.MODEM_RST_CONF.read());
 const reset_mask = 1 << @bitOffsetOf(ResetFields, "RST_BTBB") | 1 << @bitOffsetOf(ResetFields, "RST_BTBB_APB");
 const all_reset_mask = reset_mask |

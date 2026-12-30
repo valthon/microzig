@@ -1,4 +1,4 @@
-//! C6 ABI from IDF v5.5.1 esp_coex/include/private/esp_coexist_adapter.h:16-52.
+//! C6 and H2 ABI from IDF v5.5.1 esp_coex/include/private/esp_coexist_adapter.h:16-52.
 //! Declare the versioned interface here because esp-wifi-sys also ships older headers.
 const fatal = @import("fatal.zig");
 const std = @import("std");
@@ -9,6 +9,7 @@ const abi = @import("coex_abi.zig");
 const osi = @import("osi.zig");
 const rtos = @import("../rtos.zig");
 const pair = @import("ieee802154_coex.zig");
+const chip = @import("coex_chip.zig");
 const pair_trace = @import("ieee802154_coex_trace.zig");
 const analog = @import("../analog/esp32_c6.zig");
 const lpcon = microzig.chip.peripherals.MODEM_LPCON;
@@ -173,7 +174,7 @@ pub fn TimerCallbacks(comptime Kernel: type, comptime Target: type) type {
 /// until `timer.deinit`: the attached heap, as for every radio timer node.
 pub fn init(gpa: std.mem.Allocator) !void {
     if (pair_selected) {
-        comptime abi.verify_c6_headers(@import("esp-wifi-driver"));
+        comptime abi.verify_headers(@import("esp-wifi-driver"));
         saved_clock = lpcon.COEX_LP_CLK_CONF.read();
         pair_clock_owned = true;
         if (!analog.arbiter_clock(true)) return error.CoexPreInitFailed;
@@ -235,14 +236,14 @@ const PairStartupHardware = struct {
 
     fn verify_ready(_: PairStartupHardware) bool {
         // The hardware pre-init selects XTAL / 50 for env_is_chip.
-        return lpcon.COEX_LP_CLK_CONF.raw & 0xffff == 0x314 and pair.table_ready() and timers_inactive();
+        return lpcon.COEX_LP_CLK_CONF.raw & 0xffff == chip.values.arbiter_clock and pair.table_ready() and timers_inactive();
     }
 };
 
 fn checked_pre_init(hw: anytype) c_int {
-    const other_gates = hw.gates() & 0xd;
+    const other_gates = hw.gates() & chip.values.other_lpcon_gates;
     const rc = hw.pre_init();
-    if (!hw.repair_gate() or hw.gates() & 0xd != other_gates) return -1;
+    if (!hw.repair_gate() or hw.gates() & chip.values.other_lpcon_gates != other_gates) return -1;
     if (rc == 0 and !hw.verify_ready()) return -1;
     return rc;
 }
@@ -309,8 +310,8 @@ fn stop_owned_timers() bool {
     if (votes.active.count() != 0) return false;
     // coex_core_timer_idx_get uses indices 0..4 in the pinned archive.
     for (0..5) |index| {
-        const enable: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af408 + 16 * index);
-        const cancel: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af40c + 16 * index);
+        const enable: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(chip.values.timer(index) + 8);
+        const cancel: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(chip.values.timer(index) + 12);
         const before_enable = if (pair_trace.enabled) enable.read() else 0;
         const before_cancel = if (pair_trace.enabled) cancel.read() else 0;
         pair.coex_hw_timer_disable(@intCast(index));
@@ -324,7 +325,7 @@ fn stop_owned_timers() bool {
 
 fn timers_inactive() bool {
     for (0..5) |index| {
-        const enable: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af408 + 16 * index);
+        const enable: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(chip.values.timer(index) + 8);
         if (enable.read() & 1 != 0) return false;
     }
     return true;
@@ -581,28 +582,28 @@ pub fn restore_parked_btbb(park: anytype, mode: BtbbRestore) (pair.ParkTimingErr
 }
 
 fn restore_btbb_locked(standalone: bool) bool {
-    const before = if (pair_trace.enabled) btbb_word(0x600a08fc) else 0;
+    const before = if (pair_trace.enabled) chip.read_word(chip.values.btbb_field.address) else 0;
     init_pair_btbb(0);
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
     // The blob writes bits 15:8, but C6 has returned bit 15 clear after
     // both standalone resets. Record that bit separately from the proved field.
     if (pair_trace.enabled) {
-        pair.record_btbb_readback(before, btbb_word(0x600a08fc));
+        pair.record_btbb_readback(before, chip.read_word(chip.values.btbb_field.address));
     }
-    const timing = microzig.chip.peripherals.IEEE802154;
-    const word = btbb_word(0x600a2010);
-    const field_mask: u32 = if (standalone) 0x00007f00 else 0x0000ff00;
-    return verify_btbb_word(0x600a08fc, field_mask, 0x0000c800 & field_mask) and
-        verify_btbb_word(0x600a2014, 0x00ff0000, 0x000c0000) and
-        verify_btbb_word(0x600a200c, 0x00000f80, 0x00000100) and
-        verify_btbb_word(0x600a2008, 0x007e0000, 0) and
-        verify_btbb_word(0x600a2018, 0x0000ffff, 0x0000280a) and
-        verify_btbb_word(0x600a20b8, 0x7ffffe00, (23 << 23) | ((43 << 12) - 0x200)) and
-        (btbb_timing_valid(word) or restore_mismatch("0x600a2010 (24 or 44 timing)", (24 << 24) | (24 << 5), word & 0xffe01ffc)) and
-        verify_btbb_field("TXON_DELAY", 0x23, timing.TXON_DELAY.read().TXON_DELAY) and
-        verify_btbb_field("TXOFF_DELAY", 0, timing.TXOFF_DELAY.read().TXOFF_DELAY) and
-        verify_btbb_field("RXON_DELAY", 0x32, timing.RXON_DELAY.read().RXON_DELAY) and
-        verify_btbb_field("TXRX_SWITCH_DELAY", 0x7f, timing.TXRX_SWITCH_DELAY.read().TXRX_SWITCH_DELAY);
+    const values = chip.values;
+    const word = chip.read_word(chip.Values.timing_address);
+    const field = values.btbb_field;
+    const field_mask: u32 = if (standalone) values.btbb_standalone_mask else field.mask;
+    if (!verify_btbb_word(field.address, field_mask, field.expected & field_mask)) return false;
+    inline for (values.btbb_words) |proof| {
+        if (!verify_btbb_word(proof.address, proof.mask, proof.expected)) return false;
+    }
+    const timing_name = comptime std.fmt.comptimePrint("0x600a2010 ({d} or {d} timing)", .{ values.ble_delays[0], values.ble_delays[1] });
+    return (values.btbb_timing_valid(word) or restore_mismatch(timing_name, values.btbb_timing(0), chip.Values.timing_field(word))) and
+        verify_btbb_field("TXON_DELAY", values.txon_delay, chip.mac.TXON_DELAY.read().TXON_DELAY) and
+        verify_btbb_field("TXOFF_DELAY", values.txoff_delay, chip.mac.TXOFF_DELAY.read().TXOFF_DELAY) and
+        verify_btbb_field("RXON_DELAY", values.rxon_delay, chip.mac.RXON_DELAY.read().RXON_DELAY) and
+        verify_btbb_field("TXRX_SWITCH_DELAY", values.txrx_switch_delay, chip.mac.TXRX_SWITCH_DELAY.read().TXRX_SWITCH_DELAY);
 }
 
 inline fn verify_btbb_field(check: []const u8, expected: u32, actual: u32) bool {
@@ -610,7 +611,7 @@ inline fn verify_btbb_field(check: []const u8, expected: u32, actual: u32) bool 
 }
 
 fn verify_btbb_word(address: usize, mask: u32, expected: u32) bool {
-    const actual = btbb_word(address) & mask;
+    const actual = chip.read_word(address) & mask;
     if (actual == expected) return true;
     pair.record_park_failure(.{ .step = "restore_btbb_locked", .address = address, .mask = mask, .expected = expected, .actual = actual });
     return false;
@@ -619,16 +620,6 @@ fn verify_btbb_word(address: usize, mask: u32, expected: u32) bool {
 noinline fn restore_mismatch(check: []const u8, expected: u32, actual: u32) bool {
     pair.record_park_failure(.{ .step = check, .expected = expected, .actual = actual });
     return false;
-}
-
-fn btbb_timing_valid(word: u32) bool {
-    const configured = word & 0xffe01ffc;
-    return configured == ((24 << 24) | (24 << 5)) or configured == ((24 << 24) | (44 << 5));
-}
-
-fn btbb_word(address: usize) u32 {
-    const register: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(address);
-    return register.read();
 }
 
 pub fn btbb_disable() void {

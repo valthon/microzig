@@ -5,14 +5,19 @@ Covers: port/espressif/esp/build.zig, port/espressif/esp/ld/esp32_c6/, port/espr
 ## Purpose
 
 The ESP32-C6 portable MAC shares radio lifetime and RF arbitration with Wi-Fi,
-BLE or both. It classifies sender and receiver grant loss and preserves portable
+BLE or both. The ESP32-H2 shares the same code between BLE and 802.15.4;
+[its own document](esp32-h2-ieee802154-coex.md) gives what differs there, and
+this one describes the C6. The MAC classifies sender and receiver grant loss and preserves portable
 ownership across shared modem reset. Applications can select either pair or the
 triple. The hardware qualification below evaluates the supported workload profile.
 
 ## Code map
 
 - `port/espressif/esp/build.zig:with_portable_ieee802154_coex` supplies the C6
-  portable target with the coexistence linker layout and archive ABI.
+  portable target with the coexistence linker layout and archive ABI. It also
+  supplies the H2 one.
+- `radio/coex_chip.zig` holds the arbiter, baseband and PHY values that differ
+  between the C6 and the H2.
 - `radio/ieee802154/portable.zig:Radio` owns the common reference.
   `portable_lifecycle.zig:Adapter` prepares the task-context lease.
   `portable_variant.zig:C6_Rf` uses the shared hardware.
@@ -40,9 +45,10 @@ triple. The hardware qualification below evaluates the supported workload profil
 ## Invariants
 
 **Selection.** `supported_coex_sets` admits Wi-Fi + 802.15.4, BLE + 802.15.4
-and Wi-Fi + BLE + 802.15.4 through `microzig_options.hal.radio.radios`.
-Use `with_portable_ieee802154_coex` on the ESP32-C6 image-boot target to provide
-the cache-off linker layout. The root radio flags are the sole protocol selection.
+and Wi-Fi + BLE + 802.15.4 through `microzig_options.hal.radio.radios`. The
+ESP32-H2 admits only BLE + 802.15.4.
+Use `with_portable_ieee802154_coex` on the image-boot target to provide the
+cache-off linker layout. The root radio flags are the sole protocol selection.
 Require the root `esp_ieee802154_portable` declaration, RTOS,
 the existing shared heap and PLL checks, and valid noncolliding interrupt resources.
 Keep IEEE 802.15.4 on slot 29. Move the BLE dispatcher and all its source mappings
@@ -50,7 +56,8 @@ to slot 28 in any selected set with BLE. Example images reserve slot 30 for comm
 radio and slot 31 for RTOS. Validate handlers, routes and software wake sources at comptime.
 Bench and application images use the same selection and target. The standalone
 portable target retains its separate linker layout. Reject an incompatible layout,
-legacy 802.15.4 coexistence and coexistence on other chips at build time.
+legacy 802.15.4 coexistence and coexistence on every chip but the C6 and the
+H2 at build time.
 
 **Boot stack and application RAM.** The C3 and C6 HP section scripts check for
 at least 12 KiB between the end of static RAM and the end of DRAM, which is
@@ -765,7 +772,9 @@ Bench builds also keep `record_cutoff_at`'s `.park_cutoff` record.
 
 **The overrun bench.** Without injection, every suite in
 `coex_ieee802154.zig` ends with the check `park_overrun_none`, which fails
-the run if any parked reset, BLE start or BLE stop recorded lateness.
+the run if any parked reset, BLE start or BLE stop recorded lateness. On the
+H2 the suites print the lateness and do not fail on it
+([timing budget](esp32-h2-ieee802154-coex.md#5-timing-budget)).
 `-Dcoex_inject_mask_us` builds `bench_coex_shared_reset` with a spin of that
 many microseconds under the interrupt mask in every parked reset, standing in
 for masked HAL work such as a flash erase. By default the spin runs at the
@@ -3531,7 +3540,7 @@ proof. Its CPU traps take the ordinary trap log, which prints a single
 ## Out of scope
 
 - Router, SoftAP and BLE scan performance qualification.
-- H2 coexistence and external GPIO coexistence.
+- External GPIO coexistence.
 - Timed TX/RX without `ieee802154_enhanced` (with it, [ESP OpenThread](esp-openthread.md)
   proposal 12), custom PTI configuration and modem-sleep retention.
 - New public BLE controller shutdown API and legacy driver deletion.

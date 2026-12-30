@@ -97,6 +97,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Key-value flash store](kv-store.md) | power-loss-safe store on raw flash, flash backends per port |
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |
 | [ESP32-C6 IEEE 802.15.4 coexistence](esp-ieee802154-coex.md) | selecting portable MAC coexistence with Wi-Fi, BLE or both, live shared reset and hardware qualification |
+| [ESP32-H2 Bluetooth LE and IEEE 802.15.4 coexistence](esp32-h2-ieee802154-coex.md) | what the H2 changes in the C6 coexistence design: clocks, bus master, baseband proof, limits |
 | [ESP32-H2 BLE controller](esp32-h2-ble.md) | Shared C6/H2 BLE controller core and the H2 opt-in |
 | [CH32V307 Ethernet](ch32v307-ethernet.md) | built-in MAC and 10BASE-T PHY as a network link |
 | [Portable SD card](sd-card.md) | SD protocol, host contract, block device consumers |

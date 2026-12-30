@@ -490,7 +490,7 @@ to decide whether to STOP; no other end reads it.
 | Skew check (step 5) | inside the call, before it returns: stop TIMER0, disable the route, read and acknowledge the overflow latch, STOP if it is set; with the latch set, Resolve then retires the C or T through the normal handoff, which issues STOP again with its deadline, status wait and snapshot, as any Close of a C or T | `missed`; `failed` if settlement after the STOP finds SFD or TX_DONE evidence; `channel_access_failure` if it finds a busy CCA | spent, except on a busy CCA, which returns it |
 | Fault of any kind after the start write, a clock fault on `now2` or a later read included | `record_fault` queues the TIMER0 stop and the route disable before its isolate (C3 keeps both after a clock fault); reset follows publication | `failed`, no retry | spent (C3) |
 | Sleep, Disable, Deinit | Close stops TIMER0 and disables the route, then issues the base STOP of the C or T | `aborted`; with SFD or TX_DONE evidence from that settlement, the base Close result for a started attempt | spent |
-| Shared-reset park (C6) | park settlement stops TIMER0 and disables the route, then retires the C or T as for an untimed one (proposal 12) | `missed`; with SFD or TX_DONE evidence, settled as an untimed C or T | spent, unless the untimed settlement is a busy CCA, which returns it (proposal 3) |
+| Shared-reset park | park settlement stops TIMER0 and disables the route, then retires the C or T as for an untimed one (proposal 12) | `missed`; with SFD or TX_DONE evidence, settled as an untimed C or T | spent, unless the untimed settlement is a busy CCA, which returns it (proposal 3) |
 
 Every end of a timed TX leaves idle RX as an untimed TX does
 ([Settings publication](esp-ieee802154.md#settings-publication)), but the TX resumes a policy that
@@ -922,9 +922,11 @@ and falls through to the arms. That never fails the draw by itself.
 - **Context.** Decision 4 holds: one foreground context, `notify` sets a flag. A C6 image with
   Wi-Fi runs under the RTOS that the Wi-Fi blob needs, and the node gets one task.
 
-### 12. Coexistence on the C6
+### 12. Coexistence on the C6 and the H2
 
-Thread runs through #169's coexistence adapter (`with_portable_ieee802154_coex`). Timed operations
+Thread runs through #169's coexistence adapter (`with_portable_ieee802154_coex`), on the C6 beside
+Wi-Fi, BLE or both, and on the H2 beside BLE
+([esp32-h2-ieee802154-coex.md](esp32-h2-ieee802154-coex.md)). Timed operations
 add two priority scenes, TX-at and RX-at, at MIDDLE as ESP-IDF's default
 (`components/ieee802154/driver/esp_ieee802154_util.c`, `txrx_at` MIDDLE). RX-at sits above
 ordinary RX (LOW). Ordinary TX already launches at MIDDLE under the coexistence doc's fair
@@ -936,9 +938,13 @@ ends an operation the MAC started: it follows #169's break rules as for an untim
 `missed`, and its counter is spent and reported, never returned. A window without a
 grant listens for what remains of it, as ieee802154-enhanced.md table 2 says. The RX break hold and
 its [load](esp-ieee802154-coex.md#hold-timing-budget) bound what a router can promise under Wi-Fi
-traffic; this design does not change them. The rules here for timed operations take effect in a coexistence image, at 160 MHz, once
+traffic; this design does not change them. The rules here for timed operations take effect in a C6
+coexistence image, at 160 MHz, once
 GAP-launch has passed in such images. Until then, and at any other clock, the driver does not offer
-them there, and `Node.init` refuses its radio (proposal 6, "Qualified CPU clock and build").
+them there, and `Node.init` refuses its radio (proposal 6, "Qualified CPU clock and build"), unless
+the node was built without CSL, the only user of timed operations
+([openthread.md](openthread.md#3-thread-14-from-the-start), "Without timed operations"). The H2 pair
+offers no timed operation.
 
 **Parks and the association pause.** The coexistence doc's
 [shared reset transaction](esp-ieee802154-coex.md#shared-reset-transaction) parks the MAC and
@@ -1083,7 +1089,7 @@ the scene and the start check, once the TX producer is quiet. With no free RX sl
 starts at the poll that frees one, as idle RX does. The terminal has its own reserved slot, so it is
 never lost for that.
 
-In C6 coexistence images an RX break hold delays this RX as it delays any other
+In coexistence images an RX break hold delays this RX as it delays any other
 ([esp-ieee802154-coex.md](esp-ieee802154-coex.md#rx-break-hold)). A TX producer that ends by itself
 owes no hold: its admission, backoff slot or launch stage retired any earlier one. A terminal meets a
 hold only where a data RX arm was the last to use the radio:
@@ -2166,9 +2172,9 @@ ESP forms:
 
 ## Design tables
 
-These add rows and columns to the tables in esp-ieee802154.md (base) and, in C6 coexistence images,
+These add rows and columns to the tables in esp-ieee802154.md (base) and, in coexistence images,
 esp-ieee802154-coex.md (coex). Columns: D, I, R, B, A, C, T, W, M are the base phases; K exists
-only in C6 coexistence images; Rw is R with an open window; Q is the timed-TX-queued flag, set while
+only in coexistence images; Rw is R with an open window; Q is the timed-TX-queued flag, set while
 the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for that row and column
 (the coex cell in coexistence images); it is used only in the columns those tables define.
 
@@ -2234,10 +2240,10 @@ unchanged.
 | Engine read-back mismatch at an ACK or a launch command; DMA read-back mismatch at a launch command | impossible (engine programmed only at a launch command or ACK build) | impossible | in the ACK step: `withheld`; deliver with `ack_sent` false; counter reported | as R | launch stage: `failed` before any command; return. In the ACK step: as R | as R | impossible: the notify is already written | untimed launch command: `failed`; return | as C | impossible | impossible | impossible |
 | AES block `Timeout` in Resolve's levels 1–3 seal (`ack_aes.zig`) | impossible (Resolve seals only at an ACK build or launch command) | impossible | in the ACK step: `withheld`, key wiped; deliver with `ack_sent` false; counter reported | as R | launch stage: `failed` before any command; return. In the ACK step: as R | as R | impossible: the MIC precedes the notify | untimed launch command: `failed` before any command; return | as C | impossible | impossible | impossible |
 | ED_DONE, or RX_ABORT (reason ED_ABORT or ED_COEX_REJECT), of the entropy arm | impossible (the arm runs in M) | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | keep the checked words and use proposal 10's outcome table. Driver STOP ends the arm without charge. A fault re-applies the D cell | impossible (K follows a TX break, never an ED; an ED refusal ends M as Aborted) |
-| TX_ABORT 18, coex break (C6) | coex | coex | coex | coex R cell | coex cell of the underlying phase | coex | coex | timed or untimed: coex Break TX and K; a timed one is never `missed` (proposal 12), its counter spent and reported | as C | coex | coex | coex |
+| TX_ABORT 18, coex break | coex | coex | coex | coex R cell | coex cell of the underlying phase | coex | coex | timed or untimed: coex Break TX and K; a timed one is never `missed` (proposal 12), its counter spent and reported | as C | coex | coex | coex |
 | Fault at any site (C1 on `now1` or `now2` included) | base (Disable has already cancelled windows) | base; cancels both windows | base; cancels both windows | base R cell; cancels both windows | ends the queued TX `failed`, no counter taken; then the underlying phase's cell in this row | base; cancels both windows | base; cancels both windows | timed, C1 on `now1` inside the timed-launch call: the call disables the route and refuses; `failed`, counter returned (a refusal before the command, C3). Timed, after the TIMER0 start write and before TX SFD evidence: `record_fault` queues the TIMER0 stop and the route disable before its isolate, with no overflow latch read; `failed`, no retry, counter spent (C3). Untimed: base. Either way cancels both windows | as C | base; cancels both windows | base; cancels both windows | base K rule; cancels both windows |
-| Shared-reset park (C6) | coex | coex | coex R cell; proposal 12 | coex R cell; the window stays due (proposal 12) | Q kept; a far stage due in the park runs after restore (proposal 12) | coex | coex | timed, before TX SFD evidence: TIMER0 stopped and the route disabled, then retired as untimed; `missed` without SFD or TX_DONE evidence, counter spent unless settled as a busy CCA (proposal 6). Untimed: coex | as C | coex | coex | coex |
-| PTI at an arm (C6) | no writes | RX-AT MIDDLE before a window's RX_START | LOW (coex); R is never retuned into Rw, and the continuation that opens a due window after R writes RX-AT MIDDLE before its RX_START | RX-AT MIDDLE kept to the window end, or until an operation the window yields to arms at its own scene | no change until the launch stage, which writes TX-AT MIDDLE before enabling the TIMER0 route | LOW (coex) | ACK MIDDLE (coex) | timed: TX-AT MIDDLE before the route; untimed: MIDDLE (coex) | as C | coex | coex | coex K rule; restore the saved scene |
+| Shared-reset park | coex | coex | coex R cell; proposal 12 | coex R cell; the window stays due (proposal 12) | Q kept; a far stage due in the park runs after restore (proposal 12) | coex | coex | timed, before TX SFD evidence: TIMER0 stopped and the route disabled, then retired as untimed; `missed` without SFD or TX_DONE evidence, counter spent unless settled as a busy CCA (proposal 6). Untimed: coex | as C | coex | coex | coex |
+| PTI at an arm | no writes | RX-AT MIDDLE before a window's RX_START | LOW (coex); R is never retuned into Rw, and the continuation that opens a due window after R writes RX-AT MIDDLE before its RX_START | RX-AT MIDDLE kept to the window end, or until an operation the window yields to arms at its own scene | no change until the launch stage, which writes TX-AT MIDDLE before enabling the TIMER0 route | LOW (coex) | ACK MIDDLE (coex) | timed: TX-AT MIDDLE before the route; untimed: MIDDLE (coex) | as C | coex | coex | coex K rule; restore the saved scene |
 | Deadline latched at a foreground handoff | stale; clear | Resolve services it before the call's commitment | as I | as I | as I: on a commitment handoff the launch may have happened, and the call then sees C or T; on a Close handoff (sleep, disable, deinit) the deadline is serviced without a launch stage and Q ends `aborted` | as I | as I | as I | as I | as I | as I | after K retires |
 
 ### 4. Entry points × phases
@@ -2330,7 +2336,7 @@ cost table that `portable_launch_costs.zig` keeps for each chip.
 | Launch-command work in Resolve: counter, CSL IE, engine setup and read-back, DMA copy and read-back; levels 1–3 CPU MIC over the frame; for a CSL launch, the masked wait for `T` | untimed: the untimed command delay below, up to 286 µs with a second pass. Timed: the stage lead without its service latency, up to 252 µs | the rows below; GAP-launch, GAP-mic | the length of the mask. No receiver is armed from the retirement to the command, so no received frame waits for service and `E` does not depend on this section. `bench_sfd_service_latency` need not cover it. The section delays every other interrupt of the image: a pair image's run shows whether the partner bears it (GAP-launch). `transmit_security` is cleared if a budget is exceeded, after step 3 for GAP-launch and after step 4 for GAP-mic |
 | Preparation lead | 64 µs for every frame | margin rule on the longest frame with a CSL IE at every security level. The CPU seal of levels 1–3 is slowest: 44.2 µs (C6 at 80 MHz) and 52.9 µs (H2), with the margin 58.2 µs. The MAC engine's levels take at most 22.4 µs. The rule alone would allow 60 µs; the 4 µs above it cost only that much masked wait or listening time for each launch | proposal 5; stage lead; untimed command delay |
 | Untimed command delay | 286 µs from the clock sample that arms the watchdog to the command: 148 for the steps before the first pass's sample, and two passes of 64 + 5 µs, the preparation lead and the command tolerance | margin rule on the steps, 129 µs at most, on the H2, a reading that also has the end of the retirement in it, so an upper bound. They are the event flush, the timer and the MAC configuration, all from RAM and after a retirement (proposal 5, "Watchdog"), so neither a pair image's cache misses nor its break recovery count here | the launch reserve of table 7; the backoff (proposal 5) |
-| Qualified CPU clock and build | C6: 80 MHz or more without coexistence; 160 MHz with it, once GAP-launch has passed in coexistence images. H2: 96 MHz. HAL built ReleaseSmall, without the first-fault record. The rows below that are CPU work hold there and nowhere else | the slowest clock of each chip gives the slowest readings; proposal 6 says what a faster C6 has to check | `transmit_timing` and `receive_timing`, and the slots that go with them |
+| Qualified CPU clock and build | C6: 80 MHz or more without coexistence; 160 MHz with it, once GAP-launch has passed in coexistence images. H2: 96 MHz without coexistence, none with it. HAL built ReleaseSmall, without the first-fault record. The rows below that are CPU work hold there and nowhere else | the slowest clock of each chip gives the slowest readings; proposal 6 says what a faster C6 has to check | `transmit_timing` and `receive_timing`, and the slots that go with them |
 | Launch offset, tick to end of SFD at a receiver's latch | C6: direct 253 µs, CCA→TX 478 µs. H2: direct 256 µs (derived), CCA→TX 482 µs | measured by GAP-launch: the lowest lower end of the interval for the SFD at the peer, on the DUT's RX latch, over all launches, rounded down (C6 253.6 and 479.0 µs less a margin of at most 1 µs; H2 482.8 µs for CCA→TX). H2 direct is that last value less 225.8 µs, the largest measured difference between the modes. The offset lies 2.9 to 3.9 µs below the middle of the command-to-SFD time. It contains the ordinary start delay and the RX latch delay. ESP-IDF subtracts 98 and 256 µs from the same kind of target (`ieee802154_transmit_at`); against this measurement that sends the SFD about 155 µs (direct) and 220 µs (CCA→TX) late | launch tick |
 | Command to end of SFD at the antenna | C6: direct 237 µs, CCA→TX 463 µs. H2: direct 242 µs, CCA→TX 467 µs; error ±19 µs | middle of the times read at the TX latch (218, 444; 223, 448 µs) and at the RX latch (256, 481; 260, 485 µs); H2 direct is derived as the offset is; assumes that the antenna lies between them | `tx_csl_reference`, timed and untimed, plus the 32 µs PHR |
 | Untimed command tolerance | 5 µs (`tx_command_late_tolerance_us`) | the wait for `T` polls the clock. One read takes 3.0 µs (C6) or 3.4 µs (H2) at the qualified clock, so the first sample after `T` can come later than `T` by that time and the loop's own. With the margin that is 3.8 µs, plus under 1 µs for the whole-microsecond compare. A tolerance below that would refuse undisturbed commands. It is rounded up to a whole microsecond, not to a multiple of 4: the compare works in whole microseconds, and every microsecond of tolerance is an error of the CSL phase in the frame | proposal 5; its error is small against the CSL unit |

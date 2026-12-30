@@ -129,6 +129,7 @@ pub const park_settlement_us = own_ack_watchdog_us + synchronous_stop_us;
 const ack_stop_budget_us = 192;
 // The post-ACK timing table reserves four symbols for IRQ entry and sampling.
 const ack_stop_irq_entry_budget_us = 64;
+pub const ack_stop_limit_us = ack_stop_budget_us - ack_stop_irq_entry_budget_us;
 pub const Role = enum { response, slot, rx, own_ack, cca_tx, tx, peer, measure, stop, rx_hold, scan_hold };
 /// RX break hold: after a live reason 7 break of a listening R or B arm,
 /// TIMER1 role `rx_hold` delays the fresh RX_START by this much. Port
@@ -920,6 +921,8 @@ const RecordedLifecycle = struct {
     record: FaultStorage = .{},
 };
 
+const EarlyStop = enum { none, timely, late };
+
 pub const State = struct {
     installed: bool = false,
     peer_watchdog_due: bool = false,
@@ -933,6 +936,8 @@ pub const State = struct {
     retiring_data: ?u8 = null,
     retiring_rx_unowed_ack: bool = false,
     retiring_rx_rejected: bool = false,
+    /// The STOP that `stop_ended_ack` issued and the handoff has yet to wait for.
+    early_stop: if (parking_enabled) EarlyStop else void = if (parking_enabled) .none else {},
     retiring_peer: ?u8 = null,
     tx_dma_live: bool = false,
     own_ack_dma_live: bool = false,
@@ -1820,6 +1825,12 @@ pub const State = struct {
         self.phase = if (origin == .backoff) .B else .R;
     }
 
+    /// Reason 19 is the security engine's refusal, so it loses only an ACK that the engine seals.
+    fn own_ack_abort(self: *const State, arm: abort.Arm, reason: u8, stopped: bool) linksection(".iram1.esp154") abort.Disposition {
+        if (enhanced and reason == 19 and self.data.?.engine_ack) return .lost_ack;
+        return abort.classify(arm, reason, stopped);
+    }
+
     fn finish_own_ack(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement) linksection(".iram1.esp154") void {
         if (!bits.rx_abort and !bits.our_ack) return;
         const stopped = mode == .stopped or mode == .uncertain;
@@ -1827,10 +1838,7 @@ pub const State = struct {
         // that completion together with the resulting RX_STOP.
         const arm: abort.Arm = if (evidence.rx_reason == 1) .data else .own_ack;
         const disposition = if (bits.rx_abort)
-            if (enhanced and evidence.rx_reason == 19 and self.data.?.engine_ack)
-                abort.Disposition.lost_ack
-            else
-                abort.classify(arm, evidence.rx_reason, stopped)
+            self.own_ack_abort(arm, evidence.rx_reason, stopped)
         else
             null;
         if (disposition == .fault)
@@ -2805,6 +2813,7 @@ pub const State = struct {
         // must not schedule another STOP, even inside final settlement.
         self.checking_retirement = false;
         self.retiring = null;
+        if (parking_enabled) self.early_stop = .none;
         if (comptime enhanced) self.extension().security_results.ack_never_launched = false;
         self.retiring_rx_unowed_ack = false;
         self.retiring_rx_rejected = false;
@@ -2953,6 +2962,25 @@ pub const State = struct {
         if (recording) self.faults().settlement.active = false;
     }
 
+    /// STOP has `ack_stop_limit_us` from the sample that finds our ACK's end. The settlement of
+    /// that sample takes most of it at the lowest CPU clock, so STOP goes first. The settlement
+    /// then leaves a retiring producer to the handoff, which waits for this STOP, or it faults.
+    fn stop_ended_ack(self: *State, executor: anytype, evidence: *const Evidence) linksection(".iram1.esp154") void {
+        if (evidence.quiescent or evidence.failure != null or evidence.arm != self.arm or self.data == null or
+            clock_fault_pending(executor)) return;
+        const bits = evidence.bits;
+        const lost = bits.rx_abort and self.own_ack_abort(.own_ack, evidence.rx_reason, false) == .lost_ack;
+        if (!bits.our_ack and !lost) return;
+        switch (self.phase) {
+            .A, .R, .B => {},
+            else => return,
+        }
+        executor.stop_early();
+        const late = executor.clock() -% evidence.now >= ack_stop_limit_us;
+        self.early_stop = if (late) .late else .timely;
+        if (@hasDecl(@TypeOf(executor.*), "bench_note_ack_stop")) executor.bench_note_ack_stop(evidence.now);
+    }
+
     /// The executor has already fenced completed DMA. Clear sampled bits
     /// before running any actions that could start or configure another producer.
     pub fn settle(self: *State, executor: anytype, evidence: *const Evidence, out: *Actions, mode: Settlement, close: ?Close) linksection(".iram1.esp154") Progress {
@@ -2963,6 +2991,8 @@ pub const State = struct {
         if (comptime enhanced) if (mode == .live or mode == .drain) ack_first.answer(self, executor, evidence, &answer);
         self.now = evidence.now;
         if (self.phase == .D) return .none;
+        if (parking_enabled and @hasDecl(@TypeOf(executor.*), "stop_early") and (mode == .live or mode == .drain))
+            self.stop_ended_ack(executor, evidence);
         if (comptime enhanced) if (answer.outcome == .notified) {
             std.debug.assert(self.phase == .R or self.phase == .B);
             self.own_ack_dma_live = true;
@@ -3375,7 +3405,7 @@ pub const State = struct {
             if (self.publish_clock_fault(executor, out)) self.flush(executor, out);
             return;
         }
-        var stop_issued = false;
+        var stop_issued = parking_enabled and self.early_stop != .none;
         for (out.slice()) |*action| switch (action.*) {
             .clear_stale => {
                 self.tx_dma_live = false;
@@ -3389,7 +3419,7 @@ pub const State = struct {
         };
         executor.apply(self, out.slice());
         out.len = 0;
-        // C4: only the handoff issues STOP, and the executor issues it even
+        // C4: only the handoff and `stop_ended_ack` issue STOP, and the executor issues it even
         // after a clock fault (C3). A snapshot read now can hold the abort
         // that STOP latched, so the handoff's final snapshot, which knows
         // STOP was issued, settles it and publishes the fault.
@@ -3702,21 +3732,26 @@ pub const State = struct {
         // a park finished before its cutoff, otherwise as uncertain, and
         // settlement starts nothing (C3).
         var stop_issued_at = self.now;
+        const early = if (parking_enabled) self.early_stop else EarlyStop.none;
         if (!guarded_stop) {
             self.note_stop_issued(producer, false);
             self.timer_arm(out, .terminal, .stop, @intCast(remaining));
-            out.add(.{ .stop = .{
+            if (early == .none) out.add(.{ .stop = .{
                 .producer = producer,
                 .issued_at = if (sample_peer_stop) &stop_issued_at else null,
             } });
             self.flush(executor, out);
+            if (parking_enabled) self.early_stop = .none;
             if (self.dispatch_fault) return .fault;
         }
         const watchdog_due = producer == .peer and
             (self.peer_watchdog_due or (sample_peer_stop and !before_cutoff(stop_issued_at, peer_timer.target)));
         if (producer == .peer) self.peer_watchdog_due = false;
         const command_late = !guarded_stop and producer == .own_ack and
-            !(enhanced and self.extension().security_results.ack_never_launched) and executor.clock() -% terminal_sample >= ack_stop_budget_us - ack_stop_irq_entry_budget_us;
+            !(enhanced and self.extension().security_results.ack_never_launched) and
+            (early == .late or (early == .none and executor.clock() -% terminal_sample >= ack_stop_limit_us));
+        if (@hasDecl(@TypeOf(executor.*), "bench_note_ack_stop") and producer == .own_ack and !guarded_stop and early == .none)
+            executor.bench_note_ack_stop(terminal_sample);
         const wait_target = if (parking_enabled and @hasDecl(@TypeOf(executor.*), "park_rx_stop") and guarded_stop)
             executor.park_rx_stop(stop_target) orelse {
                 self.flush(executor, out);
@@ -5445,6 +5480,25 @@ pub const TestMac = struct {
         return .issued;
     }
 
+    fn issue_stop(self: *TestMac, issued_at: ?*u64) void {
+        self.now +%= self.before_stop_us;
+        if (issued_at) |at| at.* = self.now;
+        self.stop_count += 1;
+        if (self.timeline) |timeline| if (timeline.stop == null) {
+            self.set_ticks(timeline.stop_time());
+            timeline.stop = self.raw_ticks();
+            timeline.arrive(&self.service, self.raw_ticks());
+        };
+        // The issue-time sample's clock read; the command is still written.
+        if (self.clock_injection == .stop_sample and issued_at != null) self.latch_clock_fault();
+        self.rx_live_since = null;
+        self.now +%= self.after_stop_us;
+    }
+
+    pub fn stop_early(self: *TestMac) void {
+        self.issue_stop(null);
+    }
+
     pub fn apply(self: *TestMac, state: *State, actions: []const Action) void {
         if (enhanced) self.witness.disturb();
         var batch: ActionBatch = .{ .remaining = actions };
@@ -5508,20 +5562,7 @@ pub const TestMac = struct {
                     self.recovery_count_at_ed = self.recovery_count;
                 };
             },
-            .stop => |stop| {
-                self.now +%= self.before_stop_us;
-                if (stop.issued_at) |issued_at| issued_at.* = self.now;
-                self.stop_count += 1;
-                if (self.timeline) |timeline| if (timeline.stop == null) {
-                    self.set_ticks(timeline.stop_time());
-                    timeline.stop = self.raw_ticks();
-                    timeline.arrive(&self.service, self.raw_ticks());
-                };
-                // The issue-time sample's clock read; the command is still written.
-                if (self.clock_injection == .stop_sample and stop.issued_at != null) self.latch_clock_fault();
-                self.rx_live_since = null;
-                self.now +%= self.after_stop_us;
-            },
+            .stop => |stop| self.issue_stop(stop.issued_at),
             .rx_start => {
                 self.pti = .low;
                 self.rx_starts += 1;
@@ -6959,6 +7000,54 @@ test "the STOP after an ACK that outlived a data break keeps its limit" {
             try std.testing.expectEqual(1, mac.stop_count);
         }
     };
+}
+
+test "the STOP after our ACK does not wait for the settlement" {
+    if (!parking_enabled) return error.SkipZigTest;
+    const done: Evidence = .{ .bits = .{ .our_ack = true }, .ack_pending = false, .quiescent = false };
+    const lost: Evidence = .{ .bits = .{ .rx_abort = true }, .rx_reason = 18, .quiescent = false };
+    const refused: Evidence = .{ .bits = .{ .rx_abort = true }, .rx_reason = 19, .quiescent = false };
+    // The frame and the end of its ACK, found by the same sample.
+    var both = live_end;
+    both.bits.our_ack = true;
+    var retired = done;
+    retired.quiescent = true;
+    for ([_]struct { end: Evidence, stops: u32 = 1, before_stop_us: u64 = 0, fault: bool = false, engine_ack: bool = false }{
+        .{ .end = done },
+        .{ .end = lost },
+        .{ .end = refused, .engine_ack = true },
+        .{ .end = both },
+        .{ .end = retired, .stops = 0 },
+        .{ .end = done, .before_stop_us = ack_stop_limit_us - 1 },
+        .{ .end = done, .before_stop_us = ack_stop_limit_us, .fault = true },
+    }) |case| {
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .now = 100 };
+        var event: ?Radio.Event = null;
+        state.generations[0].filter.pan = 0x1234;
+        state.generations[0].filter.short = 1;
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
+        state.rx_dma[0..12].* = unacked_frame;
+        state.rx_dma[1] |= 0x20;
+        if (!case.end.bits.rx_end) {
+            mac.service = live_end;
+            state.dispatch_interrupt(&mac);
+            try std.testing.expectEqual(.A, state.phase);
+        }
+        if (case.engine_ack) {
+            if (!enhanced) continue;
+            state.data.?.engine_ack = true;
+        }
+        try std.testing.expectEqual(0, mac.stop_count);
+        mac.service = case.end;
+        mac.before_stop_us = case.before_stop_us;
+        // Longer than STOP may take.
+        mac.settlement_us = 2 * ack_stop_limit_us;
+        state.dispatch_interrupt(&mac);
+        try std.testing.expectEqual(case.stops, mac.stop_count);
+        try std.testing.expectEqual(case.fault, state.phase == .D);
+        try std.testing.expectEqual(.none, state.early_stop);
+    }
 }
 
 test "park exhaustion leaves RX armed and issues no STOP or reset" {

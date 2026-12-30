@@ -29,6 +29,7 @@ pub const PeripheralMask = if (is_h2) packed struct {
     rmt: bool = false,
     dma: bool = false,
     spi2: bool = false,
+    modem: bool = false,
 } else packed struct {
     pub const empty: PeripheralMask = .{};
     pub const all: PeripheralMask = empty.inverse();
@@ -163,6 +164,7 @@ const mappings: []const Mapping = &.{
     // NOTE: the modem block gates its clock and its reset from the same register, but the reset
     // bit is called MODEM_RST_EN rather than MODEM_APB_RST_EN.
     .{ .field = "modem_apb", .register = "MODEM_APB_CONF", .prefix = "MODEM_APB" },
+    .{ .field = "modem", .register = "MODEM_CONF", .prefix = "MODEM" },
 };
 
 comptime {
@@ -249,9 +251,13 @@ pub fn reset_etm_cold() void {
 
 inline fn init_impl(comptime preserve_etm: bool) void {
     if (is_h2) {
+        // A core reset, such as the one a USB host requests, does not reset the radio. Its MAC can
+        // still receive, and its clock gates stay as the last application left them. ESP-IDF resets
+        // it before a restart (v6.1.1 esp_system/port/soc/esp32h2/system_internal.c).
+        write_bit(.{ .modem = true }, .reset, 1);
         // Keep the bootloader's USB configuration while ensuring its bus
         // clock and the IO MUX clock are enabled.
-        enable_clocks_and_release_reset(.{ .usb_device = true, .iomux = true });
+        enable_clocks_and_release_reset(.{ .usb_device = true, .iomux = true, .modem = true });
         return;
     }
 
@@ -298,16 +304,19 @@ inline fn reset_peripherals(comptime preserve_etm: bool) void {
 }
 
 test "startup leaves the modem registers reset to defaults and reachable" {
+    const modem = if (is_h2) PCR.MODEM_CONF else PCR.MODEM_APB_CONF;
     // Defaults, the block gated and held in reset, and each of the two alone.
     for ([_]u2{ 0b01, 0b10, 0b00, 0b11 }) |leftover| {
-        PCR.MODEM_APB_CONF.start(leftover);
-        reset_peripherals(false);
-        try std.testing.expectEqual(0b01, PCR.MODEM_APB_CONF.value());
-        try std.testing.expect(PCR.MODEM_APB_CONF.was_reset_with_clock());
+        modem.start(leftover);
+        if (is_h2) init() else reset_peripherals(false);
+        try std.testing.expectEqual(0b01, modem.value());
+        try std.testing.expect(modem.was_reset_with_clock());
     }
 }
 
 test "startup gates and resets every peripheral outside keep_enabled" {
+    // The H2 startup leaves the other peripherals as the bootloader set them.
+    if (is_h2) return error.SkipZigTest;
     inline for (mappings) |mapping| {
         if (@hasField(PeripheralMask, mapping.field)) @field(PCR, mapping.register).start(0b01);
     }

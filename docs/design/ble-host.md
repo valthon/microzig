@@ -11,8 +11,9 @@ interfaces. The controller must offer ACL buffers of at least 27 bytes, or `init
 `Unsupported`. It runs on the nRF52840 over the [SoftDevice Controller](nrf-ble.md) and on the
 ESP32-C6 and ESP32-H2 over [Espressif's controller](esp32-h2-ble.md).
 
-It is not a general GATT stack: an app cannot define its own services. It has no extended
-advertising, controller privacy, legacy pairing or L2CAP channels beyond the fixed ones.
+It is not a general GATT stack: an app can supply the values behind the fixed service, but not
+define services of its own. It has no extended advertising, controller privacy, legacy pairing or
+L2CAP channels beyond the fixed ones.
 
 This doc is the map and the application's contract. The internal rules for commands, frames and
 security work that outlive a call, with their state tables, are in [Host operation
@@ -87,7 +88,15 @@ The ESP HAL re-exports `host.zig` as `hal.radio.bluetooth.host`.
 - **The server table is fixed.** It has the GAP device name and service FFF0 with two
   characteristics: FFF1 (read, write, write without response, up to 20 bytes) and FFF2 (notify),
   with its CCCD. `gatt.zig` names the handles. The MTU stays at 23.
-- **FFF2 sends a counter.** `tick` queues it for a subscribed peer at most once a second, and skips
+- **An app can take over the two values.** `server.write_handler` gets each permitted write to FFF1
+  instead of the server, and its result is the write's ATT error code, so a refused write changes
+  nothing the server holds. The server then keeps no FFF1 value: a read returns an empty one, which
+  is what a value that must not be read back, such as a credential, needs. `set_notify_value`
+  replaces the FFF2 counter and makes FFF2 readable. Both are set after `configure_advertising`,
+  which replaces the server, and stay across links. The handler runs inside whichever host call
+  received the write, so it can run for a new link before the app has seen the old one end:
+  `connection_epoch` tells the two apart.
+- **FFF2 sends a counter by default.** `tick` queues it for a subscribed peer at most once a second, and skips
   it when permission or buffer room is missing; `notify` sends it on demand and returns false when
   the link, subscription or permission does not allow it.
 - **Permissions are per attribute.** `server.permissions[handle - 1]` is `open` (the default),
@@ -146,6 +155,9 @@ The ESP HAL re-exports `host.zig` as `hal.radio.bluetooth.host`.
 
 - Server table and permissions: the `ATT …` tests in `drivers/src/ble/gatt.zig`, and "notify applies
   the notified attribute's permission like tick" in `host.zig`.
+- The app's values: "ATT writes reach the app's handler only when permitted, and its error is the
+  reply" and "ATT FFF2 is the counter until the app gives it a readable value" in `gatt.zig`, and
+  "notify and tick send the app's FFF2 value" in `host.zig`.
 - Late loss of security: "host: a protected response loses its encryption while queued and is
   answered with an error response" and "host: a protected notification loses its encryption while
   queued and is dropped" in `host.zig`.
@@ -159,7 +171,7 @@ The ESP HAL re-exports `host.zig` as `hal.radio.bluetooth.host`.
 
 ## Open questions
 
-- An app that needs its own services has to change `gatt.zig`.
+- An app that needs more than one written and one notified value has to change `gatt.zig`.
 - The nRF port has no bond store, so it pairs without bonding and every link pairs afresh.
   `smp_bond.zig:Store` is the place to connect the [key-value store](kv-store.md).
 - With a random-static `identity` the app must supply the address, and the host does not rotate it.

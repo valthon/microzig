@@ -1,4 +1,4 @@
-//! ESP32-C6 BLE controller/HCI, paired with the pinned ESP-IDF v6.1 libraries.
+//! ESP32-C6 BLE controller/HCI, and the ESP32-H2 one that runs beside 802.15.4, paired with the pinned ESP-IDF v6.1 libraries.
 //! One controller per boot; storage and allocator must outlive it. No modem
 //! sleep. Wi-Fi may run concurrently only in a Wi-Fi + BLE coexistence
 //! image. See the port README for evidence.
@@ -14,7 +14,8 @@ const lifecycle = @This();
 const radio = @import("../radio.zig");
 const rtos = @import("../rtos.zig");
 const osi = @import("osi.zig");
-const chip = @import("ble/esp32_c6.zig");
+const coex_chip = @import("coex_chip.zig");
+const chip = if (coex_chip.is_h2) @import("ble/esp32_h2_coex.zig") else @import("ble/esp32_c6.zig");
 const analog = @import("../analog/esp32_c6.zig");
 const p = microzig.chip.peripherals;
 const cs_enter = microzig.interrupt.enter_critical_section;
@@ -28,7 +29,7 @@ const controller_core = @import("ble/controller.zig");
 extern const __ble_heap_ram_start: u8;
 extern const __ble_heap_ram_end: u8;
 
-pub const Error = radio.InitError || error{ AllocatorNotResident, RtosNotInitialized, AlreadyStarted, InvalidCpuClock, ControllerFailed, NotEnabled, InvalidPacket, NoBuffer, TransportFailed, ReceiveOverflow, Timeout } || (if (pair_selected) park_clock.ParkTimingError else error{});
+pub const Error = radio.InitError || error{ AllocatorNotResident, RtosNotInitialized, AlreadyStarted, InvalidCpuClock, ControllerFailed, NotEnabled, InvalidPacket, NoBuffer, TransportFailed, ReceiveOverflow, Timeout } || (if (pair_selected) park_clock.ParkTimingError else error{}) || (if (coex_chip.is_h2) error{ClockTimeout} else error{});
 pub const interrupt_slot: microzig.cpu.Interrupt = if (pair_selected) .interrupt28 else .interrupt29;
 pub const PacketKind = controller_core.PacketKind;
 pub const Packet = controller_core.Packet;
@@ -174,8 +175,11 @@ pub const Controller = struct {
         comptime {
             @export(&Hci.blob_putchar, .{ .name = "_putchar" });
             @import("ble/os_mempool.zig").export_symbols();
-            if (@import("../compatibility.zig").chip != .esp32_c6)
-                @compileError("BLE controller is supported only on ESP32-C6");
+            switch (@import("../compatibility.zig").chip) {
+                .esp32_c6 => {},
+                .esp32_h2 => if (!pair_selected) @compileError("select the ESP32-H2 BLE controller through hal.bluetooth"),
+                else => @compileError("BLE controller is supported only on ESP32-C6 and ESP32-H2"),
+            }
             if (!microzig.options.hal.radio.radios.ble)
                 @compileError("select hal.radio.radios.ble=true for exclusive BLE mode");
             microzig.cpu.interrupt.expect_handler(interrupt_slot, interrupt_handler);
@@ -188,6 +192,8 @@ pub const Controller = struct {
                 .end = @intFromPtr(&__ble_heap_ram_end),
             });
         try chip.Chip.admit();
+        // A slow noise source fails the start here instead of a hook call.
+        if (coex_chip.is_h2) _ = @import("../rng.zig").ble_random_u32() catch return error.ClockTimeout;
         if (pair_selected) try pair_admission.start_live_peer();
         defer if (pair_selected) pair_admission.settle_peer(.idle);
         defer if (pair_selected) park_clock.report_park_diagnostics();
@@ -196,6 +202,7 @@ pub const Controller = struct {
             defer cs.leave();
             if (active != null) return error.AlreadyStarted;
         }
+        if (coex_chip.is_h2) try chip.prepare_start();
         const park = if (pair_selected) try Portable.park_for_peer(.ordinary) else {};
         _ = try self.start_parked(.{ .first = allocator }, park);
     }
@@ -596,7 +603,7 @@ pub const Controller = struct {
             const cs = cs_enter();
             defer cs.leave();
             check_park(park);
-            const private_clocks_off = .{
+            const private_clocks_off = if (coex_chip.is_h2) chip.private_clocks_off else .{
                 .CLK_BLE_TIMER_EN = 0,
                 .CLK_MODEM_SEC_EN = 0,
                 .CLK_MODEM_SEC_ECB_EN = 0,
@@ -605,10 +612,10 @@ pub const Controller = struct {
                 .CLK_MODEM_SEC_APB_EN = 0,
             };
             shared.modify(&p.MODEM_SYSCON.CLK_CONF, private_clocks_off);
-            shared.modify(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_LP_TIMER_EN = 0 });
+            if (!coex_chip.is_h2) shared.modify(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_LP_TIMER_EN = 0 });
             asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
             if (!register_matches(&p.MODEM_SYSCON.CLK_CONF, private_clocks_off) or
-                !register_matches(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_LP_TIMER_EN = 0 }))
+                (!coex_chip.is_h2 and !register_matches(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_LP_TIMER_EN = 0 })))
                 @panic("shared radio BLE register readback failed");
             analog.shared_clocks_set_enabled(.ble, false);
         }
@@ -704,7 +711,7 @@ fn verify_pair_abi() void {
         @TypeOf(CoexModemHw.coex_hw_timer_set) != @TypeOf(Fixture.coex_hw_timer_set) or
         @TypeOf(CoexModemHw.coex_hw_timer_enable) != @TypeOf(Fixture.coex_hw_timer_enable) or
         @TypeOf(CoexModemHw.coex_hw_timer_disable) != @TypeOf(Fixture.coex_hw_timer_disable))
-        @compileError("C6 BLE coexistence ABI mismatch");
+        @compileError("BLE coexistence ABI mismatch");
 }
 
 fn checked(rc: c_int) error{ControllerFailed}!void {
@@ -837,8 +844,8 @@ fn controller_assert(_: u32, _: [*:0]const u8, _: u32, _: u32) linksection(".ram
 
 pub const interrupt_handler = Hci.interrupt_handler;
 
-// C6 TRM v1.2 §8.2.4.4, §8.5 MODEM_SYSCON/LPCON clock/reset
-// registers; sequence and crystal divider from IDF v5.5.1 modem_clock.c,
+// C6 TRM v1.2 §8.2.4.4, §8.5 and H2 TRM v1.2 MODEM_SYSCON/LPCON clock/reset
+// registers; C6 sequence and crystal divider from IDF v5.5.1 modem_clock.c,
 // modem_syscon_ll.h and bt.c esp_bt_rtc_slow_clk_select.
 fn clocks_enable() void {
     const cs = cs_enter();
@@ -847,8 +854,11 @@ fn clocks_enable() void {
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
     if (!register_matches(&p.MODEM_SYSCON.CLK_CONF, chip.private_clocks_on) or
         !register_matches(&p.MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = 1, .CLK_BT_EN = 1 }) or
-        !register_matches(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_LP_TIMER_EN = 1, .CLK_COEX_EN = 1 }) or
-        !register_matches(&p.MODEM_LPCON.LP_TIMER_CONF, timer_clock))
+        !(if (coex_chip.is_h2)
+            register_matches(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = 1 })
+        else
+            register_matches(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_LP_TIMER_EN = 1, .CLK_COEX_EN = 1 }) and
+                register_matches(&p.MODEM_LPCON.LP_TIMER_CONF, timer_clock)))
         @panic("shared radio BLE register readback failed");
 }
 
@@ -1229,8 +1239,8 @@ fn timer4_request_inactive() linksection(".iram1.esp154") bool {
 }
 
 fn verify_timer4_arm(park: Portable.PeerPark) void {
-    const settings: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af440);
-    const latency: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af444);
+    const settings: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(coex_chip.values.timer(4));
+    const latency: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(coex_chip.values.timer(4) + 4);
     if (settings.read() & 0x3fff_ffff != timer4_settings or latency.read() & 0x00ff_ffff != 0)
         fatal.panic("shared radio BLE timer 4 configuration readback failed");
     for (0..64) |_| {
@@ -1247,8 +1257,7 @@ pub fn controller_owner() ?*Controller {
     return active;
 }
 
-// The pinned C6 archive converts 5000 us at XTAL 40 MHz / 50 to 4000 ticks.
-pub const timer4_settings: u32 = 0x2f00_0fa0;
+pub const timer4_settings: u32 = coex_chip.values.timer4_settings;
 
 pub const Timer4Sample = struct {
     enable: u32,
@@ -1262,14 +1271,15 @@ pub const Timer4Sample = struct {
 };
 
 pub fn sample_timer4() linksection(".iram1.esp154") Timer4Sample {
-    const words: *volatile [4]microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af440);
+    const words: *volatile [4]microzig.mmio.Mmio(u32) = @ptrFromInt(coex_chip.values.timer(4));
     return .{ .enable = words[2].read(), .cancel = words[3].read() };
 }
 
 pub fn bench_arm_timer4() struct { clock: u32, gate: u32, settings: u32, latency: u32, first: Timer4Sample } {
     const root = @import("root");
-    if (!pair_selected or !@hasDecl(root, "esp_ieee802154_admission_bench") or !root.esp_ieee802154_admission_bench)
-        @compileError("select the BLE coexistence admission bench");
+    if (!pair_selected or !(measure_disable or
+        (@hasDecl(root, "esp_ieee802154_admission_bench") and root.esp_ieee802154_admission_bench)))
+        @compileError("select the BLE coexistence admission or shared reset bench");
     const cs = cs_enter();
     defer cs.leave();
     const hw = CoexModemHw{};
@@ -1277,7 +1287,7 @@ pub fn bench_arm_timer4() struct { clock: u32, gate: u32, settings: u32, latency
     hw.timer_enable(4);
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
     const first = sample_timer4();
-    const words: *volatile [4]microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af440);
+    const words: *volatile [4]microzig.mmio.Mmio(u32) = @ptrFromInt(coex_chip.values.timer(4));
     return .{
         .clock = p.MODEM_LPCON.COEX_LP_CLK_CONF.raw,
         .gate = p.MODEM_LPCON.CLK_CONF.raw,
@@ -1289,8 +1299,9 @@ pub fn bench_arm_timer4() struct { clock: u32, gate: u32, settings: u32, latency
 
 pub fn bench_stop_timer4() Timer4Stop {
     const root = @import("root");
-    if (!pair_selected or !@hasDecl(root, "esp_ieee802154_admission_bench") or !root.esp_ieee802154_admission_bench)
-        @compileError("select the BLE coexistence admission bench");
+    if (!pair_selected or !(measure_disable or
+        (@hasDecl(root, "esp_ieee802154_admission_bench") and root.esp_ieee802154_admission_bench)))
+        @compileError("select the BLE coexistence admission or shared reset bench");
     const cs = cs_enter();
     defer cs.leave();
     if (reset_park != null or active == null) return .refused;

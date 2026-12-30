@@ -1,4 +1,4 @@
-//! Public TSENS ownership when the C6 PHY can also program the sensor.
+//! Public TSENS ownership when the C6 or H2 PHY can also program the sensor.
 //! The PHY mutex serializes configuration and samples. The settle wait after a
 //! configuration runs with the mutex released and the CPU yielded: parked BLE
 //! and 802.15.4 resets take the same mutex against a deadline, and the task
@@ -10,7 +10,8 @@
 //! polling.
 const std = @import("std");
 const microzig = @import("microzig");
-const native = @import("esp32_c6.zig");
+const is_h2 = @import("../compatibility.zig").chip == .esp32_h2;
+const native = if (is_h2) @import("esp32_h2.zig") else @import("esp32_c6.zig");
 const analog = @import("../analog/esp32_c6.zig");
 const osi = @import("../radio/osi.zig");
 const rtos = @import("../rtos.zig");
@@ -58,7 +59,7 @@ const Gate = struct {
     }
 
     pub fn prepare_locked() void {
-        if (range_dirty) configure() catch @panic("C6 temperature range restore failed");
+        if (range_dirty) configure() catch @panic(if (is_h2) "H2 temperature range restore failed" else "C6 temperature range restore failed");
     }
 
     pub fn configured_at_locked() u64 {

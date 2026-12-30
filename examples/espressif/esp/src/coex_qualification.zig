@@ -12,6 +12,9 @@ pub const RegisterCoverage = struct {
     reset_released: bool = false,
     timer_retirement: u10 = 0,
     retired_before_gate_close: bool = false,
+    /// Openings that have to end before the one that stays. An ESP32-H2 borrows
+    /// the shared clocks once in a boot, to select the BLE timer's source.
+    borrows: u8 = 0,
 
     pub fn arbiter_gate(self: *RegisterCoverage, before: bool, after: bool) void {
         if (after) {
@@ -25,6 +28,11 @@ pub const RegisterCoverage = struct {
                 .invalid => {},
             }
         } else if (before) {
+            if (self.gate == .opened and self.borrows != 0) {
+                self.borrows -= 1;
+                self.gate = .unobserved;
+                return;
+            }
             self.gate = switch (self.gate) {
                 .unobserved => .closed,
                 .opened => .opened_then_closed,
@@ -52,7 +60,7 @@ pub const RegisterCoverage = struct {
         return switch (stage) {
             .pre_init_rollback => self.gate == .opened_then_closed,
             .standalone_reset => self.bt and self.zb and self.reset_released and retired,
-            .startup => self.gate == .opened and (!ble or self.zb),
+            .startup => self.gate == .opened and self.borrows == 0 and (!ble or self.zb),
             .peer_cycle => if (ble) self.zb else writes == 0,
             .portable_disable => writes == 0,
             .retirement => retired,
@@ -91,6 +99,21 @@ test "register evidence requires both reset edges and all ten timer writes befor
     try std.testing.expect(!evidence.covers(.standalone_reset, 10, false));
     evidence.shared_reset(false);
     try std.testing.expect(evidence.covers(.standalone_reset, 11, false));
+}
+
+test "a startup that borrows the clocks opens the gate exactly twice" {
+    for (0..4) |openings| {
+        for ([_]u8{ 0, 1 }) |borrows| {
+            var evidence: RegisterCoverage = .{ .zb = true, .borrows = borrows };
+            for (0..openings) |index| {
+                if (index != 0) evidence.arbiter_gate(true, false);
+                evidence.arbiter_gate(false, true);
+            }
+            try std.testing.expectEqual(openings == @as(usize, borrows) + 1, evidence.covers(.startup, openings, true));
+            evidence.arbiter_gate(true, false);
+            try std.testing.expect(!evidence.covers(.startup, openings, true));
+        }
+    }
 }
 
 test "register retirement rejects any gate reopen and requires fresh acquire before close" {

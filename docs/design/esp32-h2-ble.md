@@ -11,7 +11,7 @@ per-chip module. The H2 module brings up the controller without the Wi-Fi common
 
 BLE on both chips requires the build-level `with_ble` target and the comptime radio option. The design deliberately leaves out:
 
-- BLE + IEEE 802.15.4 coexistence on H2, which is not trivial (see Spec rules);
+- BLE + IEEE 802.15.4 coexistence on H2, which has [its own design](esp32-h2-ieee802154-coex.md);
 - modem sleep, light sleep and deep sleep in H2 BLE images;
 - controller shutdown, as on the C6.
 
@@ -66,8 +66,8 @@ BLE on both chips requires the build-level `with_ble` target and the comptime ra
   wake-cause capture and pad cleanup still run.
 - `rng.zig`: a new `random_u32_spaced` for the controller hook. The H2 sampler re-checks
   the last data-register read in its critical section (see Spec rules).
-- `hal.zig`: the H2 gate admits `ble` alone. It still rejects `wifi`, and `ble` together with
-  `ieee802154`.
+- `hal.zig`: the H2 gate admits `ble` alone, and `ble` together with `ieee802154` in the
+  coexistence layout. It rejects `wifi`.
 - `build.zig`: `with_ble(target)` derives a C6 HP-core or H2 image-boot target with a RAM-resident heap.
   `with_ble_layout(target, layout)` derives the same BLE target for a custom linker script.
   On H2 it also adds the `esp-h2-ble-archives` module (`libble_app.a`, `libbtbb.a`).
@@ -88,15 +88,16 @@ BLE on both chips requires the build-level `with_ble` target and the comptime ra
   imports (`microzig`, `std`) end the walk.
 - The H2 `Config` is an `extern struct` that matches the pinned `esp32h2/esp_bt.h` layout,
   which has no `version_num` field between `main_xtal_freq` and `cpu_freq_mhz`.
-- `ble` together with `ieee802154` (stock or portable) on H2 is a compile error until
-  coexistence is designed. In an H2 BLE image the shared gates `CLK_BT_APB_EN`, `CLK_BT_EN`,
-  `CLK_COEX_EN`, `CLK_ETM_EN` and `CLK_MODEM_SEC_APB_EN` are written only through
+- `ble` together with `ieee802154` on H2 is a compile error outside the
+  `with_portable_ieee802154_coex` layout. In an H2 image with BLE alone the shared gates
+  `CLK_BT_APB_EN`, `CLK_BT_EN`, `CLK_COEX_EN`, `CLK_ETM_EN` and `CLK_MODEM_SEC_APB_EN` are written only through
   the internal H2 clock gate helper during controller start.
 - `hal.radio.bluetooth` exposes the controller, transport and host types on both chips.
   `Controller.start` owns the chip lifecycle hooks. The BLE RNG entry points and H2 clock pin
   are internal. `hal.rng.ble_spacing_timeouts` exposes the read-only timing diagnostic.
-- The H2 BLE archives come only from `with_ble`. The stock H2 blob module and the portable
-  802.15.4 target are unchanged, so no H2 link line holds two copies of `libbtbb.a`.
+- The H2 BLE archives come only from `with_ble` and the coexistence layout built on it. The
+  802.15.4-only target adds its own `libbtbb.a`, and the coexistence layout leaves that one out,
+  so no H2 link line holds two copies.
 - SMP key material is produced only in task context, only while a controller is `enabled`,
   and only from the chip's BLE task RNG.
 - The ECC hardware block serves the SMP key pair and DH key on both chips. A second caller
@@ -106,8 +107,8 @@ BLE on both chips requires the build-level `with_ble` target and the comptime ra
 
 - The controller transport, ISR table and hooks are shared through `ble/controller.zig`, and the
   C6 moves onto that core.
-- The H2 BLE archives are a separate module that only `with_ble` adds, never together with the
-  portable 802.15.4 target.
+- The H2 BLE archives are a separate module that the BLE layout adds, never together with the
+  802.15.4-only target.
 - The controller task stack is 8192 on both chips. The IDF H2 default is 4096 (pinned
   `esp32h2/sdkconfig.h`); the H2 bench run reports the high-water mark.
 - The H2 BLE examples reserve 48 KiB for the startup task's stack in `init_with_heap`,
@@ -445,9 +446,9 @@ RC32K was off, wait for two full BLE RTC ticks with a bounded poll and restore R
 
 | Resource | Owner | Rule |
 | --- | --- | --- |
-| `TEE.M4_MODE_CTRL.M4_MODE` | H2 BLE `prepare` in BLE images, portable RF lease in 802.15.4 images | BLE holds TEE mode for the boot because the controller has no shutdown API. The portable RF lease restores the previous mode when it releases the modem. The combined image is a compile error. |
+| `TEE.M4_MODE_CTRL.M4_MODE` | H2 BLE `prepare` in BLE images, portable RF lease in 802.15.4 images | BLE holds TEE mode for the boot because the controller has no shutdown API. The portable RF lease restores the previous mode when it releases the modem. In the combined image the common radio reference owns it ([ownership](esp32-h2-ieee802154-coex.md#2-ownership)). |
 | BT MAC, BLE timer, modem security gates and resets | H2 BLE module | written in `clocks_on` and MAC reset |
-| `CLK_BT_APB_EN`, `CLK_BT_EN`, `CLK_COEX_EN`, `CLK_ETM_EN`, `CLK_MODEM_SEC_APB_EN`, FE gates | H2 BLE startup or portable 802.15.4 lease | only through the shared clock gate helper |
+| `CLK_BT_APB_EN`, `CLK_BT_EN`, `CLK_COEX_EN`, `CLK_ETM_EN`, `CLK_MODEM_SEC_APB_EN`, FE gates | H2 BLE startup or portable 802.15.4 lease; in the combined image, the clock user count | only through the shared clock gate helper, or in the combined image through `analog/esp32_c6.zig` |
 | LP_CLKRST `LPPERI`: `LP_SEL_*`, `LP_BLETIMER_32K_SEL`, `LP_BLETIMER_DIV_NUM` | H2 BLE module, at start | field-wise updates in a critical section preserve `LP_I2C_CLK_SEL` and `LP_UART_CLK_SEL` |
 | PMU `HP_SLEEP_XPD_RC32K` | H2 BLE module, during the switch | field-wise updates in a critical section preserve RNG oscillator settings and restore the recorded RC32K state |
 | LP_CLKRST `LP_CLK_PO_EN` RNG gates | `rng.zig` | set, never cleared |
@@ -475,8 +476,8 @@ and leaves the filters and other masters alone. See IDF v6.1.1
 
 The H2 sources come from IDF v6.1.1 `soc/esp32h2/include/soc/interrupts.h`. Both chips use
 `interrupt29`, level type, highest priority, up to 8 slots. The rtos uses `interrupt31`. The
-portable 802.15.4 driver also claims `interrupt29`, which is one more reason `ble` with
-`ieee802154` stays rejected.
+portable 802.15.4 driver also claims `interrupt29`, so BLE moves to `interrupt28` in the
+combined image.
 
 ### H2 symbols and archives
 
@@ -560,7 +561,8 @@ keep while selecting a different output format.
   H2 HCI and SMP self-tests with the pinned archives. The links require no restart or BTDM
   section stubs.
 - Negative builds in `examples/espressif/esp/build.zig`: `radio.bluetooth` leaves the
-  `h2-unsupported-*` list; new builds check `ble` with `ieee802154` on H2, and `ble` on the
+  `h2-unsupported-*` list; new builds check `ble` with `ieee802154` on H2 without the
+  coexistence layout, and `ble` on the
   stock H2 target. Separate negative builds check both H2 sleep entry points with BLE selected
   and the internal task RNG through the public HAL. Host tests pin the Bluetooth namespaces
   to the application API. Negative BLE builds check the raw H2 PHY archive and clock helper.
@@ -601,7 +603,3 @@ keep while selecting a different output format.
 - The host admission tests cover `AllocatorNotResident` before claim, including an existing
   C6 radio owner. The rejected start leaves the owner able to release its only reference
   and the controller able to retry. The C6 negative build checks for the missing `with_ble` import.
-
-## Open questions
-
-- H2 coexistence will need one owner for the two radios' clock requests.

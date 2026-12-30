@@ -715,13 +715,18 @@ pub fn with_portable_ieee802154(self: Self, target: *const microzig.Target) *con
     return self.portable_target(target, false);
 }
 
-/// Use the cache-off layout and archive ABI of portable C6 coexistence.
-/// The firmware's radio options select the protocols.
+/// Use the cache-off layout and archive ABI of portable C6 or H2 coexistence.
+/// The firmware's radio options select the protocols. The H2 supports BLE
+/// together with 802.15.4.
 pub fn with_portable_ieee802154_coex(self: Self, target: *const microzig.Target) *const microzig.Target {
-    if (target != self.chips.esp32_c6 and target != self.boards.seeedstudio.xiao_esp32_c6)
-        @panic("IEEE 802.15.4 coexistence requires ESP32-C6 image boot");
+    if (target != self.chips.esp32_c6 and target != self.boards.seeedstudio.xiao_esp32_c6 and target != self.chips.esp32_h2)
+        @panic("IEEE 802.15.4 coexistence requires ESP32-C6 or ESP32-H2 image boot");
     return self.with_ble_layout(self.portable_target(target, true), .image_boot);
 }
+
+/// The top of the ROM's boot stack: ESP-IDF v6.1.1 soc/esp32h2/include/soc/soc.h
+/// SOC_ROM_STACK_START. The ROM's own data is above it.
+const h2_rom_ram_start = 0x4084_F380;
 
 fn portable_target(_: Self, target: *const microzig.Target, coexistence: bool) *const microzig.Target {
     const dep = target.dep;
@@ -755,14 +760,27 @@ fn portable_target(_: Self, target: *const microzig.Target, coexistence: bool) *
             b.path("patches/esp32_h2_ieee802154.zon"),
         } }) catch @panic("OOM");
         const sys = b.lazyDependency("esp-wifi-sys", .{}).?;
-        const btbb = b.createModule(.{
-            .root_source_file = b.addWriteFiles().add("h2_ieee802154_archives.zig", ""),
-            .target = b.resolveTargetQuery(target.zig_target),
-        });
-        btbb.addObjectFile(sys.path("esp-wifi-sys-esp32h2/libs/libbtbb.a"));
-        hal.imports = std.mem.concat(b.allocator, Import, &.{ hal.imports, &.{
-            .{ .name = "esp-h2-ieee802154-archives", .module = btbb },
-        } }) catch @panic("OOM");
+        const resolved = b.resolveTargetQuery(target.zig_target);
+        if (coexistence) {
+            // ld/esp32_h2/coex_sram.ld keeps what the loader writes below its own SRAM.
+            const regions = b.allocator.dupe(@TypeOf(chip.memory_regions[0]), chip.memory_regions) catch @panic("OOM");
+            for (regions) |*region| {
+                if (std.mem.eql(u8, region.name.?, "IRAM")) region.length = h2_rom_ram_start - region.offset;
+            }
+            chip.memory_regions = regions;
+        }
+        // with_ble_layout adds the coexistence image's only libbtbb.a.
+        const import: Import = if (coexistence)
+            .{ .name = "esp-wifi-driver", .module = wifi_headers(b, sys, "esp32h2", resolved) }
+        else btbb: {
+            const btbb = b.createModule(.{
+                .root_source_file = b.addWriteFiles().add("h2_ieee802154_archives.zig", ""),
+                .target = resolved,
+            });
+            btbb.addObjectFile(sys.path("esp-wifi-sys-esp32h2/libs/libbtbb.a"));
+            break :btbb .{ .name = "esp-h2-ieee802154-archives", .module = btbb };
+        };
+        hal.imports = std.mem.concat(b.allocator, Import, &.{ hal.imports, &.{import} }) catch @panic("OOM");
     }
     var linker_script = target.linker_script;
     // Fragments supply the sections and rely on MicroZig for the memory map.
@@ -773,27 +791,41 @@ fn portable_target(_: Self, target: *const microzig.Target, coexistence: bool) *
         b.path("ld/esp32_c6/ieee802154_portable_helpers.ld"),
         linker_script.file orelse @panic("with_portable_ieee802154 requires a target linker script"),
     };
-    linker_script.file = generate_linker_script(dep, "ieee802154_portable.ld", if (coexistence) &.{
-        b.path("ld/esp32_c6/ieee802154_coex.ld"),
-        // Claim the compiler's cold panic sections before the flash wildcard.
-        b.addWriteFiles().add("ieee802154_rtos_fault.ld",
-            \\SECTIONS {
-            \\    .ram.ieee802154.rtos_fault : ALIGN(4) {
-            \\        *(.text.hal.rtos.fail .text.hal.rtos.fail__func_* .text.unlikely.hal.rtos.fail__func_*)
-            \\    } > IRAM
-            \\}
-            \\
-        ),
-        b.path("ld/esp32_c6/ieee802154_coex_portable.ld"),
-        b.path("ld/esp32_c6/ieee802154_portable_helpers.ld"),
-        b.path("ld/esp32_c6/ieee802154_coex_rom_functions.ld"),
-        b.path("ld/esp32_c6/image_boot_sections.ld"),
+    const chip_scripts: []const std.Build.LazyPath = if (is_h2) &.{
+        b.path("ld/esp32_h2/rom_functions.ld"),
+        b.path(h2_runtime_rom),
+        b.path("ld/esp32_h2/coex_rom.ld"),
+        b.path("ld/esp32_h2/coex_sram.ld"),
+    } else &.{
         b.path("ld/esp32_c6/rom_functions.ld"),
         b.path("ld/esp32_c6/rom_reset.ld"),
         b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
         b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
         b.path("ld/esp32_c6/radio_rom_shared_functions.ld"),
-    } else if (is_h2) &inputs else inputs[1..]);
+    };
+    // The H2 ROM holds no coexistence functions.
+    const rom_coexistence: []const std.Build.LazyPath = if (is_h2) &.{} else &.{
+        b.path("ld/esp32_c6/ieee802154_coex_rom_functions.ld"),
+    };
+    linker_script.file = generate_linker_script(dep, "ieee802154_portable.ld", if (coexistence) std.mem.concat(b.allocator, std.Build.LazyPath, &.{
+        &.{
+            b.path("ld/esp32_c6/ieee802154_coex.ld"),
+            // Claim the compiler's cold panic sections before the flash wildcard.
+            b.addWriteFiles().add("ieee802154_rtos_fault.ld",
+                \\SECTIONS {
+                \\    .ram.ieee802154.rtos_fault : ALIGN(4) {
+                \\        *(.text.hal.rtos.fail .text.hal.rtos.fail__func_* .text.unlikely.hal.rtos.fail__func_*)
+                \\    } > IRAM
+                \\}
+                \\
+            ),
+            b.path("ld/esp32_c6/ieee802154_coex_portable.ld"),
+            b.path("ld/esp32_c6/ieee802154_portable_helpers.ld"),
+        },
+        rom_coexistence,
+        &.{b.path("ld/esp32_c6/image_boot_sections.ld")},
+        chip_scripts,
+    }) catch @panic("OOM") else if (is_h2) &inputs else inputs[1..]);
     return target.derive(.{
         .chip = chip,
         .hal = hal,
@@ -1653,21 +1685,26 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run.step);
     }
 
-    const c6_system_tests = b.addTest(.{
-        .name = "c6-system",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/hal/test_system_c6.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    c6_system_tests.root_module.addImport("microzig", b.createModule(.{
-        .root_source_file = b.path("src/hal/test_system_c6_microzig.zig"),
-    }));
-    c6_system_tests.root_module.addImport("shared-registers", b.createModule(.{
-        .root_source_file = b.path("src/shared_registers.zig"),
-    }));
-    test_step.dependOn(&b.addRunArtifact(c6_system_tests).step);
+    for ([_]struct { name: []const u8, root: []const u8, microzig: []const u8 }{
+        .{ .name = "c6-system", .root = "src/hal/test_system_c6.zig", .microzig = "src/hal/test_system_c6_microzig.zig" },
+        .{ .name = "h2-system", .root = "src/hal/test_system_h2.zig", .microzig = "src/hal/test_system_h2_microzig.zig" },
+    }) |system| {
+        const system_tests = b.addTest(.{
+            .name = system.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(system.root),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        system_tests.root_module.addImport("microzig", b.createModule(.{
+            .root_source_file = b.path(system.microzig),
+        }));
+        system_tests.root_module.addImport("shared-registers", b.createModule(.{
+            .root_source_file = b.path("src/shared_registers.zig"),
+        }));
+        test_step.dependOn(&b.addRunArtifact(system_tests).step);
+    }
 
     const gdma_tests = b.addTest(.{
         .root_module = b.createModule(.{

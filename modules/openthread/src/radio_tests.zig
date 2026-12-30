@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const plat = @import("radio.zig");
 const abi = @import("radio_frame.zig");
+const owner = @import("owner.zig");
 const Radio = @import("microzig").drivers.base.IEEE802154_Radio;
 const expect = std.testing.expect;
 const expect_equal = std.testing.expectEqual;
@@ -1288,6 +1289,29 @@ test "init refuses a radio that offers no timed operations" {
     vtable.tx_at_lateness_us = null;
     try std.testing.expectError(error.Unsupported, self.adapter.init(.{ .ptr = &self.radio, .vtable = &vtable }, Test.fatal));
     try expect(self.radio.notify == null);
+}
+
+test "without CSL, init takes a radio that offers no timed operations" {
+    owner.has_csl = false;
+    defer owner.has_csl = true;
+    var self: Test = .{};
+    self.radio.caps.transmit_timing = false;
+    self.radio.caps.receive_timing = false;
+    self.radio.caps.energy_scan = false;
+    self.radio.caps.alternate_short_address = false;
+    var vtable = Script.vtable;
+    vtable.receive_at = null;
+    vtable.set_csl = null;
+    vtable.set_csl_sample_time = null;
+    vtable.clock_accuracy = null;
+    vtable.tx_at_lateness_us = null;
+    try self.adapter.init(.{ .ptr = &self.radio, .vtable = &vtable }, Test.fatal);
+    try expect(self.radio.notify != null);
+    try expect_equal(@as(c.otRadioCaps, 0x0239), plat.otPlatRadioGetCaps(self.instance()));
+
+    // What every node needs is still required.
+    vtable.set_mac_keys = null;
+    try std.testing.expectError(error.Unsupported, self.adapter.init(.{ .ptr = &self.radio, .vtable = &vtable }, Test.fatal));
 }
 
 test "CSL uncertainty adds the launch lateness in whole 10 us units and saturates" {

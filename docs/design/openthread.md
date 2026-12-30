@@ -64,6 +64,17 @@ ESP chips. The consumer trace in the first says how each 1.4 platform call maps 
 tables below say when. Reporting 1.1 would let a node ship without them, but also without CSL and
 link metrics.
 
+**Without timed operations.** Only CSL uses timed transmit and receive (`sub_mac_csl_receiver.cpp`,
+`csl_tx_scheduler.cpp`). A radio shared with another protocol may be unable to promise them, as on the
+ESP32-C6 with Bluetooth LE or Wi-Fi ([esp-openthread.md](esp-openthread.md#12-coexistence-on-the-c6)).
+For such a radio the build option `csl` turns off both the CSL transmitter and the CSL receiver.
+`Node.init` then does not ask for the timed operations, and `otPlatRadioGetCaps` does not report them.
+Everything else stays required, and the node still reports 1.4. Its parent responses omit the CSL
+accuracy, and it ignores the CSL elements in a child's frames, so a child that listens only on a CSL
+schedule needs another parent. Children that poll are served as before. The option is on by default, so
+that a radio without timed operations is refused unless the image has given CSL up. The RCP has no such
+option: its host holds the CSL schedule.
+
 ### 4. One context, no RTOS
 
 Every `ot*` call, and every `otPlat*` call back, runs in one foreground context. The radio's

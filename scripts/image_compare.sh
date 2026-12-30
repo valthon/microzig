@@ -25,8 +25,9 @@ objcopy=$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}") || fail "llvm-objcopy not 
 # Patterns match installed image stems. ESP names carry a chip or board prefix.
 declare -Ar excluded=(
     ["^xiao_nrf52840_sense_openthread_cli$"]='enhanced MAC uses shared key slots, seal history and probing'
-    ["^esp32_c6_(bench_coex_(register_ownership|shared_reset|startup_admission)|selftest_coex_(ble|wifi|wifi_ble)_ieee802154)$"]='uses the shared portable 802.15.4 core'
+    ["^esp32_(c6|h2)_(bench_coex_(register_ownership|shared_reset|startup_admission)|selftest_coex_(ble|wifi|wifi_ble)_ieee802154)$"]='uses the shared portable 802.15.4 core'
     ["(^|_)openthread_cli_(ftd|mtd|partitions)$"]='OpenThread command-line example'
+    ["(^|_)thread_ble_commission(er|ing|ing_partitions)$"]='Thread commissioning over BLE example'
     ["(^|_)selftest_sha$"]='streaming SHA-256 accelerator self-test'
     ["(^|_)selftest_ecc$"]='P-256 security mode self-test'
     ["(^|_)selftest_rng$"]='SAR entropy source self-test'

@@ -65,7 +65,9 @@ pub const Occupancy = struct {
     tx_dma_live: bool,
     tx_credit: ?u8,
 };
-pub const k_budget_us = @import("portable_coex_recovery.zig").k_budget_us;
+/// The chip values of a shared radio image, for the coexistence benches.
+pub const coex_chip = @import("../coex_chip.zig");
+pub const k_budget_us = coex_chip.values.k_budget_us;
 pub const rx_hold_us = core.rx_hold_us;
 /// The shared reset bench's owed stimulus wait record.
 pub const OwedWait = core.OwedWait;
@@ -232,7 +234,7 @@ pub const Radio = struct {
     rf: Lifecycle.Rf = .{},
     enrolled: if (variant.pair) bool else void = if (variant.pair) false else {},
 
-    pub const InitError = if (variant.is_h2) Interface.Error || std.mem.Allocator.Error else Interface.Error || common.InitError;
+    pub const InitError = if (variant.exclusive_h2) Interface.Error || std.mem.Allocator.Error else Interface.Error || common.InitError;
 
     /// Initialize this stationary handle and reserve the route. Enable
     /// acquires the PHY and maps the two interrupt sources. Timed TX and
@@ -250,11 +252,11 @@ pub const Radio = struct {
             if (!microzig.options.hal.radio.radios.ieee802154)
                 @compileError("portable IEEE 802.15.4 requires hal.radio.radios.ieee802154");
             irq.expect_handler(mac.slot, interrupt_handler);
-            if (!variant.is_h2 and microzig.options.hal.radio.interrupt == mac.slot)
+            if (!variant.exclusive_h2 and microzig.options.hal.radio.interrupt == mac.slot)
                 @compileError("portable IEEE 802.15.4 reserves CPU interrupt 29");
-            if (variant.is_h2 and option.wake == microzig.hal.phy_scheduler_options.cpu_interrupt)
+            if (variant.exclusive_h2 and option.wake == microzig.hal.phy_scheduler_options.cpu_interrupt)
                 @compileError("portable IEEE 802.15.4 wake collides with the H2 PHY scheduler");
-            if (!variant.is_h2 and rtos.enable and (rtos.interrupt == mac.slot or rtos.cpu_interrupt == option.wake))
+            if (!variant.exclusive_h2 and rtos.enable and (rtos.interrupt == mac.slot or rtos.cpu_interrupt == option.wake))
                 @compileError("portable IEEE 802.15.4 IRQ resources collide with RTOS");
             const interrupt_stack = microzig.options.cpu.interrupt_stack;
             if (interrupt_stack.enable and interrupt_stack.size < minimum_interrupt_stack)
@@ -296,7 +298,7 @@ pub const Radio = struct {
             owner = null;
             if (variant.pair) pair_admission.set_owner_locked(null);
         }
-        if (variant.is_h2) {
+        if (variant.exclusive_h2) {
             try self.executor.phy_tracker.init(allocator);
         } else {
             try common.init(allocator);
@@ -320,7 +322,7 @@ pub const Radio = struct {
         // RF and timer cleanup can wait on RTOS work. Keep Init excluded
         // until it is safe to give the hardware and common resources away.
         self.release_idle_rf();
-        if (variant.is_h2) self.executor.phy_tracker.deinit() else common.deinit();
+        if (variant.exclusive_h2) self.executor.phy_tracker.deinit() else common.deinit();
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         releasing = false;
@@ -596,6 +598,7 @@ pub const Radio = struct {
             (if (self.state.data) |arm| arm.channel == channel else false);
     }
 
+    pub const ack_stop_limit_us = core.ack_stop_limit_us;
     pub const bench_fail_live_vote = common.bench_fail_live_vote;
     pub const bench_unexpected_trap = common.bench_unexpected_trap;
     pub const bench_report_panic = common.bench_report_panic;
@@ -788,6 +791,18 @@ pub const Radio = struct {
         return @import("../coex.zig").bench_pre_init_clock;
     }
 
+    /// Take the frequency-hop word that the last RF close left. Null if the
+    /// RF has not been closed since the last call.
+    pub fn bench_take_closed_hop() ?u32 {
+        if (!variant.pair or !@hasDecl(root, "esp_ieee802154_admission_bench") or !root.esp_ieee802154_admission_bench)
+            @compileError("select the IEEE 802.15.4 startup admission bench");
+        const osi = @import("../osi.zig");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer osi.bench_closed_hop = null;
+        return osi.bench_closed_hop;
+    }
+
     pub fn bench_fail_reset_readback(self: *Radio) void {
         if (!variant.pair or !@hasDecl(root, "esp_ieee802154_admission_bench") or !root.esp_ieee802154_admission_bench)
             @compileError("select the IEEE 802.15.4 startup admission bench");
@@ -859,6 +874,20 @@ pub const Radio = struct {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         return self.executor.bench_k;
+    }
+
+    /// One radio clock read, in microseconds rounded up, from a masked run
+    /// of reads: the read that K's budget allows on top of its run.
+    pub fn bench_clock_read_us(self: *Radio) u32 {
+        if (!variant.pair or !@hasDecl(root, "esp_ieee802154_register_bench") or !root.esp_ieee802154_register_bench)
+            @compileError("select the IEEE 802.15.4 register ownership bench");
+        const reads = 64;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const start = self.executor.clock();
+        var now = start;
+        for (0..reads) |_| now = self.executor.clock();
+        return @intCast((now -% start + reads - 1) / reads);
     }
 
     /// Bench-only storage. Inspect trace data while masked or after Disable.

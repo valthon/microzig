@@ -61,6 +61,24 @@ pub fn enable() void {
     peripherals.PMU.RF_PWC.modify(.{ .PERIF_I2C_RSTB = 1 });
 }
 
+/// Open the H2 modem's register clock for a caller that holds no modem
+/// reference. True if the caller must release it.
+pub fn borrow_h2_modem_clock() bool {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    if (peripherals.PCR.MODEM_CONF.read().MODEM_CLK_EN != 0) return false;
+    peripherals.PCR.MODEM_CONF.modify(.{ .MODEM_CLK_EN = 1 });
+    return true;
+}
+
+pub fn return_h2_modem_clock() void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    // `enable` took the clock for the rest of the boot in the meantime.
+    if (analog_clock_owned) return;
+    peripherals.PCR.MODEM_CONF.modify(.{ .MODEM_CLK_EN = 0 });
+}
+
 /// Caller holds the interrupt guard used for modem gate updates.
 pub fn apply_h2_phy_clocks(phy_active: bool) void {
     if (comptime companion.enabled) @compileError("H2 PHY clocks are unavailable in C6 LP companion builds");
@@ -241,6 +259,9 @@ pub fn shared_clocks_set_enabled(comptime owner: ClockUsers.Owner, enabled: bool
     shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = shared_bt_gate(), .CLK_BT_EN = shared_bt_gate() });
     shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = if (pair_selected) pair_clocks.arbiter_gate(clock_users) else clock_users.coex() });
     shared.modify(&MODEM_SYSCON.CLK_CONF, .{ .CLK_ETM_EN = clock_users.etm() });
+    // IDF v6.1.1 hal/esp32h2/modem_clock_hal.c modem_clock_bt_apb_configure
+    // gates the security engine's APB clock with the BT APB clock.
+    if (is_h2) shared.modify(&MODEM_SYSCON.CLK_CONF, .{ .CLK_MODEM_SEC_APB_EN = shared_bt_gate() });
 }
 
 /// ESP-IDF v5.5.1 modem_clock.c IEEE802154_CLOCK_DEPS: MAC/APB, shared
@@ -324,7 +345,8 @@ pub fn calibration_clocks_set_enabled(enabled: bool) void {
     defer cs.leave();
     guard_lp_clocks();
     if (coex_enabled and !enabled and clock_users.calibration == 0) return;
-    bb_clocks_set_enabled(enabled);
+    // The H2 has no Wi-Fi baseband clocks.
+    if (!is_h2) bb_clocks_set_enabled(enabled);
     if (coex_enabled) return shared_clocks_set_enabled(.calibration, enabled);
     // IDF PHY_CALIBRATION_BT_I154_CLOCK_DEPS also opens the shared BT BB.
     // Retain the shared BB when an 802.15.4 owner survives calibration.
@@ -367,6 +389,7 @@ pub fn phy_clocks_set_enabled(enabled: bool) void {
     if (enabled) {
         phy_clock_refs += 1;
         if (phy_clock_refs != 1) return;
+        if (is_h2) return set_h2_front_end_clocks(true);
         shared.modify(&MODEM_SYSCON.CLK_CONF1, .{
             .CLK_FE_APB_EN = 1,
             .CLK_FE_CAL_160M_EN = 1,
@@ -378,9 +401,22 @@ pub fn phy_clocks_set_enabled(enabled: bool) void {
     } else {
         if (phy_clock_refs == 0) return;
         phy_clock_refs -= 1;
+        if (is_h2) {
+            if (phy_clock_refs == 0) set_h2_front_end_clocks(false);
+            return;
+        }
         if (phy_clock_refs == 0 and !analog_clock_owned)
             shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_I2C_MST_EN = 0 });
     }
+}
+
+/// PHY front-end clocks of ESP-IDF v6.1.1 esp_hw_support/modem/port/esp32h2/modem_clock_impl.c.
+/// Caller holds the interrupt guard used for modem gate updates.
+fn set_h2_front_end_clocks(enabled: bool) void {
+    apply_h2_phy_clocks(enabled);
+    const fe = @intFromBool(enabled);
+    shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_FE_SDM_EN = fe, .CLK_FE_ADC_EN = fe, .CLK_FE_16M_EN = fe });
+    shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_FE_MEM_EN = fe });
 }
 
 /// Measure the RC_SLOW source selected by radio_init against XTAL, once

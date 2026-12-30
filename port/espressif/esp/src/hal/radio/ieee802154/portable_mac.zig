@@ -38,6 +38,7 @@ pub const deadline_alarm: systimer.Alarm = if (@hasDecl(@import("root"), "ieee80
 else
     .alarm2;
 const coex = @import("../ieee802154_coex.zig");
+const coex_chip = @import("../coex_chip.zig");
 const pair_enabled = variant.pair;
 const bench_diagnostics = pair_enabled and coex.bench_diagnostics;
 const root = @import("root");
@@ -374,7 +375,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         // even when another owner mapped it.
         owns_route: bool = false,
         rssi_offset: i8 = 0,
-        phy_tracker: if (variant.is_h2) @import("phy_tracker_h2.zig").Tracker else void = if (variant.is_h2) .{} else {},
+        phy_tracker: if (variant.exclusive_h2) @import("phy_tracker_h2.zig").Tracker else void = if (variant.exclusive_h2) .{} else {},
         enhanced_ack: bool = false,
         rx_started_at: u64 = 0,
         public_clock: core.PublicClock = .{},
@@ -428,7 +429,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
 
         pub fn rf_started(self: *Self, offset: i8, lease: *const variant.NativeRf.Lease) void {
             self.rssi_offset = offset;
-            if (variant.is_h2) {
+            if (variant.exclusive_h2) {
                 self.phy_tracker.arm();
                 if (instrumented and self.bench.h2_dma == null) {
                     const p = microzig.chip.peripherals;
@@ -458,10 +459,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     return;
                 }
                 self.coexistence.pti = @truncate(mac.COEX_PTI.raw);
-                if (!self.set_pti(.idle) or !self.prove(.txon_delay, 0x23, mac.TXON_DELAY.read().TXON_DELAY) or
-                    !self.prove(.txoff_delay, 0, mac.TXOFF_DELAY.read().TXOFF_DELAY) or
-                    !self.prove(.rxon_delay, 0x32, mac.RXON_DELAY.read().RXON_DELAY) or
-                    !self.prove(.txrx_switch_delay, 0x7f, mac.TXRX_SWITCH_DELAY.read().TXRX_SWITCH_DELAY))
+                if (!self.set_pti(.idle) or !self.prove(.txon_delay, coex_chip.values.txon_delay, mac.TXON_DELAY.read().TXON_DELAY) or
+                    !self.prove(.txoff_delay, coex_chip.values.txoff_delay, mac.TXOFF_DELAY.read().TXOFF_DELAY) or
+                    !self.prove(.rxon_delay, coex_chip.values.rxon_delay, mac.RXON_DELAY.read().RXON_DELAY) or
+                    !self.prove(.txrx_switch_delay, coex_chip.values.txrx_switch_delay, mac.TXRX_SWITCH_DELAY.read().TXRX_SWITCH_DELAY))
                     self.startup_fault = true;
             } else mac.COEX_PTI.modify(.{ .COEX_PTI = 3, .COEX_ACK_PTI = 3 });
             self.clear_security();
@@ -555,6 +556,14 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             if (register_bench) self.bench_terminal = target;
         }
 
+        /// Coexistence benches: how long after its ACK's terminal sample a STOP was issued.
+        pub inline fn bench_note_ack_stop(self: *Self, terminal_sample: u64) void {
+            if (bench_diagnostics) {
+                const longest = &self.coexistence.diagnostics.ack_stop_max_us;
+                longest.* = @max(longest.*, @as(u32, @truncate(self.clock() -% terminal_sample)));
+            }
+        }
+
         pub fn recover_coex_break(self: *Self, state: *core.State, stop_cutoff: u64, closing: bool) linksection(".iram1.esp154") bool {
             if (!self.coexistence.break_due) return true;
             self.coexistence.break_due = false;
@@ -597,7 +606,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 @truncate(@as(i64, @bitCast(self.bench_terminal -% now)))
             else
                 null;
-            const deadline = switch (recovery.admit(now, stop_cutoff, self.clock_fault, recovery.k_budget_us)) {
+            const deadline = switch (recovery.admit(now, stop_cutoff, self.clock_fault, coex_chip.values.k_budget_us)) {
                 .run => |deadline| deadline,
                 .refuse => {
                     mac.COEX_PTI.modify_one("CLOSE_RF_SEL", @truncate(saved >> 8));
@@ -695,7 +704,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         }
 
         pub fn rf_stopping(self: *Self) void {
-            if (variant.is_h2) self.phy_tracker.disarm();
+            if (variant.exclusive_h2) self.phy_tracker.disarm();
         }
 
         pub fn note_crc_reject(self: *Self, kind: enum { data, peer_ack }) linksection(".iram1.esp154") void {
@@ -1109,6 +1118,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 if (events.own_ack or events.rx_abort or events.watchdog or self.reached(deadline))
                     return self.read(state, .ack);
             }
+        }
+
+        pub inline fn stop_early(self: *Self) void {
+            self.issue_stop(null);
         }
 
         inline fn issue_stop(self: *Self, issued_at: ?*u64) void {
@@ -2043,7 +2056,8 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     .dma = .{ mac.RXDMA_ADDR.raw, mac.TXDMA_ADDR.raw },
                     .m4_mode = p.TEE.M4_MODE_CTRL.read().M4_MODE,
                     .hp_apm = p.HP_APM.FUNC_CTRL.raw,
-                    .lp_apm0 = p.LP_APM0.FUNC_CTRL.raw,
+                    // The H2 has no LP_APM0.
+                    .lp_apm0 = if (variant.is_h2) 0 else p.LP_APM0.FUNC_CTRL.raw,
                     .lp_apm = p.LP_APM.FUNC_CTRL.raw,
                 };
             }

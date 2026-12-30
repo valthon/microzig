@@ -17,6 +17,11 @@ serial/jtag port is the USB-C connector itself.
 - [OpenThread command line](src/openthread_cli.zig): a [Thread node](#thread-node) on the esp32c6,
   the XIAO ESP32C6 and the esp32h2.
 
+- [Thread commissioning over Bluetooth LE](src/thread_ble_commissioning.zig): a Thread node that a
+  phone or another board [gives its network](#thread-commissioning-over-bluetooth-le), on the esp32c6,
+  the XIAO ESP32C6 and the esp32h2. [Its test peer](src/thread_ble_commissioner.zig) needs only
+  Bluetooth LE.
+
 - [SYSTIMER guard self-test](src/selftest_systimer_guard.zig) for ESP32-C6 and XIAO ESP32C6.
   `zig build -Dexample=selftest_systimer_guard -Doptimize=ReleaseSmall` builds the 1 kHz and
   1 Hz images. Each uses USB Serial/JTAG for its report and needs no peer or external wiring.
@@ -55,6 +60,104 @@ passes of the main loop, and `memory` the unused stack and heap. On the XIAO ESP
 The node has the radio to itself: the images contain neither Wi-Fi nor Bluetooth, so `scan` and
 `scan energy` measure for the whole time they are given. In an application that also connects to
 Wi-Fi, an energy scan's level can miss what was sent during Wi-Fi's share of the time.
+
+## Thread commissioning over Bluetooth LE
+
+`thread_ble_commissioning` runs both radios in one image. It advertises as `MZ-THREAD`; a central
+connects, pairs and writes an active dataset, and the node joins that network while the connection
+stays open. It can become a router or the leader. A later dataset replaces the network without a
+restart. The network is kept in flash: after a reset the node returns to it, and still advertises.
+
+```sh
+zig build -Dexample=thread_ble_commissioning
+```
+
+It is always built as ReleaseSmall. The settings partition is the one described under
+[Thread node](#thread-node), and the build writes `thread_ble_commissioning_partitions.bin` with it.
+OpenThread's command line is on USB Serial/JTAG as it is there, `memory` included. `factoryreset`
+forgets the network. The node does not offer CSL, because a radio that shares its antenna cannot
+promise to listen at a set time; a sleepy end device attaches to it and polls instead.
+
+The node prints a line every five seconds:
+
+| Field | Meaning |
+|---|---|
+| `state`, `rloc16`, `failure`, `datasets` | what FFF2 holds, see below |
+| `detaches` | times that the node lost its network, other than by a new dataset |
+| `ble` | `off`, `connected`, or `encrypted` once the central has paired |
+| `ble_disconnects`, `ble_reason` | connections that ended, and the HCI reason of the last one |
+| `ble_errors`, `ble_error` | errors of the Bluetooth host that made the node drop the link, and the last one |
+| `heap`, `main_stack`, `ble_stack` | bytes free, and bytes of each stack never used |
+
+### The GATT service
+
+The primary service is `FFF0`. All values fit the smallest ATT MTU, and integers are little-endian.
+
+- **`FFF1`, write request, needs an encrypted link.** The dataset's TLVs, 1 to 254 bytes, in chunks of
+  up to 20 bytes. The first chunk is `80`, the dataset's length in one byte, and up to 18 bytes of it.
+  The chunks after it are the numbers 1, 2, … up to 127 in one byte and up to 19 bytes. A read returns an
+  empty value. The node acts on the dataset only when the last chunk is in and the whole is a valid
+  active dataset. An ATT error means that the chunk changed nothing and that the central has to start
+  again from the first one; a disconnect has the same effect.
+
+  | ATT error | Reason |
+  |---|---|
+  | `0d` | the chunk is empty, or a first chunk without a length |
+  | `0f` | the link is not encrypted: pair first |
+  | `80` | the chunk is not the next one |
+  | `81` | no dataset has the length given |
+  | `82` | the chunk has no data, more than the dataset still needs, or it is number 127 and not the last |
+  | `83` | a TLV is a pending dataset's, cut short, repeated, missing or has a value that Thread cannot use |
+  | `84` | the node has not taken the dataset before this one yet |
+
+- **`FFF2`, read and notify.** Five bytes: the state (0 waiting for a dataset, 1 joining, 2 child,
+  3 router, 4 leader), the failure of the last dataset (0 none, 1 refused by OpenThread, 2 Thread did
+  not start), the RLOC16 (`fffe` while not attached) and the number of datasets taken since the
+  node started, modulo 256. It is notified on every change.
+
+### What the pairing protects
+
+A dataset holds the network key, so whoever reads it can join the network. The node takes it only
+over a link encrypted by LE Secure Connections. With no display and no buttons the pairing is Just
+Works:
+
+- It protects the dataset from a **listener**, even one that recorded the pairing.
+- It does not protect it from an **active attacker** in the middle of the link while it pairs. That
+  attacker can read the dataset.
+- It does not say who the central is. **Anyone in range** can pair at any time, move the node to
+  another network, or hold the one connection the node has.
+- Anyone in range can read the state without pairing.
+
+A product needs a passkey or a secret printed on it, checked before it accepts a dataset, and a time
+limit or a button for its commissioning mode. No bonds are stored, so each connection pairs afresh.
+
+### The test peer
+
+`thread_ble_commissioner` is a central for a second esp32c6, XIAO ESP32C6 or esp32h2 that needs nobody at it. It
+looks for the node, checks that a write before pairing and one out of order are refused, pairs, writes
+the dataset, and then reads the state at a steady rate and prints each change. It connects again
+whenever the link ends.
+
+```sh
+zig build -Dexample=thread_ble_commissioner -Doptimize=ReleaseSmall
+```
+
+| Option | Meaning |
+|---|---|
+| `-Dthread_dataset=<hex>` | the dataset, as `dataset active -x` prints it. The default is a fixed network for tests, whose key is public |
+| `-Dthread_dataset_2=<hex>` | a second dataset. The connections take turns with the two, so each moves the node to the other network |
+| `-Dthread_ping_ms=<n>` | time between two reads, 100 by default |
+| `-Dthread_reconnect_s=<n>` | disconnect and connect again after this time. By default it stays connected |
+
+Its `STATUS` line has the connections made, those lost and those that were not (`misses`), datasets
+taken and refused, writes that the node should have refused and did not (`unprotected`), reads, the
+slowest read since the last line in microseconds, and notifications.
+
+The default dataset, which `dataset set active` on an [OpenThread command line](#thread-node) takes, is:
+
+```text
+0e080000000000010000000300000f35060004001fffe002084d5a5445535400010708fd4d5a5445535401051000112233445566778899aabbccddeeff030d4d6963726f5a69672d5465737401024d5a0410ffeeddccbbaa998877665544332211000c0402a0f7f8
+```
 
 ## Verify standalone 802.15.4 image identity
 

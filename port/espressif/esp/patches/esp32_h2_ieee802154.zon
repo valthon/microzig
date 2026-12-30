@@ -107,6 +107,9 @@
                 .{ .name = "ED_TRIGGER_TX_PROC", .offset_bits = 11, .size_bits = 1 },
                 .{ .name = "RF_CTRL_STATE", .offset_bits = 16, .size_bits = 4 },
             } },
+            .{ .name = "TX_CCM_SCHEDULE_STATUS", .offset_bytes = 0x8c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TX_CCM_SCHEDULE_STATUS", .offset_bits = 0, .size_bits = 31 },
+            } },
             .{ .name = "TIME0_THRESHOLD", .offset_bytes = 0xa8, .size_bits = 32, .access = .read_write, .fields = .{
                 .{ .name = "TIMER0_THRESHOLD", .offset_bits = 0, .size_bits = 32 },
             } },
@@ -118,6 +121,18 @@
             } },
             .{ .name = "RXDMA_ADDR", .offset_bytes = 0xe0, .size_bits = 32, .access = .read_write, .fields = .{
                 .{ .name = "RXDMA_ADDR", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "TXON_DELAY", .offset_bytes = 0x104, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TXON_DELAY", .offset_bits = 0, .size_bits = 10 },
+            } },
+            .{ .name = "TXOFF_DELAY", .offset_bytes = 0x10c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TXOFF_DELAY", .offset_bits = 0, .size_bits = 6 },
+            } },
+            .{ .name = "RXON_DELAY", .offset_bytes = 0x110, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "RXON_DELAY", .offset_bits = 0, .size_bits = 11 },
+            } },
+            .{ .name = "TXRX_SWITCH_DELAY", .offset_bytes = 0x114, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TXRX_SWITCH_DELAY", .offset_bits = 0, .size_bits = 10 },
             } },
             .{ .name = "SEC_CTRL", .offset_bytes = 0x128, .size_bits = 32, .access = .read_write, .fields = .{
                 .{ .name = "SEC_EN", .offset_bits = 0, .size_bits = 1 },
@@ -143,6 +158,24 @@
             } },
             .{ .name = "RX_FILTER_FAIL_CNT", .offset_bytes = 0x154, .size_bits = 32, .access = .read_write, .fields = .{
                 .{ .name = "RX_FILTER_FAIL_CNT", .offset_bits = 0, .size_bits = 16 },
+            } },
+            .{ .name = "RX_ABORT_COEX_CNT", .offset_bytes = 0x15c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "RX_ABORT_COEX_CNT", .offset_bits = 0, .size_bits = 16 },
+            } },
+            .{ .name = "TX_ACK_ABORT_COEX_CNT", .offset_bytes = 0x164, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TX_ACK_ABORT_COEX_CNT", .offset_bits = 0, .size_bits = 16 },
+            } },
+            .{ .name = "ED_SCAN_COEX_CNT", .offset_bytes = 0x168, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "ED_SCAN_COEX_CNT", .offset_bits = 0, .size_bits = 16 },
+            } },
+            .{ .name = "RX_ACK_ABORT_COEX_CNT", .offset_bytes = 0x16c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "RX_ACK_ABORT_COEX_CNT", .offset_bits = 0, .size_bits = 16 },
+            } },
+            .{ .name = "TX_BREAK_COEX_CNT", .offset_bytes = 0x174, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TX_BREAK_COEX_CNT", .offset_bits = 0, .size_bits = 16 },
+            } },
+            .{ .name = "ERROR_CNT_CLEAR", .offset_bytes = 0x180, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "ERROR_CNT_CLEAR", .offset_bits = 0, .size_bits = 15 },
             } },
             .{ .name = "DEBUG_SEL_CFG0", .offset_bytes = 0x184, .size_bits = 32, .access = .read_write, .fields = .{
                 .{ .name = "DEBUG_FIELD0_SEL", .offset_bits = 0, .size_bits = 5 },

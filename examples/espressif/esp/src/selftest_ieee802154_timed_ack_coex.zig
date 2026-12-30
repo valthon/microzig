@@ -10,7 +10,8 @@ const pair = @import("timed_pair.zig");
 pub const suite = "ieee802154_timed_ack" ++ pair.suffix;
 pub const run_cases = image.run_cases;
 pub const receive_frame = image.receive_frame;
-pub const report_len = image.report_len;
+/// The H2 has no RAM for the lines to print them again.
+pub const report_len = if (pair.is_h2) 0 else image.report_len;
 
 // No panic path may run from flash while the cache is off.
 pub const panic = std.debug.no_panic;
