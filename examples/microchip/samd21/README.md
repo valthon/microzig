@@ -1525,7 +1525,7 @@ guarantees. A check of many rounds stops after some bad ones.
 | Offset | Field |
 | --- | --- |
 | 0x00 | Magic bytes `53 44 32 31` (`SD21`) |
-| 0x04 | Version, currently 1 |
+| 0x04 | Version, currently 2 |
 | 0x08–0x0C | Pass and fail bitmasks |
 | 0x10 | Nominal CPU frequency in Hz |
 | 0x14 | Byte: first error of the sleep and of its sources, as in the [standby record](#standby-record) |
@@ -1545,6 +1545,7 @@ guarantees. A check of many rounds stops after some bad ones.
 
 A value of 16 bits stops at its maximum. Calls while something works have four of them: how many, how many were a standby or
 an idle for another reason, all reasons that they gave as the bits of `power.Holds`, and the milliseconds of the work.
+Version 1 has no bit for `pwm`, so its bits from `dma` on are one lower.
 
 | Bit | Check |
 | --- | --- |

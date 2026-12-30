@@ -101,7 +101,7 @@ const magic = 0x31324453; // "SD21"
 
 const Record = extern struct {
     magic: u32 = magic,
-    version: u32 = 1,
+    version: u32 = 2,
     pass: u32 = 0,
     fail: u32 = 0,
     nominal_hz: u32 = hal.clocks.main_hz,

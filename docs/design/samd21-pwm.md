@@ -1,9 +1,8 @@
-# SAMD21 PWM (design)
+# SAMD21 PWM
 
 Covers: port/microchip/samd21/src/hal/pwm.zig, port/microchip/samd21/src/hal/control_timers.zig, port/microchip/samd21/src/hal/pwm_tests.zig, examples/microchip/samd21/src/pwm_self_test.zig, examples/microchip/samd21/src/servo.zig
 
-Status: design, no code yet. Nothing here has run on the chip, except where [Evidence](#evidence) names a driver that
-already relies on the same behavior.
+Status: the driver is there and its host tests pass.
 
 "DS" is the data sheet DS40001882L, "ER" the errata DS80000760M. The chip is the ATSAMD21G18A, which exists in the
 silicon revisions A, B, C, D and H. Tables name the revisions that they depend on; everything else holds for all five.
@@ -26,8 +25,9 @@ does not make tones of a changing rate, dead time, one-shot pulses or fades, and
   - `set_duty(comptime channel: u2, ticks: u32) !void`, `set_duties(duties: [channels]u32) !void`
   - `PwmRate`: `prescaler`, `period_ticks`, `hz()`, `ticks_for_us(us)`. Each `Pwm` has a `PwmRate` of its own.
 - `pwm.zig:Output`: `pin`, `inverted = false`, `idle_high = false`.
-- `pwm.zig:Driver(timer, outputs, Io)`: all of that without registers. `Pwm` is this over the registers, and the host
-  tests run it over a model.
+- `pwm.zig:Driver(timer, outputs, clock_hz, Io)`: all of that without registers. `Pwm` is this over the registers, and
+  the host tests run it over a model.
+- `pwm.zig:route(timer, channel, pin)`: the pad table below as a pure function.
 - `control_timers.zig`: who has TCC0, TCC1 and TCC2, and the bounded reset and synchronization of a TCC. Infrared and
   PWM both use it. `io` makes the time-outs, so that a host test can run them on a model:
 
@@ -181,8 +181,8 @@ The timers can take 96 MHz (DS 37.6), so generator 0 is always slow enough.
 3. With the timer off: prescaler, normal PWM, `DRVCTRL.INVEN` for inverted outputs, `PER`, and 0 in each `CC`.
    `CTRLA` and `DRVCTRL` can only be written now (DS 31.6.2.1). `DBGCTRL` gets 0, since the reset leaves `DBGRUN` as an
    earlier image set it (DS 31.8.8).
-4. Set each pad's latch to the idle level, then its direction to output, and turn its input buffer on, as every driver
-   of this port does. `PORT.IN` then has the real level. `stop` leaves the buffer on.
+4. Set each pad's latch to the idle level, then its direction to output, take it from any other peripheral, and turn its
+   input buffer on, as every driver of this port does. `PORT.IN` then has the real level.
 5. Enable the timer. All its outputs are inactive, since every `CC` is 0.
 6. Set `CTRLB.LUPD` and wait until the timer has it. Then write the duties to `CCB` and wait until they have arrived.
    The hardware copies nothing yet.
@@ -204,25 +204,30 @@ At step 7 a pad goes from its idle level to the inactive one. They are the same 
 In the last two the pad rests at the active level, because the caller has asked for it, and the edge ends that. In all
 four no other edge comes before the first pulse.
 
-`set_duty` waits for the channel's `SYNCBUSY.CCB` and writes `CCB`. The hardware copies it into `CC` when the next
-period starts (DS 31.6.2.6). Of several calls in one period the last one counts. A call in the last few clocks of a
-period can miss its end, since the value needs up to 9 clocks to arrive (DS 14.3.2.7), and then it counts one period
-later.
-
-`set_duties` has to keep the end of a period from falling between two channels:
+`set_duty` and `set_duties` write `CCB` under the lock:
 
 1. Set `CTRLB.LUPD`, and wait until the timer has it. The hardware now copies nothing.
-2. Write each `CCB`, and wait until all have arrived.
+2. Write the `CCB` of one channel or of all, and wait until all have arrived.
 3. Clear `CTRLB.LUPD`.
+
+The hardware copies `CCB` into `CC` when the next period starts (DS 31.6.2.6). Of several calls in one period the last
+one counts. A call in the last few clocks of a period can miss its end, since each of its writes needs up to 9 clocks to
+arrive (DS 14.3.2.7), and then it counts one period later. So does an earlier duty of any channel that still waits in
+its `CCB` then.
+
+`set_duties` needs the lock to keep the end of a period from falling between two channels. Both need it because a `CCB`
+that is written in the very clock in which a period ends is lost: the value is in `CCB`, but its valid bit is clear, so
+the hardware never copies it, and the earlier duty stays until the next call. The data sheet does not say so
+([Evidence](#evidence)). Under the lock such a write is not lost.
 
 Both run in a critical section from their look at the phase to their last write, so that a handler and the foreground
 cannot mix their duties, and `stop` cannot come between.
 
 `stop`:
 
-1. In one critical section, by the phase. `running`: change it to `stopping`, set each latch to the idle level and take
-   the pads back from the timer. `stuck`: change it to `stopping`, and write the pads as step 4 of `start` does.
-   `starting`: write the pads in the same way, set `stop_requested` and return. `off` and `stopping`: return.
+1. In one critical section, by the phase. `running` and `stuck`: write the pads as step 4 of `start` does, which takes
+   them back from the timer, and change the phase to `stopping`. `starting`: write the pads in the same way, set
+   `stop_requested` and return. `off` and `stopping`: return.
 2. Disable and reset the timer. The write that takes `ENABLE` away leaves the prescaler as it is, since that is
    protected until the timer is off (DS 31.6.2.1).
 3. In one critical section: release the claim and the hold, and change the phase to `off`. If step 2 has timed out,
@@ -300,7 +305,7 @@ hardware still acts by itself:
 | Event | `off` | `starting` | `running` | `stopping` | `stuck` | Cleared |
 | --- | --- | --- | --- | --- | --- | --- |
 | end of a period | impossible | copies nothing: no `CCB` is valid yet, or `LUPD` is set. The pads are GPIO | copies the `CCB` that are valid, unless `LUPD` is set. The first one after `start` copies the first duties together | no effect on the pads | no effect on the pads | the hardware clears the valid bits |
-| end of a period while `set_duties` has the lock | n/a | n/a | copies nothing; the new values count one period later | n/a | n/a | n/a |
+| end of a period while `set_duty` or `set_duties` has the lock | n/a | n/a | copies nothing; the new values, and earlier ones that still wait, count one period later | n/a | n/a | n/a |
 | end of a period with an earlier duty that is still in `CCB` | n/a | n/a | before the lock: that duty counts for one period. Under the lock: it is overwritten and never counts | n/a | n/a | n/a |
 | standby asked for | runs | impossible: `power.sleep` is a foreground call, and `start` has returned or runs in a handler | becomes an Idle through the hold | impossible, as in `starting` | becomes an Idle through the hold | n/a |
 | Idle | n/a | impossible, as above | the timer goes on: `hal.power` uses Idle 0, which keeps its clocks | impossible, as above | no effect | n/a |
@@ -323,8 +328,8 @@ handler that has interrupted the call that owns it.
   `set_duties` look at the phase first, as the EFR32's `set_duty` does.
 - `start` also returns `Busy` in `off` if infrared or another `Pwm` type has the timer. That other type has a phase of
   its own, so a `stop` of this one cannot touch it.
-- After `Timeout` from `set_duty` the old duty goes on. After `Timeout` from `set_duties` some or none of the new ones
-  count, and the lock can still be set; the next `set_duties` begins with the lock and repairs both.
+- After `Timeout` from `set_duty` or `set_duties` some or none of the new duties count, and the lock can still be set, which
+  keeps the old ones. The next call of either begins with the lock and clears it at the end.
 - After `Timeout` from `stop` the pads are at idle, so a handler that only wants the power off can ignore it.
 
 ### Timing budget
@@ -333,11 +338,10 @@ handler that has interrupted the call that owns it.
 | --- | --- | --- | --- |
 | A written register arrives | up to 6 timer clocks and 3 bus clocks: 0.19 µs at 48 MHz, 1.1 µs at 8 MHz. The prescaler is not in the formula. The self-test records the longest wait at the prescalers 1 and 1024 | DS 14.3.2.7 | each wait |
 | Critical section of `stop`, and of step 7 of `start` | no wait, only writes to the pads and to one register | [Start, update and stop](#start-update-and-stop) | interrupt latency of the image |
-| From an interrupt to the pad at idle, with `stop` first in its handler | the interrupt latency, with the longest critical section of the image. This driver's longest is that of `set_duties`. Its length is open until the self-test has measured it. Its waits alone take up to 0.6 µs at 48 MHz and 3.4 µs at 8 MHz, and 3 ms for a timer without a clock | the rows around this one, and [Evidence](#evidence) | limit switch, fault input |
-| Critical section of `set_duty` | its instructions and one such wait at most. The self-test measures it | as above | interrupt latency of the image |
-| Critical section of `set_duties` | its instructions and up to three such waits: an unlock before, the lock, and the values, which go in parallel. An earlier value of a channel arrives during the wait for the lock | as above, and DS 14.3.2.2 | interrupt latency of the image |
+| From an interrupt to the pad at idle, with `stop` first in its handler | the interrupt latency, with the longest critical section of the image. This driver's longest is that of `set_duty` and `set_duties`. The self-test measures it and fails at 50 µs. Its waits alone take up to 0.6 µs at 48 MHz and 3.4 µs at 8 MHz, and 3 ms for a timer without a clock | the rows around this one, and [Evidence](#evidence) | limit switch, fault input |
+| Critical section of `set_duty` and `set_duties` | their instructions and up to three such waits: an unlock before, the lock, and the values, which go in parallel. An earlier value of a channel arrives during the wait for the lock | as above, and DS 14.3.2.2 | interrupt latency of the image |
 | Bound of each wait | 1 ms, and one more look after it has expired | as infrared; `time.Timeout` works with interrupts masked | `Timeout`. Only a timer without a clock gets there |
-| From `set_duty` to the pad | up to one period and 9 clocks | DS 31.6.2.6, 14.3.2.7 | servo and motor loops |
+| From the end of `set_duty` to the pad | up to one period and 9 clocks | DS 31.6.2.6, 14.3.2.7 | servo and motor loops |
 | From the end of `start` to the first pulse | up to one period and 9 clocks | step 7 of `start`, DS 14.3.2.7 | a servo waits 20 ms |
 
 ### Errata
@@ -365,11 +369,9 @@ self-test reads the bit after its checks of the lock, and it has to be 0.
 
 Generator 0 stops in standby, and a timer that stops leaves its pad at the level of that moment: a motor could stay
 on. So `start` takes a hold and `stop` returns it, also at duty 0, as a rule that depends on the duty would be a
-surprise. The hold is a new kind, `pwm`, in `power_holds.zig`: the last of the enum `Hold`, after `application`, and at
-the same place in the packed `Holds`, before `dma`, since its flags are in the order of the kinds. `dma`, `too_short`
-and `watchdog` move up by one bit, and `padding` becomes a `u6`. With it `power.sleep` makes an Idle of a standby, and
-`Slept.held_by` names the PWM, which the kind `application` would not. An application that wants to sleep calls
-`stop` first, and the pads keep their idle level, as they are GPIO outputs.
+surprise. The hold has a kind of its own, `pwm`. With it `power.sleep` makes an Idle of a standby, and `Slept.held_by`
+names the PWM, which the kind `application` would not. An application that wants to sleep calls `stop` first, and the
+pads keep their idle level, as they are GPIO outputs.
 
 A PWM in standby would need a slow oscillator, a generator of its own and `RUNSTDBY`, which ER 1.16.9 affects on
 revisions A to D. It is not part of this.
@@ -479,27 +481,24 @@ needs it should bring the interface, with a trace of its own calls.
 ## Shared patterns
 
 - [SAMD21 startup, clocks and time base](samd21.md): generator 0, clock channels, `time.Timeout`.
-- [SAMD21 infrared](samd21-infrared.md): its table "Timers of this port" gets TCC2 as PWM and the claims of TCC0 and
-  TCC1 when the driver lands, and PB08 beside PB09 for TC4.
-- The [low-power design](samd21-low-power.md) of this port: its table of holds gets `pwm`, from `start` to `stop`. The
-  driver depends on it and comes after it.
+- [SAMD21 infrared](samd21-infrared.md#timers-of-this-port): who has each timer of the port.
+- [Low power](samd21-low-power.md#holds): what a hold is. That of this driver goes from `start` to `stop`.
 
 ## Evidence
 
-Planned. No line of this has run.
-
-**On the host** (`pwm_tests.zig`):
+**On the host** (`pwm_tests.zig`, where nothing else is named):
 
 - `rate` over all prescalers, at 8 and 48 MHz and both widths: the limits, rounding, never above the request, the most
   steps. `ticks_for_us` at its ends.
 - `start` with a hand-built rate of 0, 1, 2, `2^bits - 1` and `2^bits` ticks on both widths: `InvalidRate` for all but
   the third and the fourth, before any access and without a claim.
-- The pad lookup and the condition of each compile error, as pure functions. In the build: another timer's rate, and
-  `set_duty` for a channel without an output, do not compile.
-- `Driver` on a model of a TCC that has a synchronization per register, drops writes to a busy one and counts
-  them, copies `CCB` at the end of a period unless locked, and can end a period between any two accesses. For each
-  position of that end: every pulse of the pad is one of the asked widths, and two channels never mix old and new
-  duties.
+- The pad lookup against the generated register definition, both ways, and the reason for each refused pad. The test
+  step of the port also builds a program for each compile error of [Pads](#pads), one with another timer's rate and one
+  with `set_duty` for a channel without an output, and expects the error.
+- `Driver` on a model of a TCC that has a synchronization per register, each of another length, drops writes to a busy
+  one and counts them, copies `CCB` at the end of a period unless locked, loses a `CCB` that arrives there,
+  and can end a period between any two accesses. For each position of that end: every pulse of the pad is one of the
+  asked widths, and two channels never mix old and new duties.
 - Every cell of the entry point table, called as the foreground and as a handler. For `starting` and `stopping` the
   model makes the call from inside the call that owns the phase.
 - `stop` from a handler between any two accesses of `start`, `stop`, `set_duty` and `set_duties` that no critical
@@ -511,11 +510,12 @@ Planned. No line of this has run.
 - A timeout at each wait; claim, hold and pads after each error. No wait inside the critical sections of `stop` and of
   step 7 of `start`.
 - The edges of the pad in `start` and `stop`, for each of the four combinations of `inverted` and `idle_high`.
-- Infrared and PWM claim against each other in both orders, and infrared claims both timers or none.
-- One generic servo routine, in `examples/shared/`, for the drivers of two HALs. It takes the driver's type and uses
-  only `PwmRate`, `period_ticks` and `set_duty(channel, ticks)`. What differs, the instance before and the deadline after
-  the arguments, comes as two tuples for `@call`. The tests of this port run it over the model. Those of the EFR32 port
-  compile it against `hal.timer.Timer` with the generated register definition, as they do for its SPI driver.
+- Infrared and PWM claim against each other in both orders, and infrared claims both timers or none
+  (`control_timers.zig`, `infrared_tests.zig`).
+- One generic servo routine, `examples/shared/servo_pulse.zig`, for the drivers of two HALs. It takes the driver's type
+  and uses only `PwmRate`, `period_ticks` and `set_duty(channel, ticks)`. What differs, the instance before and the
+  deadline after the arguments, comes as two tuples for `@call`. The tests of this port run it over the model. Those of
+  the EFR32 port run it with `hal.timer.Timer` on the registers of its model.
 
 **On a bare Circuit Playground Express, over USB, without wires** (`pwm_self_test`, started and read from the
 console as the other self-tests). The input buffer of a pad works while a peripheral drives it, and `PORT.IN` then

@@ -40,14 +40,13 @@ The port part knows only units, marks and spaces.
 | TCC0 | infrared carrier | the LED's pin PA23 is `TCC0/WO[5]` (DS Table 7-1), and its compare values are buffered |
 | TCC1 | infrared envelope | an overflow is all it gives, so any timer would do. It shares TCC0's clock |
 | TC3 | infrared receiver | pulse and period capture. A TCC can do it too, but not on revision E (ER 1.16.14) |
-| TC4 | the application | PWM on PA23 or PB9, or with TC5 the one pair of 32 bits |
+| TC4 | the application | its outputs are on PA22, PA23, PB08 and PB09. With TC5 it is the one pair of 32 bits |
 | TC5 | audio pacing | left free for the speaker, [`samd21-audio.md`](samd21-audio.md) |
-| TCC2 | the application | PWM on the red LED (`TCC2/WO[1]` on PA17) |
+| TCC2 | [PWM](samd21-pwm.md) | the red LED is on `TCC2/WO[1]` (PA17). PWM takes TCC0 or TCC1 instead while infrared has not claimed them |
 
-There is no PWM driver: the red LED is a GPIO in the examples. TC4 with TC5, TCC0 with TCC1, and TCC2 with TC3
-share a generic clock channel each (DS 15.8.3). The drivers here connect all of them to generator 0, so
-`connect` finds the channel as it wants it whatever the order, and an application that uses TC4 or TCC2 must
-use generator 0 as well.
+TC4 with TC5, TCC0 with TCC1, and TCC2 with TC3 share a generic clock channel each (DS 15.8.3). The drivers here
+connect all of them to generator 0, so `connect` finds the channel as it wants it whatever the order, and an
+application that uses TC4 must use generator 0 as well.
 
 The transmitter claims TCC0 and TCC1 in `hal/control_timers.zig` from `init` to `deinit`, both or neither. `init` returns
 `Busy` before it touches anything if one of them belongs to another driver. That file also has the reset of a TCC and

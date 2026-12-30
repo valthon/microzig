@@ -49,6 +49,8 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
 - `port/microchip/samd21/src/hal/power.zig`: sleep until a time or an interrupt, described in the same document.
 - `port/microchip/samd21/src/hal/infrared.zig`: the infrared LED and receiver, described in
   [infrared](samd21-infrared.md).
+- `port/microchip/samd21/src/hal/pwm.zig`: pulse-width signals, and `hal/control_timers.zig`: the owner of each TCC,
+  described in [PWM](samd21-pwm.md).
 - `port/microchip/samd21/src/hal/usb.zig`: the USB device controller, described in [USB](samd21-usb.md).
 - `port/microchip/samd21/build.zig`: the chip and board targets, with the memory each may use.
 - `port/microchip/samd21/src/hal/atomic.zig`: the atomic library calls the compiler emits, since
@@ -420,7 +422,7 @@ until the test overwrites it.
 | Infrared transmit, receive, proximity | PA23, PA12, PA04 | TCC0 carrier and TCC1 envelope with DMAC; EIC, event system and TC3; ADC |
 | Light sensor, thermistor | PA11, PA09 | ADC |
 | Capacitive touch pads | the seven pads other than A0 | PTC on a generator of its own |
-| Buttons, slide switch, red LED | PA28, PA14, PA15, PA17 | GPIO, or TCC2 for the LED |
+| Buttons, slide switch, red LED | PA28, PA14, PA15, PA17 | GPIO, or PWM on TCC2 for the LED |
 | I2C and UART on the pads | PB02, PB03; PB08, PB09 | SERCOM5, SERCOM4 |
 
 The board also fixes these pin properties:
@@ -456,6 +458,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/power.zig` ([low power](samd21-low-power.md)) | a program that waits for interrupts or for a time | `hal/rtc.zig` for a sleep until a time |
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
+| `hal/pwm.zig` ([PWM](samd21-pwm.md)) | a servo or a motor driver on the pads A1 to A3, the red LED dimmed | nothing. The pads only while `hal/infrared.zig` does not transmit |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
 | `drivers/src/storage/spi_nor.zig`, [below](#the-spi-flash) | the SPI flash; portable | nothing |
 | rings in `hal/dmac.zig` ([DMAC](samd21-dmac.md#rings)) | audio in both directions; `dma_self_test` covers them | nothing |

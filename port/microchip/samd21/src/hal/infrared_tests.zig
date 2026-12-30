@@ -263,7 +263,7 @@ const Output = struct {
     }
 };
 
-const OutputBench = struct {
+pub const OutputBench = struct {
     model: Output = .{},
     sender: Sender = undefined,
 
@@ -272,7 +272,7 @@ const OutputBench = struct {
         try bench.sender.init();
     }
 
-    fn connect(bench: *OutputBench) void {
+    pub fn connect(bench: *OutputBench) void {
         bench.sender = .{ .io = &bench.model };
         bench.model.sender = &bench.sender;
     }
