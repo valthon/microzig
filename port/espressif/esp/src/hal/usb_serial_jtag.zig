@@ -73,6 +73,7 @@ fn fold_reset_latch() linksection(call_text) void {
 }
 
 fn fold_sampled_reset() linksection(call_text) void {
+    raw_retry_since = null;
     clear_interrupts(reset);
     bus_reset.count +%= 1;
 }
@@ -250,6 +251,7 @@ pub fn init() InitError!void {
     if (!usb_clock_enabled)
         control.modify(.{ .SYS_USB_DEVICE_48M_CLK_EN = 1 });
     if (started_bbpll) {
+        raw_retry_since = null;
         control.modify(.{ .SYS_USB_DEVICE_RST_EN = 1 });
         control.modify(.{ .SYS_USB_DEVICE_RST_EN = 0 });
     }
@@ -364,6 +366,7 @@ pub const Reenumeration = struct {
     }
 
     inline fn reset_controller_pads() Reenumeration {
+        raw_retry_since = null;
         if (host_test) {
             test_host.reset_controller();
             test_host.pads_enabled = false;
@@ -828,6 +831,7 @@ pub const Disconnect = struct {
         if (comptime primary_owned) require_primary();
         if (self.conf0.USB_PAD_ENABLE == 0 or self.dropped) return;
         // Both begin paths prepare pads_off before returning enabled pads.
+        raw_retry_since = null;
         self.dropped = true;
         if (record_sleep_usb and recording_sleep()) USB_SERIAL_JTAG.CONF0.write(self.pads_off);
         if (host_test) {
@@ -1124,9 +1128,17 @@ noinline fn check_radio_idle() linksection(call_text) RadioError!void {
 // EP1/EP1_CONF FIFO registers: C3 TRM v1.4 §30.6 registers 30.1/30.6,
 // C6 TRM v1.2 §32.7 registers 32.1/32.2.
 
-/// Returns `false` if data can be sent.
+/// After false, write at most 64 bytes and flush before polling again.
+/// Byte 64 commits automatically. Serialize the entire packet with other TX.
+/// A full FIFO gets WR_DONE at boot and at most once per 500 ms thereafter.
+/// With holding enabled, polling without a lock_tx grant only reads status.
 pub fn tx_fifo_full() linksection(call_text) bool {
     if (comptime primary_owned) require_primary();
+    if (host_test and test_held_tx) return HeldTestLogger.raw_full();
+    return logger.raw_full();
+}
+
+fn fifo_full() linksection(call_text) bool {
     if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.ep1_conf_read)] += 1;
     if (host_test) return test_host.full();
     return USB_SERIAL_JTAG.EP1_CONF.read().SERIAL_IN_EP_DATA_FREE == 0;
@@ -1141,6 +1153,7 @@ pub fn tx_fifo_flush() void {
 }
 
 fn fifo_flush() linksection(call_text) void {
+    raw_retry_since = null;
     if (record_sleep_usb and recording_sleep()) test_usb_accesses[@backingInt(Test_USB_Access.ep1_conf_write)] += 1;
     if (host_test) return test_host.flush();
     if (compatibility.chip == .esp32_p4) {
@@ -1158,6 +1171,7 @@ pub fn tx_fifo_write(byte: u8) void {
 }
 
 inline fn fifo_write(byte: u8) void {
+    raw_retry_since = null;
     if (host_test) return test_host.write(byte);
     USB_SERIAL_JTAG.EP1.write(.{
         .RDWR_BYTE = byte,
@@ -1236,7 +1250,7 @@ const TxWait = struct {
     deadline: TxDeadline,
     pub fn full(_: *TxWait) bool {
         if (comptime primary_owned) require_primary();
-        return tx_fifo_full();
+        return fifo_full();
     }
     pub fn expired(self: *TxWait) bool {
         if (comptime primary_owned) require_primary();
@@ -1246,6 +1260,7 @@ const TxWait = struct {
         if (comptime primary_owned) require_primary();
         if (self.deadline == .service_absolute) {
             boot_tx_checked = false;
+            raw_retry_since = self.deadline.service_absolute.timeout;
             return;
         }
         recover_raw(self.deadline);
@@ -1254,14 +1269,16 @@ const TxWait = struct {
     noinline fn recover_raw(deadline: TxDeadline) linksection(call_text) void {
         const cs = call_section(.zero_raw_recover);
         defer leave_section(cs);
-        if (!tx_fifo_full()) return;
+        if (!fifo_full()) return;
         if (deadline == .caller_absolute) {
             boot_tx_checked = false;
+            // Leave immediate recovery to the next bounded writer.
+            raw_retry_since = deadline.caller_absolute.timeout;
             return;
         }
         logger.prepare_raw_commit();
         release_stuck_tx();
-        logger.note_raw_commit();
+        logger.note_raw_commit(null);
     }
 };
 
@@ -1272,7 +1289,7 @@ const DiagnosticWait = struct {
 
     pub fn full(_: *DiagnosticWait) bool {
         if (comptime primary_owned) require_primary();
-        return tx_fifo_full();
+        return fifo_full();
     }
     pub fn expired(self: *DiagnosticWait) bool {
         if (comptime primary_owned) require_primary();
@@ -1304,6 +1321,9 @@ fn release_stuck_tx() linksection(call_text) void {
 }
 
 var boot_tx_checked = false;
+// A retry interval belongs to one committed packet. Any byte can be
+// the auto-committing 64th, and WR_DONE can commit an empty packet.
+var raw_retry_since: ?Absolute = null;
 
 /// Before the first write after boot or a bounded timeout, release a still
 /// full IN buffer within the new writer's deadline (see release_stuck_tx).
@@ -1311,10 +1331,10 @@ fn release_stuck_tx_at_boot(deadline: TxDeadline) error{Timeout}!void {
     if (deadline == .service_absolute) {
         try deadline.check_before_commit();
         if (boot_tx_checked) return;
-        const full = tx_fifo_full();
+        const full = fifo_full();
         if (full) try deadline.check_before_commit();
         boot_tx_checked = true;
-        if (full and tx_fifo_full()) release_stuck_tx();
+        if (full and fifo_full()) release_stuck_tx();
         return;
     }
     if (zero_hold) {
@@ -1333,13 +1353,13 @@ noinline fn recover_held_raw_at_boot(deadline: TxDeadline) error{Timeout}!void {
     defer leave_section(cs);
     try deadline.check_before_commit();
     if (boot_tx_checked) return;
-    const full = tx_fifo_full();
+    const full = fifo_full();
     if (full) try deadline.check_before_commit();
     boot_tx_checked = true;
     if (full) {
         if (logger.raw_claim) logger.prepare_raw_commit();
         release_stuck_tx();
-        if (logger.raw_claim) logger.note_raw_commit();
+        if (logger.raw_claim) logger.note_raw_commit(null);
     }
 }
 
@@ -1353,18 +1373,32 @@ const CommitCheck = enum { ready, expired, retry };
 // successful check samples time inside the same mask as the FIFO write.
 inline fn check_masked_deadline(limit: Deadline) CommitCheck {
     if (!limit.can_be_reached()) return .ready;
+    const now = masked_now() orelse return .retry;
+    return if (limit.is_reached_by(now)) .expired else .ready;
+}
+
+noinline fn raw_poll_now() linksection(".ram_text") ?Absolute {
+    if (host_test) return if (test_host.never_latches) null else test_host.get_time_since_boot();
+    const systimer = @import("systimer.zig");
+    const ticks = (comptime systimer.unit(0)).try_read_extended_resident() orelse return null;
+    return .from_us(ticks / systimer.ticks_per_us());
+}
+
+inline fn masked_now() ?Absolute {
+    if (host_test and test_host.never_latches) return null;
+    if (host_test) return test_host.get_time_since_boot();
     const systimer = @import("systimer.zig");
     const root = @import("root");
     const stats = if (@hasDecl(root, "usj_masked_latch_stats")) &root.usj_masked_latch_stats else null;
     var ticks: u64 = 0;
-    if (!(comptime systimer.unit(0)).try_read_extended_masked(stats, &ticks)) return .retry;
-    return if (limit.is_reached_by(.from_us(ticks / systimer.ticks_per_us()))) .expired else .ready;
+    if (!(comptime systimer.unit(0)).try_read_extended_masked(stats, &ticks)) return null;
+    return .from_us(ticks / systimer.ticks_per_us());
 }
 
 noinline fn zero_boot_recover(limit: Deadline) linksection(".ram_text") CommitCheck {
     const cs = call_section(.zero_boot_recover);
     defer leave_section(cs);
-    const full = !boot_tx_checked and tx_fifo_full();
+    const full = !boot_tx_checked and fifo_full();
     const check = check_masked_deadline(limit);
     if (check != .ready) return check;
     boot_tx_checked = true;
@@ -1456,7 +1490,7 @@ noinline fn commit_held_packet(packet: []const u8, deadline: TxDeadline) error{T
         logger.prepare_raw_commit();
         fifo_flush();
     }
-    logger.note_raw_commit();
+    logger.note_raw_commit(null);
 }
 
 noinline fn zero_raw_packet(packet: []const u8, limit: Deadline) linksection(".ram_text") CommitCheck {
@@ -1682,7 +1716,7 @@ const TransferGuard = struct {
     noinline fn poll_guarded(self: *TransferGuard) linksection(call_text) Poll {
         const cs = call_section(.zero_guarded_poll);
         defer leave_section(cs);
-        const full = tx_fifo_full();
+        const full = fifo_full();
         if (!self.current()) return .reset_seen;
         return if (full) .full else .ready;
     }
@@ -1690,7 +1724,7 @@ const TransferGuard = struct {
     noinline fn timeout_guarded(self: *TransferGuard) linksection(call_text) bool {
         const cs = call_section(.zero_guarded_timeout);
         defer leave_section(cs);
-        const full = tx_fifo_full();
+        const full = fifo_full();
         if (!self.current()) return false;
         if (!full) return true;
         if (!self.panic_mode) clear_interrupts(token);
@@ -1810,7 +1844,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
         fn begin_hold() linksection(call_text) void {
             state.host_stalled = false;
             if (!hold_enabled) return;
-            const full_since = if (tx_fifo_full()) tx_clock.get_time_since_boot() else null;
+            const full_since = if (fifo_full()) tx_clock.get_time_since_boot() else null;
             hold.phase = .{ .probe = full_since };
             hold.boot = false;
             hold.polled_at = null;
@@ -2338,7 +2372,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
 
             var sample: ServiceSample = undefined;
             sample_service(&sample);
-            const full = tx_fifo_full();
+            const full = fifo_full();
             const now = service_now();
             const new_hold = sample.hold_request.mark != body_hold_mark;
             body_hold_mark = sample.hold_request.mark;
@@ -2382,7 +2416,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             if (int_raw() & reset == 0) return false;
             fold_sampled_reset();
             hold.applied_reset_count = bus_reset.count;
-            service_hold(tx_fifo_full(), now);
+            service_hold(fifo_full(), now);
             return true;
         }
 
@@ -2399,7 +2433,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
         }
 
         fn service_recommit(now: Absolute) bool {
-            if (!tx_fifo_full()) {
+            if (!fifo_full()) {
                 set_service_pend(true);
                 return false;
             }
@@ -2906,7 +2940,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             var since = tx_clock.get_time_since_boot_for_panic();
             const deadline = time.deadline_from(since, limit);
             while (true) {
-                const full = tx_fifo_full();
+                const full = fifo_full();
                 const now = tx_clock.get_time_since_boot_for_panic();
                 // Reset can make DATA_FREE rise without host delivery.
                 if (int_raw() & reset != 0) return;
@@ -2921,7 +2955,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
                     if (deadline.is_reached_by(tx_clock.get_time_since_boot_for_panic())) return;
                     // The host can drain EP1 during the clock reads. A drain
                     // goes back through the delivery path, not recovery.
-                    const still_full = tx_fifo_full();
+                    const still_full = fifo_full();
                     if (int_raw() & reset != 0) return;
                     if (!still_full) continue;
                     release_stuck_tx();
@@ -2949,7 +2983,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             }
             defer state.release();
             fold_reset_latch();
-            if (state.host_stalled and tx_fifo_full()) {
+            if (state.host_stalled and fifo_full()) {
                 record_drop(sequence);
                 return;
             }
@@ -2973,7 +3007,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             const polled = int_raw() & token != 0;
             if (polled and pending()) clear_interrupts(token);
             const needs_sample = pending() or (hold.phase == .probe and hold.phase.probe != null);
-            const full = needs_sample and tx_fifo_full();
+            const full = needs_sample and fifo_full();
             if (fold_reset()) return null;
             const now = tx_clock.get_time_since_boot();
             switch (hold.phase) {
@@ -2998,7 +3032,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
                     if (!ready) {
                         if (polled) observed_token(now);
                         if (retry_due(last, now) and retry_pending(now, deadline)) {
-                            ready = !tx_fifo_full();
+                            ready = !fifo_full();
                             if (fold_reset()) return null;
                         }
                     }
@@ -3028,7 +3062,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
                     break :blk switch (wait) {
                         .probe => switch (hold.phase) {
                             .probe => int_raw() & token == 0,
-                            .probe_pending => tx_fifo_full(),
+                            .probe_pending => fifo_full(),
                             else => false,
                         },
                         .settle => |until| hold.phase == .settling and !until.is_reached_by(tx_clock.get_time_since_boot()),
@@ -3055,7 +3089,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
                 const work = hold.inflight != null or
                     (!finish_only and (hold.lines != 0 or (allow_report and state.dropped_lines != 0)));
                 if (!work) return;
-                const full = tx_fifo_full();
+                const full = fifo_full();
                 const now = tx_clock.get_time_since_boot();
                 _ = fold_reset();
                 if (count != hold.applied_reset_count) {
@@ -3084,7 +3118,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
         noinline fn recover_timeout(count: u32, comptime source: TimeoutSource, deadline: Deadline) void {
             const cs = log_interrupt.enter_critical_section();
             defer cs.leave();
-            const full = source == .replay and tx_fifo_full();
+            const full = source == .replay and fifo_full();
             const can_recover = full and !deadline_reached(deadline);
             _ = fold_reset();
             if (count != hold.applied_reset_count or hold.phase == .probe) {
@@ -3109,7 +3143,74 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             if (!panic_mode and !raw_granted()) @panic("USB Serial/JTAG raw TX requires lock_tx");
         }
 
+        inline fn may_poll_tx() bool {
+            if (panic_mode) return false;
+            if (!hold_enabled) return true;
+            if (service_active) return @as(*volatile bool, &irq_state.raw_granted).* and
+                !@as(*volatile bool, &requests.hold.detached).*;
+            return raw_claim;
+        }
+
+        fn raw_full() linksection(call_text) bool {
+            if (!fifo_full()) return false;
+            if (!may_poll_tx()) return true;
+            const granted = hold_enabled and service_active;
+            var stamp = false;
+            while (true) {
+                const now = raw_poll_now();
+                const result = if (granted) recover_poll(now, stamp, true) else call_raw_poll(now, stamp);
+                // Preemption can make the decision sample older than WR_DONE.
+                // Only a release needs a second pass to start the retry timer.
+                if (result != .released) return stamp or result == .full;
+                stamp = true;
+            }
+        }
+
+        const PollResult = enum { room, full, released };
+
+        noinline fn call_raw_poll(now: ?Absolute, stamp: bool) linksection(call_text) PollResult {
+            const cs = call_section(.zero_raw_recover);
+            defer leave_section(cs);
+            return recover_poll(now, stamp, false);
+        }
+
+        inline fn recover_poll(now: ?Absolute, stamp: bool, comptime in_service: bool) PollResult {
+            // Reset can drain EP1 without ending the grant. A newer writer's
+            // timestamp must also win over a sample taken before preemption.
+            if (!fifo_full()) return .room;
+            if (!may_poll_tx() or (hold_enabled and service_active != in_service)) return .full;
+            if (if (host_test) !test_host.pads_enabled else USB_SERIAL_JTAG.CONF0.read().USB_PAD_ENABLE == 0)
+                return .full;
+
+            if (stamp) {
+                if (!boot_tx_checked or raw_retry_since != null) return .full;
+                raw_retry_since = now;
+                if (in_service) return .full;
+                // Unlock can stamp a probe. Pending phases require a stamp,
+                // so on a missed sample they read the clock under the held mask.
+                if (hold_enabled and now == null and hold.phase == .probe) {
+                    hold.phase.probe = null;
+                    hold.polled_at = null;
+                } else {
+                    note_raw_commit(now);
+                }
+                return .full;
+            }
+            if (raw_retry_since) |since| {
+                const sample = now orelse return .full;
+                if (sample.to_us() -| since.to_us() < probe_retry_interval.to_us()) return .full;
+            } else if (boot_tx_checked) {
+                raw_retry_since = now;
+                return .full;
+            }
+            boot_tx_checked = true;
+            if (!in_service) prepare_raw_commit();
+            release_stuck_tx();
+            return .released;
+        }
+
         fn raw_flush() void {
+            boot_tx_checked = true;
             if (hold_enabled and service_active) {
                 require_service_grant();
                 return fifo_flush();
@@ -3123,14 +3224,12 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             check_raw();
             prepare_raw_commit();
             fifo_flush();
-            note_raw_commit();
+            note_raw_commit(null);
         }
 
         fn raw_write(byte: u8) void {
-            if (!hold_enabled) {
-                fifo_write(byte);
-                return;
-            }
+            boot_tx_checked = true;
+            if (!hold_enabled) return fifo_write(byte);
             if (service_active) {
                 require_service_grant();
                 return fifo_write(byte);
@@ -3142,18 +3241,18 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             // byte cursor, so detect that boundary from the FIFO becoming full.
             prepare_raw_commit();
             fifo_write(byte);
-            if (!panic_mode and (hold.phase == .probe or pending()) and tx_fifo_full())
-                note_raw_commit();
+            if (!panic_mode and (hold.phase == .probe or pending()) and fifo_full())
+                note_raw_commit(null);
         }
 
         // Called after a raw commit while the write and its state change are
         // still protected. Preserve the hold's blind-retry budget.
-        fn note_raw_commit() void {
+        fn note_raw_commit(sample: ?Absolute) void {
             if (!hold_enabled or service_active or panic_mode) return;
             switch (hold.phase) {
-                .probe => hold.phase.probe = tx_clock.get_time_since_boot(),
-                .probe_pending => hold.phase.probe_pending = tx_clock.get_time_since_boot(),
-                .tx_pending => hold.phase.tx_pending = tx_clock.get_time_since_boot(),
+                .probe => hold.phase.probe = sample orelse tx_clock.get_time_since_boot(),
+                .probe_pending => hold.phase.probe_pending = sample orelse tx_clock.get_time_since_boot(),
+                .tx_pending => hold.phase.tx_pending = sample orelse tx_clock.get_time_since_boot(),
                 .draining => unreachable,
                 .settling, .inactive, .idle => return,
             }
@@ -3243,7 +3342,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
                 check_raw();
                 raw_claim = false;
                 _ = fold_reset();
-                if (hold.phase == .probe and hold.phase.probe == null and tx_fifo_full())
+                if (hold.phase == .probe and hold.phase.probe == null and fifo_full())
                     hold.phase.probe = tx_clock.get_time_since_boot();
             }
             release();
@@ -3327,7 +3426,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
         noinline fn drop_if_stalled(guard: *const TransferGuard, sequence: Sequence) linksection(call_text) bool {
             const cs = call_section(.zero_stalled);
             defer leave_section(cs);
-            if (!state.host_stalled or !tx_fifo_full()) return false;
+            if (!state.host_stalled or !fifo_full()) return false;
             if (guard.current()) {
                 if (!panic_mode) clear_interrupts(token);
                 release_stuck_tx();
@@ -3547,9 +3646,14 @@ test "logger strings crossing the line buffer keep their fields" {
     }
 }
 
+// Host tests exercise both logger configurations against the same FIFO.
+var test_held_tx = false;
+
 fn reset_test_logger() void {
+    test_held_tx = false;
     if (record_sleep_usb) microzig.usb_sleep_trace.active = false;
     test_host.reset();
+    raw_retry_since = null;
     bus_reset.count = 0;
     bus_reset.attach_mark = 0;
     logger.hold = .{};
@@ -3571,8 +3675,10 @@ const HeldTestLogger = Logger(256, null);
 const test_reattach_interval_us = 100_000;
 
 fn reset_held_test_logger() void {
+    test_held_tx = true;
     if (record_sleep_usb) microzig.usb_sleep_trace.active = false;
     test_host.reset();
+    raw_retry_since = null;
     bus_reset.count = 0;
     bus_reset.attach_mark = 0;
     HeldTestLogger.service_active = false;
@@ -8382,4 +8488,198 @@ test "primary ownership guard precedes every owned USB boundary" {
             guarded += 1;
     }
     try std.testing.expectEqual(entries.len, guarded);
+}
+
+test "raw poll with room only samples status in every mode" {
+    for (0..3) |mode| {
+        if (mode == 0) reset_test_logger() else reset_held_test_logger();
+        if (mode == 2) init_interrupt();
+        if (mode != 0) try HeldTestLogger.lock_tx(test_deadline(5));
+        defer if (mode != 0) HeldTestLogger.unlock_tx();
+        const masks = test_host.mask_entries;
+        const reads = test_host.status_reads;
+        const now = test_host.clock_us();
+        try std.testing.expect(!tx_fifo_full());
+        try std.testing.expectEqual(masks, test_host.mask_entries);
+        try std.testing.expectEqual(reads + 1, test_host.status_reads);
+        try std.testing.expectEqual(now, test_host.clock_us());
+    }
+}
+
+test "service raw poll releases a full FIFO without a logger mask" {
+    reset_held_test_logger();
+    test_host.frames = false;
+    init_interrupt();
+    try HeldTestLogger.lock_tx(test_deadline(5));
+    defer HeldTestLogger.unlock_tx();
+    test_host.stuck_at_boot = true;
+    const masks = test_host.mask_entries;
+    try std.testing.expect(tx_fifo_full());
+    try std.testing.expectEqual(masks, test_host.mask_entries);
+    try std.testing.expectEqual(1, test_host.wr_done_writes);
+}
+
+test "raw poll rechecks the FIFO, pads, retry stamp and service grant after preemption" {
+    const Hook = struct {
+        fn detach() void {
+            test_host.pads_enabled = false;
+        }
+        fn withdraw() void {
+            HeldTestLogger.irq_state.raw_granted = false;
+        }
+        fn retry() void {
+            raw_retry_since = .from_us(test_host.clock_us() + 20);
+        }
+    };
+    for ([_]*const fn () void{ test_host.bus_reset, Hook.detach, Hook.retry, Hook.withdraw }) |hook| {
+        reset_held_test_logger();
+        test_host.frames = false;
+        init_interrupt();
+        try HeldTestLogger.lock_tx(test_deadline(5));
+        defer if (HeldTestLogger.irq_state.raw_granted) HeldTestLogger.unlock_tx();
+        test_host.stuck_at_boot = true;
+        test_host.preemption = .{ .at_us = test_host.clock_us() + 1, .run = hook };
+        _ = tx_fifo_full();
+        try std.testing.expect(test_host.preemption == null);
+        try std.testing.expectEqual(0, test_host.wr_done_writes);
+    }
+}
+
+test "terminating empty raw flush starts its own retry interval" {
+    for ([_]bool{ false, true }) |service| {
+        reset_held_test_logger();
+        test_host.frames = false;
+        if (service) init_interrupt();
+        try HeldTestLogger.lock_tx(test_deadline(5));
+        defer HeldTestLogger.unlock_tx();
+
+        test_host.set_reading(false);
+        for (0..64) |_| HeldTestLogger.raw_write('x');
+        try std.testing.expect(tx_fifo_full());
+        test_host.advance(500_000);
+        test_host.set_reading(true);
+        try std.testing.expect(!tx_fifo_full());
+
+        test_host.set_reading(false);
+        HeldTestLogger.raw_flush();
+        try std.testing.expect(tx_fifo_full());
+        try std.testing.expectEqual(0, test_host.recommits);
+        test_host.advance(499_989);
+        try std.testing.expect(tx_fifo_full());
+        try std.testing.expectEqual(0, test_host.recommits);
+        test_host.advance(1);
+        try std.testing.expect(tx_fifo_full());
+        try std.testing.expectEqual(1, test_host.recommits);
+    }
+}
+
+test "held logging retries from raw WR_DONE after preemption" {
+    const start = Absolute.from_us(0);
+    for ([_]HeldTestLogger.HoldPhase{ .{ .probe = null }, .{ .probe_pending = start }, .{ .tx_pending = start } }) |phase| {
+        reset_held_test_logger();
+        test_host.frames = false;
+        test_host.set_reading(false);
+        try HeldTestLogger.lock_tx(test_deadline(5));
+        HeldTestLogger.hold.phase = phase;
+        test_host.stuck_at_boot = true;
+        test_host.enumerating = true;
+        test_host.preemption = .{ .at_us = test_host.clock_us() + 1, .run = struct {
+            fn delay() void {
+                test_host.advance(100_000);
+            }
+        }.delay };
+        try std.testing.expect(tx_fifo_full());
+        HeldTestLogger.unlock_tx();
+        try std.testing.expect(test_host.preemption == null);
+        test_host.advance(450_000);
+        HeldTestLogger.log(.info, .default, "EARLY", .{});
+        try std.testing.expectEqual(1, test_host.wr_done_writes);
+        test_host.advance(50_000);
+        HeldTestLogger.log(.info, .default, "DUE", .{});
+        try std.testing.expectEqual(2, test_host.wr_done_writes);
+    }
+}
+
+test "preemption before WR_DONE cannot shorten the raw retry interval" {
+    reset_test_logger();
+    boot_tx_checked = false;
+    test_host.stuck_at_boot = true;
+    test_host.enumerating = true;
+    test_host.preemption = .{ .at_us = 1, .run = struct {
+        fn delay() void {
+            test_host.advance(100_000);
+        }
+    }.delay };
+    try std.testing.expect(tx_fifo_full());
+    test_host.advance(450_000);
+    try std.testing.expect(tx_fifo_full());
+    try std.testing.expectEqual(1, test_host.wr_done_writes);
+}
+
+test "raw poller releases a boot stall and retries through enumeration" {
+    reset_test_logger();
+    boot_tx_checked = false;
+    test_host.stuck_at_boot = true;
+    test_host.enumerating = true;
+    try std.testing.expect(tx_fifo_full());
+    try std.testing.expectEqual(1, test_host.wr_done_writes);
+    test_host.enumerating = false;
+    test_host.advance(499_989);
+    try std.testing.expect(tx_fifo_full());
+    try std.testing.expectEqual(1, test_host.wr_done_writes);
+    test_host.advance(1);
+    _ = tx_fifo_full();
+    try std.testing.expectEqual(2, test_host.wr_done_writes);
+    try std.testing.expect(!tx_fifo_full());
+    test_host.set_reading(false);
+    for ("RAW") |byte| tx_fifo_write(byte);
+    tx_fifo_flush();
+    try std.testing.expect(tx_fifo_full());
+    test_host.advance(500_000);
+    try std.testing.expect(tx_fifo_full());
+    try std.testing.expectEqual(2, test_host.recommits);
+    test_host.set_reading(true);
+    test_host.advance(1);
+    try std.testing.expectEqualStrings("RAW", test_host.output());
+}
+
+test "held raw poller releases a boot stall only under a grant" {
+    for ([_]bool{ false, true }) |service| {
+        reset_held_test_logger();
+        test_host.frames = false;
+        if (service) init_interrupt();
+        test_host.stuck_at_boot = true;
+        try std.testing.expect(tx_fifo_full());
+        try std.testing.expectEqual(0, test_host.wr_done_writes);
+        try std.testing.expect(!boot_tx_checked);
+        try HeldTestLogger.lock_tx(test_deadline(5));
+        defer HeldTestLogger.unlock_tx();
+        _ = tx_fifo_full();
+        try std.testing.expect(boot_tx_checked);
+        try std.testing.expect(!tx_fifo_full());
+        for ("RAW") |byte| HeldTestLogger.raw_write(byte);
+        HeldTestLogger.raw_flush();
+        try std.testing.expectEqualStrings("RAW", test_host.output());
+    }
+}
+
+test "raw boot release needs no clock and retries from the first valid sample" {
+    reset_test_logger();
+    boot_tx_checked = false;
+    test_host.stuck_at_boot = true;
+    test_host.enumerating = true;
+    test_host.never_latches = true;
+    defer test_host.never_latches = false;
+    try std.testing.expect(tx_fifo_full());
+    try std.testing.expectEqual(1, test_host.wr_done_writes);
+    test_host.advance(500_000);
+    try std.testing.expect(tx_fifo_full());
+    test_host.never_latches = false;
+    test_host.enumerating = false;
+    try std.testing.expect(tx_fifo_full());
+    try std.testing.expectEqual(1, test_host.wr_done_writes);
+    test_host.advance(500_000);
+    _ = tx_fifo_full();
+    try std.testing.expectEqual(2, test_host.wr_done_writes);
+    try std.testing.expect(!tx_fifo_full());
 }

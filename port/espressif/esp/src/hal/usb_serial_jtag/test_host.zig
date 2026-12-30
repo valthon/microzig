@@ -75,6 +75,7 @@ pub var stuck_at_boot = false;
 pub var enumerating = false;
 pub var bus_reset_at_us: ?u64 = null;
 pub var fifo_accesses: usize = 0;
+pub var mask_entries: usize = 0;
 pub var status_reads: usize = 0;
 pub var byte_writes: usize = 0;
 pub var wr_done_writes: usize = 0;
@@ -125,6 +126,7 @@ pub fn reset() void {
     enumerating = false;
     bus_reset_at_us = null;
     fifo_accesses = 0;
+    mask_entries = 0;
     status_reads = 0;
     byte_writes = 0;
     wr_done_writes = 0;
@@ -335,6 +337,7 @@ pub const interrupt = struct {
         }
     };
     pub fn enter_critical_section() CriticalSection {
+        mask_entries += 1;
         critical_depth += 1;
         return .{};
     }

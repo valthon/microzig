@@ -164,7 +164,9 @@ fn send_report(report: []const u8) usize {
     var offset: usize = 0;
     for (0..diagnostic_poll_limit) |_| {
         if (offset == report.len) return offset;
-        if (usb.tx_fifo_full()) continue;
+        // tx_fifo_full() reads SYSTIMER, which this image checks, and would
+        // stretch the poll limit.
+        if (microzig.chip.peripherals.USB_DEVICE.EP1_CONF.read().SERIAL_IN_EP_DATA_FREE == 0) continue;
         const packet = report[offset..][0..@min(64, report.len - offset)];
         for (packet) |byte| usb.tx_fifo_write(byte);
         if (packet.len < 64) usb.tx_fifo_flush();

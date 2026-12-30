@@ -234,6 +234,15 @@ pub const State = struct {
         fail();
     }
 
+    /// A missed snapshot defers optional work without failing the shared clock.
+    pub inline fn try_read_extended(self: *State, comptime interrupt: type, io: anytype) ?u64 {
+        var result: u64 = 0;
+        if (@call(.always_inline, extended_synthetic, .{ self, interrupt, &result })) return result;
+        const value = try_read(io) catch return null;
+        _ = @call(.always_inline, extended_finish, .{ self, interrupt, true, value, false, &result });
+        return result;
+    }
+
     /// Caller owns the mask. Attempt one latch pair. On failure the caller
     /// must release its mask before using the regular clock read.
     pub inline fn try_read_extended_masked(self: *State, stats: anytype, io: anytype, out: *u64) bool {

@@ -613,8 +613,10 @@ tokens NAKed, so a writer that only waits for DATA_FREE never sends again.
 On a C6 booted by the RTC watchdog it read 0 before `hal.init` in 30 of 68 boots, and one
 WR_DONE let the host read the buffer and set DATA_FREE again. Repeating
 WR_DONE on a flushed packet the host had not read changed neither the
-delivered log nor its order (C6, 24 runs). The driver can re-commit a still-full
-buffer on a stall or before the first write after boot. When a caller-supplied
+delivered log nor its order (C6, 24 runs). The logger, `write_blocking`, `Writer`
+and raw `tx_fifo_full()` share the boot check. An authorized raw poll releases
+a full buffer on that check and retries every 500 ms while it stays full,
+so recovery can continue through host enumeration. When a caller-supplied
 TX deadline expires, the next authorized writer checks for a full buffer and
 can re-commit within its own deadline. A host that reads the buffer between the
 DATA_FREE read and WR_DONE receives a zero-length packet, which CDC ACM

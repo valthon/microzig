@@ -2,6 +2,15 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const usb_serial_jtag = microzig.hal.usb_serial_jtag;
+const Port = struct {
+    // The driver's tx_fifo_full() times its recovery with SYSTIMER.
+    // C3 TRM v1.4 register 30.6 and C6 TRM v1.2 register 32.2.
+    fn tx_fifo_full() bool {
+        return microzig.chip.peripherals.USB_DEVICE.EP1_CONF.read().SERIAL_IN_EP_DATA_FREE == 0;
+    }
+    const tx_fifo_write = usb_serial_jtag.tx_fifo_write;
+    const tx_fifo_flush = usb_serial_jtag.tx_fifo_flush;
+};
 var boot_tx_checked = false;
 
 // The caller owns USB TX. Share one poll budget across all packets in a line,
@@ -14,7 +23,7 @@ pub fn log(comptime name: []const u8, comptime format: []const u8, args: anytype
         ("\r\nSELFTEST " ++ name ++ " report: FAIL formatting overflow\r\n");
     if (microzig.options.hal.usb_serial_jtag_log_hold_size != 0)
         @compileError("clock-independent USB diagnostics require logger holding disabled");
-    write_line(usb_serial_jtag, &boot_tx_checked, line);
+    write_line(Port, &boot_tx_checked, line);
 }
 
 fn write_line(comptime usb: type, checked: *bool, line: []const u8) void {
