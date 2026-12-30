@@ -233,6 +233,11 @@ pub const Unit = enum(u1) {
         return read_states[@backingInt(self)].read_extended(microzig.interrupt, clock_io(self), fail orelse fail_snapshot(self), false, true);
     }
 
+    pub inline fn try_read_extended_resident(comptime self: Unit) ?u64 {
+        @import("primary_guard.zig").require_primary();
+        return read_states[@backingInt(self)].try_read_extended(microzig.interrupt, clock_io(self));
+    }
+
     /// Short snapshot attempt for a deadline whose final check must share
     /// the caller's critical section with the action it guards.
     pub inline fn try_read_extended_masked(comptime self: Unit, stats: anytype, out: *u64) bool {

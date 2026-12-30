@@ -912,11 +912,10 @@ fn add_scheduler_roots(arena: std.mem.Allocator, image: Image, roots: *std.Array
 
 fn add_usj_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize, mode: Mode) !void {
     const service = [_][]const u8{
-        "service_now",  "producer_claim",  "producer_space",    "producer_publish",
-        "service_owed", "request_raw",     "raw_status",        "release_raw",
-        "raw_granted",  "sample_service",  "retire_shared",     "line_progress",
-        "apply_raw",    "publish_service", "service_note_host", "publish_hold",
-        "pend",
+        "raw_poll_now",      "service_now",   "producer_claim", "producer_space", "producer_publish",
+        "service_owed",      "request_raw",   "raw_status",     "release_raw",    "raw_granted",
+        "sample_service",    "retire_shared", "line_progress",  "apply_raw",      "publish_service",
+        "service_note_host", "publish_hold",  "pend",
     };
     const zero = [_][]const u8{
         "service_now",            "fold_call_reset", "call_note_host",          "recover_raw",
@@ -924,7 +923,8 @@ fn add_usj_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(S
         "timeout_guarded",        "start_hold_zero", "mark_dropped",            "release",
         "call_raw_flush",         "try_claim",       "claim_log",               "drop_if_stalled",
         "confirm_guarded_report", "finish_log",      "sample_disconnect",       "prepare_zero",
-        "drop_pads",              "attach_zero",     "restore_zero_interrupts",
+        "drop_pads",              "attach_zero",     "restore_zero_interrupts", "call_raw_poll",
+        "raw_poll_now",
     };
     const required: []const []const u8 = switch (mode) {
         .usj => &service,
@@ -1124,13 +1124,13 @@ const shared_maskers = [_][]const u8{
 
 // Call-driven holding fallback, including C3 destructive re-enumeration.
 const held_maskers = [_][]const u8{
-    "fold_call_reset",        "reset_pads_held",          "attach_held",        "call_note_host",      "reconnect_held",
-    "recover_raw",            "recover_held_raw_at_boot", "commit_held_packet", "check_held_raw",      "commit_guarded",
-    "poll_guarded",           "timeout_guarded",          "start_hold_held",    "reserve_call_driven", "end_call_driven",
-    "count_dropped",          "mark_dropped",             "append_line",        "compact",             "release",
-    "wait_for_hold_step",     "replay",                   "recover_timeout",    "call_raw_flush",      "try_claim",
-    "lock_tx_held",           "unlock_tx_held",           "flush_held",         "claim_log",           "drop_if_stalled",
-    "confirm_guarded_report", "finish_log",               "check_radio_idle",
+    "fold_call_reset", "reset_pads_held",        "attach_held",              "call_note_host",     "reconnect_held",
+    "call_raw_poll",   "recover_raw",            "recover_held_raw_at_boot", "commit_held_packet", "check_held_raw",
+    "commit_guarded",  "poll_guarded",           "timeout_guarded",          "start_hold_held",    "reserve_call_driven",
+    "end_call_driven", "count_dropped",          "mark_dropped",             "append_line",        "compact",
+    "release",         "wait_for_hold_step",     "replay",                   "recover_timeout",    "call_raw_flush",
+    "try_claim",       "lock_tx_held",           "unlock_tx_held",           "flush_held",         "claim_log",
+    "drop_if_stalled", "confirm_guarded_report", "finish_log",               "check_radio_idle",
 };
 
 fn in_ram_text(image: Image, function: Symbol) bool {

@@ -327,10 +327,14 @@ fn report_metrics(action_resets: u32) void {
             _ = reply("COMPLETE flush=timeout", .{});
             return;
         };
+        _ = usj.tx_fifo_full();
         usj.tx_fifo_flush();
         usj.unlock_tx();
     }
-    if (zero_hold) _ = usj.wait_for_host(.from_ms(3), null);
+    if (zero_hold) {
+        _ = usj.wait_for_host(.from_ms(3), null);
+        _ = usj.tx_fifo_full();
+    }
     if (measure_timing) {
         measure_masks();
 

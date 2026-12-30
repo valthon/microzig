@@ -129,6 +129,18 @@ Loss reports give an upper bound on lost or truncated lines.
   Core has no HAL shutdown hook. A host can discard bytes consumed before detach. [#42](https://github.com/valthon/microzig/issues/42)
 - A raw grant is available at an attached unit boundary, including across reset. With holding
   enabled, `tx_fifo_write`, `tx_fifo_flush` and standalone `Writer` need a grant from `lock_tx`.
+  Without that grant, `tx_fifo_full` only reads status. An authorized raw poll shares
+  the logger and blocking writers’ boot check. A poll with room reads only EP1 status.
+  A raw byte starts or continues a new packet and clears the previous retry stamp.
+  On full, the owner samples the extended clock at the caller's interrupt level, then
+  rechecks FIFO status, ownership, attachment and the current retry stamp. Reset
+  preserves the grant but can free EP1. A newer stamp defers recovery. The first
+  boot release issues WR_DONE even if the latch fails. A release takes a second
+  clock sample after WR_DONE, then repeats the same checks to stamp a still-full
+  FIFO without issuing another write. If that sample fails, the next valid
+  sample starts the interval. Retries are at least 500 ms apart while full.
+  After a free poll, write at most
+  64 bytes and flush before polling again. Byte 64 commits automatically.
   `write_blocking` acquires its own grant and checks the deadline before service-mode packet
   writes. Serialize raw users across detach. C3 reenumeration allows service logs to queue.
   Call-driven detach reserves its mode through attach. Call-driven and zero-hold callers quiesce logging.
@@ -261,13 +273,15 @@ clock guard.
 | Adjacent global sections | Separate intervals on a chip where the adjacency probe passes. A chip where it fails is an [open question](#open-questions). |
 | Trap entry and exit around each handler run | Masked, straight-line, in RAM, shared with every handler. Not instrumented. The co-run includes every interrupt-serviced logging trial in the latency verdict, including trials whose radio IRQ lands after a trap mask and sees the body inactive. |
 | The body, any length, including its SYSTIMER poll | No mask. It delays thread level, RTOS dispatch and other lowest-priority handlers by one run plus preempting handlers. Reported, not budgeted. |
-| Raw packet writes under a grant | No mask from the logger. |
+| Raw packet writes and FIFO polls under a service grant | No mask from the logger around the poll or recovery. The grant excludes the body and detach. A full poll uses the resident clock's two RAM state sections. |
 | C3 destructive `Reenumeration` | The detach reset pulse and pad writes, and the attach section around the attachment mark, CONF0 write and hold request, are outside the service co-run budget. The zero-hold self-test checks both sections and counts the nested hold request separately. |
 | A caller's own mask | The caller's. `Disconnect` holds it through the pad hold and the reset wait, and a clock read under it polls masked. Logger sites nested in it are counted apart. Not budgeted. |
 
 | Interval outside service mode | Bound |
 | --- | --- |
 | Call-driven step | One global mask around a packet stage with its per-byte reset checks and its `hal.time` reads, whose poll is then masked ([ESP shared registers](esp-shared-registers.md#entry-points)). Not bounded by this design. |
+| Call-driven hold, full raw poll | After the clock sample, one fallback mask per pass in flash protects the recheck, token clear, possible WR_DONE and phase update. If the sample failed, unlock can stamp a probe. Pending phases read the clock under this mask and share the call-driven step budget. |
+| Zero hold, full raw poll | After the resident clock read, one straight-line RAM section per pass at `zero_raw_recover` rechecks status, pads and retry state and issues at most one WR_DONE. No latch poll or packet copy under this mask. |
 | Zero hold, guarded log | The logger's writer claim excludes other log calls. The global mask spans the reset checks and at most a FIFO packet of writes so fatal takeover cannot inherit a partial packet. Readiness and timeout rechecks use separate sections. The guarded deadline poll runs at the caller's interrupt level. |
 | Zero hold, raw TX | The application serializes raw writers and the logger. The mask covers the final deadline check and at most a FIFO packet of writes. Boot recovery keeps the FIFO-full sample, deadline check, boot flag and possible recommit together. A finite deadline gets a short, bounded latch attempt in the section. If it cannot sample the counter, the caller reads the clock and checks the deadline before retrying at the caller's interrupt level. The zero-hold self-test reports retries, VALID poll exhaustion and the largest successful VALID poll count. |
 | Zero hold, clock | The shared extended clock used by the logger, `hal.time` and fatal diagnostics updates the timeline in RAM. The self-test measures the synthetic check and timeline finish as separate sites. The full snapshot handshake runs at the caller's interrupt level. |
