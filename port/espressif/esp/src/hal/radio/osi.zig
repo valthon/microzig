@@ -2022,8 +2022,7 @@ pub fn slowclk_cal_get() callconv(.c) u32 {
         .esp32_s31 => @compileError("hal.radio is not ported to ESP32-S31"),
         .esp32_p4 => @compileError("hal.radio is not ported to ESP32-P4"),
         .esp32_h2 => @compileError("osi is not ported to ESP32-H2"),
-        .esp32_c3 => 28639,
-        .esp32_c6 => clocks_c6.slowclk_cal(),
+        .esp32_c3, .esp32_c6 => @import("../clocks/radio_slow_clock.zig").wifi_period(),
     };
 }
 

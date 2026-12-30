@@ -223,6 +223,8 @@ inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool
             defer clocks_c6.set_radio_calibrating(false);
             try clocks_c6.calibrate_slow_clock();
         }
+    } else if (compatibility.chip == .esp32_c3) {
+        _ = try @import("clocks/radio_slow_clock.zig").calibrate();
     }
 
     if (pair_selected) {
@@ -444,6 +446,7 @@ fn enable_wifi_power_domain_and_init_clocks_c3() void {
     });
 
     shared.update(shared.VolatileWord{ .ptr = &APB_CTRL.WIFI_CLK_EN.raw }, wifi_bt_sdio_clk, system_wifi_clk_en);
+    @import("clocks/rc_slow.zig").select_for_c3_radio(peripherals.SYSTEM);
 }
 
 pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
