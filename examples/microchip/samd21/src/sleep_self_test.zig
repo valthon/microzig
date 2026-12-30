@@ -36,6 +36,7 @@ pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
     .interrupts = .{
+        .HardFault = self_test.hard_fault,
         .USB = self_test.usb_interrupt,
         .RTC = .{ .c = rtc.interrupt },
         .WDT = .{ .c = hal.watchdog.interrupt },

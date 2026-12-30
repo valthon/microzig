@@ -115,6 +115,30 @@ pub fn panic(message: []const u8, return_address: ?usize) noreturn {
     hal.watchdog.reset();
 }
 
+/// For `microzig_options.interrupts.HardFault`. Ends the test as a panic does, with the address of the instruction that
+/// failed.
+pub const hard_fault: microzig.interrupt.Handler = .{ .naked = enter_hard_fault };
+
+/// The CPU has put the registers of the interrupted code on the stack, its program counter as the seventh.
+fn enter_hard_fault() callconv(.naked) void {
+    asm volatile (
+        \\mrs r0, msp
+        \\ldr r0, [r0, #24]
+        \\bl %[handler]
+        :
+        : [handler] "s" (&on_hard_fault),
+    );
+}
+
+fn on_hard_fault(address: u32) callconv(.c) noreturn {
+    // The `panic` of the image can fail in the same way, which locks the CPU up until the watchdog resets it.
+    set_text(hard_fault_text);
+    trace.panic_address = address;
+    @import("root").panic.call(hard_fault_text, address);
+}
+
+const hard_fault_text = "hard fault";
+
 /// Ends the test as a hang would, with `reason` as the text. `leave` runs before the reset.
 pub fn abort(reason: []const u8, leave: *const fn () void) noreturn {
     set_text(reason);

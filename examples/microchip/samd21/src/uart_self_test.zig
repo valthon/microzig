@@ -11,6 +11,7 @@ pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
     .interrupts = .{
+        .HardFault = self_test.hard_fault,
         .DMAC = .{ .c = hal.dmac.interrupt },
         .SERCOM0 = .{ .c = Fast.interrupt },
         .SERCOM4 = .{ .c = Plain.interrupt },

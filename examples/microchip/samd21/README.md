@@ -1662,6 +1662,6 @@ record instead:
 | 0x08 | Test: the magic bytes of the record that the test would have written |
 | 0x0C | Step, in the order of `Step` in the source file of that test, from 0 for startup |
 | 0x10 | PM.RCAUSE |
-| 0x14 | Return address of a panic, otherwise zero |
-| 0x18 | Start of the panic message, `the watchdog does not run`, or `aborted by host`, zero-filled. The flash chip's test puts a note before it |
+| 0x14 | Return address of a panic, or address of the instruction that raised a hard fault. Otherwise zero |
+| 0x18 | Start of the panic message, `hard fault`, `the watchdog does not run`, or `aborted by host`, zero-filled. The flash chip's test puts a note before it |
 | 0x3C | CRC-32/ISO-HDLC of bytes 0x00 through 0x3B |

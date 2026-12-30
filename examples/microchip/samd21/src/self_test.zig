@@ -24,6 +24,9 @@ pub const led: hal.gpio.Pin = .{ .port = .a, .number = 17 };
 /// Each test has this as its root `panic`, for a record of the message.
 pub const panic = std.debug.FullPanic(crash_report.panic);
 
+/// For `microzig_options.interrupts.HardFault` of each test, for a record of the instruction.
+pub const hard_fault = crash_report.hard_fault;
+
 /// For `microzig_options.interrupts.USB` of each test whose console mode is not `.off`.
 pub const usb_interrupt = usb_console.interrupt;
 
