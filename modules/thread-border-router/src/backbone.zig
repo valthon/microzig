@@ -1,5 +1,7 @@
 const std = @import("std");
 
+pub const grace_ms = 10_000;
+
 pub const Record = struct {
     admin_up: bool = false,
     carrier_up: bool = false,
@@ -13,7 +15,7 @@ pub const Record = struct {
     }
 
     pub fn expired(self: Record, now: u64) bool {
-        return self.losses != self.reset_loss and now -| self.lost_at >= 10_000;
+        return self.losses != self.reset_loss and now -| self.lost_at >= grace_ms;
     }
 
     // Record the new state before the caller resets lwIP. Address events

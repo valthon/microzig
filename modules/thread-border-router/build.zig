@@ -105,6 +105,7 @@ fn host_thread(b: *std.Build, router: *std.Build.Module, target: std.Build.Resol
     router.addOptions("test_options", options);
     const thread = add_thread(b, target, optimize, true, true, heap_kib, sample);
     router.addImport("openthread", thread.ot);
+    thread.ot.addCMacro("MICROZIG_NAT64_TEST", "1");
     thread.ot.addCSourceFile(.{ .file = b.path("test/netdata.c") });
     router.addImport("microzig", thread.microzig);
     router.addImport("sim", b.createModule(.{

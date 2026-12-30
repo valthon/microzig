@@ -79,7 +79,7 @@ pub fn transport_checksum(source: routes.Address, dest: routes.Address, data: []
     return ~@as(u16, @truncate(sum));
 }
 
-fn lookup_context(instance: ?*ot.otInstance, index: u32) ?*Router {
+pub fn lookup_context(instance: ?*ot.otInstance, index: u32) ?*Router {
     const raw = @import("ot_call.zig").call(openthread.border_router_context, .{instance.?}).* orelse return null;
     const router: *Router = @ptrCast(@alignCast(raw));
     return if (index == router.index) router else null;

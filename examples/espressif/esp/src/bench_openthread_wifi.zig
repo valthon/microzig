@@ -390,7 +390,7 @@ const Station = struct {
         {
             c.LOCK_TCPIP_CORE();
             defer c.UNLOCK_TCPIP_CORE();
-            echoes = .{ .id = echoes.id +% 1 };
+            echoes = .{ .id = if (openthread.nat64 and echoes.id == 49151) 0 else echoes.id +% 1 };
         }
         radio_base = measured.radio.coex_grant_counts().latches;
         since_us = now_us();

@@ -12,6 +12,8 @@ const Features = struct {
     cli: bool = false,
     border_router: bool = false,
     border_router_services: bool = false,
+    nat64: bool = false,
+    prefix_delegation: bool = false,
     discovery_proxy: bool = false,
     service_heap_kib: u8 = 0,
     max_children: u16 = 10,
@@ -37,6 +39,8 @@ pub fn build(b: *std.Build) void {
         .cli = b.option(bool, "cli", "Include OpenThread's command line") orelse false,
         .border_router = border_router,
         .border_router_services = b.option(bool, "border_router_services", "Build against the border router module's service sockets") orelse false,
+        .nat64 = b.option(bool, "nat64", "Translate IPv4 on the backbone") orelse border_router,
+        .prefix_delegation = b.option(bool, "prefix_delegation", "Request a DHCPv6 prefix") orelse border_router,
         .discovery_proxy = b.option(bool, "discovery_proxy", "Proxy DNS-SD discovery to infrastructure mDNS") orelse border_router,
         .service_heap_kib = b.option(u8, "service_heap_kib", "Override the OpenThread services heap size in KiB") orelse 0,
         .max_children = b.option(u16, "max_children", "Children a router can hold (default: 10)") orelse 10,
@@ -44,6 +48,7 @@ pub fn build(b: *std.Build) void {
         .csl = b.option(bool, "csl", "Coordinated sampled listening, which needs a radio with timed operations (default: on)") orelse true,
     };
 
+    if ((features.nat64 or features.prefix_delegation) and !border_router) @panic("nat64 and prefix_delegation require border_router");
     if (features.border_router and features.role != .ftd) @panic("border_router requires the FTD role");
     if (features.border_router_services and !border_router) @panic("border_router_services requires border_router");
     // Below 28 KiB no device can register: the border router keeps 24 KiB free for recovery and one update.
@@ -340,10 +345,48 @@ fn configure(
     if (features.cli) code.addCMacro("MICROZIG_OPENTHREAD_CLI", "1");
     code.addCMacro("MICROZIG_OPENTHREAD_CSL", if (features.csl) "1" else "0");
     if (features.border_router) code.addCMacro("MICROZIG_OPENTHREAD_BORDER_ROUTER", "1");
+    if (features.nat64) {
+        code.addCMacro("OPENTHREAD_CONFIG_NAT64_TRANSLATOR_ENABLE", "1");
+        code.addCMacro("OPENTHREAD_CONFIG_NAT64_BORDER_ROUTING_ENABLE", "1");
+        code.addCMacro("OPENTHREAD_CONFIG_NAT64_PORT_TRANSLATION_ENABLE", "1");
+        code.addCMacro("OPENTHREAD_CONFIG_NAT64_MAX_MAPPINGS", "32");
+    }
+    if (features.prefix_delegation) {
+        code.addCMacro("OPENTHREAD_CONFIG_BORDER_ROUTING_DHCP6_PD_ENABLE", "1");
+        code.addCMacro("OPENTHREAD_CONFIG_BORDER_ROUTING_DHCP6_PD_CLIENT_ENABLE", "1");
+    }
     code.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
     code.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
 
     var core_files = sources.core;
+    if (features.nat64) {
+        const draw = "        port = Random::NonCrypto::GenerateInClosedRange(kMinTranslationPort, kMaxTranslationPort);";
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "net/nat64_translator.cpp", &.{
+            .{ .old = "#include \"nat64_translator.hpp\"", .new =
+            \\#include "net/nat64_translator.hpp"
+            \\#ifdef MICROZIG_NAT64_TEST
+            \\extern "C" uint16_t thread_fixture_nat64_draw(uint16_t);
+            \\#endif
+            },
+            .{ .old = draw, .new = draw ++ "\n" ++
+                \\        static_assert(kMinTranslationPort == 49152 && kMaxTranslationPort == 65535, "NAT64 port ownership changed");
+                \\#ifdef MICROZIG_NAT64_TEST
+                \\        port = thread_fixture_nat64_draw(port);
+                \\#endif
+            },
+            // Flipping parity within a pair keeps the full draw range and cannot wrap 65535 to port zero.
+            .{ .old = "            port++;", .new = "            port ^= 1;" },
+        });
+    }
+    if (features.border_router) {
+        // Removing a border router uses empty exclusion data (null start and end).
+        // Find advances the pointer before checking the end of the range.
+        core_files = edit_core_source(b, code, sources.upstream, core_files, "thread/network_data_tlvs.cpp", &.{
+            .{ .old = "#include \"network_data_tlvs.hpp\"", .new = "#include \"thread/network_data_tlvs.hpp\"" },
+            before("    const NetworkDataTlv *tlv = NetworkDataTlv::Find(mStart, mEnd, aType);", "    if (mStart == mEnd) return nullptr;"),
+            before("    const NetworkDataTlv *tlv = NetworkDataTlv::Find(mStart, mEnd, aType, aStable);", "    if (mStart == mEnd) return nullptr;"),
+        });
+    }
     if (features.border_router_services) {
         // After a bind to ThreadInternal, the core skips platform close.
         core_files = edit_core_source(b, code, sources.upstream, core_files, "api/udp_api.cpp", &.{.{
@@ -1018,6 +1061,8 @@ fn configure_platform(
     options.addOption(bool, "csl", features.csl);
     options.addOption(bool, "border_router", features.border_router);
     options.addOption(bool, "border_router_services", features.border_router_services);
+    options.addOption(bool, "nat64", features.nat64);
+    options.addOption(bool, "prefix_delegation", features.prefix_delegation);
     options.addOption(bool, "sha256_block", features.sha256_block);
     options.addOption(bool, "p256_multiply", features.p256_multiply);
     module.addOptions("openthread_options", options);

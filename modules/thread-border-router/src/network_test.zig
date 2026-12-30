@@ -23,9 +23,15 @@ const Store = kv.Store(*Flash, openthread.settings.Key, openthread.settings.stor
 const Node = openthread.Node(.{ .Settings = Store });
 const second = 1_000_000;
 var now_ms: u32 = 0;
-var random: std.Random.DefaultPrng = .init(0xca6);
+var random: std.Random.DefaultPrng = .init(12);
 
+var port_seeds: []const u32 = &.{};
 export fn lwip_rand() u32 {
+    if (port_seeds.len != 0) {
+        const seed = port_seeds[0];
+        port_seeds = port_seeds[1..];
+        return seed;
+    }
     return random.random().int(u32);
 }
 
@@ -95,7 +101,7 @@ const Device = struct {
         defer scope.leave();
         var next = abi.otIp6GetUnicastAddresses(self.node.instance);
         while (next) |addr| : (next = addr.mNext) {
-            if (!addr.flags.mesh_local and !packet.link_local(addr.mAddress.mFields.m8)) return addr.mAddress.mFields.m8;
+            if (addr.flags.preferred and !addr.flags.mesh_local and !packet.link_local(addr.mAddress.mFields.m8)) return addr.mAddress.mFields.m8;
         }
         return null;
     }
@@ -120,6 +126,9 @@ const Lan = struct {
     advertised_ms: u32 = 0,
     core_wait_ms: u32 = 0,
     reject_advertisements: usize = 0,
+    translated: [64]u8 = @splat(0),
+    request: [256]u8 = @splat(0),
+    request_len: usize = 0,
     echo_len: u16 = 0,
     echo_data: [packet.mtu - 48]u8 = undefined,
     echo_replies: u32 = 0,
@@ -250,6 +259,7 @@ const Lan = struct {
         var bytes: [1500]u8 = undefined;
         const len = c.pbuf_copy_partial(p, &bytes, bytes.len, 14);
         if (len != 0 and bytes[0] >> 4 == 4) {
+            if (len >= 28 and len <= 64 and bytes[19] == 9) @memcpy(self.translated[0..len], bytes[0..len]);
             if (len >= 28 and bytes[9] == 17 and std.mem.readInt(u16, bytes[20..22], .big) == 5353) {
                 self.mdns_ipv4 += 1;
                 self.records(bytes[28..len], 1);
@@ -260,6 +270,10 @@ const Lan = struct {
             return c.ERR_OK;
         }
         const hdr = packet.Header.parse(bytes[0..len]) orelse return c.ERR_VAL;
+        if (hdr.next_header == 17 and len >= 52 and len <= 304 and std.mem.eql(u8, bytes[40..44], "\x02\x22\x02\x23")) {
+            self.request_len = len - 48;
+            @memcpy(self.request[0..self.request_len], bytes[48..len]);
+        }
         if (std.mem.eql(u8, &hdr.destination, &site_group)) self.site_frames += 1;
         if (hdr.next_header == 6 and len >= 60 and bytes[53] & 0x12 == 0x12)
             self.syn_ack = std.mem.readInt(u32, bytes[44..48], .big);
@@ -3318,7 +3332,7 @@ test "services DNS absolute turns" {
     refuse_allocation = true;
     defer refuse_allocation = false;
     const before = n.border.services.counts.no_buffer;
-    try n.process_at(start + 2400);
+    try n.process_at(start + 2368);
     refuse_allocation = false;
     try std.testing.expectEqual(before + 1, n.border.services.counts.no_buffer);
     try std.testing.expectEqual(1, open_queries(&n));
@@ -3619,13 +3633,27 @@ test "DNS-SD discovery recycles idle results under pressure and keeps answering"
     try attach_peer(&n);
     const scope = n.br.node.enter();
     defer scope.leave();
-    const pressure = otHeapCAlloc(1, 14 * 1024) orelse return error.NoRoom;
-    defer otHeapFree(pressure);
-    try lookup_services(&n, 80, "\x63" ++ @as([99]u8, @splat('x')), 200_000);
-    try std.testing.expect(n.lan.discovery_questions >= 80);
-    var ballast = Ballast{};
-    ballast.fill(16 * 1024, .whole);
-    defer ballast.release();
+    // Use the largest TXT RDATA the fixture's one-byte length can encode.
+    // Before the 120 s TTL expires, offer more TXT bytes than fit above
+    // the growth floor, even ignoring names and cache entry overhead.
+    const txt = "\xfe" ++ @as([254]u8, @splat('x'));
+    // The part of the default 48 KiB heap that growth leaves free: recovery,
+    // one maximum pass and local records (thread-border-router.md, heap admission).
+    const growth = 12 * 1024 + 10152 + 2272;
+    const count = (48 * 1024 - growth) / txt.len + 1;
+    // Match the 200 ms query window with one response window per lookup.
+    try lookup_services(&n, count, txt, 200_000);
+    try std.testing.expect(n.lan.discovery_questions >= count);
+
+    // Allow the last DNS-SD query to time out (6 s), then expire its
+    // mDNS loopback history (10 s) before measuring registration capacity.
+    try n.run((6 + 10) * second);
+
+    // Raw ballast can split the recovery reserve even after growth stops.
+    // Use fill_registrations' name storage and stop at the first NO_BUFS.
+    var names: [256][16]u8 = undefined;
+    _ = try fill_registrations(&n, &names);
+    try std.testing.expect(microzig_room(true));
     try std.testing.expect(!microzig_room(false));
     n.lan.mdns_meshcop = false;
     try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
@@ -4956,6 +4984,636 @@ test "entrance boundary replacement" {
 
 test "entrance boundary first local host" {
     try heap_case(.first6, 24608, .whole, 0);
+}
+
+extern fn microzig_ot_preferred_nat64(instance: *ot.otInstance, prefix: *ot.otIp6Prefix) bool;
+
+fn peer_nat64(n: *Network) ?Address {
+    const scope = n.peer.node.enter();
+    defer scope.leave();
+    var prefix: ot.otIp6Prefix = undefined;
+    return if (microzig_ot_preferred_nat64(n.peer.node.instance, &prefix)) prefix.mPrefix.mFields.m8 else null;
+}
+
+test "NAT64 publication follows IPv4 with a grace period" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    c.netif_set_ipaddr(&n.lan.netif, &.{ .addr = 0 });
+    try attach_peer(&n);
+    try std.testing.expect(peer_nat64(&n) == null);
+    n.lan.ipv4();
+    try n.run(45 * second);
+    const prefix = peer_nat64(&n) orelse return error.NoPrefix;
+    c.netif_set_ipaddr(&n.lan.netif, &.{ .addr = 0 });
+    try n.run(8 * second);
+    try std.testing.expectEqual(prefix, peer_nat64(&n).?);
+    n.lan.ipv4();
+    try n.run(12 * second);
+    try std.testing.expectEqual(prefix, peer_nat64(&n).?);
+    c.netif_set_ipaddr(&n.lan.netif, &.{ .addr = 0 });
+    try n.run(45 * second);
+    try std.testing.expect(peer_nat64(&n) == null);
+}
+
+test "NAT64 PREF64 requires an infrastructure-derived OMR" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const local = peer_nat64(&n) orelse return error.NoPrefix;
+    var ra: [32]u8 = @splat(0);
+    ra[0] = 134;
+    ra[6..8].* = .{ 7, 8 };
+    ra[16..24].* = .{ 38, 2, 7, 8, 0, 0x64, 0xff, 0x9b };
+    const all_nodes: Address = .{ 0xff, 2 } ++ @as([13]u8, @splat(0)) ++ .{1};
+    try n.lan.input(lan_link, all_nodes, 58, 255, &ra);
+    try n.run(15 * second);
+    try std.testing.expectEqual(local, peer_nat64(&n).?);
+    try delegate(&n, 1800);
+    try delegate(&n, 1800);
+    try n.run(30 * second);
+    try std.testing.expectEqualSlices(u8, ra[20..32], peer_nat64(&n).?[0..12]);
+}
+
+test "NAT64 upstream prefix survives a short outage without IPv4" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    c.netif_set_ipaddr(&n.lan.netif, &.{ .addr = 0 });
+    try attach_peer(&n);
+    try delegate(&n, 1800);
+    try delegate(&n, 1800);
+    var ra: [32]u8 = @splat(0);
+    ra[0] = 134;
+    ra[6..8].* = .{ 7, 8 };
+    ra[16..24].* = .{ 38, 2, 7, 8, 0, 0x64, 0xff, 0x9b };
+    const all_nodes: Address = .{ 0xff, 2 } ++ @as([13]u8, @splat(0)) ++ .{1};
+    try n.lan.input(lan_link, all_nodes, 58, 255, &ra);
+    try n.run(30 * second);
+    try std.testing.expectEqualSlices(u8, ra[20..32], (peer_nat64(&n) orelse return error.NoPrefix)[0..12]);
+    c.netif_set_link_down(&n.lan.netif);
+    for (0..5) |_| {
+        try n.run(second);
+        try std.testing.expectEqualSlices(u8, ra[20..32], (peer_nat64(&n) orelse return error.NoPrefix)[0..12]);
+    }
+    c.netif_set_link_up(&n.lan.netif);
+    for (0..15) |_| {
+        try n.run(second);
+        try n.lan.input(lan_link, all_nodes, 58, 255, &ra);
+        try std.testing.expectEqualSlices(u8, ra[20..32], (peer_nat64(&n) orelse return error.NoPrefix)[0..12]);
+    }
+    c.netif_set_link_down(&n.lan.netif);
+    try n.run(45 * second);
+    try std.testing.expect(peer_nat64(&n) == null);
+}
+
+test "NAT64 upstream prefix needs no IPv4 address here" {
+    // Start without IPv4, lose it, and lose the upstream translator right after it.
+    for ([_]struct { bool, usize }{ .{ false, 3 }, .{ true, 3 }, .{ true, 0 } }) |row| {
+        const lose, const quarters = row;
+        var n: Network = undefined;
+        try setup(&n);
+        defer teardown(&n);
+        if (!lose) c.netif_set_ipaddr(&n.lan.netif, &.{ .addr = 0 });
+        try attach_peer(&n);
+        try delegate(&n, 1800);
+        try delegate(&n, 1800);
+        var ra: [32]u8 = @splat(0);
+        ra[0] = 134;
+        ra[6..8].* = .{ 7, 8 };
+        ra[16..24].* = .{ 38, 2, 7, 8, 0, 0x64, 0xff, 0x9b };
+        const all_nodes: Address = .{ 0xff, 2 } ++ @as([13]u8, @splat(0)) ++ .{1};
+        try n.lan.input(lan_link, all_nodes, 58, 255, &ra);
+        try n.run(30 * second);
+        try std.testing.expectEqualSlices(u8, ra[20..32], (peer_nat64(&n) orelse return error.NoPrefix)[0..12]);
+        if (lose) c.netif_set_ipaddr(&n.lan.netif, &.{ .addr = 0 });
+        // OpenThread gives up on a router that stays silent for a minute.
+        for (0..quarters) |_| {
+            try n.lan.input(lan_link, all_nodes, 58, 255, &ra);
+            try n.run(15 * second);
+        }
+        try std.testing.expectEqualSlices(u8, ra[20..32], (peer_nat64(&n) orelse return error.NoPrefix)[0..12]);
+        // The upstream translator goes away. This router has no IPv4 to take over with.
+        ra[18..20].* = .{ 0, 0 };
+        try n.lan.input(lan_link, all_nodes, 58, 255, &ra);
+        for (0..45) |_| {
+            try n.run(second);
+            const seen = peer_nat64(&n) orelse continue;
+            try std.testing.expectEqualSlices(u8, ra[20..32], seen[0..12]);
+        }
+        try std.testing.expect(peer_nat64(&n) == null);
+    }
+}
+
+fn reply4(lan: *Lan, wire: *[64]u8) !void {
+    const p = c.pbuf_alloc(c.PBUF_RAW, 46, c.PBUF_POOL) orelse return error.NoPbuf;
+    try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, wire, 46));
+    _ = c.ip4_input(p, &lan.netif);
+}
+
+fn reverse4(wire: *[64]u8) void {
+    std.mem.swap([4]u8, wire[12..16], wire[16..20]);
+    if (wire[9] == 17) {
+        std.mem.swap([2]u8, wire[20..22], wire[22..24]);
+    } else {
+        wire[20] = 0;
+        wire[22..24].* = .{ 0, 0 };
+        wire[22..24].* = @bitCast(c.inet_chksum(&wire[20], std.mem.readInt(u16, wire[2..4], .big) - 20));
+    }
+}
+
+test "NAT64 forwards echo and UDP through one IPv4 address and isolates a padded reply flood" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    var address: ot.otIp6Address = undefined;
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        var prefix: ot.otIp6Prefix = undefined;
+        try ok(ot.otNat64GetIp6Prefix(n.br.node.instance, &prefix));
+        address = prefix.mPrefix;
+        address.mFields.m8[12..16].* = .{ 192, 0, 2, 9 };
+    }
+    // The proxy returns NODATA for AAAA and relays the A record unchanged.
+    // The peer synthesizes the destination using Thread Network Data.
+    const server = lw.ip6_as_ip(lw.address(lan_link, &n.lan.netif));
+    dns_setserver(0, &server);
+    defer dns_setserver(0, &std.mem.zeroes(c.ip_addr_t));
+    _ = try n.lan.solicit_neighbor(lan_link);
+    var config = resolver(n.br.mesh_local());
+    config.mNat64Mode = ot.OT_DNS_NAT64_ALLOW;
+    var dns: DnsAnswer = .{};
+    try dns.start(&n.peer, &config);
+    for ([_]u8{ 28, 1 }) |kind| {
+        try n.run(second);
+        const len = n.lan.upstream_len;
+        try std.testing.expect(len >= 12);
+        var answer: [128]u8 = undefined;
+        @memcpy(answer[0..len], n.lan.upstream[0..len]);
+        try std.testing.expectEqual(kind, answer[len - 3]);
+        answer[2..4].* = .{ 0x81, 0x80 };
+        const record = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x09";
+        @memcpy(answer[len..][0..record.len], record);
+        answer[7] = @intFromBool(kind == 1);
+        n.lan.upstream_len = 0;
+        try n.lan.udp(lan_link, n.lan.upstream_client, 53, n.lan.upstream_port, answer[0 .. len + answer[7] * record.len]);
+    }
+    try n.run(second);
+    try std.testing.expect(dns.status == ot.OT_ERROR_NONE);
+    try std.testing.expectEqual(address.mFields.m8, dns.address);
+    var socket: ot.otUdpSocket = undefined;
+    var count: usize = 0;
+    const peer = n.peer.node.instance;
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        try ok(ot.otUdpOpen(peer, &socket, count_udp, &count));
+        var local = std.mem.zeroes(ot.otSockAddr);
+        local.mPort = 41234;
+        try ok(ot.otUdpBind(peer, &socket, &local, ot.OT_NETIF_THREAD_INTERNAL));
+        try ok(ot.otPingSenderPing(peer, &.{ .mDestination = address, .mReplyCallback = Lan.mesh_reply, .mCallbackContext = &n.lan, .mSize = 8, .mCount = 1, .mTimeout = 3000 }));
+    }
+    defer {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        ok(ot.otUdpClose(peer, &socket)) catch unreachable;
+    }
+    try n.run(second);
+    try n.lan.arp_reply();
+    try n.run(second / 4);
+    var wire = n.lan.translated;
+    try std.testing.expectEqual(1, wire[9]);
+    try std.testing.expect(wire[24] >= 192);
+    reverse4(&wire);
+    try reply4(&n.lan, &wire);
+    try n.run(second);
+    try std.testing.expect(n.lan.mesh_echo);
+    var info = std.mem.zeroes(abi.MessageInfo);
+    info.mPeerAddr = .{ .mFields = .{ .m8 = dns.address } };
+    info.mPeerPort = 7777;
+    try udp_send(&n.peer, &socket, info);
+    try n.run(second);
+    wire = n.lan.translated;
+    try std.testing.expectEqual(17, wire[9]);
+    try std.testing.expect(wire[20] >= 192);
+    try std.testing.expect(!std.mem.allEqual(u8, wire[26..28], 0));
+    reverse4(&wire);
+    wire[28] ^= 1;
+    try reply4(&n.lan, &wire);
+    try n.run(second);
+    try std.testing.expectEqual(0, count);
+    try std.testing.expectEqual(1, n.border.translator.drops.checksum);
+    wire[28] ^= 1;
+    const pool = pool_used();
+    for (0..64) |_| try reply4(&n.lan, &wire);
+    try std.testing.expectEqual(pool, pool_used());
+    try std.testing.expectEqual(63, n.border.translator.drops.full);
+    try std.testing.expectEqual(0, n.border.inbox.count);
+    try n.run(second);
+    try std.testing.expectEqual(1, count);
+    c.netif_set_link_down(&n.lan.netif);
+    try n.run(2 * second);
+    c.netif_set_link_up(&n.lan.netif);
+    try n.run(second);
+    try reply4(&n.lan, &wire);
+    try n.run(second);
+    try std.testing.expectEqual(2, count);
+    c.netif_set_ipaddr(&n.lan.netif, &.{ .addr = @bitCast([4]u8{ 192, 0, 2, 3 }) });
+    try n.run(second);
+    try std.testing.expectEqual(0, mappings(&n));
+    try udp_send(&n.peer, &socket, info);
+    try n.run(second);
+    try n.lan.arp_reply();
+    try std.testing.expectEqualSlices(u8, &.{ 192, 0, 2, 3 }, n.lan.translated[12..16]);
+    var changed = n.lan.translated;
+    reverse4(&changed);
+    try reply4(&n.lan, &changed);
+    try n.run(second);
+    try std.testing.expectEqual(3, count);
+    n.lan.ipv4();
+    try n.run(second);
+    try reply4(&n.lan, &wire);
+    try n.run(second);
+    try std.testing.expectEqual(3, count);
+    c.netif_set_ipaddr(&n.lan.netif, &.{ .addr = 0 });
+    try n.run(second);
+    try std.testing.expectEqual(0, n.border.translator.address);
+    n.lan.ipv4();
+    try n.run(second);
+    for (0..33) |i| {
+        var sender: ot.otUdpSocket = undefined;
+        {
+            const scope = n.peer.node.enter();
+            defer scope.leave();
+            try ok(ot.otUdpOpen(peer, &sender, count_udp, &count));
+            var local = std.mem.zeroes(ot.otSockAddr);
+            local.mPort = @intCast(43000 + i);
+            try ok(ot.otUdpBind(peer, &sender, &local, ot.OT_NETIF_THREAD_INTERNAL));
+        }
+        defer {
+            const scope = n.peer.node.enter();
+            defer scope.leave();
+            ok(ot.otUdpClose(peer, &sender)) catch unreachable;
+        }
+        try udp_send(&n.peer, &sender, info);
+        try n.run(second / 4);
+    }
+    try std.testing.expectEqual(32, mappings(&n));
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        var errors: ot.otNat64ErrorCounters = undefined;
+        ot.otNat64GetErrorCounters(n.br.node.instance, &errors);
+        try std.testing.expect(errors.mCount6To4[ot.OT_NAT64_DROP_REASON_NO_MAPPING] > 0);
+    }
+    c.netif_set_link_down(&n.lan.netif);
+    try n.run(11 * second);
+    try std.testing.expectEqual(0, mappings(&n));
+    c.netif_set_link_up(&n.lan.netif);
+    try n.run(45 * second);
+    try udp_send(&n.peer, &socket, info);
+    try n.run(second);
+    try std.testing.expectEqual(1, mappings(&n));
+    n.border.stop();
+    try n.run(7 * second);
+    try std.testing.expectEqual(0, mappings(&n));
+    try start_network(&n);
+    try n.run(45 * second);
+    try std.testing.expectEqual(n.lan.netif.ip_addr.u_addr.ip4.addr, n.border.translator.address);
+}
+
+extern fn microzig_ot_pd_prefix(instance: *ot.otInstance, prefix: *ot.otIp6Prefix) ot.otError;
+
+fn delegate(n: *Network, preferred: u32) !void {
+    const req = n.lan.request[0..n.lan.request_len];
+    try std.testing.expect(req.len >= 4);
+    var buf: [256]u8 = @splat(0);
+    buf[0..4].* = req[0..4].*;
+    buf[0] = if (req[0] == 1) 2 else 7;
+    var pos: usize = 4;
+    var id: [4]u8 = undefined;
+    var i: usize = 4;
+    while (i < req.len) {
+        const end = i + 4 + std.mem.readInt(u16, req[i + 2 ..][0..2], .big);
+        if (req[i + 1] == 1) {
+            @memcpy(buf[pos..][0 .. end - i], req[i..end]);
+            pos += end - i;
+        }
+        if (req[i + 1] == 25) id = req[i + 4 ..][0..4].*;
+        i = end;
+    }
+    const server = "\x00\x02\x00\x0a\x00\x03\x00\x01\x02\x00\x00\x00\x00\x09\x00\x07\x00\x01\xff";
+    @memcpy(buf[pos..][0..server.len], server);
+    pos += server.len;
+    const pd = buf[pos..][0..45];
+    pd[0..4].* = .{ 0, 25, 0, 41 };
+    pd[4..8].* = id;
+    pd[11] = 30;
+    pd[15] = 120;
+    pd[16..20].* = .{ 0, 26, 0, 25 };
+    std.mem.writeInt(u32, pd[20..24], preferred, .big);
+    std.mem.writeInt(u32, pd[24..28], 3600, .big);
+    pd[28] = 64;
+    pd[29..33].* = .{ 0x20, 1, 0xd, 0xb8 };
+    n.lan.request_len = 0;
+    try n.lan.udp(lan_link, n.border.link_local().?, 547, 546, buf[0 .. pos + 45]);
+    try n.run(3 * second);
+}
+
+test "DHCPv6 PD accepts a server on the backbone, renews and retires its prefix" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const local = n.border.link_local().?;
+    const before = n.border.services.counts;
+    try n.lan.udp(lan_link, local, 547, 546, "abc");
+    try n.lan.udp(lan_link, local, 548, 546, "abcd");
+    n.lan.udp_wrong_length = true;
+    try n.lan.udp(lan_link, local, 547, 546, "abcd");
+    n.lan.udp_wrong_length = false;
+    try n.lan.udp(lan_link, local, 547, 546, &@as([1233]u8, @splat(0)));
+    try std.testing.expectEqual(before.invalid + 3, n.border.services.counts.invalid);
+    try std.testing.expectEqual(before.oversized + 1, n.border.services.counts.oversized);
+    try std.testing.expectEqual(1, n.lan.request[0]);
+    try delegate(&n, 1800);
+    try std.testing.expectEqual(3, n.lan.request[0]);
+    try delegate(&n, 1800);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    var prefix: ot.otIp6Prefix = undefined;
+    try ok(microzig_ot_pd_prefix(n.br.node.instance, &prefix));
+    try n.run(10 * second);
+    try std.testing.expectEqualSlices(u8, prefix.mPrefix.mFields.m8[0..8], (n.peer.omr() orelse return error.NoOmr)[0..8]);
+    try std.testing.expect(router.delegated_omr(&n.border) != null);
+    try n.run(61 * second);
+    try std.testing.expectEqual(5, n.lan.request[0]);
+    try delegate(&n, 1800);
+    try n.run(61 * second);
+    try delegate(&n, 0);
+    try n.run(20 * second);
+    try std.testing.expect(microzig_ot_pd_prefix(n.br.node.instance, &prefix) != ot.OT_ERROR_NONE);
+    try std.testing.expect(router.delegated_omr(&n.border) == null);
+    const fallback = n.peer.omr() orelse return error.NoOmr;
+    try std.testing.expect(!std.mem.eql(u8, fallback[0..4], "\x20\x01\x0d\xb8"));
+    try std.testing.expectEqual(1, n.lan.request[0]);
+    try delegate(&n, 1800);
+    try delegate(&n, 1800);
+    try ok(microzig_ot_pd_prefix(n.br.node.instance, &prefix));
+    try n.run(1810 * second);
+    try std.testing.expect(microzig_ot_pd_prefix(n.br.node.instance, &prefix) != ot.OT_ERROR_NONE);
+}
+
+fn mappings(n: *Network) usize {
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    var it: ot.otNat64AddressMappingIterator = undefined;
+    var mapping: ot.otNat64AddressMapping = undefined;
+    const br = n.br.node.instance;
+    ot.otNat64InitAddressMappingIterator(br, &it);
+    var count: usize = 0;
+    while (ot.otNat64GetNextAddressMapping(br, &it, &mapping) == ot.OT_ERROR_NONE) count += 1;
+    return count;
+}
+
+test "NAT64 RFC 791 input leaves fragments, bad headers and local ports to lwIP" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const pcb = c.udp_new_ip_type(c.IPADDR_TYPE_V4) orelse return error.NoPcb;
+    defer c.udp_remove(pcb);
+    var received: usize = 0;
+    c.udp_recv(pcb, udp_received, &received);
+    try std.testing.expectEqual(c.ERR_OK, c.udp_bind(pcb, &std.mem.zeroes(c.ip_addr_t), 49151));
+    var wire: [64]u8 = @splat(0);
+    wire[0] = 0x45;
+    wire[3] = 29;
+    wire[8] = 64;
+    wire[9] = 17;
+    wire[12..20].* = .{ 192, 0, 2, 9, 192, 0, 2, 1 };
+    wire[20..29].* = .{ 0, 42, 0xbf, 0xff, 0, 9, 0, 0, 0x5a };
+    wire[10..12].* = @bitCast(c.inet_chksum(&wire, 20));
+    try reply4(&n.lan, &wire);
+    try std.testing.expectEqual(1, received);
+    wire[22..24].* = .{ 0xc0, 0 };
+    for (0..6) |i| {
+        var bad = wire;
+        switch (i) {
+            0 => bad[6] = 0x20,
+            1 => bad[7] = 1,
+            2 => bad[19] = 255,
+            3 => bad[3] = 47,
+            4 => bad[0] = 0x44,
+            else => bad[8] = 63,
+        }
+        if (i != 5) {
+            bad[10..12].* = .{ 0, 0 };
+            bad[10..12].* = @bitCast(c.inet_chksum(&bad, 20));
+        }
+        try reply4(&n.lan, &bad);
+        try std.testing.expectEqual(0, n.border.translator.len);
+    }
+    try reply4(&n.lan, &wire);
+    try std.testing.expectEqual(29, n.border.translator.len);
+    try n.run(second);
+    var echo = wire;
+    echo[9] = 1;
+    echo[10..12].* = .{ 0, 0 };
+    echo[10..12].* = @bitCast(c.inet_chksum(&echo, 20));
+    echo[20..28].* = .{ 0, 0, 0, 0, 0xbf, 0xff, 0, 1 };
+    echo[22..24].* = @bitCast(c.inet_chksum(&echo[20], 9));
+    try reply4(&n.lan, &echo);
+    try std.testing.expectEqual(0, n.border.translator.len);
+    echo[24] = 0xc0;
+    try reply4(&n.lan, &echo);
+    try std.testing.expectEqual(0, n.border.translator.len);
+    wire[9] = 6;
+    wire[3] = 40;
+    wire[10..12].* = .{ 0, 0 };
+    wire[10..12].* = @bitCast(c.inet_chksum(&wire, 20));
+    wire[32..34].* = .{ 0x50, 0x10 };
+    try reply4(&n.lan, &wire);
+    try std.testing.expectEqual(0, n.border.translator.len);
+    const first = c.pbuf_alloc(c.PBUF_RAW, 17, c.PBUF_RAM) orelse return error.NoPbuf;
+    const rest = c.pbuf_alloc(c.PBUF_RAW, 29, c.PBUF_RAM) orelse return error.NoPbuf;
+    const src: c.ip4_addr_t = .{ .addr = @bitCast(wire[12..16].*) };
+    const dst: c.ip4_addr_t = .{ .addr = @bitCast(wire[16..20].*) };
+    var tcp: c.pbuf = .{ .payload = &wire[20], .len = 20, .tot_len = 20 };
+    wire[36..38].* = @bitCast(c.inet_chksum_pseudo(&tcp, 6, 20, &src, &dst));
+    c.pbuf_cat(first, rest);
+    try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(first, &wire, 46));
+    _ = c.ip4_input(first, &n.lan.netif);
+    try std.testing.expectEqual(40, n.border.translator.len);
+}
+
+extern fn tcp_init() void;
+extern fn udp_init() void;
+extern fn dns_gethostbyname(name: [*:0]const u8, addr: *c.ip_addr_t, found: ?*const fn ([*c]const u8, [*c]const c.ip_addr_t, ?*anyopaque) callconv(.c) void, context: ?*anyopaque) c.err_t;
+extern fn dns_tmr() void;
+
+test "port ownership at TCP and UDP seed boundaries" {
+    init_lwip();
+    defer port_seeds = &.{};
+    const any = std.mem.zeroes(c.ip_addr_t);
+    for ([_]u32{ 0, 0x3ffe, 0x3fff, 0x7fff, 0x8000, 0xbffe, 0xbfff, 0xc000, 0xffff, 0xffffffff }) |seed| {
+        port_seeds = &.{ seed, seed };
+        tcp_init();
+        udp_init();
+        try std.testing.expectEqual(0, port_seeds.len);
+        for (1..4) |step| {
+            const tcp = c.tcp_new_ip_type(c.IPADDR_TYPE_V4) orelse return error.NoPcb;
+            defer _ = c.tcp_close(tcp);
+            try std.testing.expectEqual(c.ERR_OK, c.tcp_bind(tcp, &any, 0));
+            try std.testing.expectEqual(32768 + (seed % 16383 + step) % 16383, tcp.*.local_port);
+            const udp = c.udp_new_ip_type(c.IPADDR_TYPE_V4) orelse return error.NoPcb;
+            defer c.udp_remove(udp);
+            try std.testing.expectEqual(c.ERR_OK, c.udp_bind(udp, &any, 0));
+            try std.testing.expectEqual(32768 + (seed % 16384 + step) % 16384, udp.*.local_port);
+        }
+    }
+}
+
+test "port ownership for randomized DNS queries" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    const server: c.ip_addr_t = .{ .type = c.IPADDR_TYPE_V4, .u_addr = .{ .ip4 = .{ .addr = @bitCast([4]u8{ 192, 0, 2, 9 }) } } };
+    dns_setserver(0, &server);
+    defer dns_setserver(0, &std.mem.zeroes(c.ip_addr_t));
+    defer port_seeds = &.{};
+    var addr: c.ip_addr_t = undefined;
+    port_seeds = &.{ 1023, 49152, 65535, 49151 };
+    try std.testing.expectEqual(c.ERR_INPROGRESS, dns_gethostbyname("ports.example.net", &addr, null, null));
+    defer for (0..32) |_| dns_tmr();
+    try std.testing.expectEqual(49151, c.udp_pcbs.*.local_port);
+}
+
+extern fn thread_fixture_publish_nat64(instance: *ot.otInstance) ot.otError;
+
+test "prefix status follows the winning Thread route" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    try std.testing.expect(router.nat64_status(&n.border).?.local);
+    {
+        const peer = n.peer.node.enter();
+        defer peer.leave();
+        try ok(thread_fixture_publish_nat64(n.peer.node.instance));
+    }
+    try n.run(60 * second);
+    const winner = router.nat64_status(&n.border) orelse return error.NoPrefix;
+    try std.testing.expectEqual(0x20, winner.prefix.mPrefix.mFields.m8[0]);
+    try std.testing.expect(!winner.local);
+}
+
+test "prefix status has no active prefix after stop" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    try delegate(&n, 1800);
+    try delegate(&n, 1800);
+    try n.run(10 * second);
+    try std.testing.expect(router.delegated_omr(&n.border) != null);
+    n.border.stop();
+    try n.run(7 * second);
+    try std.testing.expectEqual(.stopped, n.border.phase);
+    try std.testing.expect(router.nat64_status(&n.border) == null);
+    try std.testing.expect(router.delegated_omr(&n.border) == null);
+}
+
+var forced_draw: ?u16 = null;
+
+export fn thread_fixture_nat64_draw(draw: u16) u16 {
+    const forced = forced_draw orelse return draw;
+    forced_draw = null;
+    return forced;
+}
+
+fn translation_edges(protocol: u8) !void {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    defer forced_draw = null;
+    const source = n.peer.omr().?;
+    var prefix: ot.otIp6Prefix = undefined;
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otNat64GetIp6Prefix(n.br.node.instance, &prefix));
+    }
+    var bytes: [60]u8 = @splat(0);
+    const len: u8 = if (protocol == 6) 20 else 8;
+    bytes[0] = 0x60;
+    bytes[4..8].* = .{ 0, len, protocol, 64 };
+    bytes[8..24].* = source;
+    bytes[24..36].* = prefix.mPrefix.mFields.m8[0..12].*;
+    bytes[36..40].* = .{ 192, 0, 2, 9 };
+    const body = bytes[40..][0..len];
+    const checksum: usize = switch (protocol) {
+        6 => blk: {
+            body[12..14].* = .{ 0x50, 2 };
+            break :blk 16;
+        },
+        17 => blk: {
+            body[5] = 8;
+            break :blk 6;
+        },
+        58 => blk: {
+            body[0] = 128;
+            break :blk 2;
+        },
+        else => unreachable,
+    };
+    if (protocol != 58) body[2..4].* = .{ 0x12, 0x34 };
+    const offset: usize = if (protocol == 58) 4 else 0;
+    for ([_]u16{ 49152, 65535 }) |draw| {
+        for ([_]u16{ 0, 1 }) |original| {
+            // Retire the previous mapping so each packet exercises allocation.
+            c.netif_set_ipaddr(&n.lan.netif, &.{ .addr = 0 });
+            try n.run(second / 10);
+            n.lan.ipv4();
+            try n.run(second / 10);
+            std.mem.writeInt(u16, body[offset..][0..2], original, .big);
+            body[checksum..][0..2].* = .{ 0, 0 };
+            std.mem.writeInt(u16, body[checksum..][0..2], infra.transport_checksum(source, bytes[24..40].*, body, protocol), .big);
+            n.lan.translated = @splat(0);
+            forced_draw = draw;
+            {
+                const scope = n.peer.node.enter();
+                defer scope.leave();
+                const peer = n.peer.node.instance;
+                const msg = ot.otIp6NewMessageFromBuffer(peer, &bytes, 40 + len, null) orelse return error.NoMessage;
+                try ok(ot.otIp6Send(peer, msg));
+            }
+            try n.run(second);
+            try n.lan.arp_reply();
+            try std.testing.expectEqual(null, forced_draw);
+            try std.testing.expectEqual(if (protocol == 58) @as(u8, 1) else protocol, n.lan.translated[9]);
+            const translated = std.mem.readInt(u16, n.lan.translated[20 + offset ..][0..2], .big);
+            try std.testing.expectEqual((draw & 0xfffe) | original, translated);
+        }
+    }
+}
+
+test "NAT64 allocation edges UDP" {
+    try translation_edges(17);
+}
+test "NAT64 allocation edges TCP" {
+    try translation_edges(6);
+}
+test "NAT64 allocation edges ICMP" {
+    try translation_edges(58);
 }
 
 extern fn microzig_room(recovery: bool) bool;
