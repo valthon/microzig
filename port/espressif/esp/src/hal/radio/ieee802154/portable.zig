@@ -89,6 +89,9 @@ pub const Options = struct {
     instrumented: bool = false,
     // ESP-IDF v6.1.1 OPENTHREAD_CSL_ACCURACY and CSL_UNCERTAIN defaults.
     clock_accuracy: Interface.ClockAccuracy = .{ .ppm = 50, .uncertainty_10us = 50 },
+    /// In an image with Wi-Fi, how long the radio sleeps before it gives its share of the air time
+    /// to Wi-Fi. Null keeps the share through Sleep, as ESP-IDF does.
+    sleep_release_us: ?u32 = 10_000,
 };
 
 const root = @import("root");
@@ -168,6 +171,7 @@ const Lifecycle = lifecycle.Adapter(Radio, struct {
         }
         @import("../ieee802154_coex.zig").esp_coex_ieee802154_status_enable();
         self.enrolled = true;
+        pause.status_enrolled(true);
     }
 
     pub fn verify_pair_retired_locked(self: *Radio) error{HardwareFault}!void {
@@ -1185,6 +1189,7 @@ pub const Radio = struct {
     fn unenroll_pair(self: *Radio) void {
         const coex = @import("../coex.zig");
         if (self.enrolled) {
+            pause.status_enrolled(false);
             @import("../ieee802154_coex.zig").esp_coex_ieee802154_status_disable();
             coex.pair_disable(.ieee802154);
             self.enrolled = false;
@@ -1294,6 +1299,12 @@ pub const Radio = struct {
 
     pub fn pause_eligible_locked(self: *const Radio) linksection(core.masked_text("portable.Radio.pause_eligible_locked")) bool {
         return self.state.installed and self.state.phase != .D and !self.state.quarantined and self.rf.enabled;
+    }
+
+    pub const sleep_release_us = option.sleep_release_us;
+
+    pub inline fn pause_activity_locked(self: *const Radio) @import("../coex_sleep_status.zig").Activity {
+        return self.state.activity();
     }
 
     pub fn pause_idle_locked(self: *const Radio) linksection(core.masked_text("portable.Radio.pause_idle_locked")) bool {

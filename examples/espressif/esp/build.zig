@@ -1655,6 +1655,8 @@ pub fn build(b: *std.Build) void {
             .flashless = false,
             .lwip = true,
         } },
+        .{ .name = "bench_wifi_echo", .file = "src/bench_wifi_echo.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .xiao_board = true, .antenna_option = true, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
+        .{ .name = "bench_wifi_echo_coex", .file = "src/bench_wifi_echo_coex.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .coex_peer = .wifi, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         .{ .name = "ble_mg24_peer", .file = "src/ble_mg24_peer.zig", .chips = &.{.esp32_h2}, .ble = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ble_hci", .file = "src/selftest_ble_hci.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .ble = true, .features = .{ .image_boot_only = true } },
         .{ .ble = true, .name = "selftest_ble_gate_peer", .file = "src/selftest_ble_gate_peer.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
@@ -2344,6 +2346,8 @@ pub fn build(b: *std.Build) void {
                         std.mem.eql(u8, example.file, "src/selftest_ieee802154_timed_ack_coex.zig"));
                 if ((use_coex_wifi and use_coex_ble) or connected_timing)
                     c_macros.appendSlice(b.allocator, &.{ "LWIP_TCP=0", "LWIP_DNS=0", "LWIP_IPV6=0" }) catch @panic("OOM");
+                if (std.mem.startsWith(u8, example.name, "bench_wifi_echo"))
+                    c_macros.append(b.allocator, "LWIP_RAW=1") catch @panic("OOM");
                 // Keep both endpoints of a one-second window at the 100 ms scoring cadence.
                 if (wifi_pair and !shared_reset_bench)
                     c_macros.appendSlice(b.allocator, &.{ "ARP_QUEUEING=1", "ARP_QUEUE_LEN=11" }) catch @panic("OOM");

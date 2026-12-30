@@ -1,6 +1,7 @@
 //! Pause admission handoffs shared by the target and the host fixture.
 const std = @import("std");
 const episode = @import("association_episode.zig");
+const sleep_status = @import("coex_sleep_status.zig");
 
 pub inline fn service_alarm_locked(current: *episode.State, failed: *bool, key: episode.Deadline, now: ?u64, comptime hooks: type) bool {
     const at = now orelse {
@@ -39,7 +40,7 @@ pub inline fn publish_fault_locked(current: *episode.State, now: u64, handle: an
 }
 
 pub fn WorkerWork(comptime Handle: type) type {
-    return union(enum) { stop, idle, cleanup: *Handle };
+    return union(enum) { stop, idle, cleanup: *Handle, status: sleep_status.Target };
 }
 
 /// Select cleanup with interrupts masked. Keep the pin through the RF
@@ -59,6 +60,7 @@ pub fn worker_step(comptime worker: type) bool {
             defer cs.leave();
             worker.cleaned_locked(handle);
         },
+        .status => |target| worker.change_status(target),
     }
     return true;
 }
@@ -171,6 +173,10 @@ const TestWiring = struct {
                 return .{ .cleanup = pin.? };
             },
         }
+    }
+
+    fn change_status(_: sleep_status.Target) void {
+        unreachable;
     }
 
     fn cleaned_locked(handle: *Client) void {

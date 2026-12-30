@@ -1343,6 +1343,16 @@ pub const State = struct {
         return .sleep;
     }
 
+    /// Whether the MAC works or wants to. Unlike `logical_state`, a CCA or an entropy
+    /// measurement from Sleep counts. Inlined into the end of every service.
+    pub inline fn activity(self: *const State) @import("../coex_sleep_status.zig").Activity {
+        if (self.phase == .D) return .off;
+        const quiet = self.phase == .I and self.tx == null and self.measurement == null and self.data == null and
+            self.explicit == null and self.response == null and !self.idle_requested and
+            !self.in_q();
+        return if (quiet) .asleep else .awake;
+    }
+
     pub fn stage_tx(self: *State, bytes: []const u8) Radio.Error!u8 {
         try self.check_tx_staging(false);
         return self.copy_tx(bytes);
@@ -11441,4 +11451,30 @@ test "a coex break of a timed TX on air without a serviced SFD reports the end-b
     var mac: TestMac = .{ .now = 10_000 };
     try std.testing.expectEqual(Reply.ok, try timed_tx(&state, &mac, 10_000 + timed_direct_offset + timed_margin, false));
     try expect_break_estimate(&state, &mac);
+}
+
+test "a timed transmission queued from Sleep counts as awake" {
+    if (!enhanced) return error.SkipZigTest;
+    const t = std.testing;
+    var state = qualified_state();
+    var mac: TestMac = .{ .now = 10_000 };
+    var event: ?Radio.Event = null;
+    _ = state.dispatch(&mac, &.sleep, &event);
+    try t.expectEqual(.asleep, state.activity());
+    try t.expectEqual(Reply.ok, try timed_tx(&state, &mac, 1_010_000, false));
+    try t.expect(state.extension().timed.queued != null);
+    try t.expectEqual(.awake, state.activity());
+}
+
+test "activity counts work that the public state calls sleep" {
+    const t = std.testing;
+    var mac: TestMac = .{};
+    var state: State = .{ .installed = true };
+    try t.expectEqual(.off, state.activity());
+    state.phase = .I;
+    try t.expectEqual(.asleep, state.activity());
+    var event: ?Radio.Event = null;
+    try t.expectEqual(Reply.ok, state.dispatch(&mac, &.cca, &event));
+    try t.expectEqual(.sleep, state.logical_state());
+    try t.expectEqual(.awake, state.activity());
 }
