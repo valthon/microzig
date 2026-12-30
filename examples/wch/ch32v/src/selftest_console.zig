@@ -159,7 +159,5 @@ pub fn idle() noreturn {
 }
 
 pub fn software_reset() noreturn {
-    // RM V2.5 §9.5.4.5, PFIC configuration register KEY3 and RSTSYS.
-    microzig.chip.peripherals.PFIC.CFGR.write(.{ .KEYCODE = 0xbeef, .RESETSYS = 1 });
-    while (true) asm volatile ("nop");
+    microzig.hal.power.software_reset();
 }

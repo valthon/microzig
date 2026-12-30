@@ -32,3 +32,13 @@ pub fn open_backup_domain(deadline: ?Deadline) error{Timeout}!void {
         peripherals.PWR.CTLR.modify(.{ .DBP = 1 });
     }
 }
+
+/// Resets the chip by software (PFIC_CFGR `RESETSYS`, RM §9.5.4.5) once the flash controller
+/// is idle: a reset during a program or erase can leave a CH32V203 off the bus until power is
+/// removed (`flash.wait_idle`).
+pub fn software_reset() noreturn {
+    _ = microzig.interrupt.enter_critical_section();
+    @import("flash.zig").wait_idle();
+    peripherals.PFIC.CFGR.write(.{ .KEYCODE = 0xbeef, .RESETSYS = 1 });
+    while (true) asm volatile ("nop");
+}

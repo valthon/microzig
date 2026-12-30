@@ -87,9 +87,7 @@ pub fn reboot_to_loader() noreturn {
         _ = microzig.interrupt.enter_critical_section();
         while (true) asm volatile ("nop");
     };
-    // CH32FV2x_V3xRM §9.5.4.5
-    microzig.chip.peripherals.PFIC.CFGR.write(.{ .KEYCODE = 0xbeef, .RESETSYS = 1 });
-    while (true) asm volatile ("nop");
+    hal.power.software_reset();
 }
 
 /// The next reset starts the image again, even one by the watchdog, and `Guard.cause`

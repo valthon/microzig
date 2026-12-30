@@ -220,6 +220,10 @@ pub const Region = struct {
         defer cs.leave();
 
         try deadline.check(clock.get_time_since_boot());
+        // Published before the launch, so that no reset, an NMI's included, can see
+        // the command started and not yet tracked. A reset between the two waits for
+        // a flag that will not come and resets when the bound ends.
+        set_launched(true);
         if (command == .erase) FLASH.CTLR.modify(.{ .STRT = 1 }) else FLASH.CTLR.modify(.{ .PGSTRT = 1 });
         self.command_pending = true;
     }
@@ -231,6 +235,7 @@ pub const Region = struct {
 
         const recorded = terminal_flags(FLASH.STATR.raw);
         try deadline.check(clock.get_time_since_boot());
+        set_launched(false);
         acknowledge_terminal(recorded);
         self.command_pending = false;
         if (recorded & write_protect_flag != 0) return error.WriteProtected;
@@ -253,7 +258,15 @@ pub const Region = struct {
         if (!cleanup_ready_from(status, self.command_pending)) return;
         // Record and acknowledge a terminal result that arrived too late
         // to report for the old operation. It cannot complete a new one.
-        acknowledge_terminal(terminal_flags(status));
+        // `launched` clears first and under the mask: a reset between the
+        // acknowledgement and the clear would otherwise wait for a flag
+        // that is gone.
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            set_launched(false);
+            acknowledge_terminal(terminal_flags(status));
+        }
         self.command_pending = false;
         const control = FLASH.CTLR.read();
         if (control.FLOCK == 0) {
@@ -291,6 +304,46 @@ inline fn unlock_pair(reg: anytype, deadline: time.Deadline) error{Timeout}!void
     try deadline.check(clock.get_time_since_boot());
     reg.write_raw(0x4567_0123);
     reg.write_raw(0xcdef_89ab);
+}
+
+/// Waits until the controller has no program or erase in progress: BSY and WRBSY clear
+/// (RM §32.4.3), and a command this driver launched has set its terminal flag. Call it with
+/// interrupts off before a software reset (`power.software_reset`): on a CH32V203 a reset
+/// during an operation has left the chip unable to start again until power was removed, and
+/// the reset button did not help. Code that drives the controller's registers itself must not
+/// reset between its STRT or PGSTRT and BSY.
+///
+/// It needs no time base, so that a panic can use it before clocks are set. The bound counts
+/// polls: each takes at least 3 core cycles (a load, a test and a branch on a single-issue
+/// core), so at the family's fastest HCLK, 144 MHz, it lasts at least ten times
+/// `block_erase_us`, and at the 8 MHz HSI a few minutes at most. A controller still busy then
+/// is outside every time the datasheet gives (DS V2.7 Table 4-17), and the reset follows anyway:
+/// waiting longer would leave an application without a watchdog stopped for good.
+pub fn wait_idle() void {
+    var polls: u32 = idle_polls;
+    while (!reset_may_proceed(FLASH.STATR.raw, launched_now()) and polls != 0) polls -= 1;
+}
+
+/// Ten times the longest budget, in polls of at least 3 cycles at the family's fastest HCLK.
+const idle_polls: u32 = 10 * block_erase_us * 144 / 3;
+
+/// A command this driver launched and has not yet seen end: set with STRT or PGSTRT, cleared
+/// once its terminal flag is acknowledged. BSY may not be visible yet right after the launch
+/// (RM §32.5.6), so the busy flags alone would let a reset through in that window.
+/// Read and written only through volatile accesses, so that the compiler keeps them in program
+/// order with the controller's registers.
+var launched: bool = false;
+
+fn set_launched(value: bool) void {
+    @as(*volatile bool, &launched).* = value;
+}
+
+fn launched_now() bool {
+    return @as(*volatile bool, &launched).*;
+}
+
+fn reset_may_proceed(status: u32, command_launched: bool) bool {
+    return cleanup_ready_from(status, command_launched);
 }
 
 inline fn idle(_: void) error{}!bool {
@@ -336,6 +389,24 @@ fn cleanup_ready(command_pending: bool) bool {
 fn cleanup_ready_from(status: u32, command_pending: bool) bool {
     // Bits 0 and 1 are BSY and WRBSY (RM §32.4.3).
     return status & 3 == 0 and (!command_pending or terminal_flags(status) != 0);
+}
+
+test "a reset waits for both busy flags and for a launched command's end" {
+    const testing = std.testing;
+    try testing.expect(reset_may_proceed(0, false));
+    try testing.expect(reset_may_proceed(end_flag | write_protect_flag, false));
+    try testing.expect(!reset_may_proceed(1, false));
+    try testing.expect(!reset_may_proceed(2, false));
+    try testing.expect(!reset_may_proceed(end_flag | 1, false));
+    // Launched, BSY not yet visible: wait.
+    try testing.expect(!reset_may_proceed(0, true));
+    try testing.expect(reset_may_proceed(end_flag, true));
+    try testing.expect(reset_may_proceed(write_protect_flag, true));
+    try testing.expect(!reset_may_proceed(end_flag | 1, true));
+}
+
+test "the reset wait lasts at least ten block erase budgets at 144 MHz" {
+    try std.testing.expect(@as(u64, idle_polls) * 3 >= 10 * block_erase_us * 144);
 }
 
 test "a launched flash command needs an idle terminal result before cleanup" {

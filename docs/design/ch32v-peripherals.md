@@ -675,6 +675,16 @@ correctly.
 - Fast erase (RM §32.5.7): clear `EOP` and `WRPRTERR`, `FTER` (256 B) or `BER32` (32 KB),
   `FLASH_ADDR`, `STRT`, wait BSY, check flags, read back for `erased_word`.
 - While BSY is set no flash register may be written (RM §32.5.3 note).
+- No software reset while BSY or WRBSY is set. On the QT Py CH32V203, a software reset issued right after a fast
+  program's PGSTRT left the chip off the bus: the program still completed, D+ never pulled up again, the reset
+  button (a system reset, as an IWDG expiry is, RM §3.2.2) did not end it, and only removing power did.
+  `power.software_reset` masks interrupts, waits in `flash.wait_idle` until both flags are clear and a command the
+  driver launched has set its terminal flag (BSY may not be visible yet right after STRT or PGSTRT, as the cleanup
+  rule below says), and then resets through PFIC_CFGR (RM §9.5.4.5); `uf2_loader.reboot_to_loader` and the self-tests reset through it. The wait
+  needs no time base, so a panic can use it, and counts polls: at least ten times the block erase budget at the
+  family's fastest clock. A controller still busy then is outside the datasheet's times, and the reset follows
+  anyway, so that an application without a watchdog still restarts. Resets that are not software resets (an IWDG
+  or WWDG expiry, a brown-out, the reset button) are not covered.
 - When the flash driver is linked, the linker requires every executable section and its
   supporting image data to fit in R0WAIT (RM §32.2.1 note). This covers the startup vectors,
   every ISR, compiler helpers, Debug error tracing and literal pools. The bound is the
