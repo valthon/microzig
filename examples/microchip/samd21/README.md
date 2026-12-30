@@ -44,7 +44,8 @@ The board target keeps the board's UF2 bootloader and needs no debug probe:
 
 1. Connect the board over USB and press its reset button twice, about as fast as a double
    click. The drive `CPLAYBOOT` appears.
-2. Copy the example's `.uf2` file to that drive. The board resets and runs it.
+2. Copy the example's `.uf2` file to that drive, or load it with
+   [`uf2-upload`](../../../tools/uf2/README.md#load-a-uf2-file-onto-a-board). The board resets and runs it.
 
 PA17 is the red LED. In `buttons`, button A turns it on, B
 blinks it fast, and A with B blinks it slowly. Moving the slide switch to "+" swaps on
@@ -61,8 +62,8 @@ In `touch`, each of the first seven NeoPixels stands for a pad, A1 first. Do not
 While button A is held, they show how far the highest pad reads above its lowest reading so far: the first LED comes
 on at 32, and each next one at twice as much. The full scale is 16,368.
 
-`usb_cdc` returns to the bootloader when the host opens its port at 1200 baud and closes it, as the Arduino IDE does
-before an upload.
+`usb_cdc` returns to the bootloader when the host opens its port at 1200 baud and closes it, as the Arduino IDE
+and `uf2-upload --port` do before an upload.
 
 In `watchdog`, the red LED blinks slowly while the program feeds the watchdog. Hold button A to stop the feeding. The
 watchdog resets the chip three to five seconds later, and the LED blinks fast, because the program has read why the

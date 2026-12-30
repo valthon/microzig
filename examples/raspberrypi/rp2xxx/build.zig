@@ -165,6 +165,8 @@ pub fn build(b: *std.Build) !void {
         },
     });
 
+    var upload_choice: UploadChoice = .{ .name = maybe_example orelse "" };
+
     {
         const secure_target = pico2_w.derive(.{ .linker_script = .{ .file = b.path("src/rp2350_only/non_secure_launcher.ld") } });
         secure_target.chip.memory_regions = &.{
@@ -197,6 +199,7 @@ pub fn build(b: *std.Build) !void {
             launcher.exe.root_module.addAnonymousImport("payload", .{ .root_source_file = payload.get_emitted_bin(.binary) });
             mb.install_firmware(launcher, .{});
             mb.install_firmware(launcher, .{ .format = .elf });
+            upload_choice.add(launcher);
         }
     }
 
@@ -441,8 +444,34 @@ pub fn build(b: *std.Build) !void {
 
         // For debugging, we also always install the firmware as an ELF file
         mb.install_firmware(fw, .{ .format = .elf });
+
+        upload_choice.add(fw);
     }
+
+    const upload_step = b.step("upload", "Load the example that -Dexample names onto a board in BOOTSEL mode");
+    upload_step.dependOn(if (upload_choice.get()) |fw|
+        &mb.add_upload(fw).step
+    else
+        &b.addFail("name one example with -Dexample=<name>").step);
 }
+
+/// The one example to upload: the only one built, or the one with exactly the given name.
+const UploadChoice = struct {
+    name: []const u8,
+    named: ?*MicroBuild.Firmware = null,
+    last: ?*MicroBuild.Firmware = null,
+    count: usize = 0,
+
+    fn add(choice: *UploadChoice, fw: *MicroBuild.Firmware) void {
+        if (std.mem.eql(u8, fw.exe.name, choice.name)) choice.named = fw;
+        choice.last = fw;
+        choice.count += 1;
+    }
+
+    fn get(choice: UploadChoice) ?*MicroBuild.Firmware {
+        return choice.named orelse if (choice.count == 1) choice.last else null;
+    }
+};
 
 const Example = struct {
     target: *const microzig.Target,
