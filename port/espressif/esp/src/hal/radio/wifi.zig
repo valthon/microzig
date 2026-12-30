@@ -109,9 +109,9 @@ pub const InitError = radio.InitError || PowerSaveError || error{
 /// In a coexistence image, `Wifi.init` on the running owner returns success without
 /// reading this configuration; the session keeps the first init's settings.
 pub const InitConfig = struct {
-    /// Power save mode. Only `.none` is supported on the ESP32-C6. A
-    /// coexistence `Wifi.init` on the running owner returns before checking it.
-    power_save_mode: PowerSaveMode = .none,
+    /// How long an idle station sleeps between beacons. Beside IEEE 802.15.4 the default is to
+    /// sleep: a station that stays awake takes air from the 802.15.4 receiver.
+    power_save_mode: PowerSaveMode = if (microzig.options.hal.radio.radios.ieee802154) .min else .none,
 
     /// Country info. If .auto the country info of the AP to which the station
     /// is connected is used.
@@ -314,7 +314,7 @@ pub const Wifi = struct {
             return pair_admission.run_on_owner(init, .{ self, gpa, config });
         const reported = heap_record.begin_reported();
         defer heap_record.end_reported(reported);
-        const already_owned = try self.claim_init(config);
+        const already_owned = try self.claim_init();
         if (comptime !radio.coex_enabled and microzig.options.hal.radio.radios.ble)
             @compileError("Wi-Fi and BLE cannot run simultaneously: hal.radio.radios.ble selects exclusive BLE mode");
         comptime if (!callbacks.host_test) export_symbols();
@@ -428,7 +428,7 @@ pub const Wifi = struct {
         released = true;
     }
 
-    fn claim_init(self: *Wifi, config: InitConfig) InitError!bool {
+    fn claim_init(self: *Wifi) InitError!bool {
         if (pair_selected and callbacks.active()) return error.WouldBlock;
         if (wifi_transition_enabled) pair_admission.mutex.lock();
         defer if (wifi_transition_enabled) pair_admission.mutex.unlock();
@@ -445,8 +445,6 @@ pub const Wifi = struct {
         if (self.calls.stops != 0 or self.calls.connects != 0 or self.stop_lock.state.owner != null)
             return error.WifiSessionBusy;
         if (!microzig.options.hal.radio.radios.wifi) return error.UnsupportedRadioProtocol;
-        if (compatibility.chip == .esp32_c6 and config.power_save_mode != .none)
-            return error.PowerSaveUnsupported;
 
         if (wifi_transition_enabled) try pair_admission.claim_live_peer_locked();
         self.* = .{};
@@ -1175,7 +1173,16 @@ const InitBackend = struct {
                 const country = config.country_info.get_wifi_country_t(config.max_tx_power);
                 try c_err(c.esp_wifi_set_country(&country));
             },
-            .power_save => try set_power_save_mode_internal(config.power_save_mode),
+            .power_save => {
+                // ESP-IDF v6.1.1 wifi_init.c esp_wifi_init and Kconfig defaults.
+                if (compatibility.chip == .esp32_c6) {
+                    esp_wifi_internal_update_modem_sleep_default_params();
+                    esp_wifi_set_sleep_min_active_time(50_000);
+                    esp_wifi_set_keep_alive_time(10_000_000);
+                    esp_wifi_set_sleep_wait_broadcast_data_time(15_000);
+                }
+                try set_power_save_mode_internal(config.power_save_mode);
+            },
         }
     }
 
@@ -1504,8 +1511,12 @@ fn set_config(interface: c.wifi_interface_t, config: *c_patched.wifi_config_t) c
     return if (callbacks.host_test) HostWifi.esp_wifi_set_config(interface) else c_patched.esp_wifi_set_config(interface, config);
 }
 
+extern fn esp_wifi_internal_update_modem_sleep_default_params() callconv(.c) void;
+extern fn esp_wifi_set_sleep_min_active_time(time_us: u32) callconv(.c) void;
+extern fn esp_wifi_set_keep_alive_time(time_us: u32) callconv(.c) void;
+extern fn esp_wifi_set_sleep_wait_broadcast_data_time(time_us: u32) callconv(.c) void;
+
 fn set_power_save_mode_internal(mode: PowerSaveMode) PowerSaveError!void {
-    if (compatibility.chip == .esp32_c6 and mode != .none) return error.PowerSaveUnsupported;
     if (callbacks.host_test) return;
     try c_err(c.esp_wifi_set_ps(@backingInt(mode)));
 }
@@ -1516,10 +1527,7 @@ pub const PowerSaveMode = enum(u32) {
     max = c.WIFI_PS_MAX_MODEM,
 };
 
-pub const PowerSaveError = InternalError || error{
-    /// Modem sleep needs the sleep retention hooks, which aren't ported on the ESP32-C6.
-    PowerSaveUnsupported,
-};
+pub const PowerSaveError = InternalError;
 
 pub const Protocol = enum(u8) {
     /// 802.11b protocol.
@@ -2336,8 +2344,7 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
     f._timer_disarm = osi.timer_disarm;
     f._timer_arm_us = osi.timer_arm_us;
     if (!callbacks.host_test and radio.coex_enabled) f._coex_schm_get_phase_by_idx = @import("coex.zig").coex_schm_get_phase_by_idx;
-    // ESP32-C6 only: modem sleep retention hooks. Sleep isn't supported, so these must not be
-    // called; stubs instead of null so a call shows up in the log instead of jumping to 0.
+    // C6 modem sleep keeps the modem powered and needs no BB retention.
     if (!callbacks.host_test and @hasField(c.wifi_osi_funcs_t, "_regdma_link_set_write_wait_content")) {
         f._regdma_link_set_write_wait_content = osi.regdma_link_set_write_wait_content;
         f._sleep_retention_find_link_by_id = osi.sleep_retention_find_link_by_id;
@@ -2706,7 +2713,7 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
             return false;
         }
         pub fn deinit_supplicant(self: *@This()) InternalError!void {
-            assert(self.registered_wpa != null);
+            assert(self.driver and self.registered_wpa != null);
             destroy_eloop();
             try self.unregister_wpa();
         }
@@ -3155,6 +3162,12 @@ test "Wi-Fi init with an incumbent leaves ISR service and PP completion unbounde
     try wifi.deinit();
 }
 
+test "Wi-Fi sleeps by default only beside IEEE 802.15.4" {
+    const radios = microzig.options.hal.radio.radios;
+    if (!radios.wifi) return error.SkipZigTest;
+    try std.testing.expectEqual(if (radios.ieee802154) PowerSaveMode.min else PowerSaveMode.none, (InitConfig{}).power_save_mode);
+}
+
 test "public Wi-Fi init validates options before acquiring a session" {
     var wifi: Wifi = .{};
     errdefer EventLog.end_failed_session(&wifi);
@@ -3163,11 +3176,12 @@ test "public Wi-Fi init validates options before acquiring a session" {
         try std.testing.expectError(error.UnsupportedRadioProtocol, wifi.init(allocator, .{}));
         try std.testing.expectError(error.UnsupportedRadioProtocol, wifi.init(allocator, .{ .power_save_mode = .min }));
     } else {
-        try std.testing.expectError(error.PowerSaveUnsupported, wifi.init(allocator, .{ .power_save_mode = .min }));
-        try std.testing.expect(osi.wifi_shutdown.stage == .off and !wifi.lifecycle_active.load(.acquire));
         if (radio.coex_enabled) @import("host_test_heap.zig").attach();
-        try wifi.init(allocator, .{});
-        try wifi.deinit();
+        for (std.enums.values(PowerSaveMode)) |mode| {
+            try wifi.init(allocator, .{ .power_save_mode = mode });
+            try wifi.set_power_save_mode(mode);
+            try wifi.deinit();
+        }
     }
     try std.testing.expect(osi.wifi_shutdown.stage == .off and !wifi.lifecycle_active.load(.acquire));
 }
@@ -3419,7 +3433,6 @@ test "a second Wi-Fi handle cannot change the running driver or its own state" {
     try std.testing.expectEqualSlices(EventType, &.{ .StaStart, .ApStart }, EventLog.take());
     try first.deinit();
 
-    try std.testing.expectError(error.PowerSaveUnsupported, first.init(allocator, .{ .power_save_mode = .min }));
     try std.testing.expectEqual(StaState.stopped, first.get_sta_state());
     try std.testing.expectEqual(ApState.stopped, first.get_ap_state());
 
@@ -3468,7 +3481,7 @@ test "a stop queued across single-radio teardown prevents reuse until it returns
         }
     };
     var wifi: Wifi = .{};
-    try std.testing.expect(!try wifi.claim_init(.{}));
+    try std.testing.expect(!try wifi.claim_init());
     wifi.finish_init(.ready);
     errdefer EventLog.end_failed_session(&wifi);
     try wifi.begin_stop(.stop);
@@ -3481,7 +3494,7 @@ test "a stop queued across single-radio teardown prevents reuse until it returns
     try std.testing.expectError(error.WifiNotInitialized, wifi.begin_stop(.stop));
     try std.testing.expectEqual(0, wifi.calls.stops);
     try std.testing.expect(wifi.stop_lock.state.owner == null);
-    try std.testing.expect(!try wifi.claim_init(.{}));
+    try std.testing.expect(!try wifi.claim_init());
     wifi.finish_init(.release);
 }
 
@@ -4210,12 +4223,12 @@ test "public Wi-Fi null mode starts and stops no interface" {
     try std.testing.expectError(error.WifiMode, wifi.connect());
     try std.testing.expectError(error.WifiMode, wifi.disconnect());
     // A second coex init keeps the started session (IDF wifi_init.c:343-345).
-    const invalid: InitConfig = .{ .power_save_mode = .min };
+    const alternate: InitConfig = .{ .power_save_mode = .min };
     if (radio.coex_enabled) {
-        try wifi.init(host_session_allocator, invalid);
+        try wifi.init(host_session_allocator, alternate);
         try std.testing.expect(osi.wifi_shutdown.stage == .running);
     } else {
-        try std.testing.expectError(error.AlreadyInitialized, wifi.init(host_session_allocator, invalid));
+        try std.testing.expectError(error.AlreadyInitialized, wifi.init(host_session_allocator, alternate));
     }
     try wifi.stop();
     try wifi.start();

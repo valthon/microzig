@@ -249,7 +249,7 @@ const Wifi = struct {
         switch (load) {
             .none => {},
             .idle => {
-                try wifi.init(timed.heap.allocator(), .{});
+                try wifi.init(timed.heap.allocator(), .{ .power_save_mode = .none });
                 current = .idle;
                 // Never joined.
                 try wifi.apply(.{ .sta = .{ .ssid = "MZ-TIMED" } });

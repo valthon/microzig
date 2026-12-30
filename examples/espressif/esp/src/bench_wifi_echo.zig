@@ -200,7 +200,7 @@ const Counted = struct {
 pub fn run(gpa: std.mem.Allocator, states: []const State) !void {
     alive();
     @import("wifi_antenna.zig").apply();
-    try wifi.init(gpa, .{});
+    try wifi.init(gpa, .{ .power_save_mode = .none });
     try wifi.apply(.{ .sta = station });
     lwip_exports.gpa = gpa;
     c.tcpip_init(null, null);

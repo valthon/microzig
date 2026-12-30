@@ -1377,7 +1377,7 @@ pub fn wifi_disable_ac_ax() callconv(.c) bool {
 }
 
 /// ESP32-C6 BB/MAC sleep retention attach/detach. IDF returns 1 without CONFIG_MAC_BB_PD,
-/// which this port never enables (no modem sleep).
+/// which this port leaves off even in modem sleep.
 pub fn wifi_sleep_retention_unsupported() callconv(.c) i32 {
     return 1;
 }

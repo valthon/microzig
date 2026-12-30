@@ -160,7 +160,7 @@ const Station = struct {
 
     fn operate() !void {
         const gpa = shared_heap.heap.allocator();
-        try wifi.init(gpa, .{});
+        try wifi.init(gpa, .{ .power_save_mode = .none });
         const station: hal.radio.wifi.Config.Station = .{
             .ssid = wifi_options.ssid,
             .password = wifi_options.password,

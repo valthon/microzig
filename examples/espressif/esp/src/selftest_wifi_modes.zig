@@ -101,7 +101,7 @@ fn wait_ap_started() !void {
 
 fn exercise(gpa: std.mem.Allocator) !void {
     @import("wifi_antenna.zig").apply();
-    try wifi.init(gpa, .{});
+    try wifi.init(gpa, .{ .power_save_mode = .none });
     pass("ok");
 
     // init selects the null mode.

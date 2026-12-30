@@ -123,7 +123,7 @@ fn exercise(gpa: std.mem.Allocator, netif: *lwip.c.netif) !void {
     if (mode == .open_ap and (auth == .none or wifi_options.password.len == 0))
         return error.ProtectedAuthRequired;
     @import("wifi_antenna.zig").apply();
-    try wifi.init(gpa, .{});
+    try wifi.init(gpa, .{ .power_save_mode = .none });
     const station: radio.wifi.Config.Station = if (mode == .softap_echo) .{
         .ssid = softap_options.ssid,
         .password = softap_options.password,

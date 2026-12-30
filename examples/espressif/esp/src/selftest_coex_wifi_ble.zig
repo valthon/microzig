@@ -308,7 +308,7 @@ fn join_wifi(gpa: std.mem.Allocator) !void {
 }
 
 fn start_wifi(gpa: std.mem.Allocator) !void {
-    try wifi.init(gpa, .{});
+    try wifi.init(gpa, .{ .power_save_mode = .none });
     try wifi.apply(.{ .sta = .{
         .ssid = wifi_options.ssid,
         .password = wifi_options.password,
