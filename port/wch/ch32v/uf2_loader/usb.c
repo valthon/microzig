@@ -1,7 +1,9 @@
 // USB side of the loader: a polled USBD driver and a mass storage device with a
 // synthesized FAT16 volume. Derived from wch-uf2, see README.md.
 
+#include "flash.h"
 #include "hardware.h"
+#include "info.h"
 #include "upload.h"
 
 typedef struct USBD_descriptor {
@@ -152,8 +154,25 @@ const uint8_t BOOT_SECTOR[0x3e] __attribute__((aligned(2))) = {
     // (seemingly also required for auto-mount on some OSes)
 };
 
-const uint8_t INFO_UF2[] __attribute__((aligned(2))) = "UF2 Bootloader v1.0.0\nModel: QT Py CH32V203\nBoard-ID: CH32V203G6-QTPy\n";
-const uint8_t INDEX_HTM[] __attribute__((aligned(2))) = "<!doctype html>\n<html><body><script>location.replace(\"https://learn.adafruit.com/adafruit-qt-py-ch32v203\")</script></body></html>\n";
+// The drive's text files. A file's size leaves out the NUL, and each array is padded to an even
+// size: LLD starts the fill pattern again at each gap (loader.ld), so a gap after an array that
+// ends on an odd address would not read as erased flash.
+#define TEXT_SIZE(text)     (sizeof(text) - 1)
+#define EVEN_SIZE(text)     ((sizeof(text) + 1) / 2 * 2)
+#define INFO_UF2_TEXT       "UF2 Bootloader " INFO_VERSION_TEXT "\nModel: QT Py CH32V203\nBoard-ID: " INFO_BOARD_ID "\n"
+#define INDEX_HTM_TEXT      "<!doctype html>\n<html><body><script>location.replace(\"https://learn.adafruit.com/adafruit-qt-py-ch32v203\")</script></body></html>\n"
+
+const uint8_t INFO_UF2[EVEN_SIZE(INFO_UF2_TEXT)] __attribute__((aligned(2))) = INFO_UF2_TEXT;
+const uint8_t INDEX_HTM[EVEN_SIZE(INDEX_HTM_TEXT)] __attribute__((aligned(2))) = INDEX_HTM_TEXT;
+
+// loader.ld places it in the last 32 bytes of the loader, where the updater reads it.
+__attribute__((section(".info"), used)) const struct loader_info LOADER_INFO = {
+    .magic = INFO_MAGIC,
+    .layout = INFO_LAYOUT,
+    .version = INFO_VERSION,
+    .board_id = INFO_BOARD_ID,
+    .reserved = INFO_RESERVED,
+};
 
 // FAT16 root directory entries
 // Most of these parameters *cannot* be changed,
@@ -175,7 +194,7 @@ const uint8_t ROOT_DIR[32 * 3] __attribute__((aligned(2))) = {
     0x00, 0x00,                                                 // reserved
     0x00, 0x00, 0x00, 0x00,                                     // timestamps
     0x02, 0x00,                                                 // start cluster
-    (sizeof(INFO_UF2) - 1), (sizeof(INFO_UF2) - 1) >> 8, (sizeof(INFO_UF2) - 1) >> 16, (sizeof(INFO_UF2) - 1) >> 24,
+    TEXT_SIZE(INFO_UF2_TEXT), TEXT_SIZE(INFO_UF2_TEXT) >> 8, TEXT_SIZE(INFO_UF2_TEXT) >> 16, TEXT_SIZE(INFO_UF2_TEXT) >> 24,
 
     'I', 'N', 'D', 'E', 'X', ' ', ' ', ' ', 'H', 'T', 'M',      // name
     0x01,                                                       // attributes (RO)
@@ -184,7 +203,7 @@ const uint8_t ROOT_DIR[32 * 3] __attribute__((aligned(2))) = {
     0x00, 0x00,                                                 // reserved
     0x00, 0x00, 0x00, 0x00,                                     // timestamps
     0x03, 0x00,                                                 // start cluster
-    (sizeof(INDEX_HTM) - 1), (sizeof(INDEX_HTM) - 1) >> 8, (sizeof(INDEX_HTM) - 1) >> 16, (sizeof(INDEX_HTM) - 1) >> 24,
+    TEXT_SIZE(INDEX_HTM_TEXT), TEXT_SIZE(INDEX_HTM_TEXT) >> 8, TEXT_SIZE(INDEX_HTM_TEXT) >> 16, TEXT_SIZE(INDEX_HTM_TEXT) >> 24,
 };
 
 #define ESIG_UNIID(x)       (*(volatile uint8_t*)(0x1FFFF7E8 + (x)))
@@ -373,10 +392,10 @@ static void synthesize_block(uint32_t block, uint32_t piece) {
             sector_sz_16bits = (sizeof(ROOT_DIR) + 1) / 2;
         } else if (block == 66) {
             sector_ptr = (uint16_t*)INFO_UF2;
-            sector_sz_16bits = ((sizeof(INFO_UF2) - 1) + 1) / 2;
+            sector_sz_16bits = (TEXT_SIZE(INFO_UF2_TEXT) + 1) / 2;
         } else if (block == 67) {
             sector_ptr = (uint16_t*)INDEX_HTM;
-            sector_sz_16bits = ((sizeof(INDEX_HTM) - 1) + 1) / 2;
+            sector_sz_16bits = (TEXT_SIZE(INDEX_HTM_TEXT) + 1) / 2;
         }
 
         uint32_t cur_offset_16bits = piece * 32;
@@ -463,6 +482,9 @@ static void wait_ms(uint32_t ms) {
     while (R32_STK_CNTL - start < ms * TICKS_PER_MS) {}
 }
 
+// The loader runs at 96 MHz from here on.
+const uint32_t flash_reset_kilopolls = FLASH_RESET_KILOPOLLS_LOADER;
+
 __attribute__((noreturn)) static void leave(void) {
     // Let the host finish with the status it collected.
     wait_ms(50);
@@ -473,6 +495,8 @@ __attribute__((noreturn)) static void leave(void) {
 }
 
 __attribute__((noreturn)) void usb_run(void) {
+    // Nothing zeroes the loader's RAM, and an image keeps all of it until loader mode.
+    flash_launched = false;
     // PLL setup: system clock 96 MHz
     R32_EXTEN_CTR |= (1 << 4);  // HSI to the PLL undivided
     R32_RCC_CFGR0 = (R32_RCC_CFGR0 & ~0xff0000) | (0b01101000 << 16);

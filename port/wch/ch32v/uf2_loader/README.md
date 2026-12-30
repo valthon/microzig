@@ -22,6 +22,17 @@ write-protects the first pages.
 The board then shows a USB drive, `QTPY203BOOT`. Code left over from an earlier image can start first; the
 watchdog ends it within 42 seconds.
 
+## Update the loader
+
+`zig build` also writes `zig-out/bin/ch32v203_uf2_update.uf2`, an image that carries the loader of
+the same build. Copy it to the drive: it checks the board, rewrites the loader in place and leaves
+the new one in loader mode with an empty image area. `INFO_UF2.TXT` on the drive names the
+version. The update refuses a board with flash protection set or a loader for another board, and
+then leaves the old loader as it was.
+[The update's design document](../../../../docs/design/ch32v203-uf2-loader-update.md) has the
+order of the writes and the two short windows in which a power cut needs BOOT0 and the ROM
+bootloader to recover.
+
 ## Build an image for it
 
 Use the board target `qtpy_ch32v203_uf2` in place of `qtpy_ch32v203`. It links the image
@@ -58,5 +69,7 @@ image that is in flash.
 
 ## Tests
 
-`zig build test` in `port/wch/ch32v` runs the boot decision and the upload session on the host.
-`emulate.py` runs the linked loader against a model of the chip and of a USB host.
+`zig build test` in `port/wch/ch32v` runs the boot decision, the upload session, the flash
+sequences and the updater on the host. `zig build emulate` runs the linked loader and its updater
+in `emulate.py`, against a model of the chip and of a USB host; it needs Python 3 with
+`unicorn`.

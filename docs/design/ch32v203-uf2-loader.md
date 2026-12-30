@@ -15,6 +15,8 @@ that stay attached to a host: an image that no host talks to for its `Guard` lim
 the loader, and starts again on an eject or a power cycle. The loader does not
 authenticate images, run them from SRAM, or update itself. The ROM bootloader stays the way to
 install, replace or remove it, so the loader never writes the option bytes or its own pages.
+Replacing it without BOOT0 is the job of a separate updater image, `ch32v203_uf2_update.uf2`:
+[CH32V203 UF2 loader update](ch32v203-uf2-loader-update.md).
 
 ## Code map
 
@@ -23,7 +25,10 @@ install, replace or remove it, so the loader never writes the option bytes or it
   - `policy.c:boot_decide`: which of loader, image, or double-tap wait a reset leads to.
   - `upload.c:upload_sector`: the upload session: which block is written, held back or refused.
   - `usb.c:usb_run`: polled USBD, mass storage and the synthesized FAT16 volume.
-  - `startup.S`, `boot.c`: reset entry, watchdog start, jump to the image, flash programming.
+  - `startup.S`, `boot.c`: reset entry, boot decision, jump to the image.
+  - `flash.c`: flash programming, the watchdog start and the software reset, shared with the
+    [loader update](ch32v203-uf2-loader-update.md).
+  - `info.h`: the version and the info record that `loader.ld` places in the last 32 bytes.
   - `emulate.py`: runs the linked loader against a model of the chip and of a USB host.
 - `port/wch/ch32v/src/boards/uf2_loader.zig`: the image's side: `Guard`, which feeds the
   watchdog and carries out the host's request, `reboot_to_loader` and `continue_after_reset`.
@@ -42,6 +47,7 @@ install, replace or remove it, so the loader never writes the option bytes or it
 | Host command | the image offers a byte channel, normally its CDC port. The line `uf2`, or closing the port at 1200 baud, returns to the loader. The CDC driver counts each close made at 1200 baud since the image started ([Close record](usb-device.md#close-record)), so the close counts although it re-enumerates the device, whatever closes or reopens follow it, and whatever the image was doing when it came; `Guard` acts on it at its first poll under the next configuration. Any received byte counts as hearing from the host, so a host that only listens sends a newline now and then |
 | `BKP_DATAR10` | request, read and cleared by the loader at every reset |
 | `BKP_DATAR9` | starts since the image last heard from the host. The loader counts, `Guard` clears. An image must not use registers 9 and 10 for anything else, as `selftest_retained.zig` does on the ordinary targets |
+| `BKP_DATAR8` | the resume count of the [loader update](ch32v203-uf2-loader-update.md): the updater writes it and clears it, so a value an image keeps there does not survive an update. The loader itself does not touch it |
 | Reset flags | cleared by the loader at every reset, except on request `0x4170`. `Guard.init` keeps a copy in `cause` and clears them |
 | Tamper event | cleared and disabled by the loader at every reset, since it erases and locks the backup registers. The image leaves the tamper input off |
 | SRAM | on the way to the image, the loader uses only its stack at the top of SRAM. In loader mode SRAM contents are lost |
@@ -95,7 +101,7 @@ back, the image was not complete and the host copies the file again.
 | `tap_wait` | SysTick runs for 500 ms, request register holds `0x624c` | NRST reset without a request | timeout: request cleared, `image`. NRST again: `decide` finds the request | loader, or the button |
 | `loader_idle` | IWDG on, PLL 96 MHz, USB detached for 20 ms, then attached and not configured | empty image, request, IWDG reset, start count, second tap | host configures: `loader_ready`. Watchdog expiry: `decide`, then back here | host |
 | `loader_ready` | serves mass storage | SET_CONFIGURATION(1) | bus reset or SET_CONFIGURATION(0): `loader_idle`. Complete upload or eject: `leaving` | host |
-| `leaving` | attached for 50 ms, then detached for 20 ms | final status collected by the host, or 1 s after the last block if the host never does | software reset with `0x7055` | loader |
+| `leaving` | attached for 50 ms, then detached for 20 ms | final status collected by the host, or 1 s after the last block if the host never does | software reset with `0x7055`, once the flash controller is idle | loader |
 | `image` | IWDG on, all else in reset state except LSI | request, any other reset | any reset | image |
 
 ### Ownership
@@ -192,6 +198,7 @@ for a host that writes a file from its start. A host that reorders the blocks of
 | Detach | 20 ms, a host needs at most 2 ms | USB 2.0 Table 7-13, TDDIS; as `hals/usbd.zig` | `usb_run`, `leaving` |
 | Double-tap window | 500 ms at HSI 8 MHz | wch-uf2 | `tap_wait` |
 | Flash clock during programming | HCLK 96 MHz, limit 120 MHz with `SCKMOD` 0 | CH32FV2x_V3xRM §32, as `hals/flash.zig` | `usb_run` |
+| Reset wait | at least 160 s at 96 MHz: ten times the updater's 16 s operation bound, in polls of at least 3 cycles | design choice | `leaving`; the IWDG ends a longer wait first |
 
 ### Spec rules
 
@@ -203,6 +210,45 @@ for a host that writes a file from its start. A host that reorders the blocks of
 | USB MSC BOT 1.0 §3.1, §3.2 | mass storage reset and GET MAX LUN are answered | loader emulation test |
 | USB MSC BOT 1.0 §5.2, §6.7.2 | never send more than the host asked for, and report what is missing | loader emulation test |
 | USB MSC BOT 1.0 §5.2 | a failed write reports CSW status 1 | loader emulation test |
+| RM §32.4.3, §32.5.6 | each erase and program ends with `BSY` and `WRBSY` clear and `EOP` or `WRPRTERR` set, and no software reset comes while an operation runs | `test_upload_waits_for_each_command_to_end`, `test_leave_waits_for_the_controller`, `test_reset_wait_patched_out`, `test_reset_wait_is_bounded` in `emulate.py`; the `flash.c` host tests |
+
+## No reset while the flash controller is busy
+
+On a QT Py CH32V203, a software reset issued right after a fast page program's `PGSTRT` has left the board off the
+bus: D+ not pulled up, and no way back but a power cycle. The reset button did not end that state, and the button
+and an IWDG expiry are both system resets (RM §3.2.2), so no watchdog, started by the loader or by the `IWDG_SW`
+option byte, can be relied on to end it. A power reset (RM §3.2.1) did.
+
+The rule: neither the loader nor its [updater](ch32v203-uf2-loader-update.md) issues a software reset while the flash
+controller is busy. Each reset goes through `flash.c:flash_reset`, or in `update_trap` through the same steps in
+registers, which turn interrupts off and then poll
+`FLASH_STATR` until `BSY` and `WRBSY` are clear (RM §32.4.3) and, if `flash.c` launched a command (`STRT` or
+`PGSTRT`) that it has not seen end, until that command has set `EOP` or `WRPRTERR`: right after the launch `BSY` may
+not show yet (RM §32.5.6), so the busy flags alone would let a reset through. `flash_launched` records such a
+command. It is set before each launch and cleared by the wait that ends each erase and program, which also needs the
+terminal flag, so an operation has ended before the next write to the controller as well. Nothing zeroes the
+loader's or the updater's RAM, so `usb_run` and both updater entries clear it first.
+
+| Reset site | Clock | What the wait can find |
+| --- | --- | --- |
+| loader `leave`, after an upload or an eject (`reset_with_request`) | 96 MHz | an idle controller: the loader's operations have no deadline and end before `leave` |
+| updater `update_main`, after `finish` or `refuse`, and on a stop without the IWDG | HSI 8 MHz | after an operation that reached its deadline, that operation still running |
+| updater `update_trap`, on an exception without the IWDG | HSI 8 MHz | the operation the exception interrupted. The trap has no stack, so it runs the same steps in registers |
+
+The wait counts polls, not time, so the trap needs neither SysTick nor a stack. Its bound, `flash_reset_kilopolls`,
+is ten times the longest flash budget in this code, the updater's 16 s bound on one operation, at the image's clock,
+with each poll taking at least 3 cycles: a load, a test and a branch. That is at least 160 s in either image. A
+controller still busy then is outside every time the datasheet gives (DS Table 4-17), and the reset follows anyway:
+waiting longer would leave the board stopped just the same. Where the IWDG runs, it ends a longer wait first. The
+launch is marked before `STRT` or `PGSTRT` is written, so an exception between the two leaves a mark with no
+operation behind it: the trap then waits out the whole bound before it resets.
+
+What the rule cannot cover: an IWDG or WWDG expiry, a brown-out, NRST or a power cut during an operation. The
+software deadline ends the code's wait, not the operation. An operation still running at its deadline, far outside
+the datasheet's times, keeps running while the code gives up; the IWDG, no longer fed, can then expire inside it,
+and the reset wait cannot prevent that. Otherwise the IWDG's shortest timeout is far longer than any operation, so
+an expiry falls inside one only if the code erases or programs at the end of a timeout it failed to feed.
+
 
 ## Prior art
 
@@ -234,7 +280,9 @@ The visit that installs the loader checks it before it ends:
 ## Evidence
 
 - Boot decision and upload session: host tests in `port/wch/ch32v/uf2_loader/tests.zig`.
-- The linked loader, with uploads, failures and every boot path: `emulate.py`, run by hand.
+- The linked loader, with uploads, failures and every boot path: `emulate.py`, run by
+  `zig build emulate`. Its flash model can delay `BSY` after a launch, hold `WRBSY` after a buffer write, sets `EOP`
+  when an operation ends, and fails a test on a software reset while an operation runs.
 - Return paths on the board: `uf2_selftest` on the QT Py CH32V203.
 
 ## Open questions

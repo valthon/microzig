@@ -135,6 +135,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [SAMD21 low power and RTC](samd21-low-power.md) | idle and standby sleep, time across standby, wake by RTC and pin, date across resets, how a board without a meter proves a standby |
 | [SAMD21 PWM](samd21-pwm.md) | whole pulses from the TCCs, pads and channels at compile time, updates between periods, sharing with infrared, why there is no common PWM interface (design) |
 | [CH32V203 UF2 loader](ch32v203-uf2-loader.md) | resident USB loader for the QT Py CH32V203, watchdog return path, image contract |
+| [CH32V203 UF2 loader update](ch32v203-uf2-loader-update.md) | replacing the loader in place from an image: refusals, order of page writes, power cuts and resets, supply check, resume limit, BOOT0-only states, tests (design) |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
 | [STM32WLE5 port and the Wio-E5 Development Kit](stm32wle5.md) | clocks, time base, serial ports, watchdog, board wiring, flashing and recovery |
 | [Wio-E5 serial loader](stm32wle5-serial-loader.md) | resident loader that a host enters by a reset through DTR: contract with the image, session, installation |

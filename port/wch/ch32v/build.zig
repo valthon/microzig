@@ -359,10 +359,22 @@ fn behind_uf2_loader(b: *std.Build, chip: microzig.Chip) microzig.Chip {
     return result;
 }
 
-/// The UF2 loader for the CH32V203 (docs/design/ch32v203-uf2-loader.md).
-fn add_uf2_loader(b: *std.Build) *std.Build.Step.Compile {
-    const loader = b.addExecutable(.{
-        .name = "ch32v203_uf2_loader.elf",
+const uf2_loader_c_flags = [_][]const u8{
+    "-std=gnu23",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-fno-strict-aliasing",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+};
+
+/// A bare C program for the CH32V203 at 8 or 96 MHz, as the UF2 loader and its updater are.
+fn add_uf2_loader_program(b: *std.Build, name: []const u8) *std.Build.Step.Compile {
+    const program = b.addExecutable(.{
+        .name = name,
         .root_module = b.createModule(.{
             .target = b.resolveTargetQuery(.{
                 .cpu_arch = .riscv32,
@@ -381,26 +393,80 @@ fn add_uf2_loader(b: *std.Build) *std.Build.Step.Compile {
         .use_llvm = true,
         .use_lld = true,
     });
-    loader.root_module.addAssemblyFile(b.path("uf2_loader/startup.S"));
+    program.link_gc_sections = true;
+    program.bundle_compiler_rt = false;
+    return program;
+}
+
+/// What `add_uf2_loader` builds: the loader, or a build of it for emulate.py.
+const Uf2LoaderBuild = enum {
+    loader,
+    /// The same bytes with the symbols kept, for the fill test.
+    symbols,
+    /// The stand-in for an older loader: standin.S moves its code.
+    standin,
+};
+
+/// The UF2 loader for the CH32V203 (docs/design/ch32v203-uf2-loader.md).
+fn add_uf2_loader(b: *std.Build, build_kind: Uf2LoaderBuild) *std.Build.Step.Compile {
+    const loader = add_uf2_loader_program(b, if (build_kind == .loader) "ch32v203_uf2_loader.elf" else b.fmt("ch32v203_uf2_loader_{t}.elf", .{build_kind}));
+    if (build_kind == .symbols) loader.root_module.strip = false;
     loader.root_module.addCSourceFiles(.{
         .root = b.path("uf2_loader"),
-        .files = &.{ "boot.c", "policy.c", "upload.c", "usb.c" },
-        .flags = &.{
-            "-std=gnu23",
-            "-ffreestanding",
-            "-fno-builtin",
-            "-fno-strict-aliasing",
-            "-ffunction-sections",
-            "-fdata-sections",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-        },
+        .files = &.{ "startup.S", "boot.c", "flash.c", "policy.c", "upload.c", "usb.c" },
+        .flags = &uf2_loader_c_flags,
     });
+    // After the loader's own sources, so that its instructions follow theirs.
+    if (build_kind == .standin) loader.root_module.addCSourceFile(.{ .file = b.path("uf2_loader/standin.S"), .flags = &uf2_loader_c_flags });
     loader.setLinkerScript(b.path("uf2_loader/loader.ld"));
-    loader.link_gc_sections = true;
-    loader.bundle_compiler_rt = false;
     return loader;
+}
+
+/// The updater that installs `loader` in place of the installed one
+/// (docs/design/ch32v203-uf2-loader-update.md), as a UF2 file for the loader's drive.
+fn add_uf2_updater(b: *std.Build, loader: *std.Build.Step.Compile) std.Build.LazyPath {
+    const pack = b.addExecutable(.{
+        .name = "uf2_update_pack",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("uf2_loader/update/pack.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const loader_bin = b.addObjCopy(loader.getEmittedBin(), .{ .format = .binary }).getOutput();
+    const crc = b.addRunArtifact(pack);
+    crc.addArg("crc");
+    crc.addFileArg(loader_bin);
+    const crc_header = crc.addOutputFileArg("update_payload.h");
+    const payload = b.addWriteFiles();
+    _ = payload.addCopyFile(loader_bin, "update_payload.bin");
+    _ = payload.addCopyFile(crc_header, "update_payload.h");
+
+    const updater = add_uf2_loader_program(b, "ch32v203_uf2_update.elf");
+    updater.root_module.addIncludePath(payload.getDirectory());
+    updater.root_module.addCSourceFiles(.{
+        .root = b.path("uf2_loader"),
+        .files = &.{
+            "update/entry.S",
+            "update/stub.S",
+            "update/payload.S",
+            "update/check.c",
+            "update/update.c",
+            "update/hw.c",
+            "flash.c",
+        },
+        .flags = &uf2_loader_c_flags,
+    });
+    updater.setLinkerScript(b.path("uf2_loader/update/update.ld"));
+    updater.entry = .{ .symbol_name = "update_start" };
+    b.getInstallStep().dependOn(&b.addInstallArtifact(updater, .{}).step);
+
+    const uf2 = b.addRunArtifact(pack);
+    uf2.addArg("uf2");
+    uf2.addFileArg(b.addObjCopy(updater.getEmittedBin(), .{ .format = .binary }).getOutput());
+    const file = uf2.addOutputFileArg("ch32v203_uf2_update.uf2");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(file, "ch32v203_uf2_update.uf2").step);
+    return file;
 }
 
 fn add_uf2_loader_tests(b: *std.Build) *std.Build.Step.Compile {
@@ -409,14 +475,31 @@ fn add_uf2_loader_tests(b: *std.Build) *std.Build.Step.Compile {
         .target = b.graph.host,
         .link_libc = true,
     });
-    for ([_][]const u8{ "policy", "upload" }) |name| {
-        tests.addImport(name, b.addTranslateC(.{
+    for ([_][]const u8{ "policy", "upload", "update/update" }) |name| {
+        tests.addImport(std.fs.path.basename(name), b.addTranslateC(.{
             .root_source_file = b.path(b.fmt("uf2_loader/{s}.h", .{name})),
             .target = b.graph.host,
             .optimize = .debug,
         }).createModule());
-        tests.addCSourceFile(.{ .file = b.path(b.fmt("uf2_loader/{s}.c", .{name})), .flags = &.{"-std=gnu23"} });
     }
+    tests.addCSourceFiles(.{
+        .root = b.path("uf2_loader"),
+        .files = &.{ "policy.c", "upload.c", "update/check.c", "update/update.c" },
+        .flags = &.{ "-std=gnu23", "-Wall", "-Wextra", "-Werror" },
+    });
+    // flash.c against the tests' model of the controller, under names that leave its own to the
+    // fake flash the other tests use.
+    tests.addCSourceFile(.{ .file = b.path("uf2_loader/flash.c"), .flags = &.{
+        "-std=gnu23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DHOST_IO",
+        "-Dflash_erase=hosted_flash_erase",
+        "-Dflash_program=hosted_flash_program",
+        "-Dflash_matches=hosted_flash_matches",
+        "-Dwatchdog_start=hosted_watchdog_start",
+    } });
     return b.addTest(.{ .root_module = tests });
 }
 
@@ -465,8 +548,27 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
-    b.installArtifact(add_uf2_loader(b));
+    const uf2_loader = add_uf2_loader(b, .loader);
+    b.installArtifact(uf2_loader);
+    const uf2_update = add_uf2_updater(b, uf2_loader);
     test_step.dependOn(&b.addRunArtifact(add_uf2_loader_tests(b)).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("uf2_loader/update/pack.zig"),
+        .target = b.graph.host,
+    }) })).step);
+
+    // The loader and its updater in emulate.py, which needs Python 3 with unicorn.
+    const emulate = b.addSystemCommand(&.{"python3"});
+    emulate.addFileArg(b.path("uf2_loader/emulate.py"));
+    emulate.addArtifactArg(uf2_loader);
+    emulate.addArg("--updater");
+    emulate.addFileArg(uf2_update);
+    emulate.addArg("--standin");
+    emulate.addArtifactArg(add_uf2_loader(b, .standin));
+    emulate.addArg("--symbols");
+    emulate.addArtifactArg(add_uf2_loader(b, .symbols));
+    emulate.addPassthruArgs();
+    b.step("emulate", "Run the UF2 loader and its updater in uf2_loader/emulate.py").dependOn(&emulate.step);
 
     const core = b.createModule(.{
         .root_source_file = b.path("../../../core/src/microzig.zig"),

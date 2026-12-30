@@ -42,10 +42,4 @@ void upload_init(struct upload *u);
 // whole image is in flash.
 enum upload_result upload_sector(struct upload *u, const uint32_t sector[SECTOR_WORDS], uint32_t now_ms);
 
-// Provided by the caller. Addresses are page-aligned and inside the image area.
-// Both report whether the page reads back as intended.
-bool flash_erase(uint32_t address);
-bool flash_program(uint32_t address, const uint32_t data[PAGE_WORDS]);
-bool flash_matches(uint32_t address, const uint32_t data[PAGE_WORDS]);
-
 #endif
