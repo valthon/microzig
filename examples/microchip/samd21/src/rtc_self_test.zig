@@ -284,7 +284,7 @@ fn get_time() u64 {
 fn stamp() rtc.Stamp {
     return rtc.stamp() catch |err| {
         _ = note(err);
-        return .{ .count = 0, .cycles = 0, .rounds = 0 };
+        return .{ .count = 0, .cycles = 0, .delay = 0, .rounds = 0 };
     };
 }
 

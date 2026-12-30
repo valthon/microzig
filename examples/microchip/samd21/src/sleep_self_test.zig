@@ -5,7 +5,7 @@ const microzig = @import("microzig");
 const self_test = @import("self_test.zig");
 const crash_report = @import("crash_report.zig");
 const rtc_access = @import("rtc_access.zig");
-const trigger_timer = @import("trigger_timer.zig");
+const checks = @import("sleep_checks.zig");
 const usb_console = @import("usb_console.zig");
 const hal = microzig.hal;
 const board = microzig.board;
@@ -16,7 +16,20 @@ const retained_word = rtc_access.retained_word;
 const alarm_count = rtc_access.alarm_count;
 const Ruler = rtc_access.Ruler;
 const Forecast = rtc_access.Forecast;
-const Flag = std.atomic.Value(bool);
+const Announced = checks.Announced;
+const Nothing = checks.Nothing;
+const Sweep = checks.Sweep;
+const get_us = checks.get_us;
+const handlers_us = checks.handlers_us;
+const is_error = checks.is_error;
+const most_bad = checks.most_bad;
+const note = checks.note;
+const random = checks.random;
+const ring = checks.ring;
+const stamp = checks.stamp;
+const start_match = checks.start_match;
+const start_timer = checks.start_timer;
+const timer_count = checks.timer_count;
 
 pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
@@ -27,8 +40,8 @@ pub const microzig_options: microzig.Options = .{
         .RTC = .{ .c = rtc.interrupt },
         .WDT = .{ .c = hal.watchdog.interrupt },
         .EIC = .{ .c = hal.eic.interrupt },
-        .SERCOM1 = .{ .c = Bus.interrupt },
-        .TC4 = .{ .c = timer_interrupt },
+        .SERCOM1 = .{ .c = checks.Bus.interrupt },
+        .TC4 = .{ .c = checks.timer_interrupt },
     },
 };
 comptime {
@@ -87,7 +100,7 @@ const Record = extern struct {
     nominal_hz: u32 = hal.clocks.main_hz,
     /// Of the RTC, if the CPU clock had its nominal rate.
     rate_hz: u32 = 0,
-    /// 1 + the index in `Error`.
+    /// `checks.first_error`.
     first_error: u8 = 0,
     /// `RCAUSE` at the start of the test.
     first_cause: u8 = 0,
@@ -129,12 +142,6 @@ const Record = extern struct {
 
 const never = 0xffff;
 
-/// The most that the driver and the handlers of the RTC may take around the end of a sleep, with the slowest clocks.
-const handlers_us = 3_000;
-
-/// A check stops after as many bad rounds. With all of them the watchdog might end the test before its record.
-const most_bad = 20;
-
 /// Calls with an `until`, by `hal.time`.
 const Lengths = extern struct {
     waits: u16 = 0,
@@ -156,35 +163,6 @@ const Lengths = extern struct {
 
     fn is_hopeless(result: Lengths) bool {
         return result.early + result.wrong >= most_bad;
-    }
-};
-
-/// An event at one moment after another around the entry into the sleep.
-const Sweep = extern struct {
-    rounds: u16 = 0,
-    /// Rounds with a WFI. In the others the event was there before it.
-    slept: u16 = 0,
-    /// Rounds in which the call went on after the event.
-    lost: u16 = 0,
-    /// The first round with a WFI.
-    first_slept: u16 = 0,
-    /// CPU cycles from the event to the return, at most.
-    delay: u32 = 0,
-
-    fn judge(sweep: *Sweep, has_slept: bool, delay: u32, limit: u32) void {
-        if (has_slept and sweep.slept == 0) sweep.first_slept = sweep.rounds;
-        sweep.rounds += 1;
-        sweep.slept += @intFromBool(has_slept);
-        if (delay > limit) sweep.lost += 1 else sweep.delay = @max(sweep.delay, delay);
-    }
-
-    fn is_hopeless(sweep: Sweep) bool {
-        return sweep.lost >= most_bad;
-    }
-
-    /// Whether events came on both sides of the entry, and none was lost.
-    fn passes(sweep: Sweep) bool {
-        return sweep.lost == 0 and sweep.slept != 0 and sweep.slept < sweep.rounds;
     }
 };
 
@@ -232,66 +210,13 @@ pub fn main() void {
     self_test.enter(Step.usb);
     check_usb();
     mark(.masks, record.disturbed == 0);
+    record.first_error = checks.first_error;
     self_test.finish(Step, &record, self_test.all_checks(Check), true);
 }
 
 fn mark(check: Check, passed: bool) void {
     self_test.mark(&record, check, passed);
 }
-
-const Error = power.Error || rtc.InitError || hal.eic.Error || hal.watchdog.Error || error{ NotRunning, NotSet, Bus, NoCompare };
-
-/// Keeps the first error, and returns whether there was none.
-fn note(result: Error!void) bool {
-    result catch |err| {
-        if (record.first_error == 0) record.first_error = switch (err) {
-            error.Timeout => 1,
-            error.ChannelInUse => 2,
-            error.ChannelLocked => 3,
-            error.NotForeground => 4,
-            error.RtcNotRunning => 5,
-            error.NotRunning => 6,
-            error.NotSet => 7,
-            error.Busy => 8,
-            error.AlwaysOn => 9,
-            error.Bus => 10,
-            error.NoCompare => 11,
-        };
-        return false;
-    };
-    return true;
-}
-
-fn is_error(result: anytype, expected: anyerror) bool {
-    _ = result catch |err| return err == expected;
-    return false;
-}
-
-fn get_us() u64 {
-    return hal.time.get_time_since_boot().to_us();
-}
-
-fn stamp() rtc.Stamp {
-    return rtc.stamp() catch |err| {
-        _ = note(err);
-        return .{ .count = 0, .cycles = 0, .rounds = 0 };
-    };
-}
-
-/// For an end by an interrupt or a time only.
-const Nothing = struct {
-    pub fn ready(_: Nothing) bool {
-        return false;
-    }
-};
-
-const Announced = struct {
-    flag: *Flag,
-
-    pub fn ready(guard: Announced) bool {
-        return guard.flag.load(.acquire);
-    }
-};
 
 /// Every sleep of the test. It has to leave the masks and the RTC as they were.
 fn sleep(until: ?u64, guard: anytype) power.Slept {
@@ -360,43 +285,6 @@ fn measure_rate() Ruler {
     return ruler;
 }
 
-/// Its handler announces a match of the first channel. The second one comes some time after it, to end a sleep that has
-/// missed the first.
-const timer = &microzig.chip.peripherals.TC4.COUNT16;
-const Control = @TypeOf(timer.CTRLA.read());
-const first_match = 1 << 4;
-const second_match = 1 << 5;
-
-var matched: Flag = .init(false);
-
-fn timer_interrupt() callconv(.c) void {
-    const flags = timer.INTFLAG.raw & (first_match | second_match);
-    timer.INTFLAG.write_raw(flags);
-    if (flags & first_match != 0) matched.store(true, .release);
-}
-
-/// From 0. Without the prescaler it counts CPU cycles.
-fn start_timer(prescaler: @FieldType(Control, "PRESCALER")) Error!void {
-    hal.clocks.open_bus(.tc4);
-    try hal.clocks.connect(.TC4_TC5, .GCLK0);
-    // DS 30.6.2.2 wants it disabled before a reset.
-    timer.CTRLA.modify(.{ .ENABLE = 0 });
-    try trigger_timer.reset(timer);
-    var control: Control = @bitCast(@as(u16, 0));
-    control.MODE = .COUNT16;
-    control.PRESCALER = prescaler;
-    control.ENABLE = 1;
-    timer.CTRLA.write(control);
-    try trigger_timer.wait(timer);
-}
-
-fn timer_count() u16 {
-    // DS 14.3.1.4.
-    timer.READREQ.write(.{ .ADDR = @intCast(@intFromPtr(&timer.COUNT) - @intFromPtr(timer)), .RCONT = 0, .RREQ = 1 });
-    _ = note(trigger_timer.wait(timer));
-    return timer.COUNT.raw;
-}
-
 /// Lets the interrupt be there before the WFI, which ends at once then.
 const Pending = struct {
     pub fn ready(_: Pending) bool {
@@ -431,62 +319,14 @@ fn check_counters(ruler: Ruler) void {
     mark(.pending, at_once.reason == .interrupt and at_once.depth == .idle and record.pending_cycles < 2_000);
 }
 
-/// As the board has it, with its own clock.
-const Bus = hal.i2c.Bus(.{
-    .sercom = 1,
-    .sda = board.accelerometer_sda,
-    .scl = board.accelerometer_scl,
-    .rate_hz = 400_000,
-});
-// LIS3DH, from its data sheet.
-const accelerometer: hal.i2c.Address = @fromBackingInt(0x19);
-const ctrl_reg1 = 0x20;
-const ctrl_reg3 = 0x22;
-const ctrl_reg5 = 0x24;
-const fifo_ctrl_reg = 0x2e;
-
-fn write_accelerometer(register: u8, value: u8) Error!void {
-    Bus.write(accelerometer, &.{ register, value }, null) catch return error.Bus;
-}
-
-/// 100 samples a second into its FIFO. The interrupt pin rises with the sample number `samples`, or the one after it.
-fn start_accelerometer(samples: u5) Error!void {
-    try write_accelerometer(ctrl_reg5, 0x40); // FIFO_EN
-    try write_accelerometer(fifo_ctrl_reg, 0x40 | @as(u8, samples)); // FIFO mode
-    try write_accelerometer(ctrl_reg3, 0x04); // I1_WTM
-    try write_accelerometer(ctrl_reg1, 0x5f); // 100 Hz, low power, all axes
-}
-
-fn stop_accelerometer() Error!void {
-    try write_accelerometer(ctrl_reg1, 0x07); // power down
-    try write_accelerometer(ctrl_reg3, 0);
-    try write_accelerometer(fifo_ctrl_reg, 0);
-    try write_accelerometer(ctrl_reg5, 0);
-}
-
-var announced: Flag = .init(false);
-var announcements: std.atomic.Value(u32) = .init(0);
-/// Of the last alarm.
-var rung_date: u64 = 0;
-
-fn announce() void {
-    _ = announcements.fetchAdd(1, .monotonic);
-    announced.store(true, .release);
-}
-
 fn announce_edge(_: ?*anyopaque) void {
-    announce();
-}
-
-fn ring() void {
-    rung_date = rtc.get_time() catch 0;
-    announce();
+    checks.announce();
 }
 
 /// One sleep, and whether the source under test has ended it, not SysTick.
 fn is_ended_by_source() bool {
-    announced.store(false, .monotonic);
-    return sleep(null, Nothing{}).reason == .interrupt and announced.load(.acquire);
+    checks.announced.store(false, .monotonic);
+    return sleep(null, Nothing{}).reason == .interrupt and checks.announced.load(.acquire);
 }
 
 /// Each source ends one sleep alone, in a period of SysTick that has just begun.
@@ -507,12 +347,13 @@ fn check_sources() void {
     if (get_us() >= end) record.until_late_us = narrow(u16, get_us() - end);
     mark(.until, works and slept.reason == .deadline and slept.depth == .idle and record.until_late_us < 4_000);
 
-    works = note(connect_accelerometer()) and sleep_until_wrap();
+    works = note(checks.connect_accelerometer()) and
+        note(hal.eic.attach(board.accelerometer_interrupt, .rising, .init(&announce_edge, null))) and sleep_until_wrap();
     var begin = get_us();
-    works = note(start_accelerometer(10)) and is_ended_by_source() and works;
+    works = note(checks.start_accelerometer(10)) and is_ended_by_source() and works;
     if (works) record.accelerometer_ms = narrow(u16, (get_us() - begin) / 1_000);
     hal.eic.detach(board.accelerometer_interrupt);
-    works = note(stop_accelerometer()) and works;
+    works = note(checks.stop_accelerometer()) and works;
     mark(.accelerometer, works and record.accelerometer_ms >= 60 and record.accelerometer_ms <= 200);
 
     works = sleep_until_wrap();
@@ -521,28 +362,12 @@ fn check_sources() void {
         // The clock that crash_report.zig has locked.
         .clock = .{ .generator = .GCLK5, .divider = 32, .lock = true },
         .period = .@"16384",
-        .early_warning = .{ .after = .@"128", .callback = announce },
+        .early_warning = .{ .after = .@"128", .callback = checks.announce },
     })) and is_ended_by_source() and works;
     if (works) record.warning_ms = narrow(u16, (get_us() - begin) / 1_000);
     // 128 cycles take 108 to 160 ms (DS Table 37-56), and the synchronizations of the start about a dozen more, so 175 ms
     // with the slowest clock.
     mark(.warning, works and record.warning_ms >= 98 and record.warning_ms <= 200);
-}
-
-fn connect_accelerometer() Error!void {
-    Bus.init() catch return error.Bus;
-    try stop_accelerometer();
-    try hal.eic.attach(board.accelerometer_interrupt, .rising, .init(&announce_edge, null));
-}
-
-/// Marsaglia's xorshift, always the same numbers.
-var random_state: u32 = 0x2545_f491;
-
-fn random(limit: u32) u32 {
-    random_state ^= random_state << 13;
-    random_state ^= random_state >> 17;
-    random_state ^= random_state << 5;
-    return random_state % limit;
 }
 
 fn check_lengths(ruler: Ruler) void {
@@ -567,29 +392,6 @@ fn check_length(ruler: Ruler, length: u64) void {
     if (!ruler.is_time(last.cycles - first.cycles, last.count - first.count)) record.lengths.wrong += 1;
 }
 
-/// How long after the first match the second one comes.
-const backstop_cycles = 8_000;
-
-/// Lets the timer match `cycles` after this call, up to what the start takes, and if `has_second` once more after
-/// `backstop_cycles`.
-fn start_match(cycles: u16, has_second: bool) Error!void {
-    // With ONESHOT, which stays on, it stops at its overflow. So each value matches once.
-    timer.CTRLBSET.write(.{ .DIR = 0, .ONESHOT = 1, .CMD = .STOP });
-    try trigger_timer.wait(timer);
-    timer.COUNT.write_raw(0);
-    try trigger_timer.wait(timer);
-    timer.CC[0].write_raw(cycles);
-    try trigger_timer.wait(timer);
-    timer.CC[1].write_raw(cycles + backstop_cycles);
-    try trigger_timer.wait(timer);
-    timer.INTFLAG.write_raw(first_match | second_match);
-    timer.INTENCLR.write_raw(second_match);
-    timer.INTENSET.write_raw(if (has_second) first_match | second_match else first_match);
-    matched.store(false, .monotonic);
-    // DS 30.6.2.5.2: it goes on from the count that it has.
-    timer.CTRLBSET.write(.{ .DIR = 0, .ONESHOT = 0, .CMD = .RETRIGGER });
-}
-
 /// Each call ends shortly after the match, wherever it comes between the call and the WFI. Otherwise it would sleep until
 /// the second match.
 fn check_timer() void {
@@ -599,11 +401,11 @@ fn check_timer() void {
         const start = self_test.cycle_counter();
         var has_slept = false;
         // SysTick may end a call before.
-        while (!matched.load(.acquire)) {
-            has_slept = sleep(null, Announced{ .flag = &matched }).depth != null or has_slept;
-            if (self_test.cycles_since(start) > cycles + backstop_cycles / 2) break;
+        while (!checks.matched.load(.acquire)) {
+            has_slept = sleep(null, Announced{ .flag = &checks.matched }).depth != null or has_slept;
+            if (self_test.cycles_since(start) > cycles + checks.backstop_cycles / 2) break;
         }
-        record.timer.judge(has_slept, self_test.cycles_since(start) -| @as(u32, @intCast(cycles)), backstop_cycles / 4);
+        record.timer.judge(has_slept, self_test.cycles_since(start) -| @as(u32, @intCast(cycles)), checks.backstop_cycles / 4);
     }
     mark(.timer, works and record.timer.passes());
 
@@ -611,18 +413,18 @@ fn check_timer() void {
     // need as many. `until` ends a sleep that has missed the match.
     for (0..1_500) |_| {
         if (record.timer_and_until.is_hopeless()) break;
-        const cycles = 16 + random(@min(1_000 * cycles_per_us, 0xffff - backstop_cycles - 16));
+        const cycles = 16 + random(@min(1_000 * cycles_per_us, 0xffff - checks.backstop_cycles - 16));
         const end = get_us() + 20_000;
         works = note(start_match(@intCast(cycles), false)) and works;
         const start = self_test.cycle_counter();
         var has_slept = false;
-        while (!matched.load(.acquire) and get_us() < end) {
-            has_slept = sleep(end, Announced{ .flag = &matched }).depth != null or has_slept;
+        while (!checks.matched.load(.acquire) and get_us() < end) {
+            has_slept = sleep(end, Announced{ .flag = &checks.matched }).depth != null or has_slept;
         }
         record.timer_and_until.judge(has_slept, self_test.cycles_since(start) -| cycles, handlers_us * cycles_per_us);
     }
     mark(.timer_and_until, works and record.timer_and_until.passes());
-    timer.INTENCLR.write_raw(first_match | second_match);
+    checks.ignore_matches();
 }
 
 /// The compare comes at one moment after another around the entry. SysTick would end a sleep that misses it.
@@ -637,15 +439,15 @@ fn check_alarm_at_entry(ruler: Ruler) void {
         if (record.alarm_at_entry.is_hopeless()) break;
         const now = stamp();
         const date = 2 + (rtc.get_time() catch 0);
-        announced.store(false, .monotonic);
+        checks.announced.store(false, .monotonic);
         works = note(rtc.set_alarm(date, ring)) and works;
         // When the compare comes.
         const at = forecast.of(now, alarm_count(date));
         const entry = at + 3_000 - round * 5;
         while (hal.time.get_ticks() < entry) {}
         var has_slept = false;
-        while (!announced.load(.acquire)) {
-            has_slept = sleep(null, Announced{ .flag = &announced }).depth != null or has_slept;
+        while (!checks.announced.load(.acquire)) {
+            has_slept = sleep(null, Announced{ .flag = &checks.announced }).depth != null or has_slept;
             if (hal.time.get_ticks() > at + 10_000 * cycles_per_us) break;
         }
         record.alarm_at_entry.judge(has_slept, narrow(u32, hal.time.get_ticks() -| at), handlers_us * cycles_per_us);
@@ -661,7 +463,7 @@ fn check_shared_compare() void {
         if (record.shared_compare.is_hopeless()) break;
         const now = stamp();
         const date = 4 + round % 3 * 3 + (rtc.get_time() catch 0);
-        const before = announcements.load(.monotonic);
+        const before = checks.announcements.load(.monotonic);
         works = note(rtc.set_alarm(date, ring)) and works;
         // The driver counts back at the slowest rate.
         const left_us = (alarm_count(date) -| now.count) * 1_000_000_000 / rtc.slowest_rate();
@@ -671,7 +473,7 @@ fn check_shared_compare() void {
         record.shared_compare.judge(end, end - start);
         // With the RTC at its slowest rate the alarm comes at the same time as `until`.
         hal.time.sleep_ms(3);
-        works = works and announcements.load(.monotonic) == before + 1 and rung_date >= date and rung_date <= date + 2;
+        works = works and checks.announcements.load(.monotonic) == before + 1 and checks.rung_date >= date and checks.rung_date <= date + 2;
     }
     mark(.shared_compare, works and record.shared_compare.early == 0 and record.shared_compare.wrong == 0);
 }
@@ -745,7 +547,7 @@ fn check_control() void {
     for (16..400) |cycles| {
         works = note(start_match(@intCast(cycles), true)) and works;
         const start = self_test.cycle_counter();
-        const has_slept = !matched.load(.acquire);
+        const has_slept = !checks.matched.load(.acquire);
         // The match can come in here.
         if (has_slept) asm volatile (
             \\ nop
@@ -758,9 +560,9 @@ fn check_control() void {
             \\ nop
             \\ wfi
             ::: .{ .memory = true });
-        record.control.judge(has_slept, self_test.cycles_since(start) -| @as(u32, @intCast(cycles)), backstop_cycles / 4);
+        record.control.judge(has_slept, self_test.cycles_since(start) -| @as(u32, @intCast(cycles)), checks.backstop_cycles / 4);
     }
-    timer.INTENCLR.write_raw(first_match | second_match);
+    checks.ignore_matches();
     mark(.control_late, works and record.control.lost != 0);
 
     const end = get_us() + 50_000;

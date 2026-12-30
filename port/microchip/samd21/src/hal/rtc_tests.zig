@@ -622,6 +622,7 @@ test "a stamp has its count at the same age, whenever a handler delays it" {
             const stamp = try state.stamp();
             try testing.expectEqual(model.seen.count - age, stamp.count);
             try testing.expect(stamp.cycles >= model.seen.ticked_at and stamp.cycles - model.seen.ticked_at <= 20 * cpu_hz / 1_000_000);
+            try testing.expect(stamp.cycles - stamp.delay <= model.seen.ticked_at);
             try testing.expect(stamp.rounds <= 2);
             if (model.acted) continue;
             try testing.expectEqual(1, stamp.rounds);
@@ -637,6 +638,7 @@ test "a stamp on a slow CPU ends after three rounds" {
     try start(&state, &model);
     const stamp = try state.stamp();
     try testing.expectEqual(3, stamp.rounds);
+    try testing.expect(stamp.cycles - stamp.delay <= model.seen.ticked_at);
     try testing.expect(!model.masked);
 }
 
