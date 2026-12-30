@@ -16,8 +16,11 @@ test {
     _ = @import("adc_tests.zig");
     _ = @import("eic.zig");
     _ = @import("eic_tests.zig");
+    _ = @import("control_timers.zig");
     _ = @import("infrared.zig");
     _ = @import("infrared_tests.zig");
+    _ = @import("pwm.zig");
+    _ = @import("pwm_tests.zig");
     _ = @import("sercom.zig");
     _ = @import("sercom_rates.zig");
     _ = @import("sercom_tests.zig");

@@ -13,6 +13,7 @@ pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
     .interrupts = .{
+        .HardFault = self_test.hard_fault,
         .EIC = .{ .c = eic.interrupt },
         .SERCOM1 = .{ .c = Bus.interrupt },
         .USB = self_test.usb_interrupt,

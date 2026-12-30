@@ -86,6 +86,12 @@ pub fn build(b: *std.Build) void {
     const bootloader_request = b.createModule(.{
         .root_source_file = b.path("../../../examples/shared/bootloader_request.zig"),
     });
+    const servo_pulse = b.createModule(.{
+        .root_source_file = b.path("../../../examples/shared/servo_pulse.zig"),
+    });
+    const register_definition = b.createModule(.{
+        .root_source_file = b.path("src/chips/ATSAMD21G18A.atdf"),
+    });
     for ([_][]const u8{
         "src/hal/tests.zig",
         "../../../examples/microchip/samd21/src/dfll_check.zig",
@@ -98,9 +104,82 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "microzig", .module = test_microzig },
                     .{ .name = "bootloader_request", .module = bootloader_request },
+                    .{ .name = "servo_pulse", .module = servo_pulse },
+                    .{ .name = "register_definition", .module = register_definition },
                 },
             }),
         });
         test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    }
+    add_pwm_rejection_tests(b, test_step, test_microzig);
+}
+
+fn add_pwm_rejection_tests(b: *std.Build, test_step: *std.Build.Step, test_microzig: *std.Build.Module) void {
+    const pwm = b.createModule(.{
+        .root_source_file = b.path("src/hal/pwm.zig"),
+        .imports = &.{.{ .name = "microzig", .module = test_microzig }},
+    });
+    const sources = b.addWriteFiles();
+    for ([_]struct { name: []const u8, statement: []const u8, diagnostic: []const u8 }{
+        .{
+            .name = "pwm-rate-of-another",
+            .statement = "try Servo.start(undefined, Led.rate(50) catch unreachable, .{ 0, 0 })",
+            .diagnostic = "found 'pwm.Driver(.tcc2,.{ null, .{ ... } },48000000,pwm-rate-of-another.Io).PwmRate'",
+        },
+        .{
+            .name = "pwm-channel-without-pad",
+            .statement = "try Servo.set_duty(undefined, 1, 0)",
+            .diagnostic = "this PWM channel has no pad",
+        },
+        .{
+            .name = "pwm-channel-out-of-range",
+            .statement = "try Servo.set_duty(undefined, 2, 0)",
+            .diagnostic = "this PWM channel has no pad",
+        },
+        .{
+            .name = "pwm-pad-without-timer",
+            .statement = "_ = Driver(.tcc1, .{ .{ .pin = .{ .port = .b, .number = 9 } }, null })",
+            .diagnostic = "TCC1 has no output on PB09",
+        },
+        .{
+            .name = "pwm-pad-of-another-channel",
+            .statement = "_ = Driver(.tcc2, .{ .{ .pin = .{ .port = .a, .number = 17 } }, null })",
+            .diagnostic = "PA17 belongs to channel 1 of TCC2, not to channel 0",
+        },
+        .{
+            .name = "pwm-pad-missing-on-revision-a",
+            .statement = "_ = Driver(.tcc0, .{ null, null, .{ .pin = .{ .port = .a, .number = 16 } }, null })",
+            .diagnostic = "PA16 has no output of TCC0 on silicon revision A (ER 1.16.18). Use TCC2",
+        },
+        .{
+            .name = "pwm-without-pads",
+            .statement = "_ = Driver(.tcc2, .{ null, null })",
+            .diagnostic = "a PWM needs a pad on at least one channel",
+        },
+    }) |case| {
+        const object = b.addObject(.{
+            .name = case.name,
+            .root_module = b.createModule(.{
+                .root_source_file = sources.add(b.fmt("{s}.zig", .{case.name}), b.fmt(
+                    \\const pwm = @import("pwm");
+                    \\const Io = struct {{}};
+                    \\fn Driver(comptime timer: pwm.Timer, comptime outputs: [pwm.channel_count(timer)]?pwm.Output) type {{
+                    \\    return pwm.Driver(timer, outputs, 48_000_000, Io);
+                    \\}}
+                    \\const Servo = Driver(.tcc1, .{{ .{{ .pin = .{{ .port = .a, .number = 6 }} }}, null }});
+                    \\const Led = Driver(.tcc2, .{{ null, .{{ .pin = .{{ .port = .a, .number = 17 }} }} }});
+                    \\fn rejected() !void {{
+                    \\    {s};
+                    \\}}
+                    \\comptime {{
+                    \\    _ = &rejected;
+                    \\}}
+                , .{case.statement})),
+                .target = b.graph.host,
+                .imports = &.{.{ .name = "pwm", .module = pwm }},
+            }),
+        });
+        object.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&object.step);
     }
 }

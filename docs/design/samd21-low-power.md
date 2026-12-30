@@ -42,8 +42,8 @@ Not covered:
   `fastest_rate`, `slowest_rate` and `is_early_compare`.
 - `hal/dmac.zig`: `has_enabled_channel`, for a standby that DMA has to prevent.
 - `hal/power_holds.zig`: `Hold`, `Holds`, and the counters behind `hold` and `release`. `hal/usb.zig`, `hal/uart.zig`, `hal/i2c.zig` with
-  `hal/i2c_steps.zig`, `hal/dac_audio.zig` and `hal/infrared.zig` use them ([Holds](#holds)).
-- `hal/infrared.zig` waits for less before it resets a TCC ([Errata](#errata)).
+  `hal/i2c_steps.zig`, `hal/dac_audio.zig`, `hal/infrared.zig` and `hal/pwm.zig` use them ([Holds](#holds)).
+- `hal/control_timers.zig` waits for less before it resets a TCC ([Errata](#errata)).
 - `hal/ptc.zig` leaves `RUNSTDBY` at 0 ([What sleep does to the port](#what-sleep-does-to-the-port)).
 - `hal/power.zig`: `sleep`, `Mode`, `Slept`, `Error`, `Hold`, `Holds`, `hold`, `release`. `hal/power_steps.zig`: the
   order of the steps of `sleep` over a hardware type, which `hal/power_tests.zig` runs against a model.
@@ -75,17 +75,17 @@ pub const Slept = struct {
 };
 pub fn sleep(comptime mode: Mode, until: ?time.Absolute, guard: anytype) Error!Slept;
 
-pub const Hold = enum { usb, uart, i2c, audio_output, infrared, application };
+pub const Hold = enum { usb, uart, i2c, audio_output, infrared, application, pwm };
 /// One flag for each `Hold`, and three that are not held but found.
 pub const Holds = packed struct(u16) {
-    usb: bool, uart: bool, i2c: bool, audio_output: bool, infrared: bool, application: bool,
+    usb: bool, uart: bool, i2c: bool, audio_output: bool, infrared: bool, application: bool, pwm: bool,
     /// A channel is enabled.
     dma: bool,
     /// Less than `min_standby` was left until `until`.
     too_short: bool,
     /// A write to the watchdog did not arrive in time.
     watchdog: bool,
-    padding: u7 = 0,
+    padding: u6 = 0,
 };
 pub fn hold(kind: Hold) void;
 pub fn release(kind: Hold) void;
@@ -154,7 +154,8 @@ succeeded, or its clock does not answer). `.idle` without `until` needs no RTC; 
 | EIC edges | seen | not seen: they need `GCLK_EIC`, and generator 0 stops | see [Pins](#pins) |
 | GPIO, pulls | hold | hold | the caller switches off loads such as LEDs and the amplifier |
 | BOD33 | works | off, unless its fuses or the caller set `RUNSTDBY` | stated only |
-| TC4, TCC2, other blocks the application drives | run | stop | the application holds, or stops them |
+| PWM | runs | the timer stops and leaves its pads at the level of that moment | holds |
+| TC4, other blocks the application drives | run | stop | the application holds, or stops them |
 | Voltage regulator | normal | low power. It must not be overloaded by clocks that run on (DS 16.6.2.8) | no driver sets a `RUNSTDBY` bit, so only OSCULP32K, RTC and watchdog run |
 | Debugger | | with a probe attached the clocks go on (DS 16.5.7), and a halted CPU stops RTC and watchdog | sleep works and time stays right; its depth means nothing |
 
@@ -309,6 +310,7 @@ two modules of an application may hold for their own reasons. `hold` adds one an
 | `audio_output` | the `init` that brings the DAC to mid-scale | `deinit` that leaves the driver off, also if it returns an error. `stop` keeps the hold |
 | `infrared` | the `init` of the receiver or the transmitter that turns it on, one count for each | its `deinit` that turned it off |
 | `application` | the application | the application |
+| `pwm` | `start` | the end of the timer's reset, in `stop` or in a `start` that fails. A reset that times out keeps the hold |
 
 A driver holds in the critical section, or in the foreground call, that changes its own phase, before the hardware
 starts, and releases as its last step when it stops the hardware. That can be in a handler, as for a USB restart. An
@@ -688,12 +690,12 @@ Each row names the file in `hal/` that has its tests.
 | No standby with a write to the watchdog on its way | measured, see [Watchdog](#watchdog) | `power_tests.zig`: the model rejects it, with a feed by a handler at every step. With `until` and the guard changing during the wait, and with a bit that never clears: idle, `held_by.watchdog`, and every call returns |
 | A hold or a DMA channel keeps a standby at idle | | `power_tests.zig`: each one alone, and one that comes, goes or changes at every access: the depth fits what holds at the WFI, and `held_by` names it |
 | A level of a wake line | DS 21.6.3 | `power_tests.zig`: there before the call, and one that comes and goes at each moment around the entry and the wake: `pin` with its line, or no trace |
-| Holds count | | `power_holds.zig`: each kind has its own count, down to 0 and up to its limit. `usb_tests.zig`, `uart_tests.zig`, `i2c_tests.zig`, `dac_audio_tests.zig` and `infrared_tests.zig`: each hold is there before the hardware starts and gone after the driver stops, also after an `init` or a USB restart that fails, a second `init` or `deinit`, an I2C call that is refused, and an audio `deinit` with an error |
+| Holds count | | `power_holds.zig`: each kind has its own count, down to 0 and up to its limit. `usb_tests.zig`, `uart_tests.zig`, `i2c_tests.zig`, `dac_audio_tests.zig`, `infrared_tests.zig` and `pwm_tests.zig`: each hold is there before the hardware starts and gone after the driver stops, also after an `init` or a USB restart that fails, a second `init` or `deinit`, an I2C call that is refused, and an audio `deinit` with an error |
 | Counter kept or not | DS Table 16-2 | `rtc_tests.zig`: a valid record with each condition of the table broken in turn gives `unset` and an erased record; so does the next start |
 | Count across resets, whether or not they take `INTFLAG` and `INTENSET` | measured, see [Record](#record) | `rtc_tests.zig`, with a model that drops them at a reset and one that keeps them: a reset at every access of every call and of the handler, with a wrap or a refresh at every point: the date is right or unset. The time away from 0 to 2 wraps against each phase of `mark`, with and without another reset in between: right or unset below three quarters of a wrap |
 | `mark` follows the count | | `rtc_tests.zig`: after every call, with another one from a handler between any two accesses, and after an alarm that was cleared, the compare still moves `mark` in each quarter |
 | A refresh does not end a sleep | | `power_tests.zig`: an idle goes on after it, and a standby through three of them until the overflow; an alarm, a pin and `until` around the same moment still end it |
-| The synchronization bits of a TCC stick after a standby | ER 1.16.7 | `infrared_tests.zig`: the reset at the start of `init` succeeds on a model with these bits set |
+| The synchronization bits of a TCC stick after a standby | ER 1.16.7 | `control_timers.zig`: the reset with which `infrared` and `pwm` start succeeds on a model with these bits set |
 | Alarm | | `rtc_tests.zig`: `calibrate` to a faster and a slower rate, and `set_time` to both sides of it, move the compare |
 | A sleep leaves the alarm | | `power_tests.zig`: one that ends early leaves it armed or arms it at the old end |
 
@@ -707,7 +709,7 @@ Each row names the file in `hal/` that has its tests.
 | 1.19.1 low-power regulator fails above 85 °C | A to D | `VREG.RUNSTDBY` stays 0. A product above 85 °C on these revisions must set it |
 | 1.5.3 outputs of TC, AC, GCLK and SERCOM frozen in standby | A, B | no such output runs in standby |
 | 1.5.1 read of a synchronized register with the APB clock off freezes the chip | all | `rtc` opens its bus clock first and never closes it |
-| 1.16.7 TCC synchronization bits stick after standby | A to D | infrared holds. Its `init` waits, before it resets a TCC, only for `SYNCBUSY.SWRST` and `ENABLE`, which the item does not name, since a standby before it can have left the others set. An application that uses TCC2 resets it after a standby |
+| 1.16.7 TCC synchronization bits stick after standby | A to D | infrared and PWM hold. Before they reset a TCC they wait only for `SYNCBUSY.SWRST` and `ENABLE`, which the item does not name, since a standby before it can have left the others set |
 | 1.16.9 TCC bus stall by a late `RUNSTDBY` | A to D | the bit is not used |
 | 1.16.2 some TCC interrupts do not wake | A | not a wake source |
 | 1.20.1 XOSC blocks standby | E to J | the port does not start it |

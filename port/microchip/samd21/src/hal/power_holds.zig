@@ -2,7 +2,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 
-pub const Hold = enum { usb, uart, i2c, audio_output, infrared, application };
+pub const Hold = enum { usb, uart, i2c, audio_output, infrared, application, pwm };
 
 /// What keeps a standby at idle: one flag for each `Hold`, and three that are not held but found.
 pub const Holds = packed struct(u16) {
@@ -12,13 +12,14 @@ pub const Holds = packed struct(u16) {
     audio_output: bool = false,
     infrared: bool = false,
     application: bool = false,
+    pwm: bool = false,
     /// A channel is enabled.
     dma: bool = false,
     /// Less than 2 ms are left until `until`.
     too_short: bool = false,
     /// A write to the watchdog did not arrive in time.
     watchdog: bool = false,
-    padding: u7 = 0,
+    padding: u6 = 0,
 
     pub fn any(holds: Holds) bool {
         return @backingInt(holds) != 0;

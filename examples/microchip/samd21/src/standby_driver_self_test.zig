@@ -20,6 +20,7 @@ pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
     .interrupts = .{
+        .HardFault = self_test.hard_fault,
         .RTC = .{ .c = hal.rtc.interrupt },
         .WDT = .{ .c = hal.watchdog.interrupt },
         .EIC = .{ .c = hal.eic.interrupt },
@@ -101,7 +102,7 @@ const magic = 0x31324453; // "SD21"
 
 const Record = extern struct {
     magic: u32 = magic,
-    version: u32 = 1,
+    version: u32 = 2,
     pass: u32 = 0,
     fail: u32 = 0,
     nominal_hz: u32 = hal.clocks.main_hz,

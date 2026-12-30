@@ -40,14 +40,17 @@ The port part knows only units, marks and spaces.
 | TCC0 | infrared carrier | the LED's pin PA23 is `TCC0/WO[5]` (DS Table 7-1), and its compare values are buffered |
 | TCC1 | infrared envelope | an overflow is all it gives, so any timer would do. It shares TCC0's clock |
 | TC3 | infrared receiver | pulse and period capture. A TCC can do it too, but not on revision E (ER 1.16.14) |
-| TC4 | the application | PWM on PA23 or PB9, or with TC5 the one pair of 32 bits |
+| TC4 | the application | its outputs are on PA22, PA23, PB08 and PB09. With TC5 it is the one pair of 32 bits |
 | TC5 | audio pacing | left free for the speaker, [`samd21-audio.md`](samd21-audio.md) |
-| TCC2 | the application | PWM on the red LED (`TCC2/WO[1]` on PA17) |
+| TCC2 | [PWM](samd21-pwm.md) | the red LED is on `TCC2/WO[1]` (PA17). PWM takes TCC0 or TCC1 instead while infrared has not claimed them |
 
-There is no PWM driver: the red LED is a GPIO in the examples. TC4 with TC5, TCC0 with TCC1, and TCC2 with TC3
-share a generic clock channel each (DS 15.8.3). The drivers here connect all of them to generator 0, so
-`connect` finds the channel as it wants it whatever the order, and an application that uses TC4 or TCC2 must
-use generator 0 as well.
+TC4 with TC5, TCC0 with TCC1, and TCC2 with TC3 share a generic clock channel each (DS 15.8.3). The drivers here
+connect all of them to generator 0, so `connect` finds the channel as it wants it whatever the order, and an
+application that uses TC4 must use generator 0 as well.
+
+The transmitter claims TCC0 and TCC1 in `hal/control_timers.zig` from `init` to `deinit`, both or neither. `init` returns
+`Busy` before it touches anything if one of them belongs to another driver. That file also has the reset of a TCC and
+the wait for its synchronization, which every driver of these timers uses ([PWM](samd21-pwm.md)).
 
 ## Invariants
 
@@ -141,7 +144,7 @@ the application takes longer than the frame, and then it finds everything in pla
 
 | Call | `off` | `idle` | `sending` |
 | --- | --- | --- | --- |
-| `init` | runs | returns | `Busy` |
+| `init` | runs. `Busy` if TCC0 or TCC1 is claimed | returns | `Busy` |
 | `send` | `NotReady` | runs and returns at once. `TooLong` for more units than the buffer has. Forgets an old bus error | `Busy` |
 | `wait` | `NotReady` | returns, with `BusError` if the last frame had one, once | waits for `idle`, or `Timeout`; the frame goes on |
 | `stop` | returns | returns | in one critical section: ends the DMA transfer, pin low, timers stopped |
@@ -283,6 +286,7 @@ A header is recognized at any time. If a frame breaks off and a new one follows,
 
 ## Shared patterns
 
+- [SAMD21 PWM](samd21-pwm.md): who has a TCC, and its reset.
 - [SAMD21 DMA controller](samd21-dmac.md): one ordinary channel and its `on_done`.
 - [SAMD21 external interrupts](samd21-eic.md): the event line.
 - [SAMD21 ADC](samd21-adc.md): the proximity reading, with and without the carrier.
@@ -293,11 +297,14 @@ Host tests of `nec.zig`: every address and every command goes through `encode`, 
 of each window; a stretched mark; a wrong check byte; a repeat frame; a frame that breaks off at each bit,
 followed by a good one; noise before a header.
 
+Host tests in `hal/control_timers.zig`: the reset of a TCC whose other synchronization bits are set, and claims of
+several timers.
+
 Host tests of the port part (`hal/infrared_tests.zig`), over models of the timers, the DMA channel and the
 capture: the value of each beat, and the number of pulses at the pin and their length, with nothing before the first
 beat and after the last; a late `on_done` and the old overflow flag that it leaves; a frame that ends before `send`
 returns; `stop` at any time, with and without interrupts, and a whole frame after it; a bus error at each beat; a
-channel and timers that do not answer; the reset of a TCC whose other synchronization bits are set; every entry point in
+channel and timers that do not answer; a claim of one of the two timers by someone else; every entry point in
 every phase; frames and gaps; a handler that comes late
 by up to several marks, which gives the right frame or none; noise; `deinit` with a frame that completes meanwhile.
 

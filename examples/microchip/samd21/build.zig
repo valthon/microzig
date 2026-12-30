@@ -55,6 +55,8 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-eic_self_test", .file = "src/eic_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-light_and_temperature", .file = "src/light_and_temperature.zig" },
         .{ .target = board, .name = "circuit_playground_express-motion", .file = "src/motion.zig" },
+        .{ .target = board, .name = "circuit_playground_express-servo", .file = "src/servo.zig" },
+        .{ .target = board, .name = "circuit_playground_express-pwm_self_test", .file = "src/pwm_self_test.zig", .self_test = true, .needs_48_mhz = true, .ram_end = progress_address },
         .{ .target = board, .name = "circuit_playground_express-infrared", .file = "src/infrared.zig" },
         .{ .target = board, .name = "circuit_playground_express-ir_self_test", .file = "src/ir_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-touch", .file = "src/touch.zig" },

@@ -17,6 +17,7 @@ pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
     .interrupts = .{
+        .HardFault = self_test.hard_fault,
         .DMAC = .{ .c = dmac.interrupt },
         .SERCOM5 = .{ .c = Load.on_pixel_gap },
         .USB = if (options.interrupt) .{ .c = Device.interrupt(&device, &function) } else null,

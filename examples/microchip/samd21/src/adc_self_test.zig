@@ -12,7 +12,7 @@ pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
     .hal = .{ .clock = self_test.clock },
-    .interrupts = .{ .USB = self_test.usb_interrupt },
+    .interrupts = .{ .HardFault = self_test.hard_fault, .USB = self_test.usb_interrupt },
 };
 comptime {
     _ = microzig.export_startup();

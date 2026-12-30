@@ -279,6 +279,7 @@ fn add_spi_trace_tests(b: *std.Build, test_step: *std.Build.Step) void {
     model.addImport("chip", chip);
     chip.addImport("microzig", model);
     trace.addImport("microzig", model);
+    trace.addImport("servo_pulse", b.createModule(.{ .root_source_file = b.path("../../../examples/shared/servo_pulse.zig") }));
     const tests = b.addTest(.{ .root_module = trace });
     const run = b.addRunArtifact(tests);
     b.step("test-spi", "Run SPI register traces").dependOn(&run.step);
