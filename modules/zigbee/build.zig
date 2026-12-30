@@ -174,6 +174,8 @@ const compile_error_cases = [_][2][]const u8{
     .{ "router_permit_join", "router_permit_join applies to a router" },
     .{ "keep_alive_role", "end_device_keep_alive_ms applies to an end device" },
     .{ "keep_alive_timeout", "end_device_keep_alive_ms must be shorter than end_device_timeout" },
+    .{ "keep_alive_sleepy", "a sleepy end device must set end_device_keep_alive_ms, its poll interval" },
+    .{ "keep_alive_unset", "end_device_timeout on an end device needs end_device_keep_alive_ms" },
     .{ "undeclared_attribute", "endpoint 1 does not declare attribute measured_value of cluster 0x0402" },
     .{ "send_side", "does not declare cluster 0x0006 on the client side to send toggle" },
     .{ "not_reportable", "attribute manufacturer_name is not reportable" },

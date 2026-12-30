@@ -383,7 +383,10 @@ pub const Stack = struct {
     /// sends no keep-alive for this long.
     end_device_timeout: ?EndDeviceTimeout = null,
     /// An end device's keep-alive interval, which for a sleepy end device is
-    /// also its poll interval.
+    /// also its poll interval: its parent holds a frame for it for about 7.7
+    /// seconds, so a longer interval loses frames. A sleepy end device must set
+    /// it, and so must an end device that sets `end_device_timeout`: the core's
+    /// default is 64 minutes and does not follow the timeout.
     end_device_keep_alive_ms: ?u32 = null,
 };
 
@@ -681,6 +684,14 @@ pub fn Application(comptime Backend: type, comptime Handler: type, comptime devi
                     // every period.
                     if (options.stack.end_device_timeout) |timeout| if (keep_alive >= timeout.milliseconds())
                         @compileError("Zigbee: end_device_keep_alive_ms must be shorter than end_device_timeout");
+                } else if (device.role == .end_device) {
+                    // The core then keeps its own interval, 64 minutes, whatever
+                    // the timeout: longer than its parent holds a frame, and
+                    // than a short timeout.
+                    if (device.sleepy)
+                        @compileError("Zigbee: a sleepy end device must set end_device_keep_alive_ms, its poll interval");
+                    if (options.stack.end_device_timeout != null)
+                        @compileError("Zigbee: end_device_timeout on an end device needs end_device_keep_alive_ms");
                 }
             }
             if (self.dispatching) return error.Busy;

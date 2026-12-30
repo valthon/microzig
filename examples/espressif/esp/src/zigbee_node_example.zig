@@ -142,7 +142,12 @@ pub fn run(comptime kind: Kind) void {
     // `.auto` forms (coordinator) or joins (router, end device), restores a saved
     // network, opens the coordinator's join window, and retries each refused or failed step.
     static.application.init(&node.backend, &static.handler, .{
-        .stack = .{ .binding_table_size = 16 },
+        .stack = .{
+            .binding_table_size = 16,
+            // How often the end device asks its parent for waiting frames. A
+            // light command waits for the next poll, longer if one is lost.
+            .end_device_keep_alive_ms = if (kind == .end_device) 4000 else null,
+        },
         .commissioning = .{ .auto = .{} },
         .backend = .{ .tables = .{
             .neighbor = if (kind == .end_device) 1 else 64,
