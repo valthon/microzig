@@ -1,4 +1,7 @@
 //! Line framing and bounded USB writes for the CDC examples.
+//! Keep the port open while a command is unanswered or a report is mid-transfer.
+//! After opening, wait for the console prompt or start of its report before
+//! sending a plain command line.
 const std = @import("std");
 const microzig = @import("microzig");
 const nrf = microzig.hal;
@@ -82,6 +85,41 @@ pub fn write_all(device: *nrf.usbd.USBD, controller: anytype, owner: Identity, b
             last_progress = now;
         } else if (now - last_progress >= 100_000) {
             return true;
+        }
+        poll(device, controller);
+    }
+    return false;
+}
+
+pub const TerminalReplay = struct {
+    generation: ?u32 = null,
+
+    /// Return the text to queue after resetting the parser and output on a DTR rise.
+    pub fn on_open(self: *TerminalReplay, generation: u32, report: []const u8, erase_prompt: ?[]const u8) ?[]const u8 {
+        if (self.generation == generation) return null;
+        self.generation = generation;
+        return erase_prompt orelse report;
+    }
+};
+
+/// `write_all` under the current identity, and confirm that the IN endpoint completed the
+/// transfer on this terminal. Returns false once the terminal closes or opens again, and after
+/// 100 ms without accepting any new bytes.
+pub fn deliver_all(device: *nrf.usbd.USBD, controller: anytype, bytes: []const u8) bool {
+    const owner = identity(device, controller) orelse return false;
+    const terminal = device.get_terminal_generation();
+    var last_progress = time.get_time_since_boot().to_us();
+    var rest = bytes;
+    while (serial_for(device, controller, owner)) |cdc| {
+        if (!device.terminal_open() or device.get_terminal_generation() != terminal) return false;
+        const accepted = cdc.write(rest);
+        rest = rest[accepted..];
+        if (rest.len == 0 and cdc.flush() and cdc.session().tx_idle) return true;
+        const now = time.get_time_since_boot().to_us();
+        if (accepted != 0) {
+            last_progress = now;
+        } else if (now - last_progress >= 100_000) {
+            return false;
         }
         poll(device, controller);
     }
@@ -222,4 +260,17 @@ test "VBUS loss reaches core as a bus reset and leaves the close record" {
     device.step(&controller, .configure);
     const closes = controller.drivers().?.serial.closes();
     try std.testing.expectEqual(test_usb.drivers.CDC.Closes{ .count = 2, .touches = 1 }, closes);
+}
+
+test "KAT replays the erase prompt until settings are ready, then replays the report" {
+    var replay: TerminalReplay = .{};
+    const prompt = "Type erase to continue";
+    try std.testing.expectEqualStrings(prompt, replay.on_open(1, "", prompt).?);
+    try std.testing.expectEqual(null, replay.on_open(1, "", prompt));
+    try std.testing.expectEqualStrings(prompt, replay.on_open(2, "", prompt).?);
+    try std.testing.expectEqualStrings("KAT report", replay.on_open(3, "KAT report", null).?);
+    try std.testing.expectEqual(null, replay.on_open(3, "KAT report", null));
+    // Cleared once the report exists, the same terminal is shown it.
+    replay.generation = null;
+    try std.testing.expectEqualStrings("KAT report", replay.on_open(3, "KAT report", null).?);
 }

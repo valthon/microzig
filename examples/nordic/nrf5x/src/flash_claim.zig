@@ -4,21 +4,52 @@ const std = @import("std");
 
 const tag = "MicroZig Thread settings";
 
-/// True if the region is the example's: it was already, or it was erased and now has the tag.
-/// False if it holds anything else, which is left alone.
-pub fn claim(flash: anytype, size: u32) !bool {
+/// The Thread examples keep their region in the last 64 KiB of a board's QSPI flash: a sector for
+/// the claim, then the settings store's sectors.
+pub const qspi_region_from_end = 64 * 1024;
+pub const qspi_store_sectors = 5;
+
+/// The size the Thread examples claim, at `qspi_region_from_end`.
+pub fn qspi_region_size(erase_size: u32) u32 {
+    return (1 + qspi_store_sectors) * erase_size;
+}
+
+/// What a region holds, as `claim` judges it.
+pub const Found = enum {
+    /// The tag: the region is the example's.
+    tag,
+    /// Erased throughout: `claim` writes the tag.
+    blank,
+    /// Anything else, which `claim` leaves alone.
+    other,
+};
+
+/// What the region holds. Reads only.
+pub fn inspect(flash: anytype, size: u32) !Found {
     var buffer: [256]u8 = undefined;
     var found: [tag.len]u8 = undefined;
     try flash.read(0, &found);
-    if (std.mem.eql(u8, &found, tag)) return true;
+    if (std.mem.eql(u8, &found, tag)) return .tag;
 
     var offset: u32 = 0;
     while (offset < size) : (offset += buffer.len) {
         try flash.read(offset, &buffer);
-        if (!std.mem.allEqual(u8, &buffer, 0xff)) return false;
+        if (!std.mem.allEqual(u8, &buffer, 0xff)) return .other;
     }
-    try flash.write(0, tag);
-    return true;
+    return .blank;
+}
+
+/// True if the region is the example's: it was already, or it was erased and now has the tag.
+/// False if it holds anything else, which is left alone.
+pub fn claim(flash: anytype, size: u32) !bool {
+    switch (try inspect(flash, size)) {
+        .tag => return true,
+        .other => return false,
+        .blank => {
+            try flash.write(0, tag);
+            return true;
+        },
+    }
 }
 
 /// Erase whatever the region holds. The tag goes first, so that after a power cut partway the region
@@ -53,7 +84,10 @@ const TestFlash = struct {
 test "an erased region is claimed, and stays claimed once it has data" {
     var memory: [TestFlash.size]u8 = @splat(0xff);
     const flash: TestFlash = .{ .memory = &memory };
+    try std.testing.expectEqual(.blank, try inspect(flash, TestFlash.size));
+    try std.testing.expect(std.mem.allEqual(u8, &memory, 0xff));
     try std.testing.expect(try claim(flash, TestFlash.size));
+    try std.testing.expectEqual(.tag, try inspect(flash, TestFlash.size));
     try std.testing.expect(std.mem.allEqual(u8, memory[TestFlash.erase_size..], 0xff));
 
     @memset(memory[TestFlash.erase_size..], 0x5a);
@@ -68,6 +102,7 @@ test "other data anywhere in the region is left alone until it is erased" {
         memory[at] = 0xfe;
         const before = memory;
         const flash: TestFlash = .{ .memory = &memory };
+        try std.testing.expectEqual(.other, try inspect(flash, TestFlash.size));
         try std.testing.expect(!try claim(flash, TestFlash.size));
         try std.testing.expectEqualSlices(u8, &before, &memory);
 

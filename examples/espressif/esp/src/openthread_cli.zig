@@ -3,14 +3,19 @@
 //! To form a network: `dataset init new`, `dataset commit active`, `ifconfig up`, `thread start`.
 //! `dataset active -x` prints the dataset another node joins with. `help` lists the commands.
 //! Besides OpenThread's own, `stats` prints the radio's faults and the main loop's longest passes,
-//! and `memory` prints how much of the main stack no call has reached and how much heap is free.
+//! `memory` prints how much of the main stack no call has reached and how much heap is free, and
+//! `crypto` prints the outcomes of the ECC accelerator's whole P-256 multiplication by mode, the
+//! provider's fault and retry counts and the image's binding.
 //!
 //! The settings are in the data partition `openthread`, which the README describes.
 const std = @import("std");
 const microzig = @import("microzig");
 const openthread = @import("openthread");
+const crypto = openthread.crypto_provider;
 const cli = @import("openthread_console").CommandLine(openthread, Board);
 const MainStack = @import("stack_usage.zig").Main;
+const crypto_options = @import("thread_crypto_options");
+const ecc_provider = @import("ecc_provider.zig");
 
 const hal = microzig.hal;
 const portable = hal.radio.ieee802154_portable;
@@ -36,9 +41,17 @@ pub const microzig_options: microzig.Options = .{
         .radio = .{ .radios = .{ .wifi = false, .ieee802154 = true } },
     },
 };
-pub const openthread_crypto: openthread.Crypto = .{
-    .sha256_block = hal.sha.sha256_block,
-    .p256_multiply = multiply_p256,
+/// SHA-256 on the SHA accelerator, block by block, with the chaining state in RAM between blocks.
+/// A call in which the accelerator does not finish a block is repeated in software from the state
+/// before that call. P-256 `public` requests go to the ECC accelerator once the image's binding
+/// holds a measured cost (`ecc_provider.zig`); `secret` requests run in Mbed TLS software, and so
+/// does a `public` one the accelerator refuses or faults on.
+pub const openthread_crypto: crypto.Provider = .{
+    .Sha256 = crypto.BlockSha256(sha256_block),
+    .p256 = .{ .multiply = ecc_provider.multiply },
+    .fault_policy = .{ .sha256 = .retry_software, .p256 = .retry_software },
+    .diagnostics = &crypto_diagnostics,
+    .fatal = crypto_fatal,
 };
 
 comptime {
@@ -58,6 +71,7 @@ const Store = microzig.drivers.kv_store.Store(
 var heap: microzig.Allocator = undefined;
 var main_stack: MainStack = undefined;
 var radio: portable.Radio = .{};
+var crypto_diagnostics: crypto.Diagnostics = .{};
 var node: openthread.Node(.{ .Settings = Store }) = undefined;
 
 /// USB Serial/JTAG, as the shared command line uses it. The port does not say when a host opens it.
@@ -86,6 +100,10 @@ const Board = struct {
     }
 
     pub fn run_command(command: []const u8) bool {
+        if (std.mem.eql(u8, command, "crypto")) {
+            print_crypto();
+            return true;
+        }
         if (!std.mem.eql(u8, command, "memory")) return false;
         cli.out.print("main stack: {d} of {d} bytes never used\r\nheap: {d} bytes free\r\nDone\r\n> ", .{
             main_stack.untouched(),
@@ -93,6 +111,19 @@ const Board = struct {
             heap.free_heap(),
         });
         return true;
+    }
+
+    fn print_crypto() void {
+        var buffer: [ecc_provider.whole.Tally.report_max]u8 = undefined;
+        cli.out.write(ecc_provider.tally.report(&buffer));
+        const p256 = crypto.counts(.p256);
+        const sha256 = crypto.counts(.sha256);
+        cli.out.print("P-256 provider: faults={d} retries={d}\r\nSHA-256 provider: faults={d} retries={d}\r\n", .{
+            p256.faults, p256.retries, sha256.faults, sha256.retries,
+        });
+        cli.out.print("P-256 binding: public_max_us={?d} secret_max_us={?d} revision={?d} chip_revision={d}\r\nDone\r\n> ", .{
+            crypto_options.public_max_us, crypto_options.secret_max_us, crypto_options.revision, ecc_provider.chip_revision(),
+        });
     }
 
     pub fn now_us() u64 {
@@ -143,9 +174,18 @@ fn encrypt_block(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) !voi
     try hal.aes.crypt(key, .ecb, .encrypt, &iv, input, output);
 }
 
-fn multiply_p256(scalar: [32]u8, point: openthread.Crypto.Point) openthread.Crypto.MultiplyError!openthread.Crypto.Point {
-    const product = try hal.ecc.multiply_constant_latency(.p256, scalar, .{ .x = point.x, .y = point.y });
-    return .{ .x = product.x, .y = product.y };
+/// `hal.sha` leaves the state alone when the engine does not finish a block, which it reports only
+/// after it has started the block.
+fn sha256_block(state: *[8]u32, block: *const [64]u8) ?crypto.Failure {
+    hal.sha.sha256_block(state, block) catch |err| switch (err) {
+        error.Timeout => return .hardware_fault,
+    };
+    return null;
+}
+
+/// `hal.sha` has no cleanup that can fail, so nothing calls this.
+fn crypto_fatal() noreturn {
+    @panic("OpenThread crypto cleanup failed");
 }
 
 /// OpenThread logs beside a live radio, so its text must not wait for the host as the USB logger does.

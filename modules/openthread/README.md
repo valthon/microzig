@@ -44,11 +44,12 @@ or reset-request failure. Adding a setting to a full store returns
 `OT_ERROR_NO_BUFS`.
 
 Mbed TLS does the cryptography in software. The optional `aes` field of `Node.init` takes an AES-128
-block function. The build options `sha256_block` and `p256_multiply` route SHA-256 blocks and P-256
-multiplications to the functions that the image's root declares as
-`pub const openthread_crypto: openthread.Crypto`. Where a function returns an error, software does
-that operation. If the chip draws its first random numbers from a source that must be switched on,
-pass the switch as `sar_entropy`.
+block function. An image that has SHA-256 or P-256 hardware declares one
+`pub const openthread_crypto: openthread.crypto_provider.Provider` in its root, and passes the
+matching `crypto_sha_hardware`, `crypto_steps` and `crypto_multiply` build options, which the
+module checks against the descriptor; `docs/design/openthread.md` §5 gives the contract. If the
+chip draws its first random numbers from a source that must be switched on, pass the switch as
+`sar_entropy`.
 
 Keep the node and flash backend at stable addresses. Run the OpenThread APIs
 and `node.process()` in one foreground context. Set the active dataset and enable

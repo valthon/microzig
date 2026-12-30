@@ -10,11 +10,20 @@ const crypto = @import("nrf_ble_crypto");
 const SMP_Crypto = microzig.drivers.base.SMP_Crypto;
 const Pool = @typeInfo(@typeInfo(@FieldType(crypto.P256_Provider, "pool")).optional.child).pointer.child;
 const Unit = crypto.Unit;
+const cc310 = @import("cc310_options");
 
 var pool: Pool = .{};
 var provider: crypto.P256_Provider = .{ .pool = &pool };
 
-pub const microzig_options: microzig.Options = .{ .interrupts = .{ .RNG = .{ .c = rng_interrupt } } };
+pub const microzig_options: microzig.Options = .{
+    .interrupts = .{ .RNG = .{ .c = rng_interrupt } },
+    .hal = .{
+        .cc310_p256 = cc310.cc310_p256,
+        .cc310_invert_units = cc310.invert_units,
+        .usb_track_dtr = cc310.cc310_p256,
+        .cc310_trng = @fromBackingInt(@backingInt(cc310.cc310_trng)),
+    },
+};
 
 fn rng_interrupt() callconv(.c) void {
     pool.handle_ready();
@@ -49,6 +58,33 @@ const Point = SMP_Crypto.Point;
 const KeyPair = SMP_Crypto.KeyPair;
 const Error = error{CryptoFailed};
 
+// Keep the baseline's software timing layout and report in the opt-out image.
+const JobTimes = if (cc310.cc310_p256) Cc310UnitTimes else UnitTimes;
+
+const Cc310UnitTimes = struct {
+    worst_us: std.EnumArray(Unit, u64) = .initFill(0),
+    count: std.EnumArray(Unit, u32) = .initFill(0),
+    started: std.EnumArray(Unit, u32) = .initFill(0),
+    harvested: std.EnumArray(Unit, u32) = .initFill(0),
+    not_ready: std.EnumArray(Unit, u32) = .initFill(0),
+    full: std.EnumArray(Unit, u32) = .initFill(0),
+    total_us: u64 = 0,
+
+    fn report(self: *const Cc310UnitTimes, name: []const u8, ok: bool, key_pair_job: bool) void {
+        for (std.enums.values(Unit)) |unit| {
+            const absent = if (key_pair_job) unit == .table else unit == .draw;
+            const count = self.count.get(unit);
+            if (absent and count == 0) {
+                harness.append("CC310 {s} unit={s} n=0: unit is not part of this job\r\n", .{ name, @tagName(unit) });
+                continue;
+            }
+            harness.check(suite, name, ok and count != 0 and !absent and self.worst_us.get(unit) <= 968, "unit={s} RTC step entry-return worst_us={d} limit_us=968 n={d} trng_started={d} harvested={d} not_ready={d} full={d} total_us={d}", .{
+                @tagName(unit), self.worst_us.get(unit), count, self.started.get(unit), self.harvested.get(unit), self.not_ready.get(unit), self.full.get(unit), self.total_us,
+            });
+        }
+    }
+};
+
 const unit_kinds = @as(usize, @backingInt(Unit.encode)) + 1;
 
 const UnitTimes = struct {
@@ -73,17 +109,38 @@ const UnitTimes = struct {
     }
 };
 
-fn run_job(job: SMP_Crypto.Job, times: *UnitTimes) Error!SMP_Crypto.Result {
+const fixed_inputs = cc310.cc310_p256 or cc310.cc310_trng != .off;
+var benchmark_candidate: if (fixed_inputs) ?*const [32]u8 else void = if (fixed_inputs) null else {};
+
+fn run_job(job: SMP_Crypto.Job, times: *JobTimes) Error!SMP_Crypto.Result {
     const iface = provider.interface();
     try iface.start(job);
     errdefer iface.cancel();
     const start = now_us();
     while (now_us() - start < 2_000_000) {
+        const before = if (comptime cc310.cc310_p256 and cc310.cc310_trng != .off) nrf.cc310.trng.health() else {};
         const unit_start = now_us();
-        const result = try iface.step();
-        const index = @backingInt(provider.last_unit().?);
-        times.worst_us[index] = @max(times.worst_us[index], now_us() - unit_start);
-        times.count[index] += 1;
+        const result = if (comptime fixed_inputs)
+            if (benchmark_candidate) |input| try provider.bench_step_with_candidate(input) else try iface.step()
+        else
+            try iface.step();
+        if (comptime cc310.cc310_p256) {
+            const unit = provider.last_unit().?;
+            const worst = times.worst_us.getPtr(unit);
+            worst.* = @max(worst.*, now_us() - unit_start);
+            times.count.getPtr(unit).* += 1;
+            if (comptime cc310.cc310_trng != .off) {
+                const after = nrf.cc310.trng.health();
+                times.started.getPtr(unit).* += after.started - before.started;
+                times.harvested.getPtr(unit).* += after.harvested - before.harvested;
+                times.not_ready.getPtr(unit).* += after.not_ready - before.not_ready;
+                times.full.getPtr(unit).* += after.skipped_full - before.skipped_full;
+            }
+        } else {
+            const index = @backingInt(provider.last_unit().?);
+            times.worst_us[index] = @max(times.worst_us[index], now_us() - unit_start);
+            times.count[index] += 1;
+        }
         if (result) |out| {
             times.total_us += now_us() - start;
             return out;
@@ -93,14 +150,24 @@ fn run_job(job: SMP_Crypto.Job, times: *UnitTimes) Error!SMP_Crypto.Result {
 }
 
 pub fn main() void {
+    if (comptime fixed_inputs) return main_bench();
+    if (comptime cc310.cc310_p256) {
+        harness.start_terminal();
+        if (comptime cc310.invert_selection) {
+            const selection = @import("cc310_invert_selection.zig");
+            selection.run(crypto, cc310.invert_units, now_us, 968, "RTC us", suite) catch |err|
+                harness.check(suite, "invert_selection", false, "error={s}", .{@errorName(err)});
+            harness.finish_terminal(suite);
+        }
+    }
     pool.start();
 
     harness.check(suite, "debug_vector", debug_vector() catch false, "", .{});
 
     var worst_key_us: u64 = 0;
     var worst_dh_us: u64 = 0;
-    var key_units: UnitTimes = .{};
-    var dh_units: UnitTimes = .{};
+    var key_units: JobTimes = .{};
+    var dh_units: JobTimes = .{};
     var sliced_equal = true;
     const failed: ?[]const u8 = for (0..rounds) |_| {
         refill() catch break "rng";
@@ -135,9 +202,76 @@ pub fn main() void {
     harness.check(suite, "key_pair_time", ok, "worst_us={d} rounds={d} failed={s}", .{ worst_key_us, rounds, step });
     harness.check(suite, "dh_time", ok, "worst_us={d} rounds={d} failed={s}", .{ worst_dh_us, rounds, step });
     harness.check(suite, "sliced_equals_std", ok and sliced_equal, "rounds={d} failed={s}", .{ rounds, step });
-    key_units.report("sliced_key_pair_units", ok);
-    dh_units.report("sliced_dh_units", ok);
-    harness.finish(suite);
+    if (comptime cc310.cc310_p256) {
+        key_units.report("sliced_key_pair_units", ok and sliced_equal, true);
+        dh_units.report("sliced_dh_units", ok and sliced_equal, false);
+        harness.finish_terminal(suite);
+    } else {
+        key_units.report("sliced_key_pair_units", ok);
+        dh_units.report("sliced_dh_units", ok);
+        harness.finish(suite);
+    }
+}
+
+fn main_bench() void {
+    if (comptime cc310.cc310_p256) {
+        harness.start_terminal();
+        if (comptime cc310.invert_selection) {
+            const selection = @import("cc310_invert_selection.zig");
+            selection.run(crypto, cc310.invert_units, now_us, 968, "RTC us", suite) catch |err|
+                harness.check(suite, "invert_selection", false, "error={s}", .{@errorName(err)});
+            harness.finish_terminal(suite);
+        }
+    }
+    harness.check(suite, "debug_vector", debug_vector() catch false, "", .{});
+
+    var worst_key_us: u64 = 0;
+    var worst_dh_us: u64 = 0;
+    var key_units: JobTimes = .{};
+    var dh_units: JobTimes = .{};
+    var sliced_equal = true;
+    const failed: ?[]const u8 = for (0..rounds) |round| {
+        var candidate = other_private;
+        candidate[31] += @intCast(round);
+        const start = now_us();
+        var local = key_pair_from(candidate) catch break "key_pair";
+        worst_key_us = @max(worst_key_us, now_us() - start);
+        defer std.crypto.secureZero(u8, &local.private);
+        var sliced = pair: {
+            benchmark_candidate = &candidate;
+            defer benchmark_candidate = null;
+            break :pair (run_job(.key_pair, &key_units) catch break "sliced_key_pair").key_pair;
+        };
+        defer std.crypto.secureZero(u8, &sliced.private);
+        sliced_equal = sliced_equal and std.meta.eql(sliced.public, local.public);
+
+        var peer = key_pair_from(debug_private) catch break "key_pair";
+        defer std.crypto.secureZero(u8, &peer.private);
+        const dh_start = now_us();
+        const shared = dh(local.private, peer.public) catch break "dh";
+        worst_dh_us = @max(worst_dh_us, now_us() - dh_start);
+        const mirror = dh(peer.private, local.public) catch break "dh";
+        if (!std.mem.eql(u8, &shared, &mirror)) break "dh_mismatch";
+        const sliced_shared = (run_job(.{ .dh = .{
+            .private = local.private,
+            .peer = peer.public,
+        } }, &dh_units) catch break "sliced_dh").dh;
+        sliced_equal = sliced_equal and std.mem.eql(u8, &sliced_shared, &shared);
+    } else null;
+    const ok = failed == null;
+    const step = failed orelse "none";
+    harness.check(suite, "key_pair_time", ok, "worst_us={d} rounds={d} failed={s}", .{ worst_key_us, rounds, step });
+    harness.check(suite, "dh_time", ok, "worst_us={d} rounds={d} failed={s}", .{ worst_dh_us, rounds, step });
+    harness.check(suite, "sliced_equals_std", ok and sliced_equal, "rounds={d} failed={s}", .{ rounds, step });
+    if (comptime cc310.cc310_p256) {
+        key_units.report("sliced_key_pair_units", ok and sliced_equal, true);
+        dh_units.report("sliced_dh_units", ok and sliced_equal, false);
+        harness.finish_terminal(suite);
+    } else {
+        key_units.report("sliced_key_pair_units", ok);
+        dh_units.report("sliced_dh_units", ok);
+        harness.finish(suite);
+    }
 }
 
 /// The debug public key matches the spec in both the one-shot and the
@@ -148,7 +282,7 @@ fn debug_vector() Error!bool {
     const forward = try dh(debug_private, other_pair.public);
     const reverse = try dh(other_private, debug_pair.public);
     const base = P256.basePoint.toUncompressedSec1();
-    var times: UnitTimes = .{};
+    var times: JobTimes = .{};
     // The provider returns only the X coordinate for DH. Using the base
     // point as the peer checks its result against the spec's public X.
     const sliced = (try run_job(.{ .dh = .{

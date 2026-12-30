@@ -173,7 +173,7 @@ test "cancelled TX balances terminal accounting without crediting delivery" {
     try std.testing.expectEqual(Outcome.fail, tx_terminals(1, 0, 0, 0, 1, 1));
 }
 
-pub const RunMarker = enum { none, legacy, stopped, running };
+pub const RunMarker = enum { none, waiting, legacy, stopped, running, reported };
 
 // nRF52840 PS v1.11, POWER RESETREAS.
 const reset_dog = 1 << 1;
@@ -184,7 +184,10 @@ pub fn boot_reset(current: u32, retained: u32, marker: RunMarker) struct { reaso
     const reason = current | if (marker == .none) @as(u32, 0) else retained;
     return .{
         .reason = reason,
-        .interrupted = marker != .none,
+        .interrupted = switch (marker) {
+            .none, .waiting, .reported => false,
+            .legacy, .stopped, .running => true,
+        },
         .unexpected = marker == .running or reason & recovery_causes != 0,
     };
 }
@@ -418,4 +421,62 @@ test "sparse peer counters are inconclusive unless the idle-radio check finds si
     try std.testing.expectEqual(Outcome.inconclusive, peer_outcome(.insufficient, null));
     try std.testing.expectEqual(Outcome.inconclusive, peer_outcome(.insufficient, true));
     try std.testing.expectEqual(Outcome.fail, peer_outcome(.insufficient, false));
+}
+
+/// A configured endpoint lifetime and, when tracked, its open terminal.
+pub const ReportSession = struct {
+    configuration: u32,
+    terminal: ?u32 = null,
+};
+
+/// Application bytes at the head of one session's output, followed by its
+/// endpoint completion.
+pub const ReportDelivery = struct {
+    session: ReportSession,
+    pending: usize,
+
+    pub fn same_session(self: ReportDelivery, current: ?ReportSession) bool {
+        return std.meta.eql(@as(?ReportSession, self.session), current);
+    }
+
+    pub fn complete(self: *ReportDelivery, current: ?ReportSession, accepted: usize, idle: bool) bool {
+        if (!self.same_session(current)) return false;
+        self.pending -= accepted;
+        return self.pending == 0 and idle;
+    }
+};
+
+test "report delivery waits for both accepted bytes and endpoint completion" {
+    const session: ReportSession = .{ .configuration = 1, .terminal = 3 };
+    var report: ReportDelivery = .{ .session = session, .pending = 128 };
+    try std.testing.expect(!report.complete(session, 64, true));
+    try std.testing.expect(!report.complete(session, 64, false));
+    try std.testing.expect(!report.complete(session, 0, false));
+    try std.testing.expect(report.complete(session, 0, true));
+}
+
+test "an idle replacement endpoint cannot acknowledge an in-flight report" {
+    const session: ReportSession = .{ .configuration = 1, .terminal = 3 };
+    var report: ReportDelivery = .{ .session = session, .pending = 64 };
+    try std.testing.expect(!report.complete(session, 64, false));
+
+    // All bytes have left the application queue. A bus reset, detach or
+    // terminal reopen still invalidates this report before it is credited.
+    try std.testing.expect(!report.complete(null, 0, true));
+    try std.testing.expect(!report.complete(.{ .configuration = 2, .terminal = 3 }, 0, true));
+    try std.testing.expect(!report.complete(.{ .configuration = 1, .terminal = 4 }, 0, true));
+}
+
+test "waiting for the terminal retains an older cause without an interrupted run" {
+    const software = 1 << 2;
+    const waiting = boot_reset(software, 0, .waiting);
+    try std.testing.expect(!waiting.interrupted);
+    try std.testing.expect(!waiting.unexpected);
+    const recovering = boot_reset(software, reset_dog, .waiting);
+    try std.testing.expect(!recovering.interrupted);
+    try std.testing.expect(recovering.unexpected);
+    try std.testing.expectEqual(reset_dog | software, recovering.reason);
+    const reported = boot_reset(software, reported_reset(recovering.reason), .reported);
+    try std.testing.expect(!reported.interrupted);
+    try std.testing.expect(!reported.unexpected);
 }

@@ -11,9 +11,10 @@ memory back. The [port README](../../port/nordic/nrf5x/README.md) holds the driv
 limits, except for ECB and the clock and time functions, whose source comments do.
 
 SPIM, TWIM and TWI are in [Base driver interfaces](base-interfaces.md), USB in [USB device
-stack](usb-device.md), and the radios in [IEEE 802.15.4](ieee802154.md) and [Bluetooth
-LE](nrf-ble.md). What is built on several of these drivers is in [PWM audio, addressable LEDs and
-capacitive touch](nrf52840-pwm-audio-touch.md).
+stack](usb-device.md), the radios in [IEEE 802.15.4](ieee802154.md) and [Bluetooth
+LE](nrf-ble.md), and the CryptoCell in [nRF52840 CryptoCell CC310](nrf-cc310.md). What is built
+on several of these drivers is in [PWM audio, addressable LEDs and capacitive
+touch](nrf52840-pwm-audio-touch.md).
 
 ## Code map
 
@@ -187,4 +188,3 @@ mode. An error before the comparator is turned off changes nothing.
   32.768 kHz crystal. Later temperature changes are not corrected.
 - SAADC, TEMP, RNG, WDT and the reset reason in `power.zig` are written for the nRF52840 but do not
   refuse other chips.
-- The CryptoCell has no driver ([#187](https://github.com/valthon/microzig/issues/187)).
