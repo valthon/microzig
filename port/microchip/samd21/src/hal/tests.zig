@@ -41,6 +41,8 @@ test {
     _ = @import("watchdog_tests.zig");
     _ = @import("rtc.zig");
     _ = @import("rtc_tests.zig");
+    _ = @import("power_steps.zig");
+    _ = @import("power_tests.zig");
 }
 
 const Fake = struct {
@@ -64,8 +66,9 @@ const Fake = struct {
     nvic_enabled: bool = false,
     nvic_pending: bool = false,
     vectors_installed: bool = false,
-    flash_rws: u4 = 0,
-    manual_write: bool = false,
+    /// NVMCTRL.CTRLB.
+    flash_control: u32 = 0x80,
+    flash_control_writes: usize = 0,
     osc_on_demand: bool = true,
     osc_full_rate: bool = false,
     main_source: startup.MainSource = .osc8m,
@@ -94,7 +97,7 @@ const Fake = struct {
         .dividers = @splat(7),
         .nvic_enabled = true,
         .nvic_pending = true,
-        .flash_rws = 3,
+        .flash_control = 0x06,
         .main_source = .dfll,
         .dfll = .usb_recovery,
         .rtc_channel = true,
@@ -182,12 +185,17 @@ const Fake = struct {
             model.gates[2] == 0x7f and model.gates[3] == 0x10000);
         std.debug.assert(model.startup_pac_bits[0] == 0 and model.startup_pac_bits[1] == 0);
         model.record("read RWS");
-        return model.flash_rws;
+        return model.flash_rws();
     }
-    pub fn set_flash_wait_states(model: *Fake, states: u4) void {
-        model.flash_rws = states;
-        model.manual_write = true;
-        model.record(switch (states) {
+    fn flash_rws(model: *const Fake) u4 {
+        return @truncate(model.flash_control >> 1);
+    }
+    pub fn set_flash_control(model: *Fake, value: u32) void {
+        model.flash_control = value;
+        model.flash_control_writes += 1;
+        // DS 22.8.2. SLEEPPRM = DISABLED and MANW, and all other fields but RWS as after a reset.
+        std.debug.assert(value & ~@as(u32, 0x1e) == 0x380);
+        model.record(switch (model.flash_rws()) {
             0 => "RWS 0",
             1 => "RWS 1",
             3 => "RWS 3",
@@ -195,7 +203,7 @@ const Fake = struct {
         });
     }
     pub fn request_osc8m(model: *Fake, full_rate: bool) void {
-        std.debug.assert(model.manual_write);
+        std.debug.assert(model.flash_control_writes == 1);
         model.osc_on_demand = false;
         model.osc_full_rate = full_rate;
         model.record(if (full_rate) "OSC8M /1" else "OSC8M /8");
@@ -224,7 +232,7 @@ const Fake = struct {
         });
     }
     pub fn set_main_source(model: *Fake, source: startup.MainSource) void {
-        if (source == .dfll) std.debug.assert(model.flash_rws >= 1);
+        if (source == .dfll) std.debug.assert(model.flash_rws() >= 1);
         model.main_source = source;
         model.record(if (source == .dfll) "main DFLL" else "main OSC8M");
     }
@@ -379,6 +387,16 @@ test "handoff restores inherited CPU, clock access and dividers" {
     try std.testing.expectEqual([4]u32{ 0x7f, 0x7f, 0x7f, 0x10000 }, model.gates);
     try std.testing.expectEqual([2]u32{ 0, 0 }, model.startup_pac_bits);
     try std.testing.expectEqual(@as([4]u3, @splat(0)), model.dividers);
+}
+
+test "startup keeps the flash awake in sleep modes with each write of its wait states" {
+    for ([_]Fake{ .{}, Fake.inherited }) |initial| inline for (.{ .osc8m, .dfll48m, .dfll48m_usb }) |source| {
+        var model = initial;
+        try startup.run(&model, .{ .source = source }, true);
+        // The fake looks at both.
+        try std.testing.expectEqual(2, model.flash_control_writes);
+        try std.testing.expectEqual(if (source == .osc8m) 0x380 else 0x382, model.flash_control);
+    };
 }
 
 test "the RTC has its clock after startup only if it had it before" {

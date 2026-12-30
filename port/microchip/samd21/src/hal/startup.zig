@@ -36,7 +36,7 @@ pub fn run(io: anytype, comptime config: clock.Config, comptime systick: bool) E
     if (!io.wait(.nvm_ready)) return error.NvmReadyTimeout;
     io.reset_pm_sleep();
     io.disable_startup_interrupt_sources();
-    io.set_flash_wait_states(@max(io.flash_wait_states(), rws));
+    io.set_flash_control(flash_control(@max(io.flash_wait_states(), rws)));
     io.request_osc8m(config.source == .osc8m);
     if (!io.wait(.osc8m)) return error.Osc8mTimeout;
     if (!io.wait(.gclk_idle)) return error.GclkBusy;
@@ -80,11 +80,17 @@ pub fn run(io: anytype, comptime config: clock.Config, comptime systick: bool) E
         if (!io.wait(.main_sync)) return error.MainClockTimeout;
     }
 
-    io.set_flash_wait_states(rws);
+    io.set_flash_control(flash_control(rws));
     io.clear_nvic();
     if (systick) io.start_systick();
     io.enable_watchdog_line();
     io.enable_interrupts();
+}
+
+/// NVMCTRL.CTRLB (DS 22.8.2), with the cache on. MANW is set. With another SLEEPPRM than DISABLED the chip may not wake from
+/// Standby, Idle 1 and Idle 2 (ER 1.14.2), or may run a corrupted instruction after a Standby (ER 1.5.8).
+fn flash_control(wait_states: u4) u32 {
+    return 0x380 | @as(u32, wait_states) << 1;
 }
 
 pub const Dfll = enum { off, on_demand, open_loop, usb_recovery };

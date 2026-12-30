@@ -71,6 +71,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-watchdog", .file = "src/watchdog.zig" },
         .{ .target = board, .name = "circuit_playground_express-watchdog_self_test", .file = "src/watchdog_self_test.zig", .self_test = true, .ram_end = progress_address },
         .{ .target = board, .name = "circuit_playground_express-rtc_self_test", .file = "src/rtc_self_test.zig", .self_test = true, .ram_end = progress_address },
+        .{ .target = board, .name = "circuit_playground_express-sleep_self_test", .file = "src/sleep_self_test.zig", .self_test = true },
     };
 
     for (available_examples) |example| {

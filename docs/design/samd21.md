@@ -46,6 +46,7 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
 - `port/microchip/samd21/src/hal/watchdog.zig`, `hal/reset.zig`: the watchdog, why the chip last reset, and a reset
   on request, described in [watchdog and reset cause](samd21-watchdog.md).
 - `port/microchip/samd21/src/hal/rtc.zig`: the date and an alarm, described in [low power and RTC](samd21-low-power.md).
+- `port/microchip/samd21/src/hal/power.zig`: sleep until a time or an interrupt, described in the same document.
 - `port/microchip/samd21/src/hal/infrared.zig`: the infrared LED and receiver, described in
   [infrared](samd21-infrared.md).
 - `port/microchip/samd21/src/hal/usb.zig`: the USB device controller, described in [USB](samd21-usb.md).
@@ -160,7 +161,7 @@ instance's name.
 | Record of connected channels | `clocks.connect`, `disconnect`; startup step 6 clears it | `clocks` | starts empty with RAM, before a root `init` runs; only inside a critical section |
 | SysTick | `time` when `time_base = .systick` | `time` | an image that installs its own SysTick handler must select `.none`; otherwise a compile error |
 | `epoch` | the SysTick handler | `time`, any context | word-sized; read inside a critical section together with the counter |
-| `NVMCTRL.CTRLB` | `hal.init` | hardware | whole-register write at startup |
+| `NVMCTRL.CTRLB` | `hal.init` | hardware | whole-register write, twice in startup and nowhere else. `SLEEPPRM` is `DISABLED` each time |
 | `NVMCTRL` page buffer and command | `flash` | `flash` | one caller at a time; load, command and wait are one critical section |
 
 ### Startup sequence
@@ -170,14 +171,14 @@ instance's name.
 | 1 | Mask interrupts; stop and clear SysTick; clear pending SysTick and PendSV and reset SCR; disable and clear all NVIC lines and reset system handler and NVIC priorities | A debugger or a serial bootloader can start the image without a reset |
 | 2 | Write `VTOR` with the flash table, unless core already installed a RAM table | The UF2 bootloader does this; a debugger that starts the image does not |
 | 2a | Unlock PM through PAC0, restore reset AHB and APB masks, and unlock SYSCTRL, GCLK, NVMCTRL, PORT and DMAC. Clear `DMAC.CTRL`, which holds `DMAENABLE`, and wait until `DMAENABLE` reads 0. Wait for NVMCTRL READY, set PM.SLEEP to Idle 0 and disable inherited PM, SYSCTRL and NVMCTRL interrupt sources | DS 11.6.1, 16.6.2.6, 16.8, 17.8, 20.6.2.2 and 22.8. A DMA channel of an earlier image could write to the new image's RAM |
-| 3 | Set `NVMCTRL.CTRLB`: `MANW`, and the larger of the current and the new wait states | ER 1.11.2; DS Table 37-42 |
+| 3 | Set `NVMCTRL.CTRLB`: `MANW`, the larger of the current and the new wait states, and `SLEEPPRM` = `DISABLED` (3), which keeps the flash awake in every sleep mode | ER 1.11.2; DS Table 37-42; ER 1.14.2 and 1.5.8, see [low power](samd21-low-power.md#startup) |
 | 4 | OSC8M: `ENABLE` set, `ONDEMAND` clear, `PRESC` divide by 1 for `.osc8m` and by 8 (the reset value) otherwise, calibration and range unchanged; wait `OSC8MRDY` | The next steps move the CPU to it; it resets to a divider of 8 (DS 17.8.9) |
 | 5 | Wait for any inherited GCLK synchronization. If generator 0 runs from the DFLL: wait `DFLLRDY`, write `DFLLCTRL` as `ENABLE` and `ONDEMAND`, wait `DFLLRDY`. Then write generator 0 to OSC8M; wait `SYNCBUSY` | DS 15.6.2.6. After a reset this changes nothing |
 | 6 | `GCLK.CTRL.SWRST`; wait for `SWRST` and `SYNCBUSY` to clear | Stops generators and peripheral clocks an earlier image left on (DS 15.6.2.2). The record of connected channels is cleared with them. A running RTC gets its channel back at once ([why](samd21-low-power.md#startup)) |
 | 7 | Set `PM.CPUSEL` to divide by one, then each `APBxSEL`. Write only a divider that differs, clear CKRDY before the write and wait for it after. After a reset this changes nothing | One rate for CPU, AHB and APB. No APB clock may run faster than the CPU (DS 16.6.2.4), and DS 16.6.2.5 promises CKRDY only for a change |
 | 8 | Start the DFLL, or stop it, for the selected clock (below) | |
 | 9 | For a DFLL clock: set OSC8M's `ONDEMAND`; write generator 0's `GENDIV` then `GENCTRL`, one 32-bit write each; wait `SYNCBUSY` after each | DS 15.6.2.1; the changeover is free of glitches (15.6.2.6). With `ONDEMAND` set, OSC8M is disabled while no peripheral requests it (DS 14.6, 17.8.9) |
-| 10 | Set the wait states to exactly those of the new rate | Fewer wait states when the clock slowed |
+| 10 | Write `NVMCTRL.CTRLB` again, with exactly the wait states of the new rate | Fewer wait states when the clock slowed |
 | 11 | Clear external pending interrupts again, start the time base, enable the line of the watchdog if its callback was set before `hal.init`, and enable interrupts | An inherited mask would otherwise stop time after one period. Step 1 disabled the line of a [watchdog that covers startup](samd21-watchdog.md#sequences) |
 
 Step 5's two `DFLLRDY` waits go on when their bound expires instead of failing: an earlier image can
@@ -291,6 +292,7 @@ board needs time to run in standby, where SysTick stops.
 | `clocks.configure_generator` | as above | yes, before connecting users | no |
 | `watchdog`, `reset` | yes; `watchdog.start` needs a locked clock | yes | [some](samd21-watchdog.md#entry-points--phases) |
 | `rtc` | no | yes | [all but `init` and `calibrate`](samd21-low-power.md#rtc) |
+| `power.sleep` | no | yes, with interrupts on | no: `NotForeground` |
 | `gpio` | yes | yes | yes |
 | `flash` | no | yes | no |
 
@@ -319,8 +321,8 @@ With `time_base = .none`, the `time` functions are compile errors that name the 
 | `NVMCTRL.ADDR` counts 16-bit units | DS 22.6.4.5.1 | `flash` |
 | After loading the page buffer and issuing Write Page, read once from flash as the AHB0 barrier; clear the page buffer before loading it | DS 22.6.4.3.1, 22.6.4.4 | `flash` |
 | Clear `PROGE`, `LOCKE` and `NVME` before a command and check them after it | DS 22.8 | `flash`, as separate errors, then a read-back |
-| Disable the SysTick interrupt before entering Standby; run the sleep instruction from RAM or with `SLEEPPRM` 3 | ER 1.5.7, 1.5.8 | not used here; a power driver must do this, since the time base keeps the SysTick interrupt on |
-| `SLEEPPRM` must be 3 before the Idle 1, Idle 2 or Standby modes | ER 1.14.2 | not used here; the reset sleep mode, Idle 0, is not affected; a power driver must set it |
+| Disable the SysTick interrupt before entering Standby; run the sleep instruction from RAM or with `SLEEPPRM` 3 | ER 1.5.7, 1.5.8 | `SLEEPPRM` in startup steps 3 and 10. The SysTick interrupt is left to the code that enters Standby, since the time base keeps it on |
+| `SLEEPPRM` must be 3 before the Idle 1, Idle 2 or Standby modes | ER 1.14.2 | startup steps 3 and 10, on every revision. The item does not name Idle 0, the mode of a bare WFI |
 
 ### GPIO bias and sampling
 
@@ -442,6 +444,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/eic.zig` ([external interrupts](samd21-eic.md)) | the accelerometer's interrupt pin, buttons, infrared receiver | nothing |
 | `hal/watchdog.zig` ([watchdog](samd21-watchdog.md)) | a program that has to recover from a hang | nothing |
 | `hal/rtc.zig` ([RTC](samd21-low-power.md#rtc)) | a program that needs the date across resets, or an alarm | a USB host for `calibrate` |
+| `hal/power.zig` ([low power](samd21-low-power.md)) | a program that waits for interrupts or for a time | `hal/rtc.zig` for a sleep until a time |
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |

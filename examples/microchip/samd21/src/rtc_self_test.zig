@@ -6,9 +6,18 @@ const self_test = @import("self_test.zig");
 const crash_report = @import("crash_report.zig");
 const PlannedResets = @import("planned_resets.zig").PlannedResets;
 const usb_console = @import("usb_console.zig");
+const rtc_access = @import("rtc_access.zig");
 const hal = microzig.hal;
 const rtc = hal.rtc;
-const regs = &microzig.chip.peripherals.RTC.MODE0;
+const regs = rtc_access.regs;
+const retained_word = rtc_access.retained_word;
+const read_count = rtc_access.read_count;
+const set_count = rtc_access.set_count;
+const wait_until_idle = rtc_access.wait_until_idle;
+const Ruler = rtc_access.Ruler;
+const frame = rtc_access.frame;
+const has_frames = rtc_access.has_frames;
+const narrow = self_test.narrow;
 const gclk = microzig.chip.peripherals.GCLK;
 
 pub const panic = self_test.panic;
@@ -285,39 +294,8 @@ fn milliseconds_since(date: u64) u32 {
     return std.math.cast(u32, now -% date) orelse unset;
 }
 
-/// The largest value stands for all above it.
-fn narrow(comptime T: type, value: u64) T {
-    return std.math.cast(T, value) orelse std.math.maxInt(T);
-}
-
 fn raw_cause() u8 {
     return microzig.chip.peripherals.PM.RCAUSE.raw;
-}
-
-const retained: *volatile rtc.Record.Words = @ptrFromInt(rtc.record_address);
-
-fn retained_word(comptime field: []const u8) *volatile u32 {
-    return &retained[@offsetOf(rtc.Record, field) / 4];
-}
-
-/// Waits until `COUNT` has the value. The driver takes it for a jump of the clock.
-fn set_count(value: u32) void {
-    wait_until_idle();
-    regs.COUNT.write_raw(value);
-    wait_until_idle();
-}
-
-/// Past the driver, which is off.
-fn read_count() u32 {
-    wait_until_idle();
-    regs.READREQ.write(.{ .ADDR = 0x10, .RCONT = 0, .RREQ = 1 });
-    wait_until_idle();
-    return regs.COUNT.raw;
-}
-
-fn wait_until_idle() void {
-    var timeout: hal.time.Timeout = .init(10_000);
-    while (regs.STATUS.read().SYNCBUSY != 0 and !timeout.expired()) {}
 }
 
 fn check_without_reset() void {
@@ -346,20 +324,6 @@ fn is_error(result: anytype, expected: anyerror) bool {
     _ = result catch |err| return err == expected;
     return false;
 }
-
-/// Two stamps one second apart.
-const Ruler = struct {
-    ticks: u64,
-    cycles: u64,
-
-    /// Whether `cycles` CPU cycles are `ticks` ticks, two more or less. Neither clock keeps its rate since the
-    /// measurement: allow 0.2 % for them.
-    fn is_time(ruler: Ruler, cycles: u64, ticks: u64) bool {
-        const measured = cycles * ruler.ticks;
-        const tolerance = 2 + ticks / 500;
-        return measured >= (ticks -| tolerance) * ruler.cycles and measured <= (ticks + tolerance) * ruler.cycles;
-    }
-};
 
 fn check_rate() Ruler {
     const first = stamp();
@@ -522,18 +486,6 @@ fn check_refresh() void {
         works = works and regs.COMP.raw == 2 * quarter;
     }
     mark(.refresh, works);
-}
-
-fn frame() u11 {
-    return microzig.chip.peripherals.USB.DEVICE.FNUM.read().FNUM;
-}
-
-/// Waits for the next frame. False if the host sends none.
-fn has_frames() bool {
-    const start = frame();
-    var timeout: hal.time.Timeout = .init(10_000);
-    while (frame() == start) if (timeout.expired()) return false;
-    return true;
 }
 
 /// Milliseconds of the date in 1000 frames.

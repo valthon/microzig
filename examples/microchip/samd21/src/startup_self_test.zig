@@ -177,8 +177,8 @@ fn check_registers(result: *Record) void {
         result.div0 == @as(u32, if (osc) 0 else 0x100) and
         osc8m.ENABLE == 1 and osc8m.ONDEMAND == @intFromBool(!osc) and
         @backingInt(osc8m.PRESC) == @as(u2, if (osc) 0 else 3) and
-        // DS 22.8.2: MANW and RWS, with the cache on and the other fields zero.
-        result.nvm_ctrlb == 0x80 | @as(u32, hal.clocks.flash_wait_states) << 1 and
+        // DS 22.8.2: MANW, SLEEPPRM = DISABLED and RWS, with the cache on and the other fields zero.
+        result.nvm_ctrlb == 0x380 | @as(u32, hal.clocks.flash_wait_states) << 1 and
         systick.ENABLE == 1 and systick.TICKINT == 1 and systick.CLKSOURCE == 1 and
         cpu.scb.SHPR[2] >> 24 == 0 and microzig.interrupt.globally_enabled() and
         result.systick_load == (result.nominal_hz / 1_000_000 << 18) - 1);

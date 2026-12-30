@@ -5,7 +5,7 @@ const reset_controller = @import("reset.zig");
 const rtc = @import("rtc.zig");
 const testing = std.testing;
 
-const State = rtc.State(*Model);
+pub const State = rtc.State(*Model);
 
 /// Of a count, in ticks. It is never from before its request, so 6 is the oldest.
 const ages = [_]u8{ 0, 4, 5, 6 };
@@ -57,7 +57,7 @@ const Kept = struct {
 };
 
 /// Every access takes some CPU cycles, in which the RTC ticks and handlers run.
-const Model = struct {
+pub const Model = struct {
     state: *State = undefined,
     kept: Kept = .{},
 
@@ -111,7 +111,7 @@ const Model = struct {
     /// How much faster the CPU clock is than it should be.
     cpu_ppm: i64 = 0,
 
-    fn access(model: *Model) void {
+    pub fn access(model: *Model) void {
         model.accesses += 1;
         model.pass(model.access_cycles);
         model.note_reset();
@@ -132,7 +132,7 @@ const Model = struct {
         len: usize = 0,
     };
 
-    fn pass(model: *Model, duration: u64) void {
+    pub fn pass(model: *Model, duration: u64) void {
         model.now += duration;
         if (!model.kept.has_clock) return;
         const whole = cpu_hz * 1_000;
@@ -152,7 +152,7 @@ const Model = struct {
     }
 
     /// How many ticks do nothing but count.
-    fn quiet_ticks(model: *const Model) u32 {
+    pub fn quiet_ticks(model: *const Model) u32 {
         const kept = model.kept;
         if (kept.control & 2 == 0 or kept.pending != .none or kept.overflow_next or kept.match_next) return 0;
         return @min(0 -% kept.count -% 1, kept.compare -% kept.count -% 1);
@@ -185,7 +185,7 @@ const Model = struct {
         kept.pending = .none;
     }
 
-    fn run_handlers(model: *Model) void {
+    pub fn run_handlers(model: *Model) void {
         if (model.act_at) |at| if (model.accesses >= at and !model.masked and !model.acting) {
             model.act_at = null;
             model.acted = true;
@@ -211,7 +211,7 @@ const Model = struct {
         }
     }
 
-    fn wait_ms(model: *Model, duration: u64) void {
+    pub fn wait_ms(model: *Model, duration: u64) void {
         const end = model.now + duration * (cpu_hz / 1_000);
         while (model.now < end) {
             // The handlers have to run right after an event.
@@ -345,6 +345,11 @@ const Model = struct {
         model.kept.match = false;
     }
 
+    pub fn has_matched(model: *Model) bool {
+        model.register();
+        return model.kept.match;
+    }
+
     pub fn has_overflowed(model: *Model) bool {
         model.register();
         return model.kept.overflow;
@@ -416,7 +421,7 @@ const Model = struct {
     }
 };
 
-fn attach(state: *State, model: *Model) void {
+pub fn attach(state: *State, model: *Model) void {
     state.* = .{ .io = model };
     model.state = state;
 }
@@ -484,7 +489,9 @@ test "after power-up the RTC counts from zero, and has no date" {
     try testing.expectError(error.NotRunning, state.set_alarm(today, ring));
     try testing.expectError(error.NotRunning, state.calibrate(0));
     try testing.expectError(error.NotRunning, state.stamp());
+    try testing.expectError(error.NotRunning, state.set_sleep_end(0));
     state.clear_alarm();
+    state.clear_sleep_end();
     try testing.expect(!state.is_set());
 
     try state.init();
@@ -785,7 +792,7 @@ test "a callback can set the next alarm" {
     try expect_near(today + 4_000, alarm_ms, 2);
 }
 
-const Call = enum { get_time, set_time, set_alarm, clear_alarm, stamp };
+const Call = enum { get_time, set_time, set_alarm, clear_alarm, stamp, set_sleep_end, clear_sleep_end };
 
 fn act(model: *Model, call: Call, alarm: u64) !void {
     switch (call) {
@@ -794,6 +801,8 @@ fn act(model: *Model, call: Call, alarm: u64) !void {
         .set_alarm => try model.state.set_alarm(alarm, ring),
         .clear_alarm => model.state.clear_alarm(),
         .stamp => _ = try model.state.stamp(),
+        .set_sleep_end => try model.state.set_sleep_end((try model.state.stamp()).count + (alarm - today)),
+        .clear_sleep_end => model.state.clear_sleep_end(),
     }
 }
 
@@ -831,11 +840,108 @@ test "every call can come from a handler between any two accesses of another one
                 try testing.expect(alarm_ms >= today + 40 and alarm_ms <= today + 63);
             }
             if (!wanted and !armed) try testing.expectEqual(0, alarms);
-            try testing.expect(state.alarm == null and state.armed == state.refresh);
+            try testing.expect(state.alarm == null and state.sleep_end == null and state.armed == state.refresh);
             if (!acted) break;
         }
         try testing.expect(at > 1);
     };
+}
+
+test "the end of a sleep comes at its count, at every distance and across the overflow" {
+    for ([_]bool{ false, true }) |matches_at_once| for (ages) |age| for (1..40) |ticks_left| for (0..50) |later| {
+        var model: Model = .{ .matches_at_once = matches_at_once, .age = age };
+        var state: State = undefined;
+        try start(&state, &model);
+        model.kept.count = 0 -% @as(u32, @intCast(ticks_left));
+        const end = (1 << 32) - ticks_left + later;
+        try state.set_sleep_end(end);
+        while (state.sleep_end != null) {
+            try testing.expect(joined(&model, ticks_left) <= end + 20);
+            model.access();
+        }
+        try testing.expect(joined(&model, ticks_left) >= end);
+        model.wait_ms(2);
+        try testing.expectEqual(state.refresh, state.armed);
+    };
+}
+
+test "the compare goes back and forth between the alarm and the end of a sleep" {
+    for ([_]u64{ 20, 50, 80 }) |end_ms| for ([_]bool{ false, true }) |clears| {
+        var model: Model = .{};
+        var state: State = undefined;
+        try start(&state, &model);
+        try state.set_time(today);
+        try state.set_alarm(today + 50, ring);
+        const target = state.alarm.?.target;
+        try testing.expectEqual(target, state.armed);
+        const end = (try state.stamp()).count + end_ms * 33;
+        try state.set_sleep_end(end);
+        try testing.expectEqual(@min(end, target), state.armed);
+        // The date does not concern the sleep.
+        try state.set_time(try state.get_time());
+        if (clears) state.clear_sleep_end();
+        try testing.expectEqual(if (clears) null else end, state.sleep_end);
+        model.wait_ms(30);
+        try testing.expectEqual(0, alarms);
+        // One that was cleared leaves the compare as it was, until it comes.
+        if (end_ms == 20) try testing.expectEqual(state.alarm.?.target, state.armed);
+        model.wait_ms(30);
+        try testing.expectEqual(1, alarms);
+        try testing.expect(alarm_ms >= today + 50 and alarm_ms <= today + 53);
+        try testing.expectEqual(if (end_ms == 80 and !clears) end else state.refresh, state.armed);
+        model.wait_ms(30);
+        try testing.expect(state.sleep_end == null and state.armed == state.refresh and alarms == 1);
+    };
+}
+
+test "only the end of a sleep and the refresh are an early compare" {
+    const Event = enum { nothing, sleep_end, refresh, alarm, alarm_with_the_end, alarm_a_tick_later, cleared_alarm, overflow, overflow_with_the_end };
+    for (std.enums.values(Event)) |event| for ([_]bool{ false, true }) |has_alarm| {
+        var model: Model = .{};
+        var state: State = undefined;
+        try start(&state, &model);
+        const near: u32 = switch (event) {
+            .overflow, .overflow_with_the_end => 0 -% @as(u32, 90),
+            .refresh => (1 << 30) - 90,
+            else => 1_000,
+        };
+        model.kept.count = near;
+        try state.set_time(today);
+        // One millisecond is a tick.
+        state.clock.rate = 1_000_000;
+        state.clock.base_count = near;
+        if (has_alarm) try state.set_alarm(today + 100_000, ring);
+        switch (event) {
+            .nothing, .refresh, .overflow => {},
+            .sleep_end => try state.set_sleep_end(near + 90),
+            .alarm => try state.set_alarm(today + 90, ring),
+            .alarm_with_the_end, .alarm_a_tick_later => {
+                try state.set_alarm(today + 90 + @as(u64, @intFromBool(event == .alarm_a_tick_later)), ring);
+                try state.set_sleep_end(near + 90);
+            },
+            .cleared_alarm => {
+                try state.set_alarm(today + 90, ring);
+                state.clear_alarm();
+                if (has_alarm) state.alarm = .{ .unix_ms = today + 100_000, .callback = ring, .target = near + 100_000 };
+            },
+            .overflow_with_the_end => try state.set_sleep_end(@as(u64, near) + 88),
+        }
+        model.masked = true;
+        try testing.expect(!state.is_early_compare());
+        model.wait_ms(5);
+        try testing.expectEqual(event != .nothing, model.line_pending);
+        try testing.expectEqual(event == .sleep_end or event == .refresh or event == .alarm_a_tick_later, state.is_early_compare());
+    };
+}
+
+test "a compare is not an early one if the application runs the RTC itself" {
+    var model: Model = .{};
+    var state: State = undefined;
+    attach(&state, &model);
+    model.bus_open = true;
+    model.kept.match = true;
+    model.masked = true;
+    try testing.expect(!state.is_early_compare());
 }
 
 test "calibrate finds the rate, the date does not jump, and the alarm moves" {
@@ -1133,7 +1239,7 @@ test "a counter that may have stopped or started again gives no date" {
 }
 
 test "without a clock each call gives up, there is no alarm, and the date stays" {
-    const calls = [_]Call{ .get_time, .set_time, .set_alarm, .stamp };
+    const calls = [_]Call{ .get_time, .set_time, .set_alarm, .stamp, .set_sleep_end };
     for (calls) |call| {
         var model: Model = .{};
         var state: State = undefined;
@@ -1146,6 +1252,7 @@ test "without a clock each call gives up, there is no alarm, and the date stays"
         try testing.expect(!model.masked);
         try testing.expectEqual(clock, state.clock);
         if (call == .set_time or call == .set_alarm) try testing.expect(state.alarm == null);
+        try testing.expect(state.sleep_end == null);
         try testing.expectError(error.Timeout, state.calibrate(0));
         state.clear_alarm();
         try testing.expect(state.alarm == null);
@@ -1311,13 +1418,14 @@ test "a date is right or gone after an absence of less than three quarters of a 
     try testing.expect(wrong > 0);
 }
 
-const Work = enum { set_time, set_alarm, clear_alarm, run, calibrate, init };
+const Work = enum { set_time, set_alarm, clear_alarm, set_sleep_end, run, calibrate, init };
 
 fn do(model: *Model, work: Work) !void {
     switch (work) {
         .set_time => try model.state.set_time(today + date_jump),
         .set_alarm => try model.state.set_alarm(today + 100, ring),
         .clear_alarm => model.state.clear_alarm(),
+        .set_sleep_end => try act(model, .set_sleep_end, today + 60),
         .run => model.wait_ms(2),
         .calibrate => try model.state.calibrate(0),
         .init => try model.state.init(),
@@ -1424,8 +1532,8 @@ fn expect_refreshes(state: *State, model: *Model) !void {
 
 test "the mark follows the count after every call, whatever interrupts it" {
     for ([_]bool{ false, true }) |keeps_flags| for ([_]bool{ false, true }) |armed| {
-        for ([_]Work{ .set_time, .set_alarm, .clear_alarm, .init, .run }) |outer| {
-            inline for ([_]Call{ .get_time, .set_time, .set_alarm, .clear_alarm, .stamp }) |inner| {
+        for ([_]Work{ .set_time, .set_alarm, .clear_alarm, .set_sleep_end, .init, .run }) |outer| {
+            inline for (comptime std.enums.values(Call)) |inner| {
                 for ([_]u32{ 1 << 20, (1 << 30) - 10, 0 -% @as(u32, 10) }) |count| {
                     var last: ?struct { Kept, u64, u64, u32, bool } = null;
                     var at: u64 = 1;

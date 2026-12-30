@@ -326,14 +326,8 @@ pub const StartupRegisters = struct {
     pub fn flash_wait_states(_: @This()) u4 {
         return @backingInt(p.NVMCTRL.CTRLB.read().RWS);
     }
-    pub fn set_flash_wait_states(_: @This(), states: u4) void {
-        p.NVMCTRL.CTRLB.write(.{
-            .MANW = 1,
-            .RWS = @fromBackingInt(states),
-            .SLEEPPRM = .WAKEONACCESS,
-            .READMODE = .NO_MISS_PENALTY,
-            .CACHEDIS = 0,
-        });
+    pub fn set_flash_control(_: @This(), value: u32) void {
+        p.NVMCTRL.CTRLB.write_raw(value);
     }
     pub fn request_osc8m(_: @This(), full_rate: bool) void {
         const prescaler: @FieldType(@TypeOf(sys.OSC8M.read()), "PRESC") = if (full_rate) .@"0" else .@"3";

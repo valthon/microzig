@@ -67,6 +67,37 @@ pub fn stamp() (Timeout || error{NotRunning})!Stamp {
     return state.stamp();
 }
 
+/// For `hal.power`, as all below. False until `init` has succeeded.
+pub fn is_running() bool {
+    return state.phase != .off;
+}
+
+/// Lets the compare come once the count of `stamp` has reached `count`, and ends a sleep that way. The alarm stays.
+/// After `Timeout` there is no end.
+pub fn set_sleep_end(count: u64) (Timeout || error{NotRunning})!void {
+    try state.set_sleep_end(count);
+}
+
+pub fn clear_sleep_end() void {
+    state.clear_sleep_end();
+}
+
+/// Whether the handler has not seen the end pass yet.
+pub fn has_sleep_end() bool {
+    return state.sleep_end != null;
+}
+
+/// The lowest rate that the RTC's clock can have now, in millihertz.
+pub fn slowest_rate() u32 {
+    return state.clock.slowest;
+}
+
+/// Whether the RTC's interrupt is pending for nothing but the end of a sleep or the driver's own upkeep. Only with
+/// interrupts masked.
+pub fn is_early_compare() bool {
+    return state.is_early_compare();
+}
+
 /// Install it as `microzig_options.interrupts.RTC`.
 pub fn interrupt() callconv(.c) void {
     state.interrupt();
@@ -206,6 +237,8 @@ pub fn State(comptime Io: type) type {
         high: u32 = 0,
         clock: Clock = .{},
         alarm: ?Alarm = null,
+        /// The count at which `power` wants the chip awake.
+        sleep_end: ?u64 = null,
         /// Counts what makes a read of the counter invalid that is under way.
         turn: u32 = 0,
         /// When the handler has to bring the mark of the record forward. There is one without a date too, so that the
@@ -345,6 +378,32 @@ pub fn State(comptime Io: type) type {
             self.alarm = null;
         }
 
+        pub fn set_sleep_end(self: *Self, count: u64) (Timeout || error{NotRunning})!void {
+            if (self.phase == .off) return error.NotRunning;
+            errdefer self.clear_sleep_end();
+            {
+                const cs = self.io.enter_critical_section();
+                defer cs.leave();
+                self.sleep_end = count;
+            }
+            try self.choose();
+        }
+
+        /// The compare may still come for it, as for a cleared alarm.
+        pub fn clear_sleep_end(self: *Self) void {
+            const cs = self.io.enter_critical_section();
+            defer cs.leave();
+            self.sleep_end = null;
+        }
+
+        pub fn is_early_compare(self: *Self) bool {
+            // The interrupt is one of the application.
+            if (self.phase == .off) return false;
+            if (!self.io.has_matched() or self.io.has_overflowed()) return false;
+            if (self.armed != self.refresh and self.armed != self.sleep_end) return false;
+            return if (self.alarm) |alarm| alarm.target > self.armed else true;
+        }
+
         pub fn calibrate(self: *Self, max_drift_ppm: u32) (Timeout || error{ NotForeground, NotRunning, NoReference })!void {
             if (!self.io.is_foreground()) return error.NotForeground;
             if (self.phase == .off) return error.NotRunning;
@@ -414,6 +473,7 @@ pub fn State(comptime Io: type) type {
             const count = (self.read(.count) catch return).count;
             self.take_refresh(count);
             if (self.take_alarm(count)) |callback| callback();
+            self.take_sleep_end(count);
             {
                 const cs = self.io.enter_critical_section();
                 defer cs.leave();
@@ -439,6 +499,14 @@ pub fn State(comptime Io: type) type {
             return alarm.callback;
         }
 
+        fn take_sleep_end(self: *Self, count: u64) void {
+            const cs = self.io.enter_critical_section();
+            defer cs.leave();
+            if (self.sleep_end) |end| {
+                if (count >= end) self.sleep_end = null;
+            }
+        }
+
         /// For a new clock.
         fn retarget(self: *Self) void {
             if (self.alarm) |*alarm| alarm.target = self.clock.count_at(alarm.unix_ms);
@@ -446,7 +514,8 @@ pub fn State(comptime Io: type) type {
 
         /// The count at which the compare has to come.
         fn target(self: *const Self) u64 {
-            return if (self.alarm) |alarm| @min(alarm.target, self.refresh) else self.refresh;
+            const wanted = if (self.alarm) |alarm| @min(alarm.target, self.refresh) else self.refresh;
+            return if (self.sleep_end) |end| @min(end, wanted) else wanted;
         }
 
         /// Puts the target into the compare register. Whoever brings the target forward calls this afterwards, in any
@@ -649,6 +718,10 @@ const Registers = struct {
 
     fn clear_match(_: Registers) void {
         regs.INTFLAG.write_raw(match_bit);
+    }
+
+    fn has_matched(_: Registers) bool {
+        return regs.INTFLAG.read().CMP0 != 0;
     }
 
     fn has_overflowed(_: Registers) bool {

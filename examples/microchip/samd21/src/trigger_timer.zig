@@ -66,7 +66,8 @@ fn start_counter() !void {
     try wait(counter);
 }
 
-fn reset(tc: anytype) error{Timeout}!void {
+/// Of any timer in any mode.
+pub fn reset(tc: anytype) error{Timeout}!void {
     try wait(tc);
     tc.CTRLA.write_raw(1); // SWRST
     for (0..1_000) |_| {
@@ -75,7 +76,7 @@ fn reset(tc: anytype) error{Timeout}!void {
     return error.Timeout;
 }
 
-fn wait(tc: anytype) error{Timeout}!void {
+pub fn wait(tc: anytype) error{Timeout}!void {
     for (0..1_000) |_| {
         if (tc.STATUS.read().SYNCBUSY == 0) return;
     }
