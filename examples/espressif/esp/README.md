@@ -16,6 +16,9 @@ serial/jtag port is the USB-C connector itself.
 
 - [OpenThread command line](src/openthread_cli.zig): a [Thread node](#thread-node) on the esp32c6,
   the XIAO ESP32C6 and the esp32h2.
+- [Thread border router](src/thread_border_router.zig): routes [IPv6 between Thread and a Wi-Fi
+  LAN](#thread-border-router) on the esp32c6 and the XIAO ESP32C6. Its [bench](#usb-bench) adds a
+  console that takes the LAN away and measures what the shared radio costs.
 
 - [Thread commissioning over Bluetooth LE](src/thread_ble_commissioning.zig): a Thread node that a
   phone or another board [gives its network](#thread-commissioning-over-bluetooth-le), on the esp32c6,
@@ -158,6 +161,79 @@ The default dataset, which `dataset set active` on an [OpenThread command line](
 ```text
 0e080000000000010000000300000f35060004001fffe002084d5a5445535400010708fd4d5a5445535401051000112233445566778899aabbccddeeff030d4d6963726f5a69672d5465737401024d5a0410ffeeddccbbaa998877665544332211000c0402a0f7f8
 ```
+
+## Thread border router
+
+Build with the station's credentials. `-Dwifi_auth` selects the weakest acceptable Wi-Fi authentication
+mode and defaults to `wpa2_personal` with a passphrase. The name of a new Thread network, the Wi-Fi
+driver's settings and the task priorities are in [the example](src/thread_border_router.zig).
+
+```sh
+zig build -Dexample=thread_border_router -Doptimize=ReleaseSmall \
+  -Dwifi_ssid=EXAMPLE -Dwifi_password=EXAMPLE-PASSPHRASE
+esptool --chip esp32c6 write-flash 0x0 bootloader.bin \
+  0x8000 zig-out/firmware/thread_border_router_partitions.bin \
+  0x10000 zig-out/firmware/esp32_c6_thread_border_router.bin
+```
+
+Use the C6 image-boot bootloader for the board. For a XIAO use the `xiao_esp32_c6_` firmware and
+`-Dantenna=external` if using the U.FL connector. If repurposing flash with data at the settings
+offset, erase the 20 KiB settings partition **once** with
+`esptool --chip esp32c6 erase-region 0x1d0000 0x5000` for the default partition table.
+Subsequent boots use the stored Thread dataset.
+
+The station connects automatically. Thread waits up to ten seconds for the first association
+attempt; if that one fails, the first association that succeeds can hold Thread up for a second or
+two. The router forms a Thread network if it has no complete stored dataset and brings up IPv6 routing
+as soon as the Wi-Fi link has a usable link-local address.
+It advertises an on-link prefix when the LAN has no IPv6 router. The USB log shows the phase,
+network name, mesh-local prefix, favored off-mesh routable (OMR) prefix and favored LAN prefix as
+they change. The example routes unicast IPv6.
+
+### USB bench
+
+Build `-Dexample=bench_border_router -Doptimize=ReleaseSmall` with the same Wi-Fi options
+and flash the matching app and `bench_border_router_partitions.bin`. The bench starts as a
+router and provides OpenThread's CLI on USB Serial/JTAG. Send commands terminated by a newline and
+wait for `Done` or an error before sending the next. Use `router stop` and `router start` to manage
+Thread and routing together. Native `thread`, `ifconfig`, and `br enable/disable` commands go
+behind the router's lifecycle and can leave its reported phase out of sync. Timed Wi-Fi commands
+track the observed carrier transition to within a few tens of milliseconds in steady state.
+
+| Command | Effect |
+| --- | --- |
+| `router status` | Phase, epochs, loss counts, routes and every router drop counter |
+| `router stop`, `router start` | Request graceful stop, or start once the router reaches `stopped` |
+| `wifi disconnect [ms]`, `wifi connect [ms]` | Set station association intent. With a duration, reverse it that many milliseconds after the carrier reaches the requested state |
+| `netif down`, `netif up` | Change the backbone's lwIP administrative state |
+| `load <ms> <bytes>`, `load 0 0` | Start or stop IPv4 echo requests to the Wi-Fi gateway |
+| `wifi sleep none`, `wifi sleep min`, `wifi sleep max` | Change how an idle station sleeps. The image starts with `min` |
+| `counters wifi reset`, `counters wifi` | Reset or read the Wi-Fi echo, disconnect, RX drop and coexistence loss counters |
+| `memory`, `stats` | Stack high-water mark, free radio heap, radio faults and longest processing gap |
+| `restart`, `loader` | Reboot the firmware or enter the C6 ROM USB loader |
+
+The original `bench_openthread_wifi` image starts with Wi-Fi off and still uses `wifi on` and
+`wifi off` to start and stop the Wi-Fi driver. Its CLI can set up a Thread-only loss control.
+
+The following checks require a board and a second Thread node.
+
+1. On a LAN with no other IPv6 router, use `router status`, `ipaddr` on the Thread peer, and
+   `ip -6 addr` and `ip -6 route` on a LAN host to find the LAN and mesh OMR addresses. Check
+   the PIO and RIO with `tcpdump -ni <lan-if> icmp6`. Ping the peer from the LAN with
+   `ping -6 -I <lan-address> <peer-omr>` and the LAN host from the peer with `ping <lan-address>`.
+   Repeat with a LAN router advertising its own IPv6 prefix. Use that prefix for the LAN address.
+2. Run `wifi disconnect 3000` and `wifi disconnect 15000`, sampling `router status` for the grace
+   phase and the long outage's new epoch. Check that the Thread peer stays attached. Run
+   `netif down` and `netif up` to force a LAN reset, and `router stop` and `router start`
+   to check withdrawal and readvertisement in the packet capture. Repeat both pings after recovery.
+3. Check `restart` with `networkname`, `extpanid` and `channel` before and after reboot.
+   After `loader`, use `esptool --chip esp32c6 --before no-reset read-mac` to check the ROM port.
+4. Use `counters wifi reset`, `load 20 64` for light traffic or `load 1 1400` for high load,
+   and `counters wifi` after the run. Measure Thread loss with the bench CLI's `ping` or a peer
+   pinging back, including fragmented packets, and compare with the original bench with Wi-Fi off.
+   Check `memory` during a reassociation and `stats` under load against the 100 ms processing limit.
+   The [routing design](../../../docs/design/thread-border-router.md#loss-while-wi-fi-is-active)
+   gives the loss targets, sample sizes and sleepy-child checks.
 
 ## Verify standalone 802.15.4 image identity
 

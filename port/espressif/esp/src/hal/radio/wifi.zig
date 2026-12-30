@@ -2076,9 +2076,7 @@ pub const ScanResultsIterator = struct {
         defer heap_record.end_reported(reported);
         try self.wifi.require_operational();
         // free any ap records that were not returned
-        c_err(c.esp_wifi_clear_ap_list()) catch |err| {
-            std.log.warn("failed to clear ap list: {t}", .{err});
-        };
+        try c_err(c.esp_wifi_clear_ap_list());
     }
 
     /// SAFETY: AP_Record strings last until the next call to next.

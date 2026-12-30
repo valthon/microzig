@@ -176,7 +176,8 @@ Files in `modules/thread-border-router/`:
   after the callbacks finish, so a remove/add pair for a preference change keeps the address
   valid. Failed MLD joins are retried while the subscription exists. The callback is removed
   before OpenThread is stopped.
-- **Thread outlives the backbone.** Loss of the backbone stops no Thread function.
+- **Thread outlives the backbone.** Loss of the backbone stops no Thread function, and the search for it
+  leaves Thread its share of the radio ([section 4](#4-entry-points--phases)).
 - **Goodbye before silence.** A requested stop sends the final advertisement three times before it takes down
   the backbone, unless the link was lost or the LAN reset since the request. The advertisement sets the mesh route lifetimes to zero and the on-link prefixes’
   preferred lifetimes to zero. The on-link prefixes retain their remaining valid lifetimes.
@@ -185,12 +186,19 @@ Files in `modules/thread-border-router/`:
   the LAN they use lwIP's buffer pool, which Wi-Fi also receives into. lwIP keeps a packet there while it
   looks for the neighbour, so the number that may wait is limited to half of the pool: the neighbour's
   answer always finds a buffer, also when a Thread node keeps sending to a host that is gone.
+- **Reception does not wait for the stack.** The Wi-Fi task copies a frame into a buffer and queues it for
+  lwIP's task without the core lock, whose owner may be sending through that same Wi-Fi task. While
+  802.15.4 has the radio the access point keeps the station's frames, and then sends them in one burst.
+  Messages and mailbox take 32 frames, as ESP-IDF's mailbox does, and the buffers as many short ones, less
+  what then waits for a neighbour.
 
 ## Loss while Wi-Fi is active
 
-One radio serves both networks. While the station is connected, the arbiter keeps 802.15.4 reception
-closed for more than half of each 102.4 ms period
-([coexistence](esp-ieee802154-coex.md#fair-time-sharing-with-a-connected-station), Rule 2). What that
+One radio serves both networks. While the station is awake, the arbiter keeps 802.15.4 reception
+closed for more than half of each 102.4 ms period, whether or not Wi-Fi has traffic
+([coexistence](esp-ieee802154-coex.md#fair-time-sharing-with-a-connected-station), Rule 2). The station
+therefore uses [modem sleep](esp-radio.md) (`.min`): when idle it wakes only for the access point's
+beacons and leaves the rest to Thread. With traffic it stays awake, and the closed part returns. What that
 means for each kind of traffic follows from the sender's retries
 ([OpenThread on the C6](esp-openthread.md#12-coexistence-on-the-c6)):
 
@@ -199,8 +207,11 @@ means for each kind of traffic follows from the sender's retries
   closed for up to 61 ms) leaves no measurable loss.
 - **Acknowledged unicast from a sender with the IEEE default of 4 close attempts.** A third to a half of
   the frames can be lost; they recover above the MAC.
-- **Broadcast to the C6.** No retry: more than half are lost. It matters for what only a neighbouring
-  router sends: route advertisements and multicast data. A child sends multicasts to its parent as
+- **Broadcast to the C6.** The MAC does not retry it: those that meet a beacon are lost while the station
+  sleeps, and more than half while it is awake. It matters for what only a neighbouring router sends:
+  route advertisements, multicast data, and address queries. A router sends a query twice, tens of
+  milliseconds apart. When both are lost, it waits 15 s or more before it asks again
+  (`tmf.h:OPENTHREAD_CONFIG_TMF_ADDRESS_QUERY_INITIAL_RETRY_DELAY`). A child sends multicasts to its parent as
   unicast. A router that has not heard its neighbour for 100 s asks it by unicast before it drops the
   link (`mle_ftd.cpp:HandleTimeTick`).
 
@@ -211,7 +222,8 @@ off in the same run:
 | --- | --- | --- |
 | Echo to and from a neighbouring router and a child, one frame and fragmented | at most 1 % lost | the slot explains none; more points at a defect |
 | The same while Wi-Fi is saturated | at most 5 % lost | an application protocol that sends a message five times then rarely loses one |
-| Broadcasts received by the C6 | no more lost than the closed share of the period plus 5 percentage points | the slot explains the share, the margin covers frames cut at its edges |
+| Broadcasts received by the C6, Wi-Fi idle | at most 20 % lost | an address query, sent twice, then fails about once in 25 times |
+| The same while Wi-Fi has traffic | no more lost than the closed share of the period plus 5 percentage points | the slot explains the share, the margin covers frames cut at its edges |
 | Links to neighbouring routers and children, partitions | none lost | recovery must stay below the level that applications see |
 | Sleepy child, polling or CSL | stays attached; at most 1 % of downlink messages lost | parents repeat a frame over four polls or windows |
 | Attaching a child | at most twice the time without Wi-Fi, at the median | the first request is a broadcast, which it repeats |
@@ -220,20 +232,20 @@ off in the same run:
 A limit is judged on enough messages that one loss is well below it: at least 500 for 1 %.
 
 **Which parent a child chooses.** A child asks for a parent with one broadcast a round, and the C6 hears
-fewer than half of them while the station is connected. A child in reach of another router therefore
+fewer than half of them while the station has traffic. A child in reach of another router therefore
 often joins that one, and reaches the border router through the mesh. Where the C6 is the only router
 the child asks again, which costs a few seconds at most. ESP-IDF has the same split of the radio, with
 normal 802.15.4 reception at the lowest priority, and recommends a second chip for a product
 (`coexist.rst`, `ot_br/README.md`). Ours keeps the single chip usable and leaves the second chip as
 remedy 3.
 
-`bench_openthread_wifi` is the image to measure them with: it has OpenThread's command line for the
-echo requests and counts what the arbiter took. If a limit is missed, these are the remedies, in order
-of cost:
+`bench_border_router` measures them: it has OpenThread's command line, sends IPv4 echo requests as
+load and counts what the arbiter took. `bench_openthread_wifi` is the control, without routing and
+with Wi-Fi off until asked. If a limit is missed, these are the remedies, in order of cost:
 
 1. Raise the reception's priority once a frame has started, so that the arbiter does not cut it.
-2. [Wi-Fi modem sleep](esp-radio.md), so that an idle station gives its slot back. The default
-   with both radios is `.min`. The comparison bench selects `.none`.
+2. The longer modem sleep `.max`, with which the station skips beacons, at the cost of Wi-Fi latency and
+   of LAN broadcasts.
 3. A second chip as the Thread radio.
 
 ## Design tables
@@ -398,6 +410,17 @@ table 5. The first association does the same while it derives the key, so the ap
 for the first attempt to end, for at most ten seconds. The OpenThread task runs `process` for its own
 pending work, for the router's wake hook, and at a fixed interval for the route and phase timers.
 
+On the ESP32-C6 a connection keeps 802.15.4 quiet only while the station associates and exchanges keys,
+and lets it listen between those ([shared connect](esp-ieee802154-coex.md#shared-connect)). After four
+unanswered frames a neighbouring router stops using the link until it hears this node again, so the image
+keeps that default. The driver's own search for the access point scans all channels without a rest, and
+repeats for as long as the access point is away. So the application searches first: one channel at a time
+with a rest after each once Thread runs, the channel of the last association first. It requests a
+connection only once the access point has answered, on that channel. After an access point has refused
+the station the search rests for 1 s, after each further refusal twice as long, up to 32 s. From the
+second refusal on it also goes past that access point, to another one of the same name
+(`thread_wifi_search.zig`).
+
 **Stop, in order.** With the backbone link down, steps 1 and 2 still run but nothing is waited for.
 
 1. Disable border routing. The core sends its last advertisement, withdrawing the mesh routes and
@@ -455,10 +478,9 @@ Costs on top of a full Thread node with a Wi-Fi station, from a trial build:
 | NAT64 | about 200 bytes a mapping | 32 mappings; OpenThread's default is 254 |
 | Routing manager, SRP, DNS-SD, mDNS, border agent | a few KiB of static state, the rest on the heap | the heap grows with the services on the LAN and the mesh |
 
-The example has no command line's output buffer and a smaller main stack than the measurement image.
-Together those cover the static growth. The heap must keep room for a Wi-Fi reconnection at any time:
-OpenThread's share of it is capped, and an allocation past the cap fails as `NO_BUFS`, which OpenThread
-handles.
+The example has no command line and a main stack of 12 KiB, which cover the static growth. The heap must
+keep room for a Wi-Fi reconnection at any time: OpenThread's share of it is capped, and an allocation
+past the cap fails as `NO_BUFS`, which OpenThread handles.
 
 The image is larger than 1 MB, so the example has its own partition table. It fits a 4 MB flash.
 

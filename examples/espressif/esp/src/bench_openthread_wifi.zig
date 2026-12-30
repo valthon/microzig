@@ -15,6 +15,7 @@ const cli = @import("openthread_console").CommandLine(openthread, Board);
 const MainStack = @import("stack_usage.zig").Main;
 const lwip = @import("lwip/include.zig");
 const lwip_exports = @import("lwip/exports.zig");
+const lwip_input = @import("lwip/input.zig");
 const TxGate = @import("lwip/tx_gate.zig");
 const wifi_options = @import("wifi_options");
 
@@ -91,6 +92,13 @@ var shared_heap: hal.radio.SharedHeap = undefined;
 fn now_us() u64 {
     return hal.time.get_time_since_boot().to_us();
 }
+
+/// The station the counters and the echo requests belong to: the one in this file, or the border
+/// router's when its bench imports the `Probe`.
+const measured = if (@hasDecl(@import("root"), "router_command")) blk: {
+    const platform = @import("thread_wifi.zig");
+    break :blk .{ .radio = &platform.radio, .wifi = &platform.wifi, .netif = &platform.netif, .connected = &platform.connected, .counters = &platform.counters };
+} else .{ .radio = &radio, .wifi = &Station.wifi, .netif = &Station.netif, .connected = &Station.connected, .counters = &Station.counters };
 
 /// The Wi-Fi station, its lwIP interface and the echo requests.
 const Station = struct {
@@ -263,7 +271,7 @@ const Station = struct {
     fn has_address() bool {
         c.LOCK_TCPIP_CORE();
         defer c.UNLOCK_TCPIP_CORE();
-        return c.ip_2_ip4(&netif.ip_addr).addr != 0;
+        return c.ip_2_ip4(&measured.netif.ip_addr).addr != 0;
     }
 
     const Echo = extern struct {
@@ -308,7 +316,7 @@ const Station = struct {
         const sum = c.inet_chksum(bytes.ptr, total);
         @memcpy(bytes[2..4], std.mem.asBytes(&sum));
         var gateway: c.ip_addr_t = std.mem.zeroes(c.ip_addr_t);
-        c.ip_2_ip4(&gateway).addr = c.ip_2_ip4(&netif.gw).addr;
+        c.ip_2_ip4(&gateway).addr = c.ip_2_ip4(&measured.netif.gw).addr;
         gateway.type = c.IPADDR_TYPE_V4;
         return c.raw_sendto(echo_pcb, packet, &gateway) == c.ERR_OK;
     }
@@ -351,14 +359,7 @@ const Station = struct {
 
     fn receive(comptime _: hal.radio.wifi.Interface, bytes: []const u8) void {
         if (!attached.load(.acquire)) return;
-        const packet = c.pbuf_alloc(c.PBUF_RAW, @intCast(bytes.len), c.PBUF_POOL) orelse {
-            _ = counters.dropped.fetchAdd(1, .monotonic);
-            return;
-        };
-        if (c.pbuf_take(packet, bytes.ptr, @intCast(bytes.len)) == c.ERR_OK and
-            netif.input.?(packet, &netif) == c.ERR_OK) return;
-        _ = c.pbuf_free(packet);
-        _ = counters.dropped.fetchAdd(1, .monotonic);
+        if (lwip_input.deliver(&netif, bytes) != c.ERR_OK) _ = counters.dropped.fetchAdd(1, .monotonic);
     }
 
     fn netif_init(ptr: [*c]c.netif) callconv(.c) c.err_t {
@@ -385,48 +386,49 @@ const Station = struct {
     }
 
     fn reset_counters() void {
-        inline for (comptime std.meta.fieldNames(Counters)) |name| @field(counters, name).store(0, .monotonic);
+        inline for (comptime std.meta.fieldNames(@TypeOf(measured.counters.*))) |name| @field(measured.counters.*, name).store(0, .monotonic);
         {
             c.LOCK_TCPIP_CORE();
             defer c.UNLOCK_TCPIP_CORE();
             echoes = .{ .id = echoes.id +% 1 };
         }
-        radio_base = radio.coex_grant_counts().latches;
+        radio_base = measured.radio.coex_grant_counts().latches;
         since_us = now_us();
     }
 
-    fn print_counters() void {
+    /// `out` is the console of the image, which is not this file's in the border router.
+    fn print_counters(out: type) void {
         const address: [4]u8, const echo = blk: {
             c.LOCK_TCPIP_CORE();
             defer c.UNLOCK_TCPIP_CORE();
-            break :blk .{ @bitCast(c.ip_2_ip4(&netif.ip_addr).addr), echoes };
+            break :blk .{ @bitCast(c.ip_2_ip4(&measured.netif.ip_addr).addr), echoes };
         };
-        const linked = connected.load(.acquire);
-        cli.out.print("connected: {}\r\naddress: {d}.{d}.{d}.{d}\r\nrssi: {d}\r\ndisconnects: {d}\r\nlast reason: {d}\r\nrejected attempts: {d}\r\nno memory for DHCP: {d}\r\n", .{
+        const linked = measured.connected.load(.acquire);
+        out.print("connected: {}\r\naddress: {d}.{d}.{d}.{d}\r\nrssi: {d}\r\ndisconnects: {d}\r\nlast reason: {d}\r\nrejected attempts: {d}\r\nno memory for DHCP: {d}\r\n", .{
             linked,
             address[0],
             address[1],
             address[2],
             address[3],
-            if (linked) wifi.get_sta_rssi() catch 0 else 0,
-            counters.disconnects.load(.monotonic),
-            counters.last_reason.load(.monotonic),
-            counters.rejected.load(.monotonic),
-            counters.dhcp_refused.load(.monotonic),
+            if (linked) measured.wifi.get_sta_rssi() catch 0 else 0,
+            measured.counters.disconnects.load(.monotonic),
+            measured.counters.last_reason.load(.monotonic),
+            measured.counters.rejected.load(.monotonic),
+            measured.counters.dhcp_refused.load(.monotonic),
         });
-        cli.out.print("sent: {d}\r\nrefused: {d}\r\nanswered: {d}\r\nmean trip: {d} us\r\nlongest trip: {d} us\r\nreceived and dropped: {d}\r\n", .{
+        out.print("sent: {d}\r\nrefused: {d}\r\nanswered: {d}\r\nmean trip: {d} us\r\nlongest trip: {d} us\r\nreceived and dropped: {d}\r\n", .{
             echo.sent,
             echo.refused,
             echo.answered,
             echo.trip_sum_us / @max(echo.answered, 1),
             echo.trip_max_us,
-            counters.dropped.load(.monotonic),
+            measured.counters.dropped.load(.monotonic),
         });
         // What the arbiter took from the 802.15.4 radio.
-        const latches = radio.coex_grant_counts().latches;
+        const latches = measured.radio.coex_grant_counts().latches;
         for (losses, latches, radio_base) |loss, latch, base|
-            cli.out.print("taken from {s}: {d}\r\n", .{ loss, latch -% base });
-        cli.out.print("over: {d} ms\r\nDone\r\n> ", .{(now_us() - since_us) / 1000});
+            out.print("taken from {s}: {d}\r\n", .{ loss, latch -% base });
+        out.print("over: {d} ms\r\nDone\r\n> ", .{(now_us() - since_us) / 1000});
     }
 
     /// The order of the driver's `Loss` (`hal/radio/ieee802154_coex.zig`).
@@ -490,7 +492,7 @@ const Board = struct {
                 return true;
             }
             if (!std.mem.endsWith(u8, command, "reset")) {
-                Station.print_counters();
+                Station.print_counters(cli.out);
                 return true;
             }
             Station.reset_counters();
@@ -590,3 +592,18 @@ fn fatal(cause: openthread.FatalCause) noreturn {
     if (cause == .radio) cli.log_faults(&node.adapter);
     stop("Thread node", @tagName(cause));
 }
+
+pub const Probe = struct {
+    pub const max_len = Station.max_echo_len;
+    pub const load = &Station.load;
+    pub const reset = Station.reset_counters;
+    pub const print = Station.print_counters;
+    pub const ready = Station.has_address;
+    pub const send = Station.send_echo;
+
+    pub fn init() !void {
+        Station.echo_pcb = c.raw_new(c.IP_PROTO_ICMP) orelse return error.OutOfMemory;
+        c.raw_recv(Station.echo_pcb, Station.receive_echo, null);
+        try lwip.c_err(c.raw_bind(Station.echo_pcb, c.IP4_ADDR_ANY));
+    }
+};
