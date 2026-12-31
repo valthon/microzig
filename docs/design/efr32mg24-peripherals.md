@@ -440,8 +440,8 @@ An aligned empty transfer at the end is valid. (RM §§6.2, 6.3, 6.8 MSC_STATUS.
 | Phase | MSC sequence |
 | --- | --- |
 | Issue | From RAM with local IRQs masked, save the policy and lock, unlock, enable WREN with LPWRITE and IRQERASEABORT clear and clear stale terminal flags. Set ADDRB, check INVADDR/LOCKED and readiness for the command. Issue one ERASEPAGE or one WDATA followed by WRITEEND. |
-| Wait | Require BUSY and PENDING both clear on two observations, as in the SDK. Check terminal WRITE/ERASE and error status. Underflow at burst end can be normal for program if WRITE and readback confirm success. On failure or deadline issue ERASEABORT or WRITEEND as appropriate and wait within the separate cleanup budget. If flash is still unavailable, reset from RAM. |
-| Restore | Record the first failure even if bits landed. Clear WREN and restore policy/lock and cache coherency before restoring PRIMASK. Verify the word or full physical page by mapped reads, including unused halves after erase. |
+| Wait | Require BUSY and PENDING both clear on two observations, as in the SDK. Check terminal WRITE/ERASE and error status. Underflow at burst end can be normal for program if WRITE confirms success. On failure or deadline issue ERASEABORT or WRITEEND as appropriate and wait within the separate cleanup budget. If flash is still unavailable, reset from RAM. |
+| Restore | Record the first failure even if bits landed. Clear WREN and restore policy/lock and cache coherency before restoring PRIMASK. An erase then checks the full physical page by mapped reads, unused halves included. A program is not read back: the store does that, where it matters. |
 
 Flash instruction and data accesses stall the CPU for a mutation. The
 command and busy wait execute from RAM with interrupts masked for one
@@ -470,7 +470,8 @@ write_size = 4` and `erase_size = 4096` logical. Map aligned offset `n`
 to `base + 2*n` and an aligned logical erase to one 8192-byte page. Size
 regions in physical bytes, including test scratch and journal.
 
-Check that every target word reads erased and skip all-ones programs.
+A program goes over whatever the target words read, as the store's backend
+contract asks, and skips all-ones words.
 Surface a failed operation even if its target still reads erased or the
 mutation landed. The store reopens and interprets the flash just as after
 a cut. A still-erased unit may be programmed once more, including a first
@@ -634,8 +635,9 @@ placement is checked in the linked image before running the flash tests.
   [retained reset state](efr32mg24.md).)
 
 - **Flash.** Erase scratch, program distinct alternating words and confirm
-  that upper halves remain erased. Require dirty and out-of-region writes to
-  fail without changing their targets. Then erase the known dirty page, check
+  that upper halves remain erased. Program one word a second time and require
+  that this only clears bits. Require an out-of-region write to fail without
+  changing its target. Then erase the known dirty page, check
   every byte and verify image and adjacent page sentinels. Exercise an
   injected invisible program failure in the KV backend trace on initial open
   and at an append header. Return the error, reopen without erasing an

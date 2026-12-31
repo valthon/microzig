@@ -450,59 +450,64 @@ pub fn clock_device() drivers.ClockDevice {
 }
 
 /// Internal code flash. The caller excludes firmware and reserved pages.
-pub const InternalFlash = struct {
-    pub const Error = error{ OutOfBounds, Unaligned, TransferTooLarge, NotErased, PowerFailWarning, Timeout, VerifyFailed };
-    pub const write_size = @sizeOf(u32);
-    pub const read_size = write_size;
-    pub const erase_size = hal.nvmc.page_size;
+pub const InternalFlash = NvmcAdapter(hal.nvmc.Region);
 
-    region: hal.nvmc.Region,
+fn NvmcAdapter(comptime Region: type) type {
+    return struct {
+        const Self = @This();
+        pub const Error = error{ OutOfBounds, Unaligned, TransferTooLarge, NotErased, PowerFailWarning, Timeout, VerifyFailed };
+        pub const write_size = @sizeOf(u32);
+        pub const read_size = write_size;
+        pub const erase_size = hal.nvmc.page_size;
 
-    pub fn init(region: hal.nvmc.Region) Error!InternalFlash {
-        if (region.start >= region.end) return error.OutOfBounds;
-        if (region.start % erase_size != 0 or region.end % erase_size != 0) return error.Unaligned;
-        return .{ .region = region };
-    }
+        region: Region,
 
-    pub fn read(flash: InternalFlash, offset: u32, dest: []u8) Error!void {
-        const address = try flash.transfer(offset, dest.len);
-        for (0..dest.len / read_size) |i| {
-            const pos = i * read_size;
-            const word = flash.region.read_word(address + pos) catch |err| return map_error(err);
-            std.mem.writeInt(u32, dest[pos..][0..read_size], word, .little);
+        pub fn init(region: Region) Error!Self {
+            if (region.start >= region.end) return error.OutOfBounds;
+            if (region.start % erase_size != 0 or region.end % erase_size != 0) return error.Unaligned;
+            return .{ .region = region };
         }
-    }
 
-    pub fn write(flash: InternalFlash, offset: u32, data: []const u8) Error!void {
-        const address = try flash.transfer(offset, data.len);
-        for (0..data.len / write_size) |i| {
-            const pos = i * write_size;
-            const word = std.mem.readInt(u32, data[pos..][0..write_size], .little);
-            flash.region.write_word(address + pos, word) catch |err| return map_error(err);
+        pub fn read(flash: Self, offset: u32, dest: []u8) Error!void {
+            const address = try flash.transfer(offset, dest.len);
+            for (0..dest.len / read_size) |i| {
+                const pos = i * read_size;
+                const word = flash.region.read_word(address + pos) catch |err| return map_error(err);
+                std.mem.writeInt(u32, dest[pos..][0..read_size], word, .little);
+            }
         }
-    }
 
-    pub fn erase(flash: InternalFlash, offset: u32) Error!void {
-        const address = try flash.erase_address(offset);
-        flash.region.erase_page(address) catch |err| return map_error(err);
-    }
+        pub fn write(flash: Self, offset: u32, data: []const u8) Error!void {
+            const address = try flash.transfer(offset, data.len);
+            for (0..data.len / write_size) |i| {
+                const pos = i * write_size;
+                const word = std.mem.readInt(u32, data[pos..][0..write_size], .little);
+                flash.region.program_word(address + pos, word) catch |err| return map_error(err);
+            }
+        }
 
-    fn erase_address(flash: InternalFlash, offset: u32) Error!usize {
-        return relative_address(flash.region.start, flash.region.end - flash.region.start, offset, erase_size, erase_size);
-    }
+        pub fn erase(flash: Self, offset: u32) Error!void {
+            const address = try flash.erase_address(offset);
+            flash.region.erase_page(address) catch |err| return map_error(err);
+        }
 
-    fn transfer(flash: InternalFlash, offset: u32, len: usize) Error!usize {
-        if (len > 256) return error.TransferTooLarge;
-        return relative_address(flash.region.start, flash.region.end - flash.region.start, offset, len, write_size);
-    }
+        fn erase_address(flash: Self, offset: u32) Error!usize {
+            return relative_address(flash.region.start, flash.region.end - flash.region.start, offset, erase_size, erase_size);
+        }
 
-    fn map_error(err: hal.nvmc.Error) Error {
-        return switch (err) {
-            error.OutOfRegion => error.OutOfBounds,
-            else => |e| e,
-        };
-    }
-};
+        fn transfer(flash: Self, offset: u32, len: usize) Error!usize {
+            if (len > 256) return error.TransferTooLarge;
+            return relative_address(flash.region.start, flash.region.end - flash.region.start, offset, len, write_size);
+        }
+
+        fn map_error(err: hal.nvmc.Error) Error {
+            return switch (err) {
+                error.OutOfRegion => error.OutOfBounds,
+                else => |e| e,
+            };
+        }
+    };
+}
 
 /// An interval of external flash on an initialized, borrowed QSPI handle.
 /// Keep the handle stationary and exclusively owned while the store uses it.
@@ -584,6 +589,41 @@ test "NVMC adapter validates regions and erase offsets and maps errors" {
     try std.testing.expectError(error.Unaligned, InternalFlash.init(.{ .start = 4, .end = page }));
     try std.testing.expectEqual(error.OutOfBounds, InternalFlash.map_error(error.OutOfRegion));
     try std.testing.expectEqual(error.PowerFailWarning, InternalFlash.map_error(error.PowerFailWarning));
+}
+
+test "flash adapters program over words that do not read erased" {
+    // Like NOR flash, a second program only clears bits.
+    const Chip = struct {
+        var words: [2]u32 = undefined;
+
+        start: usize = 0x1000,
+        end: usize = 0x2000,
+        state: enum { idle, active, faulted } = .active,
+        config: struct { capacity: u32 } = .{ .capacity = 0x4000 },
+
+        fn write_word(_: @This(), address: usize, value: u32) hal.nvmc.Error!void {
+            const word = &words[(address - 0x1000) / 4];
+            if (word.* != 0xffffffff) return error.NotErased;
+            word.* = value;
+        }
+
+        fn program_word(_: @This(), address: usize, value: u32) hal.nvmc.Error!void {
+            words[(address - 0x1000) / 4] &= value;
+        }
+
+        fn program(_: *@This(), offset: u32, data: []const u8) hal.qspi.Error!void {
+            for (words[(offset - 0x1000) / 4 ..][0 .. data.len / 4], 0..) |*word, i|
+                word.* &= std.mem.readInt(u32, data[i * 4 ..][0..4], .little);
+        }
+    };
+    var chip: Chip = .{};
+    const internal = try NvmcAdapter(Chip).init(chip);
+    const qspi = try QspiAdapter(Chip).init(&chip, 0x1000, 0x1000);
+    inline for (.{ internal, qspi }) |flash| {
+        Chip.words = .{ 0xffff_0ff0, 0 };
+        try flash.write(0, &.{ 0x3c, 0x3c, 0x3c, 0x3c, 0xff, 0xff, 0xff, 0xff });
+        try std.testing.expectEqualSlices(u32, &.{ 0x3c3c_0c30, 0 }, &Chip.words);
+    }
 }
 
 test "QSPI adapter validates regions and erase offsets and maps device failures" {

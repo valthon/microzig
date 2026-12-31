@@ -123,13 +123,14 @@ test "KV surfaces an invisible append-header program failure and retries the era
     try std.testing.expectEqual(@as(usize, 0), flash.erases);
 }
 
-test "packing skips all-ones and leaves the upper half erased" {
+test "packing programs over any word, skips all-ones and leaves the upper half erased" {
     var flash: Model = .{};
     try flash.write(0, &.{ 0xff, 0xff, 0xff, 0xff, 0x78, 0x56, 0x34, 0x12 });
     try std.testing.expectEqualSlices(u32, &.{ sequence.erased, sequence.erased, 0x12345678, sequence.erased }, flash.words[0..4]);
     try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, flash.attempts[0..2]);
-    try std.testing.expectError(error.NotErased, flash.write(0, &.{ 1, 2, 3, 4, 1, 2, 3, 4 }));
-    try std.testing.expectEqual(@as(u8, 0), flash.attempts[0]);
+    try flash.write(0, &.{ 0xff, 0xff, 0xff, 0xff, 0x0f, 0x0f, 0x0f, 0x0f });
+    try std.testing.expectEqualSlices(u32, &.{ sequence.erased, sequence.erased, 0x0204_0608, sequence.erased }, flash.words[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 2 }, flash.attempts[0..2]);
 }
 
 test "MSC starts each word with its own budget and caps it at the caller deadline" {
@@ -174,8 +175,6 @@ test "a job is waited for before the first flash command, without a limit if the
     // Nothing to program.
     const ones: [8]u8 = @splat(0xff);
     try sequence.program_words(&flash, 0, &ones, @as(?Model.Deadline, null), 10, 0);
-    flash.words[2] = 7;
-    try std.testing.expectError(error.NotErased, sequence.program_words(&flash, 0, &@as([8]u8, @splat(0)), @as(?Model.Deadline, null), 10, 0));
     try std.testing.expectEqual(@as(usize, 0), flash.settles);
 }
 

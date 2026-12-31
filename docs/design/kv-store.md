@@ -1,6 +1,6 @@
 # Key-value flash store
 
-Covers: drivers/src/kv_store.zig, drivers/src/root.zig, port/raspberrypi/rp2xxx/src/hal/drivers.zig, port/nordic/nrf5x/src/hal/drivers.zig, port/espressif/esp/src/hal/drivers.zig
+Covers: drivers/src/kv_store.zig, drivers/src/root.zig, port/raspberrypi/rp2xxx/src/hal/drivers.zig, port/nordic/nrf5x/src/hal/drivers.zig, port/espressif/esp/src/hal/drivers.zig, port/silabs/efr32/src/hal/flash.zig
 
 ## Purpose
 
@@ -26,6 +26,7 @@ read. It is not a file system, does not encrypt, and levels wear only across its
 | `port/nordic/nrf5x/src/hal/drivers.zig:InternalFlash` | `hal.nvmc.Region` (absolute addresses; the adapter adds the base) | 4 | 4 | 4096 |
 | `port/nordic/nrf5x/src/hal/drivers.zig:QspiFlash` | borrowed `*hal.qspi.QSPI` | 4 | 4 | 4096 |
 | `port/espressif/esp/src/hal/drivers.zig:Flash` | `hal.flash.DataRegion` | 4 | 4 | 4096 |
+| `port/silabs/efr32/src/hal/flash.zig:KvFlash` | MSC, one word per double-word ([packing](efr32mg24-peripherals.md#packing-and-recovery)) | 4 | 4 | 4096 (one 8 KiB page) |
 
 - `examples/raspberrypi/rp2xxx/src/kv_store_reset.zig`: Pico 2 W using `Flash`.
 - `examples/nordic/nrf5x/src/kv_store_reset.zig`: XIAO nRF52840 Sense using `InternalFlash` and
@@ -41,6 +42,10 @@ read. It is not a file system, does not encrypt, and levels wear only across its
   matching size. Read and program calls transfer at most 256 bytes. The store moves whole units
   through its own buffer, so caller buffers need no alignment. The method shape follows
   `hal.nvs.Storage`'s contract, with geometry constants and a transfer cap.
+- **A backend programs what it is told.** `write` programs its bytes over whatever the target reads,
+  and does not fail because of what the target reads before or after. The store does those checks,
+  and a backend may
+  still verify an erase.
 - **Program only erased units.** The store never programs a unit that does not read erased. A
   program cut before any bit lands leaves the unit erased, and it can be programmed again later.
   This meets the nRF52840 limit of two writes per word (`nWRITE`, PS v1.11 NVMC electrical
@@ -337,8 +342,9 @@ value on every supported part.
     torn program, a dirty target unit, and short programs or erases reported as successful.
   - `repro: power cut at every flash unit after every prefix`: replays the upstream draft's
     wrapped workload and checks old-or-new for the affected key and the last values of other keys.
-- Port unit tests cover adapter geometry, invalid erase offsets, initialization failures
-  and flash error propagation. The [shared workload](../../examples/shared/kv_store_reset_workload.zig)
+- Port unit tests cover adapter geometry, programs over words that do not read erased, invalid erase
+  offsets, initialization failures and flash error propagation.
+- The [shared workload](../../examples/shared/kv_store_reset_workload.zig)
   tests verdict replay, image changes, journal erase for reruns, journal
   erase and start-write failures, and the required results of boundary cuts in the RP2xxx examples' host test step.
 - The Pico 2 W, XIAO nRF52840 Sense and ESP32-C3/C6 images use reserved scratch

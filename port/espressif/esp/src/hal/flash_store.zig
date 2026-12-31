@@ -75,3 +75,26 @@ test "DataRegion adapter validates transfers and propagates device errors" {
     try std.testing.expectError(error.RomFailure, flash.write(0, &word));
     try std.testing.expectError(error.RunningImage, flash.erase(0x1000));
 }
+
+test "DataRegion adapter programs over words that do not read erased" {
+    const Region = struct {
+        size: u32 = 0x1000,
+        bytes: *[4]u8,
+
+        fn read(_: @This(), _: u32, _: []u8) error{Timeout}!void {
+            return error.Timeout;
+        }
+
+        // The device driver reads the target, combines and programs the bytes.
+        fn write(region: @This(), _: u32, data: []const u8) error{Timeout}!void {
+            for (region.bytes, data) |*old, new| old.* &= new;
+        }
+
+        fn erase_sector(_: @This(), _: u32) error{Timeout}!void {
+            return error.Timeout;
+        }
+    };
+    var bytes: [4]u8 = .{ 0xf0, 0xff, 0, 0x3c };
+    try Adapter(Region).init(.{ .bytes = &bytes }).write(0, &.{ 0x33, 0x33, 0x33, 0x33 });
+    try std.testing.expectEqualSlices(u8, &.{ 0x30, 0x33, 0, 0x30 }, &bytes);
+}

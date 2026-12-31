@@ -152,6 +152,10 @@ only once NVMC is confirmed idle in read mode. If a wait for NVMC times out in b
 operation returns an error with the comparator still off, and NVMC may still be in write or erase
 mode. An error before the comparator is turned off changes nothing.
 
+`write_word` programs only a word that reads erased, and checks the result. `program_word` programs over
+whatever the word reads and does not read it back, as the backend contract of the
+[key-value store](kv-store.md) asks.
+
 ## Prior art
 
 - nrfx: the QSPI disable sequence (anomalies 122 and 208) and the wait after stopping the HFXO

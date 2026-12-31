@@ -168,6 +168,8 @@ and confirms the same compare leaves both pins high.
 
 The nRF52840 HAL accepts a caller-owned flash region and absolute byte
 addresses for word reads, programming erased words, and whole-page erase.
+`program_word` also programs over a word that does not read erased, and does
+not read it back.
 Every operation checks alignment and containment before touching flash.
 Reserve the writable region in the application layout. Page erase stalls
 flash execution and the HAL masks interrupts during each operation. Use it
