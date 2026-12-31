@@ -20,6 +20,7 @@
 #include <openthread/link_metrics.h>
 #include <openthread/icmp6.h>
 #include <openthread/ip6.h>
+#include <openthread/backbone_router_ftd.h>
 #include <openthread/joiner.h>
 #include <openthread/link.h>
 #include <openthread/ping_sender.h>

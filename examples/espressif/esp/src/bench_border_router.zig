@@ -201,11 +201,27 @@ fn print_router() void {
     }
     // out.print only appends to the bounded console ring. USB I/O happens
     // later, after releasing the lock protecting this view of the routes.
+    const bbr = if (thread.multicast_forwarding) ot.otBackboneRouterGetState(instance) else 0;
     c.LOCK_TCPIP_CORE();
     defer c.UNLOCK_TCPIP_CORE();
     const record = router.backbone_record;
     const table = &router.table;
     const drops = router.drops;
+    if (thread.multicast_forwarding) {
+        const m = &router.services.multicast;
+        cli.out.print("bbr={s} listeners={d} faults={d}\r\n", .{ switch (bbr) {
+            1 => "secondary",
+            2 => "primary",
+            else => "disabled",
+        }, m.listeners, m.faults });
+        inline for (.{ "inbound", "outbound" }) |dir| {
+            var counts = @field(m, dir).counts;
+            if (comptime std.mem.eql(u8, dir, "inbound")) {
+                inline for (.{ "phase", "filter", "buffer", "queue" }) |cause| @field(counts, cause) +%= @field(platform.station_rx, cause).load(.monotonic);
+            }
+            inline for (comptime std.meta.fieldNames(@TypeOf(counts))) |name| cli.out.print("{s}.{s}={d}\r\n", .{ dir, name, @field(counts, name) });
+        }
+    }
     if (thread.nat64) inline for (comptime std.meta.fieldNames(@TypeOf(router.translator.drops))) |name| {
         cli.out.print("nat64.{s}: {d}\r\n", .{ name, @field(router.translator.drops, name) });
     };

@@ -212,7 +212,7 @@ track the observed carrier transition to within a few tens of milliseconds in st
 
 | Command | Effect |
 | --- | --- |
-| `router status` | Phase, epochs, routes, NAT64 prefix, translator state and counters by cause, drops, delegated prefix, PD state |
+| `router status` | Phase, epochs, routes, NAT64 prefix, translator state and counters by cause, drops, delegated prefix, PD state, BBR role, listeners and multicast forwarding and refusal counters by direction |
 | `router stop`, `router start` | Request graceful stop, or start once the router reaches `stopped` |
 | `wifi disconnect [ms]`, `wifi connect [ms]` | Set station association intent. With a duration, reverse it that many milliseconds after the carrier reaches the requested state |
 | `netif down`, `netif up` | Change the backbone's lwIP administrative state |
@@ -391,3 +391,29 @@ and `stats` before and after `load 10 1200`, concurrent peer traffic,
 `wifi disconnect 3000` and `wifi disconnect 15000`. Stop load with `load 0 0`.
 Record the lowest free heap and untouched stack during reassociation. The main stack and lwIP radio
 heap reserve are each 12 KiB. OpenThread services have 48 KiB.
+
+### Multicast on the Thread border router
+
+Both `thread_border_router` and `bench_border_router` forward IPv6 multicast
+by default. Build with `-Dmulticast_forwarding=false` to omit forwarding.
+Configure the access point to deliver joined multicast MACs. On a snooping LAN,
+enable a querier with MLDv1 report support or configure flooding.
+
+1. Run `ipmaddr add ff05::ed` on a Thread peer with listener registration.
+   On the bench, wait for `router status` to show a primary and a listener.
+2. On Linux, substitute the LAN interface for eth0 and run
+   `sudo tcpdump -ni eth0 'icmp6 or dst ff05::ed or udp port 61631'`.
+   Send `ping -6 -I eth0 -t 8 ff05::ed` from a host with a routable source.
+   Look for listener reports, replies and a rising inbound count.
+3. Join the group on the host and send `ping ff05::ed` from the Thread peer
+   using a routable source. Compare the outbound count and captured packets.
+   Repeat with two routers and a sleepy peer. Stop the primary with
+   `router stop` and watch the other router take over. Compare sequence
+   numbers on both links during failover. Expect one crossing and one hop
+   decrement per eligible packet, with no loop on reflection. Check that
+   neither direction crosses while both report no primary. Repeat with
+   `-Dmulticast_forwarding=false` on both routers and verify no crossings.
+4. During sustained traffic, run `wifi disconnect 3000` and
+   `wifi disconnect 15000`. Check `router status`, `memory` and `stats`
+   for recovery, refusals, heap low water and stack margins. Use a radio
+   sniffer to measure airtime and compare concurrent unicast loss.

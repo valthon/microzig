@@ -2471,8 +2471,9 @@ pub fn build(b: *std.Build) void {
     const service_heap_kib = b.option(u8, "service_heap_kib", "OpenThread services heap in KiB") orelse 48;
     const nat64 = b.option(bool, "nat64", "Enable NAT64") orelse true;
     const pd = b.option(bool, "prefix_delegation", "Enable DHCPv6 PD") orelse true;
+    const multicast = b.option(bool, "multicast_forwarding", "Forward wide multicast groups") orelse true;
     inline for ([_]ThreadWifiImage{ .bench_openthread_wifi, .thread_border_router, .bench_border_router }) |image| {
-        add_openthread_wifi_image(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, wifi_ssid, wifi_password, wifi_auth, service_heap_kib, nat64, pd, image);
+        add_openthread_wifi_image(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, wifi_ssid, wifi_password, wifi_auth, service_heap_kib, nat64, pd, multicast, image);
     }
 }
 
@@ -2552,6 +2553,7 @@ fn add_openthread_wifi_image(
     service_heap_kib: u8,
     nat64: bool,
     pd: bool,
+    multicast: bool,
     comptime image: ThreadWifiImage,
 ) void {
     const optimize: std.builtin.OptimizeMode = .small;
@@ -2565,7 +2567,7 @@ fn add_openthread_wifi_image(
         const dir = headers.addCopyDirectory(b.path("src/lwip/include"), "include", .{ .exclude_extensions = &.{"lwipopts.h"} });
         _ = headers.addCopyFile(b.path("src/lwip/include/lwipopts.h"), "include/lwipopts_common.h");
         _ = headers.addCopyFile(b.path("src/lwip/router_lwipopts.h"), "include/lwipopts.h");
-        _ = headers.add("include/router_features.h", b.fmt("#define MICROZIG_NAT64 {d}\n#define MICROZIG_PD {d}\n", .{ @intFromBool(nat64), @intFromBool(pd) }));
+        _ = headers.add("include/router_features.h", b.fmt("#define MICROZIG_NAT64 {d}\n#define MICROZIG_PD {d}\n#define MICROZIG_MULTICAST {d}\n", .{ @intFromBool(nat64), @intFromBool(pd), @intFromBool(multicast) }));
         _ = headers.addCopyFile(dep.path("include/thread_border_router_hooks.h"), "include/thread_border_router_hooks.h");
         break :blk dir;
     } else b.path("src/lwip/include");
@@ -2600,6 +2602,7 @@ fn add_openthread_wifi_image(
             .image = b.fmt("{s}_{s}", .{ desc.prefix, name }),
             .border_router = routing,
             .border_router_services = routing,
+            .multicast_forwarding = routing and multicast,
             .nat64 = routing and nat64,
             .prefix_delegation = routing and pd,
             .service_heap_kib = @as(u8, if (!routing) 0 else service_heap_kib),

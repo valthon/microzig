@@ -31,14 +31,21 @@ pub fn output(netif: [*c]c.netif, p: [*c]c.pbuf, _: [*c]const c.ip6_addr_t) call
     return if (router.enqueue(p, .mesh)) c.ERR_OK else c.ERR_MEM;
 }
 
+// On early failure only inspect the destination discriminator, outside lwIP.
+fn multicast_message(msg: *ot.otMessage) bool {
+    var first: u8 = 0;
+    return openthread.multicast_forwarding and ot_call(ot.otMessageRead, .{ msg, 24, &first, 1 }) == 1 and first == 255;
+}
 pub fn receive(message: ?*ot.otMessage, context: ?*anyopaque) callconv(.c) void {
     const router: *Router = @ptrCast(@alignCast(context.?));
     const msg = message.?;
     defer ot_call(ot.otMessageFree, .{msg});
     const length = ot_call(ot.otMessageGetLength, .{msg});
     if (length > packet.mtu) {
+        const group = multicast_message(msg);
         router.lock_core();
         defer router.unlock_core();
+        if (openthread.multicast_forwarding and group) router.services.multicast.outbound.counts.filter +%= 1;
         router.drops.invalid +%= 1;
         return;
     }
@@ -47,6 +54,11 @@ pub fn receive(message: ?*ot.otMessage, context: ?*anyopaque) callconv(.c) void 
     if (p == null) {
         router.drops.no_buffer +%= 1;
         router.unlock_core();
+        if (openthread.multicast_forwarding and multicast_message(msg)) {
+            router.lock_core();
+            router.services.multicast.outbound.counts.buffer +%= 1;
+            router.unlock_core();
+        }
         return;
     }
     router.unlock_core();
@@ -58,12 +70,19 @@ pub fn receive(message: ?*ot.otMessage, context: ?*anyopaque) callconv(.c) void 
         if (ot_call(ot.otMessageRead, .{ msg, offset, part.*.payload, part.*.len }) != part.*.len) break;
         offset += part.*.len;
     }
+    const short_group = openthread.multicast_forwarding and offset != length and multicast_message(msg);
+    const active = openthread.multicast_forwarding and @import("multicast.zig").primary(router);
     router.lock_core();
     defer router.unlock_core();
     if (offset != length) {
+        if (openthread.multicast_forwarding and short_group) router.services.multicast.outbound.counts.buffer +%= 1;
         _ = c.pbuf_free(p);
         router.drops.invalid +%= 1;
         return;
+    }
+    if (openthread.multicast_forwarding) {
+        if (!active) router.services.multicast.open = false;
+        @import("multicast.zig").forward(router, p, false);
     }
     _ = c.ip6_input(p, &router.thread);
 }
@@ -120,16 +139,19 @@ pub fn sync_addresses(router: *Router) void {
 }
 
 pub fn send_to_mesh(router: *Router, bytes: []const u8) bool {
+    return send(router, bytes, false) == .sent;
+}
+pub fn send(router: *Router, bytes: []const u8, comptime wide: bool) enum { sent, no_buffer, failed } {
     var info: ot.otBufferInfo = undefined;
     ot_call(ot.otMessageGetBufferInfo, .{ router.instance, &info });
     // One head for metadata, then 128 bytes less the link pointer per
     // continuation. Keep a full mDNS pass free (kPassBuffers in mdns.cpp).
     const data_bytes = 128 - @sizeOf(usize);
     const packet_buffers = 1 + (bytes.len + data_bytes - 1) / data_bytes;
-    if (info.mFreeBuffers < 64 + packet_buffers) return false;
-    const message = ot_call(ot.otIp6NewMessageFromBuffer, .{ router.instance, bytes.ptr, @as(u16, @intCast(bytes.len)), null }) orelse return false;
+    if (info.mFreeBuffers < 64 + (if (wide) 3 * packet_buffers + 3 else packet_buffers)) return .no_buffer;
+    const message = ot_call(ot.otIp6NewMessageFromBuffer, .{ router.instance, bytes.ptr, @as(u16, @intCast(bytes.len)), null }) orelse return .no_buffer;
     // The C API takes ownership even when it returns an error.
-    return ot_call(ot.otIp6Send, .{ router.instance, message }) == ot.OT_ERROR_NONE;
+    return if (ot_call(ot.otIp6Send, .{ router.instance, message }) == ot.OT_ERROR_NONE) .sent else .failed;
 }
 
 pub fn sync_groups(router: *Router) void {

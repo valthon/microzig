@@ -26,7 +26,7 @@ void fixture_free(void *);
 #define LWIP_IPV6_REASS                     0
 #define LWIP_LOOPBACK_MAX_PBUFS             2
 #define DNS_MAX_SOURCE_PORTS DNS_TABLE_SIZE
-#define MEMP_NUM_UDP_PCB (4 + 4 + 2 + 4 + 1 + LWIP_DHCP + DNS_MAX_SOURCE_PORTS)
+#define MEMP_NUM_UDP_PCB (4 + FIXTURE_FORWARDING + 4 + 2 + 4 + 1 + LWIP_DHCP + DNS_MAX_SOURCE_PORTS)
 #define LWIP_IPV6_FORWARD 1
 #if ENABLE_THREAD_HOOKS == 3
 #define LWIP_SINGLE_NETIF 1
@@ -45,7 +45,7 @@ void fixture_free(void *);
 #if ENABLE_THREAD_HOOKS != 4
 #define MEMP_NUM_ND6_QUEUE 4
 #endif
-#define MEMP_NUM_MLD6_GROUP (2 * LWIP_IPV6_NUM_ADDRESSES + 24 + 2 + 4)
+#define MEMP_NUM_MLD6_GROUP (76 * FIXTURE_FORWARDING + 2 * LWIP_IPV6_NUM_ADDRESSES + 24 + 2 + 4)
 #define LWIP_STATS 1
 
 #endif

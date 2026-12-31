@@ -64,6 +64,10 @@ offers for it (SLAAC). That is the address at which the LAN reaches the node.
 A router holds up to 10 children; `max_children` changes that, and the settings store grows with
 it. Set `commissioner = true` on a device that admits joiners.
 
+A node registers the groups it joins with the backbone router when they reach wider than the mesh
+(`ff04::` and up), as in ESP-IDF. `multicast_registration = false` disables local registration even on a primary backbone router. Multicast from
+outside the mesh then reaches the node only if it is the child of a router that registers for it.
+
 `csl = false` leaves out coordinated sampled listening (CSL), the only user of the radio's timed
 operations, for a radio that does not offer them, such as an ESP32-H2 that shares its radio with
 Bluetooth LE. The node still reports Thread 1.4 and still serves sleepy children that poll for their

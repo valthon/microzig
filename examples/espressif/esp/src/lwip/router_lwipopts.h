@@ -31,9 +31,9 @@
 #define LWIP_IPV6_REASS                     0
 #define LWIP_LOOPBACK_MAX_PBUFS             2
 #define DNS_MAX_SOURCE_PORTS DNS_TABLE_SIZE
-#define MEMP_NUM_UDP_PCB (4 + 4 + 2 + 4 + MICROZIG_PD + LWIP_DHCP + DNS_MAX_SOURCE_PORTS)
+#define MEMP_NUM_UDP_PCB (MICROZIG_MULTICAST + 4 + 4 + 2 + 4 + MICROZIG_PD + LWIP_DHCP + DNS_MAX_SOURCE_PORTS)
 /* Two sets of 12 solicited-node groups, 24 mirrored groups, ff02::2, mDNS and four UDP memberships. */
-#define MEMP_NUM_MLD6_GROUP (2 * LWIP_IPV6_NUM_ADDRESSES + 24 + 2 + 4)
+#define MEMP_NUM_MLD6_GROUP (76 * MICROZIG_MULTICAST + 2 * LWIP_IPV6_NUM_ADDRESSES + 24 + 2 + 4)
 /* The access point sends what it kept for the station while 802.15.4 had the radio in one burst, and
  * the Wi-Fi task queues all of it before lwIP's task runs. 32 frames is ESP-IDF's default for the
  * mailbox. A fixed pool also needs a message for each. */

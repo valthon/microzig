@@ -8,13 +8,14 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const heap_kib = b.option(u8, "service_heap_kib", "OpenThread services heap in KiB") orelse 48;
+    const registration = b.option(bool, "multicast_registration", "Register local groups in the host fixture") orelse true;
     const host_headers = b.addWriteFiles();
     const host_include = host_headers.addCopyDirectory(b.path("test/include"), "include", .{});
     _ = host_headers.addCopyFile(b.path("include/thread_border_router_hooks.h"), "include/thread_border_router_hooks.h");
-    router.addImport("lwip", add_lwip(b, target, optimize, host_include, 1));
+    router.addImport("lwip", add_lwip(b, target, optimize, host_include, 1, true));
     track_dhcp_dns(b, router.import_table.get("lwip").?);
     router.addImport("dhcp", b.createModule(.{ .root_source_file = b.path("../../examples/espressif/esp/src/thread_router_dhcp.zig") }));
-    const thread = host_thread(b, router, target, optimize, heap_kib, true);
+    const thread = host_thread(b, router, target, optimize, heap_kib, true, true, registration);
     router.resolved_target = target;
     router.optimize = optimize;
     const filters = b.option([]const []const u8, "test-filter", "Run matching host tests") orelse &.{};
@@ -32,7 +33,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "lwip", .module = add_lwip(b, target, optimize, host_include, profile) },
+                .{ .name = "lwip", .module = add_lwip(b, target, optimize, host_include, profile, true) },
                 .{ .name = "openthread", .module = thread.ot },
                 .{ .name = "microzig", .module = thread.microzig },
                 .{ .name = "test_options", .module = router.import_table.get("test_options").? },
@@ -50,10 +51,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    plain.addImport("lwip", router.import_table.get("lwip").?);
+    const plain_lwip = add_lwip(b, target, optimize, host_include, 1, false);
+    track_dhcp_dns(b, plain_lwip);
+    plain.addImport("lwip", plain_lwip);
     plain.addImport("dhcp", router.import_table.get("dhcp").?);
-    _ = host_thread(b, plain, target, optimize, 28, false);
-    const plain_test = b.addTest(.{ .root_module = plain, .filters = &.{ "LAN address removal", "SRP serializes another update" } });
+    _ = host_thread(b, plain, target, optimize, 28, false, false, true);
+    const plain_test = b.addTest(.{ .root_module = plain, .filters = &.{ "LAN address removal", "SRP serializes another update", "scripted LAN routes IPv6" } });
     test_step.dependOn(&b.addRunArtifact(plain_test).step);
 
     const measure = b.step("size", "Link comparable RV32 ReleaseSmall node and border router fixtures");
@@ -69,8 +72,8 @@ pub fn build(b: *std.Build) void {
     _ = headers.addCopyFile(b.path("include/thread_border_router_hooks.h"), "include/thread_border_router_hooks.h");
     _ = headers.addCopyDirectory(foundation.path("include"), "include", .{});
     for ([_]bool{ false, true }) |enabled| {
-        const fixture_thread = add_thread(b, rv32, .small, enabled, false, heap_kib, false);
-        const lwip = add_lwip(b, rv32, .small, include_dir, @intFromBool(enabled));
+        const fixture_thread = add_thread(b, rv32, .small, enabled, false, heap_kib, false, enabled, true);
+        const lwip = add_lwip(b, rv32, .small, include_dir, @intFromBool(enabled), enabled);
         lwip.linkLibrary(foundation.artifact("foundation"));
         const fixture = b.createModule(.{
             .root_source_file = b.path("test/size.zig"),
@@ -98,12 +101,13 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn host_thread(b: *std.Build, router: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, heap_kib: u8, sample: bool) Thread {
+fn host_thread(b: *std.Build, router: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, heap_kib: u8, sample: bool, forwarding: bool, registration: bool) Thread {
     const options = b.addOptions();
     options.addOption(bool, "sample_heap", sample);
+    options.addOption(bool, "registration", registration);
     options.addOption(bool, "full_heap", if (sample) b.option(bool, "full-heap", "Exercise all 97 heap levels and 300 sequences") orelse false else false);
     router.addOptions("test_options", options);
-    const thread = add_thread(b, target, optimize, true, true, heap_kib, sample);
+    const thread = add_thread(b, target, optimize, true, true, heap_kib, sample, forwarding, registration);
     router.addImport("openthread", thread.ot);
     thread.ot.addCMacro("MICROZIG_NAT64_TEST", "1");
     thread.ot.addCSourceFile(.{ .file = b.path("test/netdata.c") });
@@ -121,12 +125,14 @@ const Thread = struct {
     dependency: *std.Build.Dependency,
 };
 
-fn add_thread(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, border_router: bool, multiple: bool, heap_kib: u8, sample_heap: bool) Thread {
+fn add_thread(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, border_router: bool, multiple: bool, heap_kib: u8, sample_heap: bool, forwarding: bool, registration: bool) Thread {
     const dep = b.dependency("openthread", .{
         .target = target,
         .optimize = optimize,
         .border_router = border_router,
         .border_router_services = border_router,
+        .multicast_forwarding = forwarding,
+        .multicast_registration = registration,
         .service_heap_kib = @as(u8, if (border_router) heap_kib else 0),
         .multiple_instances = multiple,
         .sample_heap = sample_heap,
@@ -143,7 +149,7 @@ fn add_thread(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     return .{ .ot = ot, .microzig = microzig, .dependency = dep };
 }
 
-fn add_lwip(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, include_dir: std.Build.LazyPath, hooks: u8) *std.Build.Module {
+fn add_lwip(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, include_dir: std.Build.LazyPath, hooks: u8, forwarding: bool) *std.Build.Module {
     const lwip = b.dependency("lwip", .{
         .target = target,
         .optimize = optimize,
@@ -152,6 +158,7 @@ fn add_lwip(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
             b.fmt("MEM_ALIGNMENT={d}", .{@max(4, target.result.ptrBitWidth() / 8)}),
             b.fmt("IPV6_FRAG_COPYHEADER={d}", .{@intFromBool(target.result.ptrBitWidth() > 32)}),
             b.fmt("ENABLE_THREAD_HOOKS={d}", .{hooks}),
+            b.fmt("FIXTURE_FORWARDING={d}", .{@intFromBool(forwarding)}),
         },
     }).module("lwip");
     lwip.addIncludePath(b.path("include"));

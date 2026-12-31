@@ -33,7 +33,7 @@ Use these settings in `lwipopts.h`.
 | `IP_REASSEMBLY`, `LWIP_IPV6_REASS`, `SO_REUSE_RXTOALL`, `LWIP_MDNS_RESPONDER` | 0 |
 | `CHECKSUM_CHECK_UDP`, `CHECKSUM_GEN_UDP` | 1 |
 | `ARP_QUEUEING` | 0 |
-| `MEMP_NUM_UDP_PCB` | At least 14 + one for prefix delegation when enabled + `LWIP_DHCP` + `DNS_MAX_SOURCE_PORTS`, plus the application's raw lwIP sockets |
+| `MEMP_NUM_UDP_PCB` | At least 14 + one for multicast forwarding when enabled + one for prefix delegation when enabled + `LWIP_DHCP` + `DNS_MAX_SOURCE_PORTS`, plus the application's raw lwIP sockets |
 | `MEMP_NUM_IGMP_GROUP` | At least 2, plus other IPv4 memberships |
 
 Include `LWIP_HOOK_FILENAME` from `lwipopts.h` after defining the options.
@@ -59,7 +59,7 @@ Size `MEMP_NUM_MLD6_GROUP` at build time for one
 solicited-node group per IPv6 address slot on every MLD netif, up to 24
 mirrored Thread groups, backbone ff02::2 and ff02::fb, four platform UDP memberships, and all other application and
 lwIP memberships. Count a group separately on each netif. With 12 IPv6
-slots on each of the two netifs, reserve at least 54 entries before adding
+slots on each of the two netifs, reserve at least 130 entries with multicast forwarding or 54 without it before adding
 other memberships. lwIP does not retry a solicited-node join that fails
 during address detection.
 
@@ -77,8 +77,10 @@ the Border Agent service base name with `otBorderAgentSetMeshCoPServiceBaseName`
 on the OpenThread task.
 
 Start reserves four UDP control blocks for DNS-SD, the DNS client and
-the two Border Agent listeners. Leave port 53 free. Retry `NoBuffers` and
-`PortInUse` after 250 ms, even without another link change. The remaining
+the two Border Agent listeners. Leave port 53 free. Multicast forwarding reserves
+a fifth control block on backbone port 61631 for TMF until stop, including
+while the backbone router is disabled. Retry `NoBuffers`, `PortInUse` or
+`Port61631InUse` after 250 ms, even without another link change. The remaining
 ten blocks cover four application LAN bindings, both mDNS families and four
 upstream queries. Thread-only sockets take no platform endpoint.
 
@@ -163,3 +165,25 @@ requests a prefix from port 547 and manages renewal, deprecation and
 fallback to a local OMR prefix. Replies share the bounded service inbox
 and its 1232-byte payload limit. No DHCPv6 server is required for local
 Thread routing.
+
+## Multicast across the backbone
+
+With border routing and platform services enabled, OpenThread enables
+`multicast_forwarding` by default. Set it to false on the OpenThread
+dependency to omit the backbone router and forwarding. By default the router
+registers its own groups. Set `multicast_registration = false` to turn that off
+while retaining forwarding and registration for other devices. Reserve 75 additional MLD groups for listeners and one for
+backbone TMF when enabled. The TMF socket also needs one UDP PCB.
+
+Subscribe a Thread device with `otIp6SubscribeMulticastAddress`. After
+registration, the primary backbone router joins the group on the LAN.
+A LAN sender can then reach the subscribers with an IPv6 packet up to
+1280 bytes. A Thread sender can reach LAN subscribers without a Thread
+registration. Use a routable source, scope 4 or wider and a hop limit
+of at least two. Discovery, neighbour discovery and listener control stay
+local. Identical packets within three seconds may be suppressed.
+
+The backbone must deliver joined multicast MAC addresses or all multicast.
+A snooping switch needs an MLD querier and MLDv1 any-source report support.
+Otherwise configure multicast flooding. The router holds 75 distinct groups.
+When full, existing groups can refresh but a new group must retry later.

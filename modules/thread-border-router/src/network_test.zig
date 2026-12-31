@@ -149,6 +149,7 @@ const Lan = struct {
     reopened_during_reset: bool = false,
     tx_attempts: usize = 0,
     site_frames: usize = 0,
+    site_packet: [56]u8 = @splat(0),
     refuse_output: bool = false,
     reject_dns: bool = false,
     refuse_unicast: bool = false,
@@ -274,7 +275,9 @@ const Lan = struct {
             self.request_len = len - 48;
             @memcpy(self.request[0..self.request_len], bytes[48..len]);
         }
-        if (std.mem.eql(u8, &hdr.destination, &site_group)) self.site_frames += 1;
+        if (len == self.site_packet.len and hdr.destination[0] == 255 and std.mem.eql(u8, &hdr.destination, &site_group))
+            self.site_packet = bytes[0..56].*;
+        if (hdr.next_header == 17 and len == 49 and bytes[48] == 0x5a and hdr.hop_limit == 63 and std.mem.eql(u8, &hdr.destination, &site_group)) self.site_frames += 1;
         if (hdr.next_header == 6 and len >= 60 and bytes[53] & 0x12 == 0x12)
             self.syn_ack = std.mem.readInt(u32, bytes[44..48], .big);
         if (hdr.next_header == 17 and len >= 48 and std.mem.readInt(u16, bytes[42..44], .big) == udp_contract_send_port) {
@@ -446,6 +449,7 @@ const Lan = struct {
             _ = c.pbuf_free(p);
             return error.CopyFailed;
         }
+        if (dest[0] == 255) p.*.flags |= c.PBUF_FLAG_LLMCAST;
         _ = c.ip6_input(p, &self.netif);
     }
 
@@ -653,6 +657,7 @@ const Network = struct {
     peer: Device = .{},
     border: router.BorderRouter = undefined,
     lan: Lan = .{},
+    pause_router: bool = false,
 
     fn expect_buffers(self: *Network, br: u16, peer: u16) !void {
         for (0..100) |_| {
@@ -680,7 +685,7 @@ const Network = struct {
             {
                 const scope = self.br.node.enter();
                 defer scope.leave();
-                try self.border.process();
+                if (!self.pause_router) try self.border.process();
             }
             const nodes = [_]*Device{ &self.br, &self.peer };
             var ran = false;
@@ -844,7 +849,7 @@ test "scripted LAN routes IPv6 to a simulated Thread peer and sees the stop adve
     }
     try network.run(35 * second);
     const dest = network.peer.omr() orelse return error.NoOmr;
-    const multicast_result = site_local_multicast_stays_on_thread(&network, dest);
+    const multicast_result = site_local_multicast_delivery(&network, dest);
     _ = try network.lan.solicit_neighbor(lan_source);
     const buffers_before = c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used;
     for ([_]usize{ 12, 1240 }) |len| {
@@ -1382,7 +1387,7 @@ fn udp_received(context: ?*anyopaque, _: [*c]c.udp_pcb, p: [*c]c.pbuf, _: [*c]co
     _ = c.pbuf_free(p);
 }
 
-fn site_local_multicast_stays_on_thread(network: *Network, source: Address) !void {
+fn site_local_multicast_delivery(network: *Network, source: Address) !void {
     {
         const scope = network.br.node.enter();
         defer scope.leave();
@@ -1419,7 +1424,7 @@ fn site_local_multicast_stays_on_thread(network: *Network, source: Address) !voi
     }
     try network.run(3 * second);
     try std.testing.expectEqual(@as(usize, 1), received);
-    try std.testing.expectEqual(before, network.lan.site_frames);
+    try std.testing.expectEqual(before + @as(usize, @intFromBool(openthread.multicast_forwarding)), network.lan.site_frames);
 }
 
 fn stop_during_delivery(network: *Network, rs: []const u8) !void {
@@ -2316,7 +2321,7 @@ fn pool_used() usize {
 }
 
 fn trace(n: *Network, name: []const u8, initial: usize) void {
-    var generations: [8]u32 = undefined;
+    var generations: [n.border.services.udp.len]u32 = undefined;
     for (&generations, n.border.services.udp) |*value, endpoint| value.* = endpoint.generation;
     std.debug.print("{s} ms={d} generations={any} pcbs={d} groups={d} pool={d}->{d}\n", .{
         name,                                                                                      now_ms,  generations, c.lwip_stats.memp[c.MEMP_UDP_PCB].*.used,
@@ -2782,7 +2787,7 @@ test "services built-in reservations" {
     const used = &c.lwip_stats.memp[c.MEMP_UDP_PCB].*.used;
     const baseline = used.*;
     var held: [c.MEMP_NUM_UDP_PCB][*c]c.udp_pcb = @splat(null);
-    for (0..4) |available| {
+    for (0..@import("services.zig").reserved_udp_endpoints) |available| {
         const taken = held[0 .. held.len - baseline - available];
         for (taken) |*p| p.* = c.udp_new_ip_type(c.IPADDR_TYPE_V6);
         defer for (taken) |p| c.udp_remove(p);
@@ -3350,6 +3355,8 @@ test "services DNS absolute turns" {
     try issue_query(&n);
     const full = n.border.services.counts.full;
     for (0..10) |_| try n.lan.udp(lan_link, mdns_group, 5353, 5353, service_question);
+    // An unrelated reply takes the room kept for a second endpoint.
+    try n.lan.udp(lan_link, n.lan.upstream_client, 53, n.lan.upstream_port, &@as([12]u8, @splat(0)));
     try reply_upstream(&n.lan);
     try std.testing.expectEqual(full + 1, n.border.services.counts.full);
     n.lan.upstream_len = 0;
@@ -3639,7 +3646,7 @@ test "DNS-SD discovery recycles idle results under pressure and keeps answering"
     const txt = "\xfe" ++ @as([254]u8, @splat('x'));
     // The part of the default 48 KiB heap that growth leaves free: recovery,
     // one maximum pass and local records (thread-border-router.md, heap admission).
-    const growth = 12 * 1024 + 10152 + 2272;
+    const growth = 12 * 1024 + 10152 + 2272 + 96;
     const count = (48 * 1024 - growth) / txt.len + 1;
     // Match the 200 ms query window with one response window per lookup.
     try lookup_services(&n, count, txt, 200_000);
@@ -4559,6 +4566,13 @@ fn check_proxy_restart(host_count: usize) !void {
     var n: Network = undefined;
     try setup(&n);
     defer teardown(&n);
+    // A router upgrade changes the sender's RLOC16 mid-datagram and
+    // splits a fragmented SRP update across two reassembly sources.
+    {
+        const peer = n.peer.node.enter();
+        defer peer.leave();
+        try ok(ot.otThreadSetRouterEligible(n.peer.node.instance, false));
+    }
     try attach_peer(&n);
     const scope = n.br.node.enter();
     defer scope.leave();
@@ -4615,7 +4629,7 @@ test "router registrations and largest datagram fit the growth gap" {
     try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
     try ok(ot.otBorderAgentEphemeralKeyStart(br, "fixture123", 60000, 0));
     try n.run(10 * second);
-    try check_pass(start, 24712 - 12288 - 10152);
+    try check_pass(start, 24808 - 12288 - 10152);
 }
 
 extern fn microzig_free_heap() c_uint;
@@ -5616,6 +5630,1186 @@ test "NAT64 allocation edges ICMP" {
     try translation_edges(58);
 }
 
+const forwarding = @import("multicast.zig");
+
+test "multicast_budget holds a single slot and ignores a padded reflection through 3000 ms" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try start_network(&n);
+    const r = &n.border;
+    const s = &r.services.multicast;
+    r.lock_core();
+    defer r.unlock_core();
+    s.open = true;
+    s.held[0] = site_group;
+    defer s.held[0] = @splat(0);
+    const p = c.pbuf_alloc(c.PBUF_RAW, 64, c.PBUF_POOL) orelse return error.NoPbuf;
+    defer _ = c.pbuf_free(p);
+    var wire: [64]u8 = @splat(0);
+    wire[0] = 96;
+    wire[5] = 8;
+    wire[6] = 253;
+    wire[7] = 8;
+    wire[8..24].* = lan_source;
+    wire[24..40].* = site_group;
+    try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, 64));
+    for (0..10) |_| forwarding.forward(r, p, true);
+    try std.testing.expectEqual(1, r.inbox.count);
+    try std.testing.expectEqual(9, s.inbound.counts.queue);
+    const copy = r.inbox.next().?.packet;
+    try std.testing.expectEqual(48, copy.len);
+    try std.testing.expectEqual(7, copy.bytes[7]);
+    try std.testing.expectEqual(8, c.pbuf_get_at(p, 7));
+    r.inbox.release();
+    s.pending = false;
+    wire[7] = 6;
+    wire[60] = 42;
+    try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, 64));
+    now_ms += 3000;
+    forwarding.forward(r, p, false);
+    try std.testing.expectEqual(1, s.outbound.counts.duplicate);
+    now_ms += 1;
+    forwarding.forward(r, p, true);
+    try std.testing.expect(s.pending);
+    r.inbox.release();
+    s.pending = false;
+}
+
+test "wide_local_input stalls both netifs through control, fragments and option actions" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    const r = &n.border;
+    r.lock_core();
+    defer r.unlock_core();
+    const p = c.pbuf_alloc(c.PBUF_RAW, 72, c.PBUF_POOL) orelse return error.NoPbuf;
+    defer _ = c.pbuf_free(p);
+    for ([_]*c.netif{ r.backbone, &r.thread }) |netif| {
+        const group = lw.address(site_group, netif);
+        try std.testing.expectEqual(c.ERR_OK, lw.mld6_joingroup_netif(netif, &group));
+        defer std.debug.assert(lw.mld6_leavegroup_netif(netif, &group) == c.ERR_OK);
+        var wire: [72]u8 = @splat(0);
+        wire[0] = 96;
+        wire[5] = 32;
+        wire[7] = 255;
+        wire[8..24].* = lan_link;
+        wire[24..40].* = site_group;
+        for ([_]u8{ 2, 132, 133, 134, 135, 136, 137, 143, 129 }) |kind| {
+            wire[6] = 60;
+            wire[40] = 58;
+            wire[48] = kind;
+            try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, 72));
+            try std.testing.expectEqual(kind == 129, forwarding.local(r, p, netif, packet.Header.parse(&wire).?));
+        }
+        wire[6] = 44;
+        wire[40] = 253;
+        for (0..2) |flag| {
+            wire[43] = @intCast(flag);
+            try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, 72));
+            try std.testing.expectEqual(flag == 0, forwarding.local(r, p, netif, packet.Header.parse(&wire).?));
+        }
+        wire[6] = 60;
+        wire[43] = 0;
+        for ([_]u8{ 0x80, 0xc0 }) |action| {
+            wire[42] = action;
+            try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, 72));
+            try std.testing.expectEqual(action == 0x80, forwarding.local(r, p, netif, packet.Header.parse(&wire).?));
+        }
+        n.lan.refuse_unicast = true;
+        wire[6] = 58;
+        wire[40] = 128;
+        try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, 72));
+        try std.testing.expect(!forwarding.local(r, p, netif, packet.Header.parse(&wire).?));
+        n.lan.refuse_unicast = false;
+    }
+}
+
+fn primary_network(n: *Network) !void {
+    try start_network(n);
+    // A child waits up to 120 s before it becomes a router and may register.
+    for (0..130) |_| {
+        if (n.border.services.multicast.open) break;
+        try n.run(second);
+    }
+    try n.run(5 * second);
+    try std.testing.expect(n.border.services.multicast.open);
+}
+
+test "multicast_membership fills, refreshes and expires with an independent application join" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const br = n.br.node.instance;
+    const addr = lw.address(site_group, &n.lan.netif);
+    try std.testing.expectEqual(c.ERR_OK, lw.mld6_joingroup_netif(&n.lan.netif, &addr));
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        var g: ot.otIp6Address = .{ .mFields = .{ .m8 = site_group } };
+        for (0..75) |i| {
+            g.mFields.m8[14] = @intCast(i);
+            try ok(ot.otBackboneRouterMulticastListenerAdd(br, &g, 300));
+        }
+        g.mFields.m8[14] = 75;
+        try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_NO_BUFS), ot.otBackboneRouterMulticastListenerAdd(br, &g, 300));
+        g.mFields.m8[14] = 0;
+        try ok(ot.otBackboneRouterMulticastListenerAdd(br, &g, 2));
+        try n.border.process();
+    }
+    try std.testing.expectEqual(75, n.border.services.multicast.listeners);
+    try n.run(4 * second);
+    try std.testing.expectEqual(74, n.border.services.multicast.listeners);
+    var second_group = site_group;
+    second_group[14] = 1;
+    const other = lw.address(second_group, &n.lan.netif);
+    try std.testing.expectEqual(c.ERR_OK, lw.mld6_joingroup_netif(&n.lan.netif, &other));
+    try std.testing.expectEqual(c.ERR_OK, lw.mld6_leavegroup_netif(&n.lan.netif, &other));
+    try std.testing.expect(mld6_lookfor_group(&n.lan.netif, &other) != null);
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        ot.otBackboneRouterMulticastListenerClear(br);
+        try n.border.process();
+    }
+    try std.testing.expect(mld6_lookfor_group(&n.lan.netif, &other) == null);
+    try std.testing.expectEqual(c.ERR_OK, lw.mld6_leavegroup_netif(&n.lan.netif, &addr));
+    try std.testing.expect(c.ERR_OK != lw.mld6_leavegroup_netif(&n.lan.netif, &addr));
+}
+
+test "multicast_handoff rejects expiry and re-add, then accepts a fresh packet" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const g: ot.otIp6Address = .{ .mFields = .{ .m8 = site_group } };
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &g, 300));
+    try r.process();
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "first");
+    try std.testing.expect(r.services.multicast.pending);
+    ot.otBackboneRouterMulticastListenerClear(r.instance);
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &g, 300));
+    try r.process();
+    try std.testing.expectEqual(1, r.services.multicast.inbound.counts.phase);
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "second");
+    try r.process();
+    try std.testing.expectEqual(1, r.services.multicast.inbound.counts.forwarded);
+}
+
+test "multicast service_destination and service_fairness with a stalled owner" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const r = &n.border;
+    const br = r.instance;
+    var sockets: [2]ot.otUdpSocket = undefined;
+    var calls: [2]usize = @splat(0);
+    for (&sockets, 0..) |*sock, i| {
+        try ok(ot.otUdpOpen(br, sock, count_udp, &calls[i]));
+        var local = std.mem.zeroes(ot.otSockAddr);
+        local.mPort = @intCast(18800 + i);
+        try ok(ot.otUdpBind(br, sock, &local, ot.OT_NETIF_BACKBONE));
+    }
+    defer for (&sockets) |*sock| ok(ot.otUdpClose(br, sock)) catch unreachable;
+    const g: ot.otIp6Address = .{ .mFields = .{ .m8 = site_group } };
+    try ok(ot.otBackboneRouterMulticastListenerAdd(br, &g, 300));
+    try r.process();
+    const services = &r.services;
+    const initial = pool_used();
+    for ([_]u16{ 18800, 18801, 61631, 5353, 53, 546, 9999 }) |port| try n.lan.udp(lan_link, site_group, 547, port, "not subscribed");
+    try std.testing.expect(services.count == 0);
+    try std.testing.expectEqual(initial, pool_used());
+    for (0..2) |_| try ok(ot.otPlatUdpJoinMulticastGroup(&sockets[0], ot.OT_NETIF_BACKBONE, &g));
+    try n.lan.udp(lan_link, site_group, 1234, 18800, "joined");
+    try std.testing.expectEqual(255, services.entries[services.head].info.mHopLimit);
+    for (0..2) |_| try ok(ot.otPlatUdpLeaveMulticastGroup(&sockets[0], ot.OT_NETIF_BACKBONE, &g));
+    services.drain(r);
+    try std.testing.expectEqual(0, calls[0]);
+    try ok(ot.otPlatUdpJoinMulticastGroup(&sockets[0], ot.OT_NETIF_BACKBONE, &g));
+    for ([_]usize{ 5, 300, 1232 }, [_]usize{ 10, 10, 3 }) |len, admitted| {
+        const bytes: [1232]u8 = @splat(0);
+        for (0..4) |_| {
+            calls = @splat(0);
+            for (0..12) |i| try n.lan.udp(lan_link, if (i % 2 == 0) site_group else r.link_local().?, 1234, 18800, bytes[0..len]);
+            try n.lan.udp(lan_link, r.link_local().?, 1234, 18801, &bytes);
+            try n.lan.udp(lan_link, site_group, 1234, 18800, bytes[0..len]);
+            services.drain(r);
+            try std.testing.expectEqual([2]usize{ admitted, 1 }, calls);
+        }
+    }
+}
+
+test "multicast wide_nd_admission rejects valid checksums behind options and wrong groups" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const g: ot.otIp6Address = .{ .mFields = .{ .m8 = site_group } };
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &g, 300));
+    try r.process();
+    const initial = pool_used();
+    const nodes: Address = .{ 255, 2 } ++ @as([13]u8, @splat(0)) ++ .{1};
+    for ([_]u8{ 133, 134, 136 }) |kind| {
+        const correct = if (kind == 133) infra.all_routers else nodes;
+        const wrong = if (kind == 133) nodes else infra.all_routers;
+        for ([_]Address{ site_group, wrong, correct, r.link_local().? }, 0..) |dest, index| {
+            var payload: [32]u8 = @splat(0);
+            payload[0] = 58;
+            payload[8] = kind;
+            std.mem.writeInt(u16, payload[10..12], infra.checksum(lan_link, dest, payload[8..]), .big);
+            for (0..4) |_| {
+                try n.lan.inject(lan_link, dest, 58, 255, payload[8..]);
+                try n.lan.inject(lan_link, dest, 60, 255, &payload);
+            }
+            try std.testing.expectEqual(if (index < 2) @as(usize, 0) else 4, r.inbox.count);
+            while (r.inbox.count != 0) r.inbox.release();
+        }
+    }
+    try std.testing.expectEqual(initial, pool_used());
+}
+
+test "multicast_scope multicast_chain posix_multicast filters visible control and preserves opaque data" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const g: ot.otIp6Address = .{ .mFields = .{ .m8 = site_group } };
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &g, 300));
+    try r.process();
+    var segment: [16]u8 = @splat(0);
+    segment[0] = 17;
+    for ([_]usize{ 8, 10 }) |off| {
+        std.mem.writeInt(u16, segment[off..][0..2], 5353, .big);
+        try n.lan.inject(lan_source, site_group, 60, 64, &segment);
+        @memset(segment[off..][0..2], 0);
+    }
+    segment[0] = 58;
+    segment[8] = 135;
+    try n.lan.inject(lan_source, site_group, 60, 64, &segment);
+    segment[0] = 253;
+    segment[1] = 2;
+    try n.lan.inject(lan_source, site_group, 60, 64, &segment);
+    segment[1] = 0;
+    try n.lan.inject(lan_source, site_group, 60, 1, &segment);
+    try n.lan.inject(lan_link, site_group, 60, 64, &segment);
+    try std.testing.expect(!r.services.multicast.pending);
+    try n.lan.inject(lan_source, site_group, 60, 2, &segment);
+    const copy = r.inbox.next().?.packet;
+    try std.testing.expectEqual(1, copy.bytes[7]);
+    try std.testing.expectEqualSlices(u8, &segment, copy.bytes[40..copy.len]);
+}
+
+test "multicast tmf_repeat reserves one binding and one join with all application slots occupied" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const services = &r.services;
+    var apps: [4]ot.otUdpSocket = undefined;
+    var g: ot.otIp6Address = .{ .mFields = .{ .m8 = site_group } };
+    for (&apps, 0..) |*sock, i| {
+        try ok(ot.otUdpOpen(r.instance, sock, null, null));
+        var local = std.mem.zeroes(ot.otSockAddr);
+        local.mPort = @intCast(17400 + i);
+        try ok(ot.otUdpBind(r.instance, sock, &local, ot.OT_NETIF_BACKBONE));
+        g.mFields.m8[14] = @intCast(i);
+        try ok(ot.otPlatUdpJoinMulticastGroup(sock, ot.OT_NETIF_BACKBONE, &g));
+    }
+    defer for (&apps) |*sock| ok(ot.otUdpClose(r.instance, sock)) catch unreachable;
+    const sock = services.udp[4].socket.?;
+    const ip = services.groups[4].?.address;
+    g.mFields.m8 = lw.bytes(&ip);
+    const used = &c.lwip_stats.memp[c.MEMP_MLD6_GROUP].*.used;
+    const initial = used.*;
+    const reports = c.lwip_stats.mld6.tx_report;
+    for (0..3) |_| try ok(ot.otPlatUdpJoinMulticastGroup(sock, ot.OT_NETIF_BACKBONE, &g));
+    try std.testing.expectEqual(reports, c.lwip_stats.mld6.tx_report);
+    try std.testing.expectEqual(initial, used.*);
+    for (0..2) |_| try ok(ot.otPlatUdpLeaveMulticastGroup(sock, ot.OT_NETIF_BACKBONE, &g));
+    try std.testing.expectEqual(initial - 1, used.*);
+    try ok(ot.otPlatUdpJoinMulticastGroup(sock, ot.OT_NETIF_BACKBONE, &g));
+    try std.testing.expect(services.tmf_ready());
+}
+
+test "multicast short link loss and stop revoke queued packets" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const r = &n.border;
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    try std.testing.expect(r.services.multicast.open);
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "unknown");
+    try std.testing.expect(!r.services.multicast.pending);
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+    try r.process();
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "pending");
+    try std.testing.expect(r.services.multicast.pending);
+    c.netif_set_link_down(r.backbone);
+    c.netif_set_link_up(r.backbone);
+    try r.process();
+    try std.testing.expect(!r.services.multicast.pending);
+    try std.testing.expectEqual(0, r.services.multicast.inbound.counts.forwarded);
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "pending");
+    try std.testing.expectEqual(1, r.services.multicast.inbound.counts.duplicate);
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "current");
+    try std.testing.expect(r.services.multicast.pending);
+    r.stop();
+    try std.testing.expect(!r.services.multicast.open);
+    try r.process();
+    try std.testing.expectEqual(0, r.services.multicast.inbound.counts.forwarded);
+}
+
+test "multicast MLR delivers LAN UDP to a subscribing Thread peer" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const peer = n.peer.node.instance;
+    var socket: ot.otUdpSocket = undefined;
+    var calls: usize = 0;
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        try ok(ot.otUdpOpen(peer, &socket, count_udp, &calls));
+        var local = std.mem.zeroes(ot.otSockAddr);
+        local.mPort = 15400;
+        try ok(ot.otUdpBind(peer, &socket, &local, ot.OT_NETIF_THREAD_INTERNAL));
+        try ok(ot.otIp6SubscribeMulticastAddress(peer, &.{ .mFields = .{ .m8 = site_group } }));
+    }
+    defer {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        ok(ot.otUdpClose(peer, &socket)) catch unreachable;
+    }
+    try n.run(60 * second);
+    if (!@import("test_options").registration) {
+        try std.testing.expectEqual(0, n.border.services.multicast.listeners);
+        return;
+    }
+    try std.testing.expect(n.border.services.multicast.listeners > 0);
+    try n.lan.udp(lan_source, site_group, 15100, 15400, "one");
+    try n.run(second);
+    try std.testing.expectEqual(1, calls);
+    try n.lan.udp(lan_source, site_group, 15100, 15400, "one");
+    try n.run(second);
+    try std.testing.expectEqual(1, calls);
+}
+
+test "multicast MLD exhausted pool retries" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const r = &n.border;
+    const m = &r.services.multicast;
+    const faults = m.faults;
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+    {
+        var held: [c.MEMP_NUM_MLD6_GROUP]?*anyopaque = @splat(null);
+        for (&held) |*slot| slot.* = c.memp_malloc(c.MEMP_MLD6_GROUP);
+        defer for (held) |slot| if (slot) |p| {
+            c.memp_free(c.MEMP_MLD6_GROUP, p);
+        };
+        try r.process();
+        try std.testing.expectEqual(faults + 1, m.faults);
+        now_ms += 249;
+        for (0..10) |_| try r.process();
+        try std.testing.expectEqual(faults + 1, m.faults);
+        try n.lan.udp(lan_source, site_group, 4000, 4001, "missing");
+        try std.testing.expect(!m.pending);
+    }
+    try r.process();
+    try std.testing.expect(mld6_lookfor_group(r.backbone, &lw.address(site_group, r.backbone)) == null);
+    now_ms += 1;
+    try r.process();
+    try n.lan.udp(lan_source, site_group, 4000, 4001, "joined");
+    try std.testing.expect(m.pending);
+}
+
+test "multicast shared rate and MTU with split extension headers and stalled consumer" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const r = &n.border;
+    var other = site_group;
+    other[1] = 4;
+    for ([_]Address{ site_group, other }) |g| try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = g } }, 300));
+    try r.process();
+    var payload: [1241]u8 = @splat(0);
+    payload[0] = 253;
+    payload[1] = 32;
+    try n.lan.inject(lan_source, site_group, 60, 8, &payload);
+    try std.testing.expect(!r.services.multicast.pending);
+    try n.lan.inject(lan_source, site_group, 60, 8, payload[0..1240]);
+    try std.testing.expectEqual(1280, r.inbox.next().?.packet.len);
+    try r.process();
+    try n.lan.inject(lan_source, other, 253, 8, "x");
+    try std.testing.expect(!r.services.multicast.pending);
+    now_ms += 499;
+    try n.lan.inject(lan_source, other, 253, 8, "x");
+    try std.testing.expect(!r.services.multicast.pending);
+    now_ms += 1;
+    try n.lan.inject(lan_source, other, 253, 8, "x");
+    try std.testing.expect(r.services.multicast.pending);
+    try std.testing.expectEqual(2, r.services.multicast.inbound.counts.rate);
+}
+
+test "multicast_two_routers competing backbone router demotes and restores the local primary" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    // The leader wins a BBR tie. Form the partition on the competitor.
+    var dataset: abi.OperationalDataset = undefined;
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(abi.otDatasetGetActive(n.br.node.instance, &dataset));
+    }
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        const peer = n.peer.node.instance;
+        try ok(abi.otDatasetSetActive(peer, &dataset));
+        try ok(ot.otIp6SetEnabled(peer, true));
+        try ok(ot.otThreadSetEnabled(peer, true));
+    }
+    try n.run(35 * second);
+    try primary_network(&n);
+    const r = &n.border;
+    try std.testing.expect(r.services.multicast.open);
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+        try r.process();
+        const reports = c.lwip_stats.mld6.tx_report;
+        try r.process();
+        try std.testing.expectEqual(reports, c.lwip_stats.mld6.tx_report);
+    }
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        ot.otBackboneRouterSetEnabled(n.peer.node.instance, true);
+        try ok(ot.otBackboneRouterRegister(n.peer.node.instance));
+    }
+    try n.lan.udp(lan_source, site_group, 5000, 5001, "before demotion");
+    try std.testing.expect(r.services.multicast.pending);
+    n.pause_router = true;
+    defer n.pause_router = false;
+    try n.run(30 * second);
+    n.pause_router = false;
+    try n.process_at(now_ms);
+    try std.testing.expectEqual(0, r.services.multicast.inbound.counts.forwarded);
+    try std.testing.expect(!r.services.multicast.open);
+    try n.lan.udp(lan_source, site_group, 5000, 5001, "secondary");
+    try std.testing.expect(!r.services.multicast.pending);
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        ot.otBackboneRouterSetEnabled(n.peer.node.instance, false);
+    }
+    try n.run(60 * second);
+    try std.testing.expect(r.services.multicast.open);
+    try n.lan.udp(lan_source, site_group, 5000, 5001, "primary");
+    try std.testing.expect(r.services.multicast.pending);
+}
+
+test "multicast stalled echo and option replies share credits across both inputs" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    const r = &n.border;
+    r.lock_core();
+    defer r.unlock_core();
+    const p = c.pbuf_alloc(c.PBUF_RAW, 56, c.PBUF_POOL) orelse return error.NoPbuf;
+    defer _ = c.pbuf_free(p);
+    var wire: [56]u8 = @splat(0);
+    wire[0] = 96;
+    wire[5..8].* = .{ 16, 58, 8 };
+    wire[8..24].* = lan_source;
+    wire[24..40].* = site_group;
+    wire[40] = 128;
+    try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, 56));
+    const inputs = [_]*c.netif{ r.backbone, &r.thread };
+    for (inputs) |netif| {
+        try std.testing.expect(!forwarding.local(r, p, netif, packet.Header.parse(&wire).?));
+        try std.testing.expectEqual(c.ERR_OK, lw.mld6_joingroup_netif(netif, &lw.address(site_group, netif)));
+    }
+    defer for (inputs) |netif| {
+        std.debug.assert(lw.mld6_leavegroup_netif(netif, &lw.address(site_group, netif)) == c.ERR_OK);
+    };
+    r.inbox.commit();
+    try std.testing.expect(!forwarding.local(r, p, &r.thread, packet.Header.parse(&wire).?));
+    r.inbox.release();
+    for (0..6) |i| {
+        if (i == 2) {
+            wire[6] = 60;
+            wire[40] = 253;
+            wire[42] = 0x80;
+            try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, 56));
+        }
+        try std.testing.expectEqual(i < 4, forwarding.local(r, p, inputs[i % 2], packet.Header.parse(&wire).?));
+    }
+    now_ms += 250;
+    try std.testing.expect(forwarding.local(r, p, r.backbone, packet.Header.parse(&wire).?));
+}
+
+test "multicast stalled TCP and unknown protocols leave the pool and routing inbox free" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const group = lw.address(site_group, r.backbone);
+    try std.testing.expectEqual(c.ERR_OK, lw.mld6_joingroup_netif(r.backbone, &group));
+    defer std.debug.assert(lw.mld6_leavegroup_netif(r.backbone, &group) == c.ERR_OK);
+    const initial = pool_used();
+    const filtered = r.services.multicast.inbound.counts.filter;
+    const before = n.lan.syn_ack;
+    for (0..16) |_| {
+        try n.lan.inject(lan_source, site_group, 6, 64, &@as([20]u8, @splat(0)));
+        try n.lan.inject(lan_source, site_group, 253, 64, "opaque");
+        try n.lan.udp(lan_source, site_group, 18800, 18801, "unmatched");
+    }
+    try std.testing.expectEqual(before, n.lan.syn_ack);
+    try std.testing.expectEqual(0, r.inbox.count);
+    try std.testing.expectEqual(initial, pool_used());
+    try std.testing.expectEqual(filtered + 48, r.services.multicast.inbound.counts.filter);
+}
+
+test "multicast TMF collision rolls back startup and restart discards listeners" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    const r = &n.border;
+    {
+        const blocker = c.udp_new_ip_type(c.IPADDR_TYPE_V6);
+        if (blocker == null) return error.NoUdpPcb;
+        defer c.udp_remove(blocker);
+        const any = lw.ip6_as_ip(lw.address(@splat(0), r.backbone));
+        try std.testing.expectEqual(c.ERR_OK, c.udp_bind(blocker, &any, 61631));
+        const used = c.lwip_stats.memp[c.MEMP_UDP_PCB].*.used;
+        try std.testing.expectError(error.Port61631InUse, start_network(&n));
+        try std.testing.expectEqual(used, c.lwip_stats.memp[c.MEMP_UDP_PCB].*.used);
+    }
+    try start_network(&n);
+    try n.run(2 * second);
+    try std.testing.expect(r.services.tmf_ready());
+    try n.run(58 * second);
+    try std.testing.expect(r.services.multicast.open);
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+        try r.process();
+    }
+    try std.testing.expectEqual(1, r.services.multicast.listeners);
+    r.stop();
+    try n.run(7 * second);
+    try std.testing.expectEqual(0, r.services.multicast.listeners);
+    try primary_network(&n);
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "old");
+    try std.testing.expect(!r.services.multicast.pending);
+}
+
+test "multicast queued detach and exact ten-second reset invalidate the handoff" {
+    for ([_]bool{ false, true }) |detach| {
+        var n: Network = undefined;
+        try setup(&n);
+        defer teardown(&n);
+        try primary_network(&n);
+        const r = &n.border;
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+        try r.process();
+        const m = &r.services.multicast;
+        const phase = m.inbound.counts.phase;
+        try n.lan.udp(lan_source, site_group, 1234, 4321, "stale");
+        try std.testing.expect(m.pending);
+        if (detach) {
+            try ok(ot.otThreadSetEnabled(r.instance, false));
+        } else {
+            const epoch = r.backbone_record.epoch;
+            c.netif_set_link_down(r.backbone);
+            now_ms += 10000;
+            c.netif_set_link_up(r.backbone);
+            try std.testing.expectEqual(epoch + 1, r.backbone_record.epoch);
+        }
+        try r.process();
+        try std.testing.expect(!m.pending);
+        try std.testing.expectEqual(phase + 1, m.inbound.counts.phase);
+        try std.testing.expectEqual(0, m.inbound.counts.forwarded);
+        if (detach) try ok(ot.otThreadSetEnabled(r.instance, true));
+    }
+}
+
+test "multicast early drops charge only their direction and cause" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const m = &r.services.multicast;
+    var expected = m.inbound.counts;
+    const outbound = m.outbound.counts;
+    const initial = pool_used();
+    try n.lan.udp(n.br.mesh_local(), site_group, 1234, 4321, "spoof");
+    expected.filter +%= 1;
+    try std.testing.expectEqualDeep(expected, m.inbound.counts);
+    c.netif_set_link_down(r.backbone);
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "closed");
+    expected.phase +%= 1;
+    try std.testing.expectEqualDeep(expected, m.inbound.counts);
+    try std.testing.expectEqualDeep(outbound, m.outbound.counts);
+    try std.testing.expectEqual(initial, pool_used());
+    c.netif_set_link_up(r.backbone);
+}
+
+test "multicast TMF retries a failed physical join without stale references" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const svc = &r.services;
+    const old = svc.groups[4].?.address;
+    // Keep the original MLD slot occupied while OT replaces its own join.
+    try std.testing.expectEqual(c.ERR_OK, lw.mld6_joingroup_netif(r.backbone, &old));
+    defer std.debug.assert(lw.mld6_leavegroup_netif(r.backbone, &old) == c.ERR_OK);
+    const original = ot.otThreadGetMeshLocalPrefix(r.instance).*;
+    var prefix = original;
+    prefix.m8[6] ^= 1;
+    try ok(ot.otThreadSetEnabled(r.instance, false));
+    {
+        var held: [c.MEMP_NUM_MLD6_GROUP]?*anyopaque = @splat(null);
+        for (&held) |*slot| slot.* = c.memp_malloc(c.MEMP_MLD6_GROUP);
+        defer for (held) |slot| if (slot) |p| {
+            c.memp_free(c.MEMP_MLD6_GROUP, p);
+        };
+        try ok(ot.otThreadSetMeshLocalPrefix(r.instance, &prefix));
+        try r.process();
+        try std.testing.expect(!svc.tmf_ready() and !svc.multicast.open);
+    }
+    now_ms += 250;
+    try r.process();
+    try r.process();
+    try std.testing.expect(svc.tmf_ready());
+    try std.testing.expectEqualSlices(u8, &prefix.m8, lw.bytes(&svc.groups[4].?.address)[4..12]);
+    try ok(ot.otThreadSetMeshLocalPrefix(r.instance, &original));
+    try ok(ot.otThreadSetEnabled(r.instance, true));
+}
+
+extern fn netif_loop_output(netif: *c.netif, p: *c.pbuf) c.err_t;
+
+test "multicast Ethernet and netif loopback reflect one LAN packet over MPL without recrossing" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const r = &n.border;
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otIp6SubscribeMulticastAddress(r.instance, &.{ .mFields = .{ .m8 = site_group } }));
+        try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+    }
+    try n.run(second);
+    const m = &r.services.multicast;
+    const pool = pool_used();
+    var bytes: [80]u8 = undefined;
+    const frame = ethernet_udp(true, site_group, 16509, "Z", &bytes);
+    frame[0..6].* = .{ 0x33, 0x33, 0, 0, 0, 0xed };
+    const ip = frame[14..];
+    ip[8..24].* = lan_source;
+    ip[40..42].* = .{ 0x40, 0x7c };
+    ip[46..48].* = .{ 0, 0 };
+    std.mem.writeInt(u16, ip[46..48], infra.transport_checksum(lan_source, site_group, ip[40..], 17), .big);
+    var station: Station = .{};
+    try station.submit(frame);
+    try station.drain(r.backbone);
+    try std.testing.expect(m.pending);
+    try n.run(200_000);
+    try std.testing.expectEqual(1, m.inbound.counts.forwarded);
+    ip[7] = 63;
+    const duplicates = m.inbound.counts.duplicate;
+    try station.submit(frame);
+    try station.drain(r.backbone);
+    try std.testing.expectEqual(duplicates + 1, m.inbound.counts.duplicate);
+    const filters = m.inbound.counts.filter;
+    {
+        const p = c.pbuf_alloc(c.PBUF_RAW, @intCast(ip.len), c.PBUF_POOL) orelse return error.NoPbuf;
+        defer _ = c.pbuf_free(p);
+        try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, ip.ptr, @intCast(ip.len)));
+        try std.testing.expectEqual(c.ERR_OK, netif_loop_output(r.backbone, p));
+        c.netif_poll_all();
+    }
+    try std.testing.expectEqual(filters + 1, m.inbound.counts.filter);
+    const reflected = m.outbound.counts.duplicate;
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        const peer = n.peer.node.instance;
+        const msg = ot.otIp6NewMessageFromBuffer(peer, ip.ptr, @intCast(ip.len), null) orelse return error.NoMessage;
+        try ok(ot.otIp6Send(peer, msg));
+    }
+    try n.run(second);
+    try std.testing.expectEqual(reflected + 1, m.outbound.counts.duplicate);
+    try std.testing.expectEqual(0, n.lan.site_frames);
+    try std.testing.expect(!m.pending);
+    try std.testing.expectEqual(pool, pool_used());
+}
+
+test "multicast Thread receive pool exhaustion counts each outbound buffer refusal once" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otIp6SubscribeMulticastAddress(n.border.instance, &.{ .mFields = .{ .m8 = site_group } }));
+    }
+    try n.run(second);
+    const before = pool_used();
+    const counts = &n.border.services.multicast.outbound.counts;
+    var expected = counts.*;
+    const start = expected.buffer;
+    {
+        var held: [c.PBUF_POOL_SIZE][*c]c.pbuf = @splat(null);
+        for (&held) |*slot| slot.* = c.pbuf_alloc(c.PBUF_RAW, 1, c.PBUF_POOL);
+        defer for (held) |p| {
+            if (p != null) _ = c.pbuf_free(p);
+        };
+        var bytes: [49]u8 = @splat(0);
+        bytes[0] = 96;
+        bytes[5..8].* = .{ 9, 17, 64 };
+        bytes[8..24].* = n.peer.omr().?;
+        bytes[24..40].* = site_group;
+        bytes[40..46].* = .{ 64, 124, 64, 125, 0, 9 };
+        std.mem.writeInt(u16, bytes[46..48], infra.transport_checksum(bytes[8..24].*, site_group, bytes[40..], 17), .big);
+        {
+            const scope = n.peer.node.enter();
+            defer scope.leave();
+            const peer = n.peer.node.instance;
+            const msg = ot.otIp6NewMessageFromBuffer(peer, &bytes, bytes.len, null) orelse return error.NoMessage;
+            try ok(ot.otIp6Send(peer, msg));
+        }
+        const refused = n.border.drops.no_buffer;
+        try n.run(300_000);
+        // OpenThread may send a multicast of its own meanwhile. Count each once.
+        expected.buffer = counts.buffer;
+        try std.testing.expectEqualDeep(expected, counts.*);
+        try std.testing.expect(counts.buffer != start and counts.buffer - start <= n.border.drops.no_buffer - refused);
+    }
+    try std.testing.expectEqual(before, pool_used());
+}
+
+// Drive the same hook as ethernet_input and the private Thread receive chain.
+// Keep the owner stalled, and check the pool after every transfer of ownership.
+fn local_wire(netif: *c.netif, proto: u8, hop: u8, payload: []const u8) !void {
+    try local_wire_to(netif, site_group, proto, hop, payload);
+}
+
+fn local_wire_to(netif: *c.netif, destination: Address, proto: u8, hop: u8, payload: []const u8) !void {
+    const before = pool_used();
+    var wire: [80]u8 = @splat(0);
+    wire[0] = 96;
+    wire[5..8].* = .{ @intCast(payload.len), proto, hop };
+    wire[8..24].* = lan_link;
+    wire[24..40].* = destination;
+    @memcpy(wire[40..][0..payload.len], payload);
+    const len: u16 = @intCast(40 + payload.len);
+    const p = c.pbuf_alloc(c.PBUF_RAW, len, c.PBUF_POOL) orelse return error.NoPbuf;
+    p.*.flags |= c.PBUF_FLAG_LLMCAST;
+    try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, len));
+    try std.testing.expectEqual(c.ERR_OK, c.ip6_input(p, netif));
+    try std.testing.expectEqual(before, pool_used());
+}
+
+test "multicast local input hook owns discarded chains and gates synchronous replies on both netifs" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    for ([_]*c.netif{ r.backbone, &r.thread }) |netif| {
+        const group = lw.address(site_group, netif);
+        try std.testing.expectEqual(c.ERR_OK, lw.mld6_joingroup_netif(netif, &group));
+        defer std.debug.assert(lw.mld6_leavegroup_netif(netif, &group) == c.ERR_OK);
+        var echo: [16]u8 = @splat(0);
+        echo[0] = 58;
+        echo[8] = 128;
+        std.mem.writeInt(u16, echo[10..12], infra.checksum(lan_link, site_group, echo[8..]), .big);
+        const rx = c.lwip_stats.icmp6.recv;
+        const tx = c.lwip_stats.icmp6.xmit;
+        n.lan.refuse_unicast = true;
+        for (0..6) |_| try local_wire(netif, 58, 8, echo[8..]);
+        now_ms += 1000;
+        try local_wire(netif, 60, 8, &.{ 253, 0, 0x80, 0, 0, 0, 0, 0 });
+        try local_wire(netif, 60, 8, &.{ 253, 0, 0xc0, 0, 0, 0, 0, 0 });
+        try local_wire(netif, 60, 8, &.{ 253, 1, 0, 0, 0, 0, 0, 0 });
+        try local_wire(netif, 43, 8, &.{ 253, 0, 0, 1, 0, 0, 0, 0 });
+        n.lan.refuse_unicast = false;
+        echo[3] = 1;
+        try local_wire(netif, 44, 8, &echo);
+        try std.testing.expectEqual(rx, c.lwip_stats.icmp6.recv);
+        try std.testing.expectEqual(tx, c.lwip_stats.icmp6.xmit);
+        try std.testing.expectEqual(0, r.inbox.count);
+        echo[3] = 0;
+        now_ms += 1000;
+        try local_wire(netif, 44, 8, &echo);
+        try std.testing.expectEqual(rx + 1, c.lwip_stats.icmp6.recv);
+        try std.testing.expect(c.lwip_stats.icmp6.xmit > tx);
+        if (netif == &r.thread) {
+            try std.testing.expectEqual(1, r.inbox.count);
+            try local_wire(netif, 58, 8, echo[8..]);
+            try std.testing.expectEqual(1, r.inbox.count);
+            r.inbox.release();
+        }
+    }
+}
+
+// lwIP 2.2.1 lwip/mld6.h, through the report timer.
+const MldTimer = extern struct { next: ?*anyopaque, address: c.ip6_addr_t, last: u8, state: u8, timer: u16 };
+extern fn mld6_lookfor_group(n: *c.netif, g: *const c.ip6_addr_t) ?*MldTimer;
+
+test "multicast stalled local admission matrix through both input hooks" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    var sock: ot.otUdpSocket = undefined;
+    var calls: usize = 0;
+    try ok(ot.otUdpOpen(r.instance, &sock, count_udp, &calls));
+    defer ok(ot.otUdpClose(r.instance, &sock)) catch unreachable;
+    var local = std.mem.zeroes(ot.otSockAddr);
+    local.mPort = 18800;
+    try ok(ot.otUdpBind(r.instance, &sock, &local, ot.OT_NETIF_BACKBONE));
+    try ok(ot.otPlatUdpJoinMulticastGroup(&sock, ot.OT_NETIF_BACKBONE, &.{ .mFields = .{ .m8 = site_group } }));
+    const nodes: Address = .{ 255, 2 } ++ @as([13]u8, @splat(0)) ++ .{1};
+    const Row = enum { rs, ra, ns, na, redirect, too_big, error_reply, echo_reply, unknown_icmp, done, report_v2, general, specific, echo, action10, action11, short, misplaced, routing, fragment, atomic, tcp, unknown, unmatched, matched };
+    n.lan.refuse_unicast = true;
+    defer n.lan.refuse_unicast = false;
+    for ([_]*c.netif{ &r.thread, r.backbone }) |netif| {
+        const backbone = netif == r.backbone;
+        const group = lw.address(site_group, netif);
+        try std.testing.expectEqual(c.ERR_OK, lw.mld6_joingroup_netif(netif, &group));
+        defer std.debug.assert(lw.mld6_leavegroup_netif(netif, &group) == c.ERR_OK);
+        const entry = mld6_lookfor_group(netif, &group).?;
+        for (std.enums.values(Row)) |row| {
+            errdefer std.debug.print("local admission {s} backbone={}\n", .{ @tagName(row), backbone });
+            now_ms += 1000;
+            const query = row == .general or row == .specific;
+            const destination = if (row == .general) nodes else site_group;
+            const proto: u8 = switch (row) {
+                .action10, .action11, .short, .misplaced => 60,
+                .routing => 43,
+                .fragment, .atomic => 44,
+                .tcp => 6,
+                .unknown => 253,
+                .matched, .unmatched => 17,
+                else => 58,
+            };
+            var body: [40]u8 = @splat(0);
+            const len: usize = switch (row) {
+                .short => 8,
+                .matched, .unmatched => 9,
+                .redirect => 40,
+                else => 24,
+            };
+            const bytes = body[0..len];
+            switch (proto) {
+                58 => {
+                    body[0] = switch (row) {
+                        .rs => 133,
+                        .ra => 134,
+                        .ns => 135,
+                        .na => 136,
+                        .redirect => 137,
+                        .too_big => 2,
+                        .error_reply => 1,
+                        .echo_reply => 129,
+                        .unknown_icmp => 200,
+                        .done => 132,
+                        .report_v2 => 143,
+                        .general, .specific => 130,
+                        .echo => 128,
+                        else => unreachable,
+                    };
+                    if (query) body[4..6].* = .{ 3, 232 };
+                    if (row == .specific or row == .done) body[8..24].* = site_group;
+                    std.mem.writeInt(u16, body[2..4], infra.checksum(lan_link, destination, bytes), .big);
+                },
+                17 => {
+                    body[0..6].* = .{ 4, 5, 73, if (row == .matched) 112 else 113, 0, 9 };
+                    std.mem.writeInt(u16, body[6..8], infra.transport_checksum(lan_link, destination, bytes, 17), .big);
+                },
+                60, 43, 44 => {
+                    body[0] = if (row == .misplaced) 0 else 253;
+                    body[1] = @intFromBool(row == .short);
+                    body[2] = if (row == .action10) 128 else if (row == .action11) 192 else 0;
+                    body[3] = @intFromBool(row == .routing or row == .fragment);
+                    body[8] = 253;
+                },
+                else => {},
+            }
+            const tx = c.lwip_stats.icmp6.xmit;
+            const debt = r.services.multicast.replies.full_at;
+            const full = r.services.counts.full;
+            for (0..6) |i| {
+                if (query) {
+                    var report: [24]u8 = @splat(0);
+                    report[0] = 131;
+                    report[8..].* = site_group;
+                    std.mem.writeInt(u16, report[2..4], infra.checksum(lan_link, site_group, &report), .big);
+                    const reports = c.lwip_stats.mld6.recv;
+                    try local_wire(netif, 58, 1, &report);
+                    try std.testing.expectEqual(reports + @as(u16, @intFromBool(backbone)), c.lwip_stats.mld6.recv);
+                    if (backbone) try std.testing.expectEqual(0, entry.timer);
+                }
+                const admitted = switch (row) {
+                    .general => backbone and i < 2,
+                    .specific => backbone and i < 4,
+                    .echo_reply, .unknown_icmp, .tcp, .unknown, .atomic, .matched, .unmatched => true,
+                    else => false,
+                };
+                const refusals = infra.test_local_refusals;
+                const rx = c.lwip_stats.mld6.recv;
+                const filter = r.services.multicast.inbound.counts.filter;
+                try local_wire_to(netif, destination, proto, if (query) 1 else 255, bytes);
+                try std.testing.expectEqual(refusals + @intFromBool(!admitted), infra.test_local_refusals);
+                try std.testing.expectEqual(filter + @as(u32, @intFromBool(backbone)), r.services.multicast.inbound.counts.filter);
+                if (query) {
+                    try std.testing.expectEqual(rx + @as(u16, @intFromBool(admitted)), c.lwip_stats.mld6.recv);
+                    if (backbone) try std.testing.expectEqual(admitted, entry.timer != 0);
+                }
+                try std.testing.expectEqual(tx, c.lwip_stats.icmp6.xmit);
+                try std.testing.expectEqual(0, r.inbox.count);
+                try std.testing.expectEqual(backbone and row == .matched, r.services.count != 0);
+            }
+            if (row == .action10 or row == .echo) {
+                try std.testing.expectEqual(now_ms + 1000, r.services.multicast.replies.full_at);
+            } else try std.testing.expectEqual(debt, r.services.multicast.replies.full_at);
+            try std.testing.expectEqual(full, r.services.counts.full);
+            if (backbone and row == .matched) try std.testing.expectEqual(6, r.services.count);
+        }
+    }
+}
+
+test "multicast TMF follows a real OpenThread mesh prefix replacement" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const svc = &r.services;
+    const old = svc.groups[4].?.address;
+    const original = ot.otThreadGetMeshLocalPrefix(r.instance).*;
+    var prefix = original;
+    prefix.m8[6] ^= 1;
+    // Thread requires the MLE role disabled for this setter. The backbone
+    // manager and TMF socket stay enabled across the change.
+    try ok(ot.otThreadSetEnabled(r.instance, false));
+    try ok(ot.otThreadSetMeshLocalPrefix(r.instance, &prefix));
+    try std.testing.expect(svc.tmf_ready());
+    const current = svc.groups[4].?.address;
+    try std.testing.expectEqualSlices(u8, &prefix.m8, lw.bytes(&current)[4..12]);
+    try std.testing.expect(mld6_lookfor_group(r.backbone, &old) == null);
+    try std.testing.expect(mld6_lookfor_group(r.backbone, &current) != null);
+    try ok(ot.otThreadSetMeshLocalPrefix(r.instance, &original));
+    try ok(ot.otThreadSetEnabled(r.instance, true));
+}
+
+test "multicast reserved TMF survives disable and excludes unrelated backbone sockets" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const r = &n.border;
+    const entry = &r.services.udp[4];
+    const pcb = entry.pcb;
+    const sock = entry.socket.?;
+    try std.testing.expect(!r.services.multicast.tmf_starting);
+    const generation = entry.generation;
+    sock.mSockName.mPort = 61630;
+    const result = ot.otPlatUdpBind(sock);
+    sock.mSockName.mPort = 61631;
+    try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_INVALID_ARGS), result);
+    ot.otBackboneRouterSetEnabled(r.instance, false);
+    n.br.node.process();
+    try std.testing.expect(entry.socket == null and entry.generation != generation);
+    try std.testing.expect(r.services.groups[4] == null);
+    try std.testing.expect(entry.pcb == pcb);
+    try std.testing.expectEqual(61631, pcb.*.local_port);
+    try std.testing.expect(pcb.*.recv == null);
+    try std.testing.expectEqual(c.netif_get_index(r.backbone), pcb.*.netif_idx);
+    var other = std.mem.zeroes(ot.otUdpSocket);
+    other.mNetifId = ot.OT_NETIF_BACKBONE;
+    try ok(ot.otPlatUdpSocket(&other));
+    try std.testing.expect(other.mHandle == null);
+    try ok(ot.otPlatUdpBindToNetif(&other, other.mNetifId));
+    other.mSockName.mPort = 61631;
+    try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_ALREADY), ot.otPlatUdpBind(&other));
+    try ok(ot.otPlatUdpClose(&other));
+    ot.otBackboneRouterSetEnabled(r.instance, true);
+    n.br.node.process();
+    try std.testing.expect(entry.pcb == pcb and r.services.tmf_ready());
+}
+
+test "multicast backbone b/bmr reaches TMF without learning a listener" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const svc = &n.border.services;
+    const before = svc.counts.received;
+    // NON POST b/bmr with an IPv6 Addresses TLV and a 300 second Timeout TLV.
+    const post = [_]u8{ 0x50, 2, 0, 1, 0xb1, 'b', 3, 'b', 'm', 'r', 255, 14, 16 } ++ site_group ++ [_]u8{ 11, 4, 0, 0, 1, 44 };
+    try n.lan.udp(lan_link, lw.bytes(&svc.groups[4].?.address), 61631, 61631, &post);
+    try std.testing.expect(svc.count == 1 and svc.entries[svc.head].endpoint == &svc.udp[4]);
+    try n.run(10_000); // The count covers every socket, so leave no time for other packets.
+    try std.testing.expectEqual(before + 1, svc.counts.received);
+    try n.run(second);
+    try std.testing.expectEqual(0, svc.multicast.listeners);
+    try std.testing.expect(mld6_lookfor_group(n.border.backbone, &lw.address(site_group, n.border.backbone)) == null);
+}
+
+test "multicast outbound preserves opaque bytes and destination options" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otIp6SubscribeMulticastAddress(n.border.instance, &.{ .mFields = .{ .m8 = site_group } }));
+    }
+    try n.run(second);
+    for ([_]u8{ 253, 60 }) |proto| {
+        var ip: [56]u8 = @splat(0);
+        ip[0..8].* = .{ 0x60, 0, 1, 2, 0, 16, proto, 64 };
+        ip[8..24].* = .{ 0x20, 1, 0x0d, 0xb8 } ++ @as([11]u8, @splat(0)) ++ .{9};
+        try std.testing.expect(!n.border.table.on_mesh(ip[8..24].*));
+        try std.testing.expect(!n.border.table.on_mesh(site_group));
+        ip[24..40].* = site_group;
+        ip[40..48].* = .{ 253, 0, 0x1e, 4, 9, 8, 7, 6 };
+        ip[48..].* = "opaque!?".*;
+        {
+            const scope = n.peer.node.enter();
+            defer scope.leave();
+            const peer = n.peer.node.instance;
+            const msg = ot.otIp6NewMessageFromBuffer(peer, &ip, ip.len, null) orelse return error.NoMessage;
+            try ok(ot.otIp6Send(peer, msg));
+        }
+        try n.run(second);
+        ip[7] -= 1;
+        try std.testing.expectEqualSlices(u8, &ip, &n.lan.site_packet);
+    }
+}
+
+test "multicast callback replay discovers existing listeners" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const r = &n.border;
+    ot.otBackboneRouterSetMulticastListenerCallback(r.instance, null, null);
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+    try r.process();
+    try std.testing.expectEqual(0, r.services.multicast.listeners);
+    forwarding.install_listener_callback(r);
+    try std.testing.expect(!r.services.multicast.open);
+    try r.process();
+    try std.testing.expectEqual(1, r.services.multicast.listeners);
+    try std.testing.expect(mld6_lookfor_group(r.backbone, &lw.address(site_group, r.backbone)) != null);
+}
+
+test "multicast committed handoff finishes once across link loss" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const r = &n.border;
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+    try r.process();
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "commit");
+    const m = &r.services.multicast;
+    try std.testing.expect(m.pending);
+    forwarding.test_after_commit = struct {
+        fn pause(br: *router.BorderRouter) void {
+            std.debug.assert(br.services.multicast.pending and br.services.multicast.open);
+            c.netif_set_link_down(br.backbone);
+        }
+    }.pause;
+    defer forwarding.test_after_commit = null;
+    try r.process();
+    try std.testing.expect(!m.open and !m.pending);
+    c.netif_set_link_up(r.backbone);
+    for (0..3) |_| try r.process();
+    try std.testing.expectEqual(1, m.inbound.counts.forwarded);
+    try std.testing.expectEqual(0, r.inbox.count);
+}
+
+test "multicast duplicate scans exhaust independently of traffic" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const r = &n.border;
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+    try r.process();
+    const d = &r.services.multicast.inbound;
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "scan");
+    try r.process();
+    const debt = d.traffic.full_at;
+    for (0..16) |_| try n.lan.udp(lan_source, site_group, 1234, 4321, "scan");
+    try std.testing.expectEqual(15, d.counts.duplicate);
+    try std.testing.expectEqual(1, d.counts.rate);
+    try std.testing.expectEqual(debt, d.traffic.full_at);
+    now_ms += 32;
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "fresh");
+    try std.testing.expect(r.services.multicast.pending);
+}
+
 extern fn microzig_room(recovery: bool) bool;
 
 const watched_ptr = "\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00" ++
@@ -5636,7 +6830,7 @@ test "devices register around small blocks in the middle of the heap" {
     ballast.fill(44 * 1024, .split);
     defer ballast.release();
     {
-        const whole = otHeapCAlloc(1, 24712);
+        const whole = otHeapCAlloc(1, 24808);
         defer otHeapFree(whole);
         try std.testing.expectEqual(null, whole);
     }
@@ -5770,7 +6964,7 @@ test "passive discovery cleanup waits for a result callback to return" {
         var status: ot.otError = ot.OT_ERROR_NONE;
 
         fn receive(instance: ?*ot.otInstance, result: [*c]const ot.otMdnsBrowseResult) callconv(.c) void {
-            held = hold_space(24712);
+            held = hold_space(24808);
 
             const browser = ot.otMdnsBrowser{ .mServiceType = "_idle._udp", .mInfraIfIndex = result[0].mInfraIfIndex, .mCallback = count_result };
             status = ot.otMdnsStartBrowser(instance, &browser);
@@ -5984,8 +7178,10 @@ test "service inbox preserves a claim across stop and restart" {
         try n.border.process();
     }
     for (0..2) |_| try n.lan.udp(lan_link, mdns_group, 5353, 5353, &@as([1232]u8, @splat(2)));
-    try std.testing.expectEqual(3, q.count);
-    try std.testing.expectEqual(0, q.entries[(q.head + 2) % q.entries.len].offset);
+    // Only another endpoint may take the last full payload, which wraps.
+    try n.lan.udp(lan_link, n.border.link_local().?, 45999, 53, &@as([1232]u8, @splat(2)));
+    try std.testing.expectEqual(4, q.count);
+    try std.testing.expectEqual(0, q.entries[(q.head + 3) % q.entries.len].offset);
     try std.testing.expect(std.mem.allEqual(u8, bytes, 1));
     n.border.lock_core();
     q.claimed = false;
@@ -6076,4 +7272,83 @@ test "full router renews all devices without growing" {
     try ok(ot.otMdnsSetEnabled(br, false, 0));
     try n.run(2 * second);
     try std.testing.expectEqual(baseline, microzig_free_heap());
+}
+
+test "multicast unrelated child notification preserves a queued packet" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const r = &n.border;
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = site_group } }, 300));
+    try r.process();
+    try n.lan.udp(lan_source, site_group, 1234, 4321, "child");
+    try std.testing.expect(r.services.multicast.pending);
+    router.BorderRouter.test_state_changed(ot.OT_CHANGED_THREAD_CHILD_ADDED, r);
+    try std.testing.expect(r.services.multicast.open);
+    var other = site_group;
+    other[15] +%= 1;
+    try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &.{ .mFields = .{ .m8 = other } }, 300));
+    try std.testing.expect(r.services.multicast.open);
+    try r.process();
+    try std.testing.expectEqual(1, r.services.multicast.inbound.counts.forwarded);
+}
+
+test "multicast local registration is independent of primary forwarding" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try primary_network(&n);
+    const r = &n.border;
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const g: ot.otIp6Address = .{ .mFields = .{ .m8 = site_group } };
+    try ok(ot.otIp6SubscribeMulticastAddress(r.instance, &g));
+    try n.run(60 * second);
+    try std.testing.expect(r.services.multicast.open);
+    try std.testing.expectEqual(@import("test_options").registration, r.services.multicast.listeners != 0);
+    if (!@import("test_options").registration) {
+        try ok(ot.otBackboneRouterMulticastListenerAdd(r.instance, &g, 300));
+        try r.process();
+        try n.lan.udp(lan_source, site_group, 1234, 4321, "registered");
+        try r.process();
+        try std.testing.expectEqual(1, r.services.multicast.inbound.counts.forwarded);
+    }
+}
+
+test "multicast_scope sweeps permanent and transient groups in both directions" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try start_network(&n);
+    const r = &n.border;
+    const s = &r.services.multicast;
+    r.lock_core();
+    defer r.unlock_core();
+    defer s.held[0] = @splat(0);
+    const p = c.pbuf_alloc(c.PBUF_RAW, 48, c.PBUF_POOL) orelse return error.NoPbuf;
+    defer _ = c.pbuf_free(p);
+    var wire: [48]u8 = @splat(0);
+    wire[0..8].* = .{ 96, 0, 0, 0, 0, 8, 253, 8 };
+    wire[8..24].* = lan_source;
+    wire[24] = 255;
+    for ([_]bool{ true, false }) |inbound| {
+        for (0..32) |flags_scope| {
+            for ([_]u8{ 1, 2, 42 }) |id| {
+                wire[25] = @intCast(flags_scope);
+                wire[39] = id;
+                try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, &wire, 48));
+                s.init();
+                s.open = true;
+                s.held[0] = wire[24..40].*;
+                forwarding.forward(r, p, inbound);
+                const allowed = flags_scope & 15 >= 4 and (flags_scope >= 16 or id > 2);
+                try std.testing.expectEqual(allowed, if (inbound) s.pending else s.outbound.counts.forwarded == 1);
+                if (s.pending) r.inbox.release();
+            }
+        }
+    }
+    s.pending = false;
 }
