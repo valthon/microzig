@@ -16,6 +16,9 @@ const backup_address = trace_address - backup_size;
 /// What a self-test with planned resets keeps across them.
 const progress_size = 256;
 const progress_address = trace_address - progress_size;
+/// Three sectors for a store. The linker leaves this flash out.
+const store_start = 0x3e000;
+const store_end = 0x3f800;
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
@@ -36,6 +39,8 @@ pub fn build(b: *std.Build) void {
     self_test_options.addOption(usize, "backup_size", backup_size);
     self_test_options.addOption(usize, "progress_address", progress_address);
     self_test_options.addOption(usize, "progress_size", progress_size);
+    self_test_options.addOption(usize, "store_start", store_start);
+    self_test_options.addOption(usize, "store_end", store_end);
 
     const available_examples = [_]Example{
         .{ .target = chip, .name = "atsamd21g18-blinky", .file = "src/blinky.zig" },
@@ -70,7 +75,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-usb_self_test_interrupt", .file = "src/usb_self_test.zig", .self_test = true, .usb_dispatch = .interrupt },
         .{ .target = board, .name = "circuit_playground_express-watchdog", .file = "src/watchdog.zig" },
         .{ .target = board, .name = "circuit_playground_express-watchdog_self_test", .file = "src/watchdog_self_test.zig", .self_test = true, .ram_end = progress_address },
-        .{ .target = board, .name = "circuit_playground_express-brown_out_self_test", .file = "src/brown_out_self_test.zig", .self_test = true, .ram_end = progress_address, .needs_48_mhz = true },
+        .{ .target = board, .name = "circuit_playground_express-brown_out_self_test", .file = "src/brown_out_self_test.zig", .self_test = true, .flash_end = store_start, .ram_end = progress_address, .needs_48_mhz = true },
         .{ .target = board, .name = "circuit_playground_express-rtc_self_test", .file = "src/rtc_self_test.zig", .self_test = true, .ram_end = progress_address },
         .{ .target = board, .name = "circuit_playground_express-sleep_self_test", .file = "src/sleep_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-standby_self_test", .file = "src/standby_self_test.zig", .self_test = true, .ram_end = progress_address },
@@ -92,7 +97,7 @@ pub fn build(b: *std.Build) void {
         // cpu and potentially the board as well.
         const fw = mb.add_firmware(.{
             .name = example.name,
-            .target = if (example.self_test) with_reserved_memory(b, example.target, example.ram_end) else example.target,
+            .target = if (example.self_test) with_reserved_memory(b, example.target, example.flash_end, example.ram_end) else example.target,
             .optimize = optimize,
             .root_source_file = b.path(example.file),
         });
@@ -120,12 +125,12 @@ pub fn build(b: *std.Build) void {
 }
 
 /// Ends the linker's flash at the self-test's result row and its RAM at the trace of a hang, or before.
-fn with_reserved_memory(b: *std.Build, target: *const microzig.Target, ram_end: usize) *const microzig.Target {
+fn with_reserved_memory(b: *std.Build, target: *const microzig.Target, flash_end: usize, ram_end: usize) *const microzig.Target {
     var chip = target.chip;
     const regions = b.allocator.dupe(microzig.MemoryRegion, chip.memory_regions) catch @panic("out of memory");
     for (regions) |*region| {
         switch (region.tag) {
-            .flash => region.length = result_row - region.offset,
+            .flash => region.length = flash_end - region.offset,
             .ram => region.length = ram_end - region.offset,
             .none => {},
         }
@@ -139,7 +144,8 @@ const Example = struct {
     name: []const u8,
     file: []const u8,
     self_test: bool = false,
-    /// Of a self-test.
+    /// Both of a self-test.
+    flash_end: usize = result_row,
     ram_end: usize = trace_address,
     needs_48_mhz: bool = false,
     uses_bootloader_request: bool = false,

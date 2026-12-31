@@ -5,6 +5,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const self_test = @import("self_test.zig");
 const crash_report = @import("crash_report.zig");
+const options = @import("self_test_options");
 const PlannedResets = @import("planned_resets.zig").PlannedResets;
 const usb_console = @import("usb_console.zig");
 const hal = microzig.hal;
@@ -62,6 +63,9 @@ const resets = [_]Step{ .request, .watchdog };
 /// The regulator holds more than this. See the constant.
 const config: brown_out.Config = .{ .supply_mv = board.least_supply_mv };
 
+/// Nothing writes to this one.
+const StoreFlash = hal.drivers.InternalFlash(.{ .start = options.store_start, .end = options.store_end });
+
 /// What a detector without an action has seen.
 const Watch = extern struct {
     level: u32 = 0,
@@ -80,6 +84,8 @@ const Error = enum(u32) {
     level_too_low,
     other,
     not_restored,
+    /// The driver of the settings store does not say the same as `check`, or it looks at the detector when it should not.
+    store_differs,
 
     fn of(result: anyerror!void) Error {
         result catch |err| return switch (err) {
@@ -117,7 +123,7 @@ const Record = extern struct {
     set_cycles: u32 = 0,
     /// The detector has seen the supply below its level while it was armed.
     armed_kept: u32 = 0,
-    /// Of `check`: as found, after `set`, with a low level, without an action, with the detector off.
+    /// Of `check` and of the store's flash driver: as found, after `set`, with a low level, without an action, with the detector off.
     check_errors: [5]Error = @splat(.none),
     /// After each of `resets`.
     causes: [resets.len]u32 = @splat(0),
@@ -264,8 +270,13 @@ fn check_without_reset() void {
 }
 
 /// Whether the detector guards the flash.
+/// A settings store starts only then, unless the program says that something else guards the supply.
 fn check_guard() Error {
     const err: Error = .of(brown_out.check());
+    _ = StoreFlash.init(.{ .supply_guard = .elsewhere }) catch return .store_differs;
+    var of_store: Error = .none;
+    if (StoreFlash.init(.{})) |_| {} else |refusal| of_store = .of(refusal);
+    if (of_store != err) return .store_differs;
     return err;
 }
 

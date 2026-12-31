@@ -6,6 +6,8 @@ const time = @import("time.zig");
 const i2c_steps = @import("i2c_steps.zig");
 const spi = @import("spi.zig");
 const uart = @import("uart.zig");
+const flash = @import("flash.zig");
+const brown_out = @import("brown_out.zig");
 const base = microzig.drivers.base;
 const Duration = microzig.drivers.time.Duration;
 
@@ -459,3 +461,102 @@ pub const ClockDevice = struct {
         return time.get_time_since_boot();
     }
 };
+
+/// A region of the internal flash for `microzig.drivers.kv_store.Store`, above everything that the linker puts into
+/// flash. See docs/design/kv-store.md. The CPU stands still during each page program and row erase, and interrupts wait
+/// for it. The CPU must not go on at a supply that is too low for it, so `init` looks at the brown-out detector: call
+/// `hal.brown_out.set` before it. See "Supply" in docs/design/samd21.md.
+pub fn InternalFlash(comptime region: flash.Region) type {
+    comptime {
+        if (storage_problem(region.start, region.end, image_flash_end())) |text| @compileError(text);
+    }
+    return InternalFlashOn(flash.Region, region, brown_out);
+}
+
+/// The first address above the flash that the target leaves to the linker, and with it to a bootloader below the image.
+fn image_flash_end() usize {
+    var end: usize = 0;
+    for (microzig.config.memory_regions) |memory| {
+        if (memory.tag == .flash) end = @max(end, memory.offset + memory.length);
+    }
+    return end;
+}
+
+/// Eight rows. See "Geometry of the SAMD21" in docs/design/kv-store.md.
+const sector_size = 8 * flash.row_size;
+
+pub fn storage_problem(start: usize, end: usize, image_end: usize) ?[]const u8 {
+    if (start >= end) return "the storage region is empty";
+    if (start % sector_size != 0 or end % sector_size != 0) return "the storage region must start and end on multiples of 2 KiB";
+    if (end > flash.flash_size) return "the storage region ends beyond the flash";
+    if (start < image_end)
+        return "the storage region overlaps the flash of the image or its bootloader; end the target's flash region below it";
+    return null;
+}
+
+pub const InternalFlashOptions = struct {
+    /// What resets the chip before the supply is too low for the CPU.
+    supply_guard: enum {
+        /// BOD33, and `init` fails if its present setting does not do that.
+        brown_out_detector,
+        /// A supervisor on the reset pin, or another part of the board. `init` checks nothing.
+        elsewhere,
+    } = .brown_out_detector,
+};
+
+/// `Region` is `flash.Region`, or a model of it. `detector` has the `check` of brown_out.zig.
+pub fn InternalFlashOn(comptime Region: type, comptime region: Region, comptime detector: type) type {
+    return struct {
+        const Self = @This();
+
+        /// Without a default, so that only `init` makes a value.
+        options: InternalFlashOptions,
+
+        pub fn init(options: InternalFlashOptions) brown_out.CheckError!Self {
+            if (options.supply_guard == .brown_out_detector) try detector.check();
+            return .{ .options = options };
+        }
+
+        pub const Error = error{TransferTooLarge} || flash.Error;
+        /// A whole page. The data sheet allows eight writes to a row between erases (DS 37.12), but only four on parts for
+        /// 105 °C (DS 38.7). The store needs more than four after a cut.
+        pub const write_size = flash.page_size;
+        pub const read_size = @sizeOf(u32);
+        pub const erase_size = sector_size;
+        const max_transfer = 256;
+
+        pub fn read(_: Self, offset: u32, dest: []u8) Error!void {
+            const address = try transfer(offset, dest.len, read_size);
+            for (0..dest.len / read_size) |i| {
+                const word = try region.read_word(address + i * read_size);
+                std.mem.writeInt(u32, dest[i * read_size ..][0..read_size], word, .little);
+            }
+        }
+
+        pub fn write(_: Self, offset: u32, bytes: []const u8) Error!void {
+            const address = try transfer(offset, bytes.len, write_size);
+            for (0..bytes.len / write_size) |i| {
+                const start = i * write_size;
+                try region.program_page_over(address + start, bytes[start..][0..write_size]);
+            }
+        }
+
+        /// Interrupts that are due run between the rows.
+        pub fn erase(_: Self, offset: u32) Error!void {
+            const address = try checked(offset, erase_size, erase_size);
+            for (0..erase_size / flash.row_size) |i| try region.erase_row(address + i * flash.row_size);
+        }
+
+        fn transfer(offset: u32, len: usize, unit: usize) Error!usize {
+            if (len > max_transfer) return error.TransferTooLarge;
+            return checked(offset, len, unit);
+        }
+
+        fn checked(offset: u32, len: usize, unit: usize) Error!usize {
+            const size = region.end - region.start;
+            if (offset > size or len > size - offset) return error.OutOfRegion;
+            if (offset % unit != 0 or len % unit != 0) return error.Unaligned;
+            return region.start + offset;
+        }
+    };
+}

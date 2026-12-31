@@ -9,6 +9,7 @@ test {
     _ = @import("brown_out_tests.zig");
     _ = @import("ticks.zig");
     _ = @import("flash.zig");
+    _ = @import("flash_tests.zig");
     _ = @import("gpio_pad.zig");
     _ = @import("events.zig");
     _ = @import("dmac_rules.zig");

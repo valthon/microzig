@@ -1,6 +1,6 @@
 # Key-value flash store
 
-Covers: drivers/src/kv_store.zig, drivers/src/kv_store_v1.zig, drivers/src/kv_store_test.zig, drivers/src/root.zig, port/raspberrypi/rp2xxx/src/hal/drivers.zig, port/nordic/nrf5x/src/hal/drivers.zig, port/espressif/esp/src/hal/drivers.zig, port/silabs/efr32/src/hal/flash.zig
+Covers: drivers/src/kv_store.zig, drivers/src/kv_store_v1.zig, drivers/src/kv_store_test.zig, drivers/src/root.zig, port/raspberrypi/rp2xxx/src/hal/drivers.zig, port/nordic/nrf5x/src/hal/drivers.zig, port/espressif/esp/src/hal/drivers.zig, port/silabs/efr32/src/hal/flash.zig, port/microchip/samd21/src/hal/drivers.zig
 
 ## Purpose
 
@@ -43,6 +43,7 @@ fail to open.
 | `port/nordic/nrf5x/src/hal/drivers.zig:QspiFlash` | borrowed `*hal.qspi.QSPI` | 4 | 4 | 4096 |
 | `port/espressif/esp/src/hal/drivers.zig:Flash` | `hal.flash.DataRegion` | 4 | 4 | 4096 |
 | `port/silabs/efr32/src/hal/flash.zig:KvFlash` | MSC, one word per double-word ([packing](efr32mg24-peripherals.md#packing-and-recovery)) | 4 | 4 | 4096 (one 8 KiB page) |
+| `port/microchip/samd21/src/hal/drivers.zig:InternalFlash` | `hal.flash.Region` (whole pages, eight rows a sector: [geometry](#geometry-of-the-samd21)) | 64 | 4 | 2048 |
 
   `examples/espressif/esp/src/zigbee_node_example.zig` and `zigbee_api_selftest_board.zig` each
   define their own adapter over `hal.flash.DataRegion`, with the ESP geometry above.
@@ -473,7 +474,7 @@ Outside the fault model, so not protected:
   NVMC electrical specification), the EFR32MG24 two per double-word (RM §6.3.12). One cut stays within
   both, but for the two cases of the upgrade under [Costs](#costs): there a unit of a version 1 sector
   can get a third one or more before that sector is erased. The SAMD21 allows eight per row of four
-  pages, which two cuts do not exceed in a store that version 2 wrote. The W25Q16JV programs "previously
+  pages, which two cuts do not exceed: [below](#geometry-of-the-samd21). The W25Q16JV programs "previously
   erased" locations only (Rev H, Page Program 02h), which holds as far as a read can tell, except for
   confirm, the void slot and the zeros of the upgrade, after a cut.
 - **A foreign marker by chance.** Two cuts in the first open of a region without a store can, with units of
@@ -486,6 +487,60 @@ Outside the fault model, so not protected:
   sectors, writes while the supply is out of range, and a CRC collision in random data. Brown-out
   detection that stops writes in time is the hardware's part.
 
+### Geometry of the SAMD21
+
+The flash of the ATSAMD21G18A has rows of 256 bytes, the unit of an erase, and pages of 64 bytes, the unit of a write
+(DS 22.6.2). "DS" is the SAM D21/DA1 data sheet DS40001882L.
+
+**The write unit is a whole page.** A row takes at most eight writes between erases (DS 37.12, note to Table 37-42; the
+same in 39.7, 40 and 41). A finished operation of the store writes each unit once. Without a finished change between them,
+each cut adds at most one write to a row, for the repair:
+
+| `write_size` | Writes to a row without a cut | With one cut | With two in a row |
+| --- | --- | --- | --- |
+| 16 | 16, over the limit | | |
+| 32 | 8 | 9, over the limit | |
+| 64 | 4 | 5 | 6 |
+
+Four cuts in a row reach the limit, and a fifth would go over it. The store covers two.
+
+- **Parts for 105 °C allow four writes** (DS 38.7). The store stays within that as long as no operation is cut. A repair
+  after a cut goes over it. Nothing checks the grade of the part, because the device ID does not tell it. Do not use the store on such a
+  part if a loss of power during a change is to be expected.
+- **The repair writes over pages that are not erased.** DS 22.6.4.3 asks for an erased row first. The store does not rely
+  on what such a write leaves. That the write itself does no harm was measured, on one board.
+
+**A sector is eight rows.** The contract asks for one `erase_size`, and any power of two from a row up would be correct:
+
+| `erase_size` | Smallest store for a value of 384 bytes | Values of 384 or of 64 bytes in 4 KiB of flash | In 8 KiB | Longest erase |
+| --- | --- | --- | --- | --- |
+| 512 | none | none | none | 12 ms |
+| 1024 | 4 KiB | 1 or 12 | 3 or 28 | 24 ms |
+| 2048 | 4 KiB | 2 or 12 | 8 or 36 | 48 ms |
+| 4096 | 8 KiB | none, it is a single sector | 7 or 28 | 96 ms |
+
+The numbers of values are for one-byte keys and the largest `max_value_len` of the two, 384 or 64. 384 bytes are the bond
+table of the consumer trace. The marker and the slots take a row of each sector, and each sector but the reserved one also
+keeps room for the largest item. Small sectors therefore lose much of the flash to marker and slots, and large ones lose
+it to the reserved sector. Two KiB holds the most values of either size in 4 and in 8 KiB. The price is that small values
+need 4 KiB at least, where sectors of 1 KiB would allow a store of 2 KiB, and twice the time of an erase.
+
+- **An erase cut between two rows** leaves some rows erased and the others as they were, and only the row at which it was
+  cut has undecided bits. That is a mix within one sector, so it is inside the fault model.
+- **Interrupts are masked for one row or page at a time**, up to 6 ms, not for the whole sector. The CPU cannot fetch
+  from flash meanwhile in any case (DS 22.6.4.1).
+- **A region that is wrong does not compile.** `InternalFlash` takes its region at comptime. The region starts and ends on
+  a sector, ends within the flash, and starts at or above the end of the flash that the target gives to the linker. A
+  bootloader lies below the image, so the last rule covers both. See
+  [Storage above the image](samd21.md#storage-above-the-image).
+- **A supply that is too low for the CPU has to end in a reset.** The reset state of the chip does not do that at 48 MHz.
+  `InternalFlash.init` therefore returns an error if the brown-out detector is off, resets nothing, or acts too late for the
+  present clock and wait states. `hal.brown_out.set` gives it a level that does, and an image calls it first, at each start:
+  see [Supply](samd21.md#supply). A board with another guard of its supply says so with `.supply_guard = .elsewhere`. The
+  backend has no default value, so a store cannot start without either.
+- **There is no store of version 1 on this chip.** The store has no option to leave out the upgrade, so its code is in the
+  image all the same.
+
 ### Timing and endurance
 
 | Quantity | Value | Source | Used in |
@@ -496,13 +551,17 @@ Outside the fault model, so not protected:
 | W25Q16JV page program | 0.4 ms typ, 3 ms max | W25Q16JV Rev H §9.6 | rp2xxx `Flash.write` |
 | W25Q16JV 4 KiB sector erase | 45 ms typ, 400 ms max | W25Q16JV Rev H §9.6 | rp2xxx compaction |
 | W25Q16JV endurance | 100,000 program-erase cycles per sector | W25Q16JV Rev H §2 | ring size |
+| SAMD21 page write | 2.5 ms max | DS40001882L Tables 37-45 and 37-46, for all device variants | `InternalFlash.write` |
+| SAMD21 row erase | 6 ms max, so 48 ms for a sector | DS40001882L Tables 37-45 and 37-46 | compaction |
+| SAMD21 endurance | 25,000 cycles per row min, 150,000 typ; 10,000 min in the AEC-Q100 parts of device variant A | DS40001882L Tables 37-43 and 40-39 | ring size |
 
 The worst-case `fetch` scans headers and keys linearly in the item count, starting at the newest sector.
 It validates matching items and reads the selected value. Compaction, `visit` and the sum of live bytes
 use the table of [compact](#phases) for one sector at a time, and scan the newer sectors once per pass
 to discard what they replace. Their reads scale with the item count times the sectors in the log, times
 the passes for a sector with more keys than the table holds. `remove_where` walks the same way, and
-starts again if an append compacts, because that may move records it has yet to visit. Other boards'
+starts again if an append compacts, because that may move records it has yet to visit. On the SAMD21 a
+compaction that fills its new sector takes up to 48 ms for the erase and 80 ms for the 32 pages. Other boards'
 parts (Pico 2 W, ESP modules, the XIAO nRF52840's P25Q16H) need their own rows before their backends
 claim numbers.
 
@@ -620,6 +679,16 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
   programs of erased pages and complete row erases read steadily. Row erases cut at many moments showed
   the order described under Invariants, and left the rows beside them alone. A second page program
   settled the bits that it turned to zero and no others. The other parts are not measured.
+- The host tests of the SAMD21 adapter run the store on the port's flash driver over a model of NVMCTRL. The model has the
+  order of a cut erase and the undecided bits as they were measured, and one command in each critical section. It counts
+  the writes to each row since its last complete erase, and more than eight fail the test. The tests cut every page write
+  and every row erase of a sequence that wraps the ring, and for each of these cuts every one of the open after it, with
+  undecided bits that read by chance at each read. A long random run does many changes with up to two cuts in each, never
+  puts the flash back, and compares all values after each cut. Longer chains of cuts show the one write that each of them
+  can add to a row. The writer of version 1 fails on the same model. `InternalFlash.init` is tested with a detector that
+  guards the flash, one that does not, and with the option for another guard.
+- **A real loss of power is not tested on the SAMD21.** The supply then falls while the chip still works on the flash,
+  and nothing here shows what that leaves. See [Supply](samd21.md#supply).
 - Limits of these tests: three cuts in a row do lose values, and the additions named under
   [Limits](#limits) were tried in simulation only. In the runs from version 1, that version's own opens
   after a cut see steady bits, because with changing ones it loses values itself. Where a bit still

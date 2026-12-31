@@ -322,7 +322,7 @@ With `time_base = .none`, the `time` functions are compile errors that name the 
 | OSC8M start | 3.3 µs maximum | DS Table 37-57 |
 | Interrupts masked | under 262 ms | SysTick period |
 | Flash page program, row erase | 2.5 ms, 6 ms maximum; code running from flash stalls | DS Table 37-45 |
-| Page programs per row between erases | 8 | DS 37.12, note to Table 37-42 |
+| Page programs per row between erases | 8; 4 on parts for 105 °C | DS 37.12, note to Table 37-42; DS 38.7 |
 | Start of the brown-out detector | 2.2 µs typical | DS Table 37-23 |
 
 ### Spec rules
@@ -411,6 +411,15 @@ The value `0x87EEB07C` there makes every reset stay in the bootloader.
 A bare-chip target keeps the whole flash, leaves out the same RAM and produces an ELF for a debug probe. The board
 target produces a UF2 file for family `SAMD21`.
 
+### Storage above the image
+
+A program that keeps data in the internal flash takes it from the end, and the linker must leave it out. A target
+derived from the board's does that: end its flash region where the storage starts, as `with_reserved_memory` in
+`examples/microchip/samd21/build.zig` does for the self-tests. An image that grows into the storage then fails to link.
+`hal.drivers.InternalFlash` compares its region with that end at comptime. A region that starts lower, in the image or
+the bootloader, does not compile, and neither does one that ends beyond the flash. A UF2 file that covers only the
+image leaves the storage as it is, since the bootloader erases only the rows in the file.
+
 The bootloader's drive holds `CURRENT.UF2`, a copy of the whole flash from 0 to `0x40000`. An
 image can therefore leave a result in flash and have it read back without a debug probe.
 `startup_self_test` does this with the last row, which its linker script leaves out of flash.
@@ -492,6 +501,9 @@ need 1.62 V.
 samples only, has no reset as its action, or acts too late. It is for a driver that writes flash. It says nothing about the
 supply itself: `set` has looked at that.
 
+The driver of the [key-value store](kv-store.md#geometry-of-the-samd21) calls `check` when it starts. A detector that acts
+during a flash operation cuts it, and the store recovers from such a cut.
+
 ## Peripherals the board needs
 
 | Device on the board | Pins | Peripheral |
@@ -540,6 +552,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/rtc.zig` ([RTC](samd21-low-power.md#rtc)) | a program that needs the date across resets, or an alarm | a USB host for `calibrate` |
 | `hal/power.zig` ([low power](samd21-low-power.md)) | a program that waits for interrupts or for a time | `hal/rtc.zig` for a sleep until a time |
 | `hal/brown_out.zig` ([Supply](#supply)) | a program that writes flash | nothing |
+| `InternalFlash` in `hal/drivers.zig` ([key-value store](kv-store.md#geometry-of-the-samd21)) | settings that outlive a loss of power | `hal/flash.zig`, and `hal/brown_out.zig` or another guard of the supply |
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
@@ -685,8 +698,7 @@ self-test (`spi_flash_self_test`, record magic `FL21`) prefers the last blank se
 
 - [Interrupt handling](interrupts.md): the SysTick handler is a HAL default interrupt.
 - [Base driver interfaces](base-interfaces.md): the GPIO and clock adapters.
-- [Key-value flash store](kv-store.md): `hal.flash` is shaped to become a backend. A 64-byte write
-  unit keeps the store within eight programs per row.
+- [Key-value flash store](kv-store.md): `InternalFlash` in `hal/drivers.zig` is its backend for the internal flash.
 
 ## Open questions
 

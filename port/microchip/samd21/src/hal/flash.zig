@@ -21,7 +21,7 @@ pub const Region = RegionOn(Registers);
 
 /// Absolute byte addresses in [start, end). The caller reserves the region
 /// outside firmware and bootloader storage, and owns the row erase policy.
-/// Program each page at most once between erases.
+/// A row takes at most eight page writes between erases (DS 37.12), and only four on parts for 105 °C (DS 38.7).
 ///
 /// `Io` makes the register and flash accesses, so that host tests can run this on a model of NVMCTRL.
 pub fn RegionOn(comptime Io: type) type {
@@ -54,6 +54,17 @@ pub fn RegionOn(comptime Io: type) type {
                 const expected: u32 = @bitCast(data[i * 4 ..][0..4].*);
                 if (Io.read_word(address + i * 4) != expected) return error.VerifyFailed;
             }
+        }
+
+        /// Programs one full page over whatever it reads, without reading it back. A bit that is 0 stays 0. DS 22.6.4.3
+        /// asks for an erased row, so this is for repairs after an interrupted write: docs/design/kv-store.md, "Geometry
+        /// of the SAMD21".
+        pub fn program_page_over(region: Self, address: usize, data: *const [page_size]u8) Error!void {
+            try region.check(address, page_size);
+            const cs = Io.enter_critical_section();
+            defer cs.leave();
+            try wait_ready();
+            try write_page(address, data);
         }
 
         pub fn erase_row(region: Self, address: usize) Error!void {

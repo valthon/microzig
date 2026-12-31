@@ -585,6 +585,8 @@ the board's regulated supply could reach, and before it lets the detector reset 
 - `hal.brown_out.set` sets the level, with a reset as the action, and the test reads it back. The load goes on, and no
   reset may come.
 - `hal.brown_out.check` has to refuse a level that is too low, a detector without an action and one that is off.
+  The flash driver of a settings store has to refuse the same, unless the program says that the supply is guarded
+  elsewhere.
 - After a system reset request the level has to be the delivered one again. The test sets it once more, sleeps in standby a
   number of times, in which the detector is off, and lets the watchdog reset the chip. After that the level has to be the
   delivered one, too.
@@ -1616,6 +1618,7 @@ an idle for another reason, all reasons that they gave as the bits of `power.Hol
 
 The errors are 0 none, 1 `SupplyTooLow`, 2 `Timeout`, 3 `BrownOutDetectorOff`, 4 `BrownOutWithoutReset`,
 5 `BrownOutLevelTooLow`, 6 one of another driver, and 7 `NotRestored`.
+Error 8 means that the flash driver of a settings store does not say the same as `check`.
 
 | Bit | Check |
 | --- | --- |
