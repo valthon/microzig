@@ -8,6 +8,7 @@ pub const lp_core = unported("lp_core", if (compatibility.chip == .esp32_c6) @im
 pub const lp_companion_enabled = @import("hal/lp_companion_config.zig").enabled;
 pub const lp_companion = if (compatibility.has_clic) clic_unported("lp_companion") else if (lp_companion_enabled) @import("hal/lp_companion_hp.zig").Api else void;
 
+pub const brownout = @import("hal/brownout.zig");
 pub const cache = if (is_s31) clic_unported("cache") else @import("hal/cache.zig");
 pub const sdmmc = if (is_p4) @import("hal/sdmmc.zig") else void;
 pub const emac = if (is_p4) @import("hal/emac.zig") else void;
@@ -204,6 +205,8 @@ pub const HAL_Options = struct {
     /// On C6 and H2, disable retained EXT1 selection and release its pad holds at startup.
     /// Disable when the application manages retained wake pads itself.
     release_ext1_holds_at_startup: bool = true,
+    /// Brown-out detector setting applied at startup. See `hal.brownout`.
+    brownout: brownout.Mode = .default,
     lp_companion_descriptor: ?@import("hal/lp_companion_abi.zig").Descriptor = null,
     lp_companion_image: []const u8 = &.{},
 };
@@ -221,12 +224,14 @@ pub fn init_sequence(clock_cfg: clocks.Config) void {
     if (is_s31) {
         system.require_primary_init();
         system.init(clock_cfg);
+        brownout.init_at_startup();
         if (microzig.options.hal.multicore.enable or microzig.options.hal.rtos.enable) time.init();
         if (microzig.options.hal.rtos.enable) rtos.init();
         return;
     }
     if (compatibility.chip == .esp32_p4) {
         system.init(clock_cfg);
+        brownout.init_at_startup();
         return;
     }
     if (comptime lp_companion_enabled) {
@@ -245,6 +250,8 @@ pub fn init_sequence(clock_cfg: clocks.Config) void {
         sleep.startup(microzig.options.hal.release_ext1_holds_at_startup);
 
     time.init();
+
+    brownout.init_at_startup();
 
     if (comptime compatibility.chip == .esp32_c6 and microzig.options.hal.release_ext1_holds_at_startup)
         clocks.sleep.release_ext1_holds_at_startup();

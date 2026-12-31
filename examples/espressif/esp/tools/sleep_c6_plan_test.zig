@@ -180,6 +180,9 @@ pub const hal = struct {
     pub const time = struct {
         pub fn init() void {}
     };
+    pub const brownout = struct {
+        pub fn init_at_startup() void {}
+    };
     pub const wdt = struct {};
     pub const rtos = struct {};
     pub const usb_serial_jtag = struct {

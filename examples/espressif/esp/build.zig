@@ -1620,6 +1620,7 @@ pub fn build(b: *std.Build) void {
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_shared_regs", .file = "src/selftest_shared_regs.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "debug_attach_probe", .file = "src/debug_attach_probe.zig" },
         .{ .name = "selftest_temperature", .file = "src/selftest_temperature.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_brownout", .file = "src/selftest_brownout.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2, .esp32_s31, .esp32_p4 } },
         .{ .name = "selftest_rng", .file = "src/selftest_rng.zig", .chips = &.{ .esp32_c6, .esp32_h2 } },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_timers", .file = "src/selftest_timers.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_rwdt", .file = "src/selftest_rwdt.zig", .features = .{ .flashless = false } },

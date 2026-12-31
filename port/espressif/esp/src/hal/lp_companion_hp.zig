@@ -107,6 +107,7 @@ pub fn init_sequence(clock: microzig.hal.clocks.Config) void {
         clock.apply();
         @import("system/esp32_c6.zig").init_companion_hp();
         time.init();
+        microzig.hal.brownout.init_at_startup();
         if (comptime config.hp_bench and config.bench_has("skip_lp_startup")) {
             if (@import("root").lp_companion_bench.skip_lp_startup()) {
                 phase = .unknown;

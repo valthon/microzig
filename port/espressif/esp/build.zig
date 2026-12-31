@@ -896,6 +896,13 @@ pub fn build(b: *std.Build) void {
         }),
     })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "brownout",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/brownout.zig"),
+            .target = b.graph.host,
+        }),
+    })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "check-stack-depth",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/check_stack_depth.zig"),
