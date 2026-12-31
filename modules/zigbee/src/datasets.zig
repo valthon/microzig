@@ -1,5 +1,4 @@
 //! Dataset keys and dense positions over a private log-structured store.
-const std = @import("std");
 const kv = @import("drivers").kv_store;
 const Dataset = @import("owner.zig").Dataset;
 
@@ -38,14 +37,7 @@ pub const end_device_limits: Limits = limits: {
 };
 
 pub fn Store(comptime FlashHandle: type, comptime sector_count: usize, comptime limits: Limits) type {
-    const Backend = switch (@typeInfo(FlashHandle)) {
-        .pointer => |info| info.child,
-        else => FlashHandle,
-    };
     const geometry = comptime blk: {
-        const write = Backend.write_size;
-        const header = std.mem.alignForward(usize, 16, write);
-        var live: usize = 0;
         var max_value: usize = 0;
         var slots: usize = 0;
         var offsets: [limits.len]usize = undefined;
@@ -53,18 +45,18 @@ pub fn Store(comptime FlashHandle: type, comptime sector_count: usize, comptime 
             offset.* = slots;
             if (limit.count == 0) continue;
             slots += limit.count;
-            const record = @as(usize, limit.bytes) + 1;
-            max_value = @max(max_value, record);
-            live += limit.count * (header + std.mem.alignForward(usize, @sizeOf(Key) + record + 1, write));
+            max_value = @max(max_value, @as(usize, limit.bytes) + 1);
         }
-        const max_stride = header + std.mem.alignForward(usize, @sizeOf(Key) + max_value + 1, write);
-        const reserved = header + write + max_stride;
-        if (sector_count < 2 or reserved >= Backend.erase_size or
-            (sector_count - 1) * (Backend.erase_size - reserved) < live)
+        const options: kv.Options = .{ .sector_count = sector_count, .max_value_len = max_value };
+        var live: usize = 0;
+        for (limits) |limit| {
+            if (limit.count != 0) live += limit.count * kv.value_size(FlashHandle, Key, options, @as(usize, limit.bytes) + 1);
+        }
+        if (live > kv.capacity(FlashHandle, Key, options))
             @compileError("Zigbee datasets exceed the configured flash geometry");
-        break :blk .{ .slots = slots, .max_value = max_value, .offsets = offsets };
+        break :blk .{ .slots = slots, .max_value = max_value, .offsets = offsets, .options = options };
     };
-    const Storage = kv.Store(FlashHandle, Key, .{ .sector_count = sector_count, .max_value_len = geometry.max_value });
+    const Storage = kv.Store(FlashHandle, Key, geometry.options);
 
     return struct {
         const Self = @This();

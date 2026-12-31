@@ -311,7 +311,7 @@ ends within `sector_count - 1` compactions. Needing one more returns `Corrupt`. 
 that would reach the largest `seq`, before it writes; only `format` leads out of that.
 
 The comptime functions `capacity` and `value_size` give the bound and the size of a value for a backend,
-key and options.
+key and options. `store_options` and the dataset store use them for their size checks.
 
 `purge` leaves no superseded value and no value of a removed key in flash.
 
@@ -509,8 +509,11 @@ claim numbers.
 | --- | --- | --- |
 | BLE bonds for the nRF52840 host | no store in the tree yet | Would match `drivers/src/ble/smp_bond.zig:Nvs`: one key holds the 384-byte bond table; `load` is `fetch` (`null` is an empty table); `save` and `remove` store the edited table, then `purge` in place of NVS purge mode. The store reopens itself after a flash error, so `StorageFailed` is transient. |
 | Settings on RP2xxx and ESP | the `kv_store_reset` examples | `fetch_as` and `store_as` of fixed-size records, on ESP in a dedicated data partition |
-| Thread settings | `modules/openthread/src/settings.zig` | one store per node, sized by `store_options` |
-| Zigbee datasets | `modules/zigbee/src/datasets.zig` | rebuild the dense slot index with `visit` and match the dataset key with `remove_where` |
+| Thread settings | `modules/openthread/src/settings.zig`, used by `openthread_cli` on ESP32-C6, ESP32-H2, nRF52840 (`QspiFlash`) and EFR32MG24, and by `thread_ble_commissioning` and `bench_openthread_wifi` on ESP | one store per node, sized by `store_options` |
+| Zigbee datasets | `modules/zigbee/src/datasets.zig`, used by the Zigbee examples on ESP32-C6 and ESP32-H2 | rebuild the dense slot index with `visit` and match the dataset key with `remove_where` |
+
+Both size checks count every key at its greatest length. A version 1 store of either consumer holds no
+more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
 
 `store` keeps no reference to caller buffers.
 

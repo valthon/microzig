@@ -179,7 +179,7 @@ pub fn build(b: *std.Build) void {
                 .role = if (rcp) "rcp" else @tagName(role),
                 .cli = cli,
                 .commissioner = cli and role == .ftd,
-                // Four KvFlash sectors hold at most 41 maximum-size records.
+                // Four KvFlash sectors hold at most 42 maximum-size records.
                 .max_children = @as(u16, 7),
             }) catch return;
             firmware.add_app_import("openthread", ot.module("openthread"), .{ .depend_on_microzig = true });
