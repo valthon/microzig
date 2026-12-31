@@ -39,10 +39,6 @@ const scratch = 4 * 1024 * 1024 - store_size - Flash.erase_size;
 /// rest of the invocation is dropped rather than continued on another.
 var log_owner: union(enum) { pending, pinned: cdc_write.Identity } = .pending;
 
-fn now_us() u64 {
-    return hal.time.get_time_since_boot().to_us();
-}
-
 const Board = struct {
     pub const WatchdogError = error{};
     // Let XIP flash become readable before resetting into the boot ROM.
@@ -59,6 +55,10 @@ const Board = struct {
     }
     pub const region_count = 1;
 
+    pub fn now_us() u64 {
+        return hal.time.get_time_since_boot().to_us();
+    }
+
     pub fn seed() error{}!u32 {
         var rng = hal.rand.Ascon.init();
         return rng.random().int(u32);
@@ -66,6 +66,7 @@ const Board = struct {
 
     pub fn exercise(session: anytype, flash: Flash) !void {
         try session.exercise(Board, flash, 0, "pico2_w");
+        try session.measure(Board, flash, 0, "pico2_w");
     }
 
     pub fn arm(delay_us: u32) WatchdogError!void {

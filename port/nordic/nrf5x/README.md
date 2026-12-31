@@ -168,6 +168,8 @@ and confirms the same compare leaves both pins high.
 
 The nRF52840 HAL accepts a caller-owned flash region and absolute byte
 addresses for word reads, programming erased words, and whole-page erase.
+`program_word` also programs over a word that does not read erased, and does
+not read it back.
 Every operation checks alignment and containment before touching flash.
 Reserve the writable region in the application layout. Page erase stalls
 flash execution and the HAL masks interrupts during each operation. Use it
@@ -465,35 +467,46 @@ sample decoding.
 In `examples/nordic/nrf5x`, build
 `zig build -Doptimize=ReleaseSmall -Dexample=kv_store_reset` and load
 `xiao_nrf52840_sense_kv_store_reset.uf2` on a XIAO nRF52840 Sense. One image
-tests internal flash first, then the external QSPI flash. Watch progress on
-native USB CDC and configure the monitor to reopen it after each watchdog
-reboot. A different image starts a fresh run after UF2. Send `uf2` followed
-by a newline over CDC to enter the UF2 bootloader. If CDC never connects
-after the report, the watchdog sends the board to UF2 for any verdict.
-After a no-host UF2 return, the same image repeats a saved verdict with a
-`REPLAY` marker.
-Live reports end with `SELFTEST kv_store_reset DONE`.
-Each repeated verdict includes the startup boot class, raw reset cause,
-journal state and image CRC match.
+tests internal flash first, then the external QSPI flash.
 
-For a USB-only rerun, send `rerun` followed by a newline over CDC while the
-verdict is repeating. The firmware erases the journal and reboots using the
-watchdog. When a UF2 reflash leaves the fallback watchdog running, the new
-image waits for it to expire before starting the short cut watchdog. The
-wait is bounded by the configured CRV timeout plus one second. Allow the
-fallback interval and any UF2 window to elapse. Feeding the watchdog
-reloads the existing timeout, which stays locked until a watchdog, pin or
-power-on reset (nRF52840 PS v1.11 §§5.3.6.8 and 6.36).
+The image writes no flash until the host sends a command, one per line over
+native USB CDC:
 
-Reserve internal flash addresses `[0xe9000, 0xec000)` and QSPI offsets
-`[0x1fc000, 0x1fe000)`. The internal journal covers both flash tests. These
-ranges follow the [XIAO linker and Adafruit bootloader layout](build.zig)
-and leave the storage self-test's scratch areas free. The image checks its
-internal flash bounds before hashing it. A pin reset or power cycle starts a
-fresh run after a finished journal. It records a failure if the same image
-has a pending cut. For an independent scratch journal erase with an SWD
-probe, run `nrfjprog --family NRF52 --erasepage 0xeb000` followed by
-`nrfjprog --family NRF52 --reset`. The fresh run formats both test stores.
+| Command | Effect |
+| --- | --- |
+| `ping` | `KV GUARD ready` with the last reset, which is also repeated every two seconds |
+| `hang` | Hangs with interrupts masked. The board has to come back in the UF2 bootloader |
+| `dump REGION` | Prints what the test overwrites in `internal` or `qspi`, with a CRC-32 |
+| `run` | Starts the test from nothing |
+| `put REGION OFFSET HEX` | Stages 128 bytes in RAM. The offset is hexadecimal |
+| `commit REGION CRC32` | Writes the staged region where it differs, if all of it arrived with this CRC-32, and reads it back |
+| `uf2` | Enters the UF2 bootloader by the watchdog, so that none runs under the application that follows |
+
+Send `hang` first. Only a board that comes back from it gets back from every
+hang of the test without a hand on the reset button. Then save both regions
+with `dump`, and write them back with `put` and `commit` after the test. To
+save the application too, copy `CURRENT.UF2` from the bootloader's drive
+before the test image is loaded.
+
+Reopen the port after each watchdog reset of the test. It ends with
+`SELFTEST kv_store_reset`, repeated with the report until the next command.
+If no command comes for a minute, the board returns to its bootloader. So
+does a panic, a fault, a boot that takes two minutes and any hang, within the
+six seconds of the watchdog. A run that stops there without a verdict has
+failed.
+
+One watchdog, started before the HAL, makes the planned cuts and ends the
+hangs. [`kv_store_reset_guard.zig`](../../../examples/nordic/nrf5x/src/kv_store_reset_guard.zig)
+has the table of what a boot does, how a planned reset is told from an
+unplanned one, and which cases are left. It needs a bootloader that knows the
+single-tap mode (Adafruit nRF52 bootloader 0.11.0). Under an older one an unplanned
+reset can start the image again, which then waits for a command.
+
+The test overwrites internal flash `[0xe9000, 0xec000)`, with the journal of
+both flash tests in the last page, and QSPI offsets `[0x1fc000, 0x1fe000)`.
+These ranges follow the [XIAO linker and Adafruit bootloader layout](build.zig)
+and leave the storage self-test's scratch areas free. The settings of an
+OpenThread example can be in them.
 
 ### Sense self-test
 

@@ -122,6 +122,17 @@ pub fn log(comptime fmt: []const u8, args: anytype) void {
     _ = console.write_all(&usb_device, &usb_controller, owner, bytes);
 }
 
+/// The terminal now, for a self-test with a command loop of its own.
+pub fn terminal() ?console.Identity {
+    return console.identity(&usb_device, &usb_controller);
+}
+
+/// What `owner` has sent, or nothing once it is no longer the terminal.
+pub fn receive(owner: console.Identity, buffer: []u8) usize {
+    const serial = console.serial_for(&usb_device, &usb_controller, owner) orelse return 0;
+    return serial.read(buffer);
+}
+
 /// Appends the DONE line, then serves the report over USB CDC forever.
 pub fn finish(suite: []const u8) noreturn {
     finish_with_rerun(suite, null);

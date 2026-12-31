@@ -7,7 +7,6 @@ pub const Error = error{
     Retired,
     Locked,
     Busy,
-    NotErased,
     Timeout,
     ControllerFault,
     VerifyFailed,
@@ -154,12 +153,14 @@ pub fn erase_page(io: anytype, address: usize, call: anytype, budget: u32, clean
     try issue(io, address, .erase, call, budget, cleanup);
 }
 
-/// Settles like `erase_page`, but only if there is something to program.
+/// Programs over whatever the words read, without reading them back. A one bit
+/// leaves its bit alone, so a word of ones is skipped. A double-word takes two
+/// programs between erases (RM §6.3.12). Settles like `erase_page`, but only if
+/// there is something to program.
 pub fn program_words(io: anytype, address: usize, data: []const u8, call: anytype, budget: u32, cleanup: u32) Error!void {
     for (0..data.len / 4) |index| {
         const target = address + 8 * index;
         if (io.page_locked(target)) return error.Locked;
-        if (io.mapped(target) != erased or io.mapped(target + 4) != erased) return error.NotErased;
     }
     var settled = false;
     for (0..data.len / 4) |index| {
@@ -169,7 +170,6 @@ pub fn program_words(io: anytype, address: usize, data: []const u8, call: anytyp
         if (!settled) try io.settle(call);
         settled = true;
         try issue(io, target, .{ .program = word }, call, budget, cleanup);
-        if (io.mapped(target) != word or io.mapped(target + 4) != erased) return error.VerifyFailed;
     }
 }
 

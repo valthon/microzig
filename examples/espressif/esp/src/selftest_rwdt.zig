@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const microzig = @import("microzig");
+const rtc_ticks = @import("rtc_ticks.zig").rtc_ticks;
 const hal = microzig.hal;
 const p = microzig.chip.peripherals;
 const is_h2 = hal.compatibility.chip == .esp32_h2;
@@ -57,15 +58,6 @@ fn report(passed: bool, reset_cause: u32, pending: bool, witness: u32) noreturn 
         });
         hal.time.sleep_ms(1000);
     }
-}
-
-fn rtc_ticks() u48 {
-    if (!is_h2) return hal.clocks.sleep.rtc_ticks();
-    // ESP-IDF v6.1.1 esp_hal_rtc_timer/esp32h2/include/hal/rtc_timer_ll.h:
-    // strobe UPDATE, then read the latched counter halves.
-    p.LP_TIMER.UPDATE.modify(.{ .MAIN_TIMER_UPDATE = 1 });
-    return (@as(u48, p.LP_TIMER.MAIN_BUF0_HIGH.read().MAIN_TIMER_BUF0_HIGH) << 32) |
-        p.LP_TIMER.MAIN_BUF0_LOW.read().MAIN_TIMER_BUF0_LOW;
 }
 
 pub fn main() void {

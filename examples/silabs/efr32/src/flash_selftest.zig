@@ -50,10 +50,11 @@ fn exercise(results: *frame.Results) !void {
     results.check("alternating word program", programmed, "mapped words", .{});
     results.check("upper halves", upper_erased, "erased", .{});
 
+    // The second of the two programs that a double-word allows (RM §6.3.12).
+    const again = if (scratch.write(0, std.mem.asBytes(&pattern[2]))) |_| true else |_| false;
+    const combined = storage.word(base) == pattern[0] & pattern[2] and storage.word(base + 4) == 0xffff_ffff;
+    results.check("program over a programmed word", again and combined, "only clears bits", .{});
     const zero: [4]u8 = @splat(0);
-    const dirty = if (scratch.write(0, &zero)) |_| false else |err| err == error.NotErased;
-    const dirty_unchanged = storage.word(base) == pattern[0] and storage.word(base + 4) == 0xffff_ffff;
-    results.check("dirty program rejected", dirty and dirty_unchanged, "target preserved", .{});
     const outside = if (scratch.write(Flash.erase_size, &zero)) |_| false else |err| err == error.OutOfRegion;
     results.check("out-of-region program rejected", outside and crc(base + page, base + 2 * page) == following, "target preserved", .{});
 

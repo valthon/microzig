@@ -85,7 +85,7 @@ const Model = struct {
 
 const Store = kv.Store(*Model, u8, .{ .sector_count = 2, .max_value_len = 4 });
 
-test "KV surfaces an invisible first-open program failure and retries the erased unit once" {
+test "KV surfaces an invisible first-open program failure and erases that sector before it is used" {
     var flash: Model = .{ .fail_next = true };
     var original: Store = .{};
     try std.testing.expectError(error.ControllerFault, original.init(&flash));
@@ -98,15 +98,17 @@ test "KV surfaces an invisible first-open program failure and retries the erased
     var after: Store = .{};
     try after.init(&flash);
     try std.testing.expectEqual(@as(?u32, 0x12345678), try after.fetch_as(1, u32));
-    try std.testing.expectEqual(@as(u8, 2), flash.attempts[failed / 8]);
-    try std.testing.expectEqual(@as(usize, 0), flash.erases);
+    try std.testing.expectEqual(@as(u8, 1), flash.attempts[failed / 8]);
+    // One erase for each of the two opens that began the sector.
+    try std.testing.expectEqual(@as(usize, 2), flash.erases);
 }
 
-test "KV surfaces an invisible append-header program failure and retries the erased unit once" {
+test "KV surfaces an invisible append-header program failure and programs the erased unit once more" {
     var flash: Model = .{};
     var original: Store = .{};
     try original.init(&flash);
     try original.store_as(1, @as(u32, 0x11111111));
+    const erases = flash.erases;
     flash.fail_next = true;
     try std.testing.expectError(error.ControllerFault, original.store_as(1, @as(u32, 0x22222222)));
     const failed = flash.fault_target.?;
@@ -120,16 +122,17 @@ test "KV surfaces an invisible append-header program failure and retries the era
     try after.init(&flash);
     try std.testing.expectEqual(@as(?u32, 0x22222222), try after.fetch_as(1, u32));
     try std.testing.expectEqual(@as(u8, 2), flash.attempts[failed / 8]);
-    try std.testing.expectEqual(@as(usize, 0), flash.erases);
+    try std.testing.expectEqual(erases, flash.erases);
 }
 
-test "packing skips all-ones and leaves the upper half erased" {
+test "packing programs over any word, skips all-ones and leaves the upper half erased" {
     var flash: Model = .{};
     try flash.write(0, &.{ 0xff, 0xff, 0xff, 0xff, 0x78, 0x56, 0x34, 0x12 });
     try std.testing.expectEqualSlices(u32, &.{ sequence.erased, sequence.erased, 0x12345678, sequence.erased }, flash.words[0..4]);
     try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, flash.attempts[0..2]);
-    try std.testing.expectError(error.NotErased, flash.write(0, &.{ 1, 2, 3, 4, 1, 2, 3, 4 }));
-    try std.testing.expectEqual(@as(u8, 0), flash.attempts[0]);
+    try flash.write(0, &.{ 0xff, 0xff, 0xff, 0xff, 0x0f, 0x0f, 0x0f, 0x0f });
+    try std.testing.expectEqualSlices(u32, &.{ sequence.erased, sequence.erased, 0x0204_0608, sequence.erased }, flash.words[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 2 }, flash.attempts[0..2]);
 }
 
 test "MSC starts each word with its own budget and caps it at the caller deadline" {
@@ -174,8 +177,6 @@ test "a job is waited for before the first flash command, without a limit if the
     // Nothing to program.
     const ones: [8]u8 = @splat(0xff);
     try sequence.program_words(&flash, 0, &ones, @as(?Model.Deadline, null), 10, 0);
-    flash.words[2] = 7;
-    try std.testing.expectError(error.NotErased, sequence.program_words(&flash, 0, &@as([8]u8, @splat(0)), @as(?Model.Deadline, null), 10, 0));
     try std.testing.expectEqual(@as(usize, 0), flash.settles);
 }
 

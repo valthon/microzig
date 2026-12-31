@@ -46,14 +46,22 @@ pub const Region = struct {
         const word = word_at(address);
         if (word.* != erased_word) return error.NotErased;
         if (value == erased_word) return;
-
-        const pofcon = try suspend_power_fail_warning();
-        // PS §4.3.1 and §4.3.7. Wait for NVMC before changing mode and after programming.
-        regs.CONFIG.write(.{ .WEN = .Wen });
-        try wait_ready();
-        word.* = value;
-        try restore_power_fail_warning(pofcon);
+        try program(word, value);
         if (word.* != value) return error.VerifyFailed;
+    }
+
+    /// Program one word over whatever it reads, without reading it back. A one
+    /// bit in `value` leaves its bit alone. Stay within the writes per word
+    /// between erases that PS v1.11 allows (nWRITE, §4.3.8).
+    pub fn program_word(region: Region, address: usize, value: u32) Error!void {
+        if (microzig.options.hal.ble)
+            @compileError("hal.nvmc.Region.program_word is unavailable with hal.ble");
+        try region.check(address, @sizeOf(u32));
+        if (value == erased_word) return;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        try wait_ready();
+        try program(word_at(address), value);
     }
 
     /// Erase and verify one whole page contained in the region.
@@ -83,6 +91,16 @@ pub const Region = struct {
         if (address % size != 0) return error.Unaligned;
     }
 };
+
+// The caller masks interrupts and has waited for NVMC.
+fn program(word: *allowzero volatile u32, value: u32) Error!void {
+    const pofcon = try suspend_power_fail_warning();
+    // PS §4.3.1 and §4.3.7. Wait for NVMC before changing mode and after programming.
+    regs.CONFIG.write(.{ .WEN = .Wen });
+    try wait_ready();
+    word.* = value;
+    try restore_power_fail_warning(pofcon);
+}
 
 // Anomaly 242: refuse pending POFWARN and mask the comparator for the write
 // or erase. Leave the event for its owner to acknowledge.

@@ -29,26 +29,13 @@ pub const Config = struct {
 /// additional single-valued key, and every slot of each multi-valued key.
 /// An application must account for all of its additional keys in config.
 pub fn store_options(comptime Flash: type, comptime sector_count: usize, comptime config: Config) kv_store.Options {
-    const Backend = switch (@typeInfo(Flash)) {
-        .pointer => |pointer| pointer.child,
-        else => Flash,
-    };
-    const write_size = Backend.write_size;
-    const erase_size = Backend.erase_size;
+    const result: kv_store.Options = .{ .sector_count = sector_count, .max_value_len = max_value_len };
     const keys = comptime multi_keys(config);
-
-    // Match kv_store.Store's on-flash layout and live-byte bound. The driver
-    // keeps a spare sector and reserves one maximum-stride append per data sector.
-    const header_stride = std.mem.alignForward(usize, 16, write_size);
-    const items_start = header_stride + write_size;
-    const stride = header_stride + std.mem.alignForward(usize, @sizeOf(Key) + max_value_len + 1, write_size);
     const records = single_key_count + @as(comptime_int, config.additional_single_keys) +
         @as(comptime_int, keys.len) * config.max_children;
-    if (sector_count < 2 or erase_size < items_start + stride or
-        @as(comptime_int, sector_count - 1) * (erase_size - items_start - stride) < records * stride)
+    if (kv_store.capacity(Flash, Key, result) < records * @as(comptime_int, kv_store.value_size(Flash, Key, result, max_value_len)))
         @compileError("settings store geometry cannot reserve space for all configured settings");
-
-    return .{ .sector_count = sector_count, .max_value_len = max_value_len };
+    return result;
 }
 
 fn multi_keys(comptime config: Config) [default_multi_keys.len + config.additional_multi_keys.len]u16 {

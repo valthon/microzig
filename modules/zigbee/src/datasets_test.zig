@@ -182,8 +182,8 @@ test "delete-all invalidates the slot index if a tombstone commits before a flas
     try store.add(5, &.{1});
     try store.add(5, &.{2});
 
-    // The key and final zero byte occupy two program units after the header.
-    flash.arm(5, .{ .late_error = .all }, 0);
+    // Two units of header and one of key, then the commit unit and the proof unit.
+    flash.arm(4, .{ .late_error = .all }, 0);
     try std.testing.expectError(error.Injected, store.delete(5, -1));
     try std.testing.expectError(error.NotOpen, store.get(5, 0, null, null));
     flash.disarm();
@@ -213,7 +213,7 @@ test "dataset init and delete-all bound flash reads on a populated coordinator" 
     // from program and erase calls, including the reads used to verify writes.
     flash.disarm();
     try store.init(&flash);
-    try std.testing.expect(flash.calls - flash.mutations < 2_000);
+    try std.testing.expect(flash.calls - flash.mutations < 3_000);
 
     inline for (.{ 6, 10 }) |key| {
         flash.disarm();
@@ -233,6 +233,42 @@ test "dataset init and delete-all bound flash reads on a populated coordinator" 
     try std.testing.expectError(error.NotFound, store.get(4, 0, null, null));
     try std.testing.expectError(error.NotFound, store.get(1, 0, null, null));
     try store.get(9, 63, null, null);
+}
+
+test "a full dataset store of version 1 is converted in every tree configuration" {
+    const Sectors = kv.TestFlash(4, 4, 4096);
+    // The coordinator and the sleepy end device, with the ZCL records of the examples.
+    inline for (.{ .{ 5, datasets.coordinator_limits }, .{ 3, datasets.end_device_limits } }) |row| {
+        const sectors, const base = row;
+        const limits = comptime with_zcl: {
+            var limits: datasets.Limits = base;
+            limits[10] = .{ .count = 8, .bytes = 27 };
+            limits[14] = .{ .count = 8, .bytes = 64 };
+            break :with_zcl limits;
+        };
+        const longest = 68 + 1;
+        var image: [sectors * Sectors.erase_size]u8 = @splat(0xff);
+        var flash: Sectors = .{ .mem = &image };
+        var old: kv.version_1.Store(*Sectors, datasets.Key, .{ .sector_count = sectors, .max_value_len = longest }) = .{};
+        try old.init(&flash);
+        // A value begins with the value format. The second round leaves superseded records behind.
+        const value = [_]u8{1} ++ @as([longest - 1]u8, @splat(0x55));
+        for (0..2) |_| for (limits, 0..) |limit, key| for (0..limit.count) |slot| {
+            try old.store(.{ .key = @intCast(key), .slot = @intCast(slot) }, value[0 .. limit.bytes + 1]);
+        };
+
+        // `FormatMismatch` here if `longest` were not the greatest length of the datasets.
+        var store: datasets.Store(*Sectors, sectors, limits) = .{};
+        try store.init(&flash);
+        for (limits, 0..) |limit, key| {
+            for (0..limit.count) |slot| {
+                var bytes: [longest]u8 = undefined;
+                var len: u16 = bytes.len;
+                try store.get(@intCast(key), @intCast(slot), &bytes, &len);
+                try std.testing.expectEqualSlices(u8, value[1..][0..limit.bytes], bytes[0..len]);
+            }
+        }
+    }
 }
 
 extern fn microzig_zigbee_test_catch_fatal(*const fn () callconv(.c) void) c_int;

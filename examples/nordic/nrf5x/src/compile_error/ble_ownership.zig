@@ -86,6 +86,7 @@ pub fn main() void {
         .temp_init => hal.temp.init(),
         .temp_read => _ = hal.temp.read(deadline) catch unreachable,
         .nvmc_write => region.write_word(0, 0) catch unreachable,
+        .nvmc_program => region.program_word(0, 0) catch unreachable,
         .nvmc_erase => region.erase_page(0) catch unreachable,
         .hfxo_start => hal.clocks.hfxo.start(),
         .hfxo_stop => hal.clocks.hfxo.stop(),

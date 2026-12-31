@@ -440,8 +440,8 @@ An aligned empty transfer at the end is valid. (RM §§6.2, 6.3, 6.8 MSC_STATUS.
 | Phase | MSC sequence |
 | --- | --- |
 | Issue | From RAM with local IRQs masked, save the policy and lock, unlock, enable WREN with LPWRITE and IRQERASEABORT clear and clear stale terminal flags. Set ADDRB, check INVADDR/LOCKED and readiness for the command. Issue one ERASEPAGE or one WDATA followed by WRITEEND. |
-| Wait | Require BUSY and PENDING both clear on two observations, as in the SDK. Check terminal WRITE/ERASE and error status. Underflow at burst end can be normal for program if WRITE and readback confirm success. On failure or deadline issue ERASEABORT or WRITEEND as appropriate and wait within the separate cleanup budget. If flash is still unavailable, reset from RAM. |
-| Restore | Record the first failure even if bits landed. Clear WREN and restore policy/lock and cache coherency before restoring PRIMASK. Verify the word or full physical page by mapped reads, including unused halves after erase. |
+| Wait | Require BUSY and PENDING both clear on two observations, as in the SDK. Check terminal WRITE/ERASE and error status. Underflow at burst end can be normal for program if WRITE confirms success. On failure or deadline issue ERASEABORT or WRITEEND as appropriate and wait within the separate cleanup budget. If flash is still unavailable, reset from RAM. |
+| Restore | Record the first failure even if bits landed. Clear WREN and restore policy/lock and cache coherency before restoring PRIMASK. An erase then checks the full physical page by mapped reads, unused halves included. A program is not read back: the store does that, where it matters. |
 
 Flash instruction and data accesses stall the CPU for a mutation. The
 command and busy wait execute from RAM with interrupts masked for one
@@ -470,16 +470,16 @@ write_size = 4` and `erase_size = 4096` logical. Map aligned offset `n`
 to `base + 2*n` and an aligned logical erase to one 8192-byte page. Size
 regions in physical bytes, including test scratch and journal.
 
-Check that every target word reads erased and skip all-ones programs.
+A program goes over whatever the target words read, as the store's backend
+contract asks, and skips all-ones words.
 Surface a failed operation even if its target still reads erased or the
 mutation landed. The store reopens and interprets the flash just as after
-a cut. A still-erased unit may be programmed once more, including a first
-header word, a format marker or the final commit unit. This works for at
-most one invisible program attempt per unit per erase, whether it ended
-in a reported error or a reset. A second invisible attempt on the same
-unit exhausts the allowance even though readback still shows erased.
-Repeated invisible attempts per unit are outside the contract, as are
-unstable torn cells. ([KV fault model](kv-store.md), RM §6.3.12.)
+a cut. In a sector that it goes on using, it programs some units again
+that a cut or an error left behind, whatever they read. One cut or error
+leads to at most two programs of a double-word. Two of them before the
+page is erased again can make three, which exceeds the allowance even
+though readback may still show erased ([limits](kv-store.md#limits), RM
+§6.3.12).
 
 ### Radio coexistence
 
@@ -634,18 +634,21 @@ placement is checked in the linked image before running the flash tests.
   [retained reset state](efr32mg24.md).)
 
 - **Flash.** Erase scratch, program distinct alternating words and confirm
-  that upper halves remain erased. Require dirty and out-of-region writes to
-  fail without changing their targets. Then erase the known dirty page, check
+  that upper halves remain erased. Program one word a second time and require
+  that this only clears bits. Require an out-of-region write to fail without
+  changing its target. Then erase the known dirty page, check
   every byte and verify image and adjacent page sentinels. Exercise an
   injected invisible program failure in the KV backend trace on initial open
-  and at an append header. Return the error, reopen without erasing an
-  otherwise blank target, and verify that the retry issues one program and
-  persists the value. (RM §§6.3, 6.3.12, [KV fault model](kv-store.md).)
+  and at an append header. Return the error, reopen, and verify that the first
+  case erases the sector before it is used and the second programs the failed
+  double-word once more without an erase, and that both persist the value. (RM §§6.3, 6.3.12, [KV fault model](kv-store.md).)
 
 - **KV reset.** Use an image-bound journal and prove each planned watchdog cut
   reached the selected boundary. Replace and remove distinct keys through
-  compaction. Reboot after each cut at a program boundary or before erase and
-  require the workload's exact affected-key outcome at commit boundaries,
+  compaction. Reboot after each cut at a program boundary or before erase, and
+  repeat the workload with cuts inside erases and programs. Require that at
+  least one cut fell inside an erase, and report what each left. After every
+  cut require the workload's exact affected-key outcome at commit boundaries,
   old-or-new where allowed, and every unaffected key unchanged. Require a
   detached power cycle with a known committed key for the separate power-cycle
   result. A replayed verdict alone gives no new evidence of a cut. (See [KV
@@ -662,8 +665,9 @@ placement is checked in the linked image before running the flash tests.
 - What are the PWM pad timing limits under live update and the IADC errors
   with known low- and high-impedance sources?
 - What are watchdog synchronization and flash busy times at operating corners?
-  Measure abort and reset during erase on scratch pages and cut measured
+  Measure abort during erase on scratch pages, and cut measured
   supply during program and erase to check for unstable cells across cold boots.
+  A watchdog reset during either is [measured](kv-store.md#evidence).
 - What does RAIL deliver, drop or acknowledge when a callback is delayed by a
   full page erase? Compare over-the-air frames and ACK timing with RAIL events
   during a synchronous settings write that compacts the store.

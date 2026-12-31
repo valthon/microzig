@@ -94,7 +94,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP RAM placement check](esp-ram-placement.md) | linked-image check for flash references in code that runs with the flash cache off |
 | [ESP flash, partition table and NVS](esp-flash-nvs.md) | cache-safe flash access, image protection, ESP-IDF-compatible NVS and its power-loss order |
 | [ESP RSA accelerator](esp-rsa.md) | engine claim, interrupts enabled while it runs, who may stop its clock |
-| [Key-value flash store](kv-store.md) | power-loss-safe store on raw flash, flash backends per port |
+| [Key-value flash store](kv-store.md) | power-loss-safe store on raw flash, repair of undecided bits at open, conversion of version 1, flash backends per port |
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |
 | [ESP32-C6 IEEE 802.15.4 coexistence](esp-ieee802154-coex.md) | selecting portable MAC coexistence with Wi-Fi, BLE or both, live shared reset and hardware qualification |
 | [ESP32-H2 Bluetooth LE and IEEE 802.15.4 coexistence](esp32-h2-ieee802154-coex.md) | what the H2 changes in the C6 coexistence design: clocks, bus master, baseband proof, limits |
