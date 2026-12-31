@@ -19,6 +19,10 @@ const progress_address = trace_address - progress_size;
 /// Three sectors for a store. The linker leaves this flash out.
 const store_start = 0x3e000;
 const store_end = 0x3f800;
+/// `kv_store_self_test` wears this row besides the sectors.
+const control_row = store_end;
+const store_progress_size = 512;
+const store_progress_address = trace_address - store_progress_size;
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
@@ -41,6 +45,9 @@ pub fn build(b: *std.Build) void {
     self_test_options.addOption(usize, "progress_size", progress_size);
     self_test_options.addOption(usize, "store_start", store_start);
     self_test_options.addOption(usize, "store_end", store_end);
+    self_test_options.addOption(usize, "control_row", control_row);
+    self_test_options.addOption(usize, "store_progress_address", store_progress_address);
+    self_test_options.addOption(usize, "store_progress_size", store_progress_size);
 
     const available_examples = [_]Example{
         .{ .target = chip, .name = "atsamd21g18-blinky", .file = "src/blinky.zig" },
@@ -80,6 +87,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-sleep_self_test", .file = "src/sleep_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-standby_self_test", .file = "src/standby_self_test.zig", .self_test = true, .ram_end = progress_address },
         .{ .target = board, .name = "circuit_playground_express-standby_driver_self_test", .file = "src/standby_driver_self_test.zig", .self_test = true, .needs_48_mhz = true },
+        .{ .target = board, .name = "circuit_playground_express-kv_store_self_test", .file = "src/kv_store_self_test.zig", .self_test = true, .flash_end = store_start, .ram_end = store_progress_address },
     };
 
     for (available_examples) |example| {

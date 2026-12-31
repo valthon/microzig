@@ -552,7 +552,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/rtc.zig` ([RTC](samd21-low-power.md#rtc)) | a program that needs the date across resets, or an alarm | a USB host for `calibrate` |
 | `hal/power.zig` ([low power](samd21-low-power.md)) | a program that waits for interrupts or for a time | `hal/rtc.zig` for a sleep until a time |
 | `hal/brown_out.zig` ([Supply](#supply)) | a program that writes flash | nothing |
-| `InternalFlash` in `hal/drivers.zig` ([key-value store](kv-store.md#geometry-of-the-samd21)) | settings that outlive a loss of power | `hal/flash.zig`, and `hal/brown_out.zig` or another guard of the supply |
+| `InternalFlash` in `hal/drivers.zig` ([key-value store](kv-store.md#geometry-of-the-samd21)) | settings that outlive a loss of power | `hal/flash.zig`, and `hal/brown_out.zig` or another guard of the supply; `hal/watchdog.zig` for the self-test only |
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |

@@ -17,6 +17,8 @@ read. It is not a file system, does not encrypt, and levels wear only across its
 cover both. With version 2 and the conversion, the [reset self-test](#evidence) has passed on a board of
 each of these: ESP32-C6, ESP32-H2, nRF52840 (internal and QSPI flash) and EFR32MG24. The images
 for the ESP32-C3 and the RP2350 have not run with version 2, and the RP2040 has no such image.
+On the SAMD21, which has no store of version 1, a self-test of its own has passed on a Circuit Playground
+Express. All these tests reset the chip; none takes its power away during a change.
 
 Version 1 assumed that the bits a cut leaves read the same on every boot, and that a cut erase only turns
 zeros into ones. Where that is wrong, it can return different values at different reads, lose a key, or
@@ -52,6 +54,7 @@ fail to open.
   `examples/espressif/esp/src/` (ESP32-C3, ESP32-C6, ESP32-H2), and `examples/silabs/efr32/src/kv_selftest.zig`
   (XIAO MG24): board self-tests over `examples/shared/kv_store_reset_workload.zig`. After the cuts it
   measures the cost of open and store with `kv_store_costs.zig` and `stack_probe.zig` beside it.
+- `examples/microchip/samd21/src/kv_store_self_test.zig` (Circuit Playground Express): a board self-test of its own.
 
 ## Invariants
 
@@ -687,6 +690,46 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
   puts the flash back, and compares all values after each cut. Longer chains of cuts show the one write that each of them
   can add to a row. The writer of version 1 fails on the same model. `InternalFlash.init` is tested with a detector that
   guards the flash, one that does not, and with the option for another guard.
+- `kv_store_self_test` on the SAMD21 has a workload of its own. The watchdog can reset that chip in the middle of a page
+  write, although the chip changes the bits within a small part of the driver's call, and the question is whether a reset
+  came there and left undecided bits. The test therefore:
+  - measures when the watchdog resets the chip, and starts each operation so that the reset comes at a chosen moment of
+    it;
+  - has a control for page writes and one for row erases, in a row outside the store. It searches for the window: the
+    moments between the last reset that leaves nothing of the operation and the first that leaves all of it. The search
+    goes outside the driver's call if it finds no edge inside, so an error in the time of the reset moves the window and
+    does not hide it. At least two resets inside the driver's call have to leave a part, since only those show that a reset
+    stops the chip at work;
+  - takes the time of the reset only from starts without USB, and the median of several. The frames of a host change the
+    pace of the CPU clock, by which the test counts. After each time on USB it lets the watchdog reset an idle chip once;
+  - aims three of four page writes and sector erases of the store into the window. For page writes each result moves the
+    aim: later after nothing, earlier after all, and on in the same direction after a part. So the resets go through the
+    window from end to end and follow a watchdog whose period drifts. The others are cut at moments from before the start
+    to after the end;
+  - compares the flash after the reset with what it was before and should become, and reads each word many times with the
+    cache off to find undecided bits. It needs 20 partial results of each kind and undecided bits in 10. A fault that
+    shows in one of seven of them is then missed in less than one run of 20, since (6/7)^20 is 4.6 %;
+  - aims half of the page writes at compactions, which copy three keys that never change, and cuts every other operation
+    without a finished change since the cut before;
+  - then aims at commit units, and stays at the moment at which the last bit of the unit is open. After each such cut
+    it opens the store many times with writes and erases that go to RAM only. This is the control for the repair: the
+    key in work has to read old at some of these starts and new at others, after several cuts. A unit that reads as
+    complete at times and not at others gets more starts, because one of the answers can be rare. Then the test opens the
+    store as a program does, and every later start has to give the same answer;
+  - checks after each reset that the key in work reads its old or its new value and every other key its own;
+  - counts the writes to each row since its last complete erase, also over resets, and ends at the limit;
+  - records the stack that `init` and `store` use and the time they take.
+  The shared workload is not used because it cuts at the edges of operations, does not say whether a reset came inside
+  one, and needs a journal in a sector of its own and a console.
+- That self-test has passed on a Circuit Playground Express with silicon revision D. Every value and every answer was
+  kept through resets inside page writes and row erases, which left parts of these operations and undecided bits. The
+  control without the repair gave both answers. In an emulator with a model of NVMCTRL and with the times that the board
+  showed it passes as well, also when the window or the watchdog is moved, drifts or jitters. There it fails with a
+  store that does not repair, and when the model makes a page lose a bit or gives the flash back what it held before a
+  finished change. It is inconclusive when the model leaves no undecided bits.
+- The self-test leaves the brown-out detector as it finds it, on the board as the chip is delivered, and uses the option for
+  another guard. The detector has a [self-test of its own](samd21.md#evidence), which has not run on a board.
+- The self-test resets the chip while its supply is good, and a reset is not a loss of power.
 - **A real loss of power is not tested on the SAMD21.** The supply then falls while the chip still works on the flash,
   and nothing here shows what that leaves. See [Supply](samd21.md#supply).
 - Limits of these tests: three cuts in a row do lose values, and the additions named under
