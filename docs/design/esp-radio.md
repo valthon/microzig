@@ -113,8 +113,11 @@ keeps the blob ABI used by the existing radio adapters.
 The archives also define a weak `phy_set_tsens_power`, through which the library switches the die
 temperature sensor off when it closes the radio.
 `port/espressif/esp/src/hal/temperature/phy_power.zig` replaces it, so that the sensor stays on once
-the application has called `hal.temperature.init`. Images with 802.15.4 beside another radio have
-their own replacement ([shared radio](esp-ieee802154-coex.md)).
+the application has called `hal.temperature.init`. The library also selects another measuring range
+when the die leaves the current one. `hal.temperature.read_celsius` therefore reads the range with
+each sample and waits for a changed range to settle (`hal/temperature/range.zig`); the library's own
+readings already do the former. Images with 802.15.4 beside another radio restore the range after the
+library has run instead, and have their own power hook ([shared radio](esp-ieee802154-coex.md)).
 
 **Keep the counts separate.** The common count tracks successful acquires. The coexistence PHY
 uses per-modem flags under its mutex. The first enable opens the PHY, runs calibration on first
@@ -848,8 +851,8 @@ The ESP port's `test` step (`port/espressif/esp/build.zig:build`) runs these hos
   Wi-Fi started event and the call to stop count toward the temperature result.
   Each cycle needs a plausible reading and reports invalid raw samples, invalid DAC
   codes and samples discarded while settling. The sensor must still have power after the
-  stop. The sampler waits 300 µs from observing a
-  range change or power-on before using the output.
+  stop, and the public reading must follow a range that the library selects. The
+  sampler waits 300 µs from observing a range change or power-on before using the output.
   [ESP-IDF v6.1.1 range change](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hal_ana_conv/temperature_sensor_hal.c#L74-L80)
   USB Serial/JTAG also reports Wi-Fi start/stop and balanced hook counts for the whole
   cycle. An uncounted start and stop calibrates the PHY and establishes the first

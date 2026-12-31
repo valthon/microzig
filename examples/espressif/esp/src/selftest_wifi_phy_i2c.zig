@@ -217,6 +217,21 @@ fn cycle_wifi(wifi: *wifi_driver.Wifi, sampler: *Sampler, samples: *Samples) !vo
     try change_station_state(wifi, .stopped);
 }
 
+/// libphy: select the range for a die temperature in °C, coming from the range with this index.
+extern fn tsens_dac_cal1(celsius: c_int, index: u8) u8;
+
+/// The public reading must follow a range that the library selects, here as if the die were hot.
+fn range_change_followed() bool {
+    const default_index = 2;
+    hal.temperature.init();
+    const before = hal.temperature.read_celsius();
+    _ = tsens_dac_cal1(90, default_index);
+    const after = hal.temperature.read_celsius();
+    const changed = read_sample().dac == 7;
+    hal.temperature.init();
+    return changed and @abs(after - before) <= 4;
+}
+
 fn result(ok: bool) []const u8 {
     return if (ok) "PASS" else "FAIL";
 }
@@ -256,13 +271,15 @@ fn run() !void {
         const exited = after_hooks.exited -% before_hooks.exited;
         const phy_ok = entered != 0 and entered == exited;
         const powered = microzig.chip.peripherals.APB_SARADC.APB_TSENS_CTRL.read().TSENS_PU != 0;
-        const sensor_ok = samples.plausible != 0 and samples.invalid_dac == 0 and powered;
+        // Powers the sensor again, so only after `powered` is taken.
+        const range_ok = range_change_followed();
+        const sensor_ok = samples.plausible != 0 and samples.invalid_dac == 0 and powered and range_ok;
         passed +%= @intFromBool(wifi_error == null and phy_ok and sensor_ok);
 
         std.log.info("SELFTEST wifi_phy_i2c wifi: {s} cycle={d} {s}", .{ result(wifi_error == null), cycle, if (wifi_error) |err| @errorName(err) else "started and stopped" });
         std.log.info("SELFTEST wifi_phy_i2c hooks: {s} entered={d} exited={d}", .{ result(phy_ok), entered, exited });
-        std.log.info("SELFTEST wifi_phy_i2c temperature: {s} settling={d} invalid_dac={d} invalid_raw={d} plausible={d} last_celsius={?d:.1} powered_after_stop={}", .{
-            result(sensor_ok), samples.settling, samples.invalid_dac, samples.invalid_raw, samples.plausible, samples.last_c, powered,
+        std.log.info("SELFTEST wifi_phy_i2c temperature: {s} settling={d} invalid_dac={d} invalid_raw={d} plausible={d} last_celsius={?d:.1} powered_after_stop={} range_change_followed={}", .{
+            result(sensor_ok), samples.settling, samples.invalid_dac, samples.invalid_raw, samples.plausible, samples.last_c, powered, range_ok,
         });
         report_summary(cycle, passed);
         // StaStop can precede an error in hardware shutdown. Any lifecycle

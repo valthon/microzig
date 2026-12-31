@@ -175,6 +175,7 @@ their verdicts and `SELFTEST <name> DONE pass=N fail=M` over USB Serial/JTAG.
 | `wdt.Rtc` | `selftest_rwdt` | Autonomous RWDT core reset, verified with the reset cause and a retained pre-reset timing witness |
 | `rng` | `selftest_rng` | Changing hardware samples and a bounded buffer fill |
 | `temperature` | `selftest_temperature` | Live die-temperature conversion verified with an analog DAC range change |
+| `temperature` beside 802.15.4 | `selftest_ieee802154_temperature` | Plausible readings while the radio receives, after it closes, and after the radio library selects another measuring range |
 | `flash` | `selftest_flash` | Check that `init` leaves the cache's flash port alone, program, read, verify NOR behavior, verify the live image guard without issuing write or erase commands to the image, then erase the explicitly reserved sector |
 | `partition_table`, `nvs`, `nvs_flash` | `selftest_nvs` | Default ESP-IDF single-app table and NVS writes, reopen, erase, and purge |
 | `rtos` | `rtos` | Task switching, five ordered queue deliveries, a timed empty-queue read, and contended RNG handoff at 1 MHz APB (`DONE pass=7 fail=0`) |

@@ -1,4 +1,4 @@
-//! ESP32-H2 die temperature in the fixed -10..80 °C range, without eFuse correction.
+//! ESP32-H2 die temperature, without eFuse correction. init selects the -10..80 °C range.
 //! Call init from task context after HAL initialization.
 const shared = @import("shared-registers");
 const microzig = @import("microzig");
@@ -6,24 +6,19 @@ const p = microzig.chip.peripherals;
 const adc = p.APB_SARADC;
 const analog = @import("../analog/esp32_c6.zig");
 const rom = @import("../rom.zig");
+const time = @import("../time.zig");
+const ranges = @import("range.zig");
 
 pub fn init() analog.Error!void {
     try init_range(.default);
 }
 
-// ESP-IDF v6.1.1 esp_hal_ana_conv/esp32h2/temperature_sensor_periph.c
-// lists the DAC settings for offsets 0, -1 and +1 respectively.
-pub const Range = enum(u4) {
-    default = 15,
-    warm = 7,
-    cool = 11,
-};
+pub const Range = ranges.Range;
 
-/// Initialize a conversion range. Use init() to restore the default range
-/// before calling read_celsius().
+/// Initialize a conversion range. read_celsius() follows it.
 pub fn init_range(range: Range) analog.Error!void {
     // A restored DAC also needs time to settle before the next reading.
-    errdefer rom.delay_us(300);
+    errdefer rom.delay_us(range_settle_us);
     {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
@@ -35,6 +30,10 @@ pub fn init_range(range: Range) analog.Error!void {
 /// ESP-IDF v6.1.1 esp_hal_ana_conv/temperature_sensor_hal.c waits at least
 /// 300 us after changing the DAC range. Allow additional startup time.
 pub const settle_us = 10_000;
+
+/// Measured on a board, the output needs about 1.1 ms to follow a range change. The 300 µs that
+/// ESP-IDF waits are too short.
+const range_settle_us = 2_000;
 
 /// The first configuration, without the settle wait that must follow it.
 pub fn power_up() analog.Error!void {
@@ -79,8 +78,29 @@ inline fn power_up_range(range: Range) analog.Error!void {
     @import("phy_power.zig").public = true;
 }
 
-/// Continuous output after init. ESP-IDF v6.1.1 temperature_sensor_ll.h
-/// specifies the slope and intercept used with DAC offset zero.
+/// Continuous sensor output; call init first. Follows a range that the radio
+/// library selected, and waits 2 ms if it changed since the last reading.
+/// No eFuse temperature correction is applied.
 pub fn read_celsius() f32 {
-    return 0.4386 * @as(f32, @floatFromInt(adc.APB_TSENS_CTRL.read().TSENS_OUT)) - 20.52;
+    return ranges.read(Sensor, &settled_range);
+}
+
+var settled_range: ranges.Range = .default;
+
+const Sensor = struct {
+    pub const settle_us = range_settle_us;
+
+    pub fn sample() ranges.Sample {
+        // libphy changes the range under this mask, so both reads belong together.
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return .{ .dac = if (analog.read(6)) |value| @truncate(value) else |_| null, .raw = adc.APB_TSENS_CTRL.read().TSENS_OUT };
+    }
+
+    pub const sleep_us = time.sleep_us;
+};
+
+/// For a caller that holds the range at its default itself.
+pub fn read_default_range() f32 {
+    return ranges.Range.default.celsius(adc.APB_TSENS_CTRL.read().TSENS_OUT);
 }

@@ -321,6 +321,11 @@ pub fn require_pad_access(pin: u5) void {
     check_pad_access(pin) catch @panic("ESP32-C6 LP resource owned or identity unknown");
 }
 
+/// Whether `require_hp_owned_lp_access` passes under an interrupt mask.
+pub inline fn hp_owns_lp_access() bool {
+    return phase == .awake;
+}
+
 /// Inline: the BLE controller's random hook calls this from RAM.
 pub inline fn require_hp_owned_lp_access() void {
     if (phase != .awake or microzig.interrupt.globally_enabled()) fail_lp_access();

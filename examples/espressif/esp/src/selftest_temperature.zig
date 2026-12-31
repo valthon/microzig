@@ -23,13 +23,15 @@ fn measure(celsius: *f32, normal: *u8, stimulated: *u8) !bool {
     const warm = celsius.* >= 20;
     try hal.temperature.h2.init_range(if (warm) .warm else .cool);
     stimulated.* = ctrl.read().TSENS_OUT;
+    const followed = hal.temperature.read_celsius();
     try hal.temperature.init();
     const restored: i16 = ctrl.read().TSENS_OUT;
     const original: i16 = normal.*;
     const shifted: i16 = stimulated.*;
     const delta = if (warm) original - shifted else shifted - original;
     const expected_c = 0.4386 * @as(f32, @floatFromInt(original)) - 20.52;
-    return delta >= 56 and delta <= 72 and @abs(restored - original) <= 3 and @abs(celsius.* - expected_c) <= 0.45;
+    return delta >= 56 and delta <= 72 and @abs(restored - original) <= 3 and @abs(celsius.* - expected_c) <= 0.45 and
+        @abs(followed - celsius.*) <= 4;
 }
 
 pub fn main() void {

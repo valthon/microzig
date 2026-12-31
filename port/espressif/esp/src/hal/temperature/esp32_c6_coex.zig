@@ -78,7 +78,7 @@ const Gate = struct {
     }
 
     pub fn sample_locked() f32 {
-        return native.read_celsius();
+        return native.read_default_range();
     }
 };
 
