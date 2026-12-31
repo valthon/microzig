@@ -16,7 +16,7 @@ pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{ .log_level = .info, .logFn = usb.logger.log });
 pub const lp_deep_companion = true;
 pub const lp_companion_bench_watchdog = true;
-pub const microzig_options: microzig.Options = .{ .hal = .{
+pub const microzig_options: microzig.Options = .{ .cpu = .{ .on_fatal = .halt }, .hal = .{
     .lp_companion_descriptor = profile.descriptor,
     .lp_companion_image = @embedFile("lp_image"),
 } };

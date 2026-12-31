@@ -1,4 +1,4 @@
-//! The radio fail-stop: reports a fault and halts in RAM, so it works with
+//! The radio fail-stop: reports a fault and finishes in RAM, so it works with
 //! the flash cache off and under `std.debug.no_panic`. Every radio image
 //! links it (docs/design/esp-radio.md, "Radio fail-stop").
 const builtin = @import("builtin");
@@ -14,9 +14,9 @@ pub const heap_exhausted = "radio heap allocation failed";
 
 extern fn ets_delay_us(us: u32) callconv(.c) void;
 
-/// A bench root that declares `esp_coex_expected_fatal` (the step it
-/// provokes) gets a PASS or FAIL verdict in front of the step. PASS also needs
-/// `esp_coex_fault_reached`, which the injection site sets.
+/// A non-null `esp_coex_expected_fatal` makes the radio fail-stop repeat
+/// its verdict and step. PASS requires a matching step and the injection
+/// site's `esp_coex_fault_reached` flag.
 const expected_fatal: ?[]const u8 = if (@hasDecl(@import("root"), "esp_coex_expected_fatal"))
     @import("root").esp_coex_expected_fatal
 else
@@ -48,14 +48,7 @@ pub noinline fn panic(step: []const u8) linksection(".ram_text") noreturn {
         if (@hasDecl(root, "radio_fatal_hook")) root.radio_fatal_hook(step, heap_record.snapshot());
         @panic(step);
     }
-    const USB_SERIAL_JTAG = @import("microzig").chip.peripherals.USB_DEVICE;
-    asm volatile ("csrci mstatus, 8" ::: .{ .memory = true });
-    // The USB IN buffer can read full from boot with nothing committed, and a
-    // commit releases it (usb_serial_jtag.zig release_stuck_tx); without this
-    // an app that never logged over USB would lose the line there.
-    if (USB_SERIAL_JTAG.EP1_CONF.read().SERIAL_IN_EP_DATA_FREE == 0)
-        USB_SERIAL_JTAG.EP1_CONF.write(.{ .WR_DONE = 1 });
-    var console: Console = .{};
+    fault.begin(.trap);
     if (comptime expected_fatal != null) {
         const Expected = struct {
             const text = expected_fatal.?;
@@ -66,23 +59,20 @@ pub noinline fn panic(step: []const u8) linksection(".ram_text") noreturn {
         // after reset, so it repeats the verdict once a second instead of
         // halting silently.
         while (true) {
+            var console = Console.init();
             console.write_text(if (pass) &verdict.pass else &verdict.fail);
-            for (step) |byte| console.write(byte);
+            console.write_text(step);
             heap_record.write_fault_landing(&console);
-            end_line(&console);
+            console.end();
             write_record(&console);
             ets_delay_us(1_000_000);
         }
     }
-    write_line(&console, step);
+    var console = Console.init();
+    console.write_text(step);
+    console.end();
     write_record(&console);
-    @import("ble/abi.zig").halt_cache_off();
-}
-
-inline fn write_line(console: *Console, step: []const u8) void {
-    @setRuntimeSafety(false);
-    for (step) |byte| console.write(byte);
-    end_line(console);
+    fault.finish();
 }
 
 /// The exhaustion line, read with interrupts already masked.
@@ -91,60 +81,55 @@ inline fn write_record(console: *Console) void {
     const record = heap_record.snapshot_masked();
     if (record.count == 0) return;
     heap_record.write_line(record, console);
-    end_line(console);
+
+    console.end();
 }
 
-inline fn end_line(console: *Console) void {
-    console.write('\r');
-    console.write('\n');
-    @import("microzig").chip.peripherals.USB_DEVICE.EP1_CONF.write(.{ .WR_DONE = 1 });
+const fault = @import("microzig").cpu.fault;
+const Console = fault.Console;
+
+// Vendor file and function names can live in flash. With the cache off
+// the address still identifies the string in the linked ELF.
+inline fn readable(name: [*:0]const u8) bool {
+    const mz = @import("microzig");
+    const address = @intFromPtr(name);
+    // IDF v6.1.1 soc/<chip>/include/soc/soc.h SOC_DRAM_LOW/HIGH,
+    // soc/esp32c3/register/soc/extmem_reg.h ICACHE_CTRL and ICACHE_CTRL1.
+    if (mz.hal.compatibility.chip == .esp32_c3) {
+        const ext = mz.chip.peripherals.EXTMEM;
+        return (address >= 0x3fc80000 and address < 0x3fce0000) or
+            (ext.ICACHE_CTRL.read().ICACHE_ENABLE != 0 and ext.ICACHE_CTRL1.read().ICACHE_SHUT_DBUS == 0);
+    }
+    const high: usize = if (mz.hal.compatibility.chip == .esp32_h2) 0x40850000 else 0x40880000;
+    return (address >= 0x40800000 and address < high) or !@import("../rtos_cache_off.zig").cache_off();
 }
 
-/// Writes each byte to the UART0 and USB-Serial-JTAG transmit FIFOs directly,
-/// the way ESP-IDF v6.1.1 components/esp_system/panic.c panic_print_char writes
-/// its configured consoles, rather than through ROM uart_tx_one_char, whose USB
-/// routing depends on ROM state that differs by chip, eFuse and bootloader.
-/// Both outputs always get the text, so an app that drives another device on
-/// UART0 sees it appended there before the halt. Each stall on a full FIFO
-/// lasts at most 50 ms before that byte is dropped on that output; IDF waits
-/// for UART0 without a bound.
-/// UART_FIFO_REG/UART_STATUS_REG: C3 TRM v1.4 §26.6, C6 TRM v1.2 §27.6,
-/// H2 TRM v1.2 §28.6; the 128-byte TX FIFO: H2 TRM v1.2 §28.4.2.
-/// EP1/EP1_CONF: C3 TRM v1.4 §30.6, C6 TRM v1.2 §32.7, H2 TRM v1.2 §33.7.
-const Console = struct {
-    uart_waited_us: u32 = 0,
-    usb_waited_us: u32 = 0,
+const assertion_label linksection(".dram1.radio_fatal") = "radio assertion line 0x".*;
 
-    inline fn write_text(self: *Console, text: []const u8) void {
-        @setRuntimeSafety(false);
-        for (text) |byte| self.write(byte);
-    }
-
-    // One out-of-line copy keeps the fail-stop small; the RAM placement check
-    // walks it from the fail-stop.
-    pub noinline fn write(self: *Console, byte: u8) linksection(".ram_text") void {
-        @setRuntimeSafety(false);
-        const peripherals = @import("microzig").chip.peripherals;
-        const UART0 = peripherals.UART0;
-        const USB_SERIAL_JTAG = peripherals.USB_DEVICE;
-        while (UART0.STATUS.read().TXFIFO_CNT >= 128 and self.uart_waited_us < 50_000) {
-            ets_delay_us(100);
-            self.uart_waited_us += 100;
-        }
-        if (UART0.STATUS.read().TXFIFO_CNT < 128) {
-            UART0.FIFO.write_raw(byte);
-            self.uart_waited_us = 0;
-        }
-        while (USB_SERIAL_JTAG.EP1_CONF.read().SERIAL_IN_EP_DATA_FREE == 0 and self.usb_waited_us < 50_000) {
-            ets_delay_us(100);
-            self.usb_waited_us += 100;
-        }
-        if (USB_SERIAL_JTAG.EP1_CONF.read().SERIAL_IN_EP_DATA_FREE != 0) {
-            USB_SERIAL_JTAG.EP1.write(.{ .RDWR_BYTE = byte });
-            self.usb_waited_us = 0;
+/// The location is a function name for BLE and a file for libc and Wi-Fi.
+/// Bound the walk even when the vendor supplied an unterminated string.
+pub noinline fn assertion(location: ?[*:0]const u8, line: u32) linksection(".ram_text") noreturn {
+    @setRuntimeSafety(false);
+    if (builtin.is_test) @panic("radio assertion");
+    fault.begin(.trap);
+    var console = Console.init();
+    console.write_text(&assertion_label);
+    console.hex(line);
+    console.write(' ');
+    if (location) |name| {
+        if (!readable(name)) {
+            console.write('@');
+            console.hex(@intFromPtr(name));
+        } else for (0..256) |i| {
+            const byte = name[i];
+            if (byte == 0) break;
+            console.write(byte);
         }
     }
-};
+    console.end();
+    write_record(&console);
+    fault.finish();
+}
 
 /// The bench verdicts, RAM constants: a Debug build keeps comptime text as a
 /// slice of flash.

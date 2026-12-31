@@ -811,13 +811,10 @@ pub fn Core(comptime Chip: type) type {
 
         // IDF marks osi_assert_wrapper, osi_random_wrapper and esp_reset_modem IRAM_ATTR;
         // the controller calls them from its IRAM code.
-        fn controller_assert(_: u32, _: [*:0]const u8, _: u32, _: u32) linksection(".ram_text") callconv(.c) void {
-            fail_assertion();
+        fn controller_assert(line: u32, function: [*:0]const u8, _: u32, _: u32) linksection(".ram_text") callconv(.c) void {
+            @import("../fatal.zig").assertion(function, line);
         }
-        noinline fn fail_assertion() noreturn {
-            @branchHint(.cold);
-            @panic("BLE controller assertion");
-        }
+
         inline fn irq_owner() ?*Handle {
             return if (Lifecycle != void) Lifecycle.owner() else active;
         }

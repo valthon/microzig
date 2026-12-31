@@ -40,7 +40,7 @@ pub const esp_ieee802154_portable: radio.Portable802154 = .{ .wake = .cpu_interr
 pub const ieee802154_enhanced = true;
 pub const rng_sar_entropy = true;
 pub const microzig_options: microzig.Options = .{
-    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = radio.ieee802154_portable.minimum_interrupt_stack } },
+    .cpu = .{ .on_fatal = .halt, .interrupt_stack = .{ .enable = true, .size = radio.ieee802154_portable.minimum_interrupt_stack } },
     .interrupts = .{
         .interrupt28 = ble.interrupt_handler,
         .interrupt29 = radio.ieee802154_portable.interrupt_handler,

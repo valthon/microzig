@@ -49,7 +49,7 @@ pub const microzig_options: microzig.Options = .{
         .interrupt30 = if (is_h2) null else radio.interrupt_handler,
         .interrupt31 = rtos.interrupt_handler,
     },
-    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+    .cpu = .{ .on_fatal = .halt, .interrupt_stack = .{ .enable = true, .size = 8192 } },
     .hal = .{
         .rtos = .{ .enable = true, .priority_bits = 5, .preempt_same_priority_tasks_on_tick = true },
         .radio = .{

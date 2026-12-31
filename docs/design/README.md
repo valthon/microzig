@@ -112,6 +112,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Zigbee stack choice](zigbee.md) | candidate stacks, licences, porting surface, and why the ESP Zigbee core |
 | [Zigbee on ESP](zigbee-esp.md) | ESP Zigbee package over the 802.15.4 interface: radio, alarms, datasets and crypto |
 | [Zigbee application API](zigbee-api.md) | portable endpoints, clusters, attributes, commands and commissioning over a Zigbee backend |
+| [ESP fatal faults and restart](esp-fault.md) | trap vectors, panic and radio reports, watchdog reset and halt policy |
 | [ESP CLIC trap path and interrupt API](esp-clic.md) | CLIC levels, threshold and nesting for the S31 and P4, consumer trace |
 | [ESP32-S31 bring-up](esp32-s31.md) | target, board, clocks and regulator step, TRNG, PSRAM, RAM reclaim and memory protection |
 | [ESP32-S31 multicore and FP contexts](esp32-s31-multicore.md) | One-shot secondary launch, local CLIC, FROM_CPU doorbells and eager core-0 task FP state |

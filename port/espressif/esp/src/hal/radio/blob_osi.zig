@@ -35,21 +35,15 @@ pub var gpa: if (coex_enabled) void else std.mem.Allocator = if (coex_enabled) {
 pub fn __assert_func(
     file: ?[*:0]const u8,
     line: u32,
-    func: ?[*:0]const u8,
-    failed_expr: ?[*:0]const u8,
-) callconv(.c) void {
-    switch (builtin.mode) {
-        .Debug, .ReleaseSafe => {
-            log.err("assertion failed: `{s}` in file {s}, line {}, function {s}", .{
-                failed_expr orelse "",
-                file orelse "",
-                line,
-                func orelse "",
-            });
-            @panic("assertion failed");
-        },
-        .ReleaseSmall, .ReleaseFast => @panic("assertion failed"),
-    }
+    _: ?[*:0]const u8,
+    _: ?[*:0]const u8,
+) linksection(".ram_text") callconv(.c) void {
+    @import("fatal.zig").assertion(file, line);
+}
+
+// ESP-IDF v6.1.1 esp_wifi/include/esp_private/wifi.h
+pub fn wifi_assert(expr: bool, file: ?[*:0]const u8, _: ?[*:0]const u8, line: u32) linksection(".ram_text") callconv(.c) void {
+    if (!expr) @import("fatal.zig").assertion(file, line);
 }
 
 pub const allocation_alignment: std.mem.Alignment = .@"8";

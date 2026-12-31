@@ -211,8 +211,7 @@ owner can retry the join with those routes closed. Reopen admission only
 after verified teardown. A failed interrupt-mask readback panics.
 
 BLE controller assertions can run from link-layer RX with the flash cache
-disabled. The assertion target masks interrupts and halts in IRAM without
-entering the general exception handler.
+disabled. The controller callback passes its function name and line to the RAM fail-stop.
 
 Coex Wi-Fi reserves the eloop timer and mutex before supplicant init and an ioctl for stop.
 Driver deinit can still fail to allocate its own ioctl. The [ESP Wi-Fi handle](esp-wifi-handle.md)
@@ -447,13 +446,20 @@ report `ESP_ERR_NO_MEM`. The option exists in the C3/C6 `radio.Options` and the 
 
 ### Radio fail-stop
 
-`port/espressif/esp/src/hal/radio/fatal.zig` replaces `coex_fatal.zig` and is compiled into every
-radio image, single-radio, coexistence and H2 BLE. It keeps the coex reporter's behavior: mask
-interrupts, release a USB IN buffer left full from boot, write each byte to the UART0 and USB
-Serial/JTAG transmit FIFOs directly, and halt in RAM with interrupts masked. It never calls
-`@panic`, so it reports and halts the same way under `std.debug.no_panic`, which has no handler
-to run. A root that declares `esp_coex_expected_fatal` keeps the bench verdict: `PASS` needs
-`esp_coex_fault_reached` and the exact step, and the verdict repeats once a second.
+`port/espressif/esp/src/hal/radio/fatal.zig` uses the [CPU fault path](esp-fault.md)
+in single-radio and coexistence images. It masks interrupts, installs the last-resort
+vector and, with `.restart`, arms the RTC watchdog before writing to UART0 and USB Serial/JTAG.
+The CPU policy selects restart or halt independently of the Zig panic handler.
+A bench with an expected step repeats its verdict with fresh output budgets. PASS
+requires both `esp_coex_fault_reached` and the exact step.
+
+Wi-Fi overrides the weak `wifi_assert` and supplies `__assert_func` for the supplicant.
+H2 BLE also supplies `__assert_func`. The C6 and H2 controller's `r_ll_assert` is a
+strong library symbol. Its registered assertion callback supplies the function and
+line. The fail-stop prints the line in hex and up to 256 bytes of the file or function.
+If the cache is off and the string lies outside internal RAM, it prints the string address
+for lookup in the ELF. An assertion during panic logging goes straight to `finish` without
+printing the assertion.
 
 Named steps go through `fatal.stop(comptime step)`, which places the text in a RAM-resident
 `.dram1.radio_fatal` constant so a fault with the flash cache off can read it. The existing
@@ -464,22 +470,9 @@ the caller guarantees. After the step line the fail-stop writes one exhaustion l
 holds a failure: the count, the last requested size and the last return address, formatted in RAM
 without `std.fmt`.
 
-`ble/npl.zig:fail` moves to `.ram_text` in every image, where today it is in
-`.text.hal.radio.ble.npl.fail` (flash) in single-radio images and `.iram1.esp154` only in
-portable coexistence, and calls `fatal.stop(message)` in every image. An event pool emptied from
-the link-layer IRQ with the flash cache off therefore stops without a flash fetch. The same holds
-for every instance of the class: `ble/controller.zig:fail`, which `.ram_text` hooks reach through
-`require_task` and `hook_allocator`, moves to `.ram_text` and calls `fatal.stop`, and
-`ble/startup_memory.zig:fail` calls `fatal.stop` in place of `coex_fatal.panic`.
-
-Behavior change: every `ble/npl.zig:fail` and `ble/controller.zig:fail` message (the allocation
-and pool steps, "BLE NPL object not initialized", the retirement checks, "BLE controller called a
-task-only hook from an ISR" and the rest) now stops through the radio fail-stop in every image,
-single-radio C6 and H2 included. In a single-radio image the application's panic handler no
-longer runs for them: the step goes to UART0 and USB Serial/JTAG directly, followed by the
-exhaustion line when the record holds a failure, and the core halts with interrupts masked. A
-single-radio image that relied on its panic handler to log, reset or retry after one of these
-messages no longer gets that call.
+`ble/npl.zig:fail`, `ble/controller.zig:fail` and `ble/startup_memory.zig:fail`
+call `fatal.stop` directly. Pool exhaustion and invalid task-only calls from an ISR
+therefore report even under `std.debug.no_panic`.
 
 On the host, `fatal.stop` calls the root's `radio_fatal_hook(step, record)` when the test root
 declares one and `@panic(step)` otherwise, so the existing panic probes keep working.
@@ -562,7 +555,7 @@ or ISR context. It and `heap_record.snapshot` are in `.ram_text`, so it also run
 cache off. The record is also exported as the symbol `esp_radio_heap_record`, which a
 debugger or a memory dump reads after any stop.
 
-The trap handler, `cpus/esp_riscv.zig:unhandled`, does not print the record. It is the default
+The core-0 trap reporter, `cpus/esp_riscv/fault.zig:report`, does not print the record. It is the default
 handler of every ESP image, radio or not, and nothing at compile time tells it whether the image
 links a radio: the radio selection defaults to Wi-Fi on C3 and C6, so no option there tells it
 whether a radio is linked, and `@hasDecl` on `hal.radio` is true in every C3, C6 and H2 image,
@@ -629,7 +622,7 @@ so the once-per-episode and saturation results do not depend on test order.
 | Record update on failure | Constant work inside the guard the shared heap already holds, or one constant critical section in a recording allocator |
 | Episode close on success | Shared heap: constant work inside its existing guard. Recording allocator: one load of `sequence` before forwarding and one of `episode_open` after; one constant critical section only when an episode is open |
 | Snapshot | One constant critical section |
-| Fail-stop output | Each byte waits at most 50 ms on each output before that output drops it, as in the coex reporter (port policy). The UART TX FIFO depth and register map are C3 TRM v1.4 §26.6, C6 TRM v1.2 §27.6 and H2 TRM v1.2 §28.4.2 and §28.6, and USB Serial/JTAG EP1 is C3 TRM v1.4 §30.6, C6 TRM v1.2 §32.7 and H2 TRM v1.2 §33.7, as cited in the source |
+| Fail-stop output | Each output has one second across the report, then drops bytes it cannot accept immediately. The UART TX FIFO depth and register map are C3 TRM v1.4 §26.6, C6 TRM v1.2 §27.6 and H2 TRM v1.2 §28.4.2 and §28.6, and USB Serial/JTAG EP1 is C3 TRM v1.4 §30.6, C6 TRM v1.2 §32.7 and H2 TRM v1.2 §33.7, as cited in the source |
 | Bench verdict repeat | One second, port policy |
 
 | ESP-IDF v6.1.1 source | Rule | Port | Host test |
@@ -780,15 +773,8 @@ Each image is built with `std.debug.no_panic` as its panic handler, as
   the interrupt guard stays constant.
 - ESP-IDF v6.1.1 `components/heap/multi_heap.c:216` allocates through TLSF
   (`components/heap/tlsf/`). The shared radio heap uses the same two-level segregated fit.
-- The radio fail-stop is `port/espressif/esp/src/hal/radio/coex_fatal.zig` generalized. Reused
-  unchanged: the interrupt mask, the stuck USB IN buffer release, the bounded per-byte console
-  writes to both FIFOs, the RAM halt and the `esp_coex_expected_fatal` and
-  `esp_coex_fault_reached` verdict. Changed: it is compiled into every radio image, its code
-  moves to `.ram_text` and its step text to `.dram1.*`, it appends the exhaustion line, and the
-  host build calls `radio_fatal_hook`. Its callers, and the root in
-  `port/espressif/esp/tools/check_ram_placement.zig:add_radio_table_roots`, follow the rename;
-  `ble/npl.zig:fail` and `ble/controller.zig:fail` join them in every image, where today only the
-  portable coexistence `npl.fail` reaches it.
+- The [shared fault console](esp-fault.md) releases a stuck USB IN buffer and
+  bounds polling independently for each FIFO.
 - The recording allocator reuses the shape of `ble/startup_memory.zig:StartupMemory`, which already
   wraps a backing allocator for the BLE hooks with its functions in `.ram_text`, and
   `blob_osi.zig:malloc_from`'s explicit `caller` argument, which the slot entries now use throughout.

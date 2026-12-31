@@ -1,14 +1,5 @@
 //! ESP-IDF v6.1.1 components/bt/controller/{esp32c6,esp32h2} and porting/transport.
 //! Keep this ABI paired with the pinned radio libraries (port README, "Radio libraries").
-// A controller failure may be raised while flash is inaccessible.
-pub inline fn halt_cache_off() noreturn {
-    asm volatile (
-        \\csrci mstatus, 8
-        \\1: j 1b
-    );
-    unreachable;
-}
-
 pub const Mbuf = extern struct {
     data: [*]u8,
     flags: u8,

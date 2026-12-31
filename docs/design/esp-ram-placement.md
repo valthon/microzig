@@ -15,6 +15,12 @@ It fails the build when one leads to flash, apart from the exceptions in invaria
 [Limits](#limits) lists what it cannot see. It replaces review by eye; it does not replace the rules
 that say *which* code must be in RAM. Those belong to the subsystems listed under Shared patterns.
 
+Every mode first walks the [fatal fault path](esp-fault.md) from `esp_fault_entry`,
+`last_resort`, `stopped` and `finish`, with no flash exits, and checks the alignment of the three
+of them that are trap vectors. ReleaseSmall HP images without
+a subsystem check use `--fault-only`. The stack dump can take the address of the interrupt
+stack, a RAM object in the vector section. A branch to that object still fails.
+
 ## Code map
 
 - `port/espressif/esp/tools/check_ram_placement.zig:check`: picks the roots for a mode and walks
@@ -78,7 +84,7 @@ Exceptions depend on what the code promises:
 
 In an image that pairs 802.15.4 with another radio (recognized by its `.ram.ieee802154.coex`
 section) the general policy no longer accepts the scheduler, porting-layer and snapshot failures.
-The image must have the resident reporter `hal.radio.coex_fatal.panic`, which is walked as a root.
+The image must have the resident reporter `hal.radio.fatal.panic`, which is walked as a root.
 The BLE controller, H2 clock and LP access failures stay accepted, and the budgeted policy does not
 change.
 

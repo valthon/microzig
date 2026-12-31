@@ -144,6 +144,10 @@ Loss reports give an upper bound on lost or truncated lines.
   `write_blocking` acquires its own grant and checks the deadline before service-mode packet
   writes. Serialize raw users across detach. C3 reenumeration allows service logs to queue.
   Call-driven detach reserves its mode through attach. Call-driven and zero-hold callers quiesce logging.
+- [Panic preparation](esp-fault.md) installs the fault vector and, for restart, arms
+  the RTC watchdog before taking over the logger. A completed panic drains and finishes
+  under the CPU fatal policy. Unhandled traps, radio assertions and the fallback for a
+  silent logger write directly to the FIFOs.
 - Fatal takeover reclaims the writer once. Replay in attached `.idle` or `.draining` requires
   no raw grant, no unapplied request and a clear body-active flag. The grant flag and the
   detach state are what the body last applied, so a detach or an unlock resync still waiting

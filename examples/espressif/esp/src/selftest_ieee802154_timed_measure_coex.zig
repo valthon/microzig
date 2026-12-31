@@ -18,9 +18,9 @@ pub const suite = "ieee802154_timed_measure" ++ pair.suffix;
 pub const label = image.label;
 pub const measure = image.measure;
 pub const report_launch = image.report_launch;
-// Keep room for the median of every launch in the bounded attempt run. The H2
-// has no RAM for the lines: it prints them live only.
-pub const report_len = if (pair.is_h2) 0 else if (pair.connected) pair.connected_report_len else image.report_len;
+// Keep the boot and fault stacks separate from replay storage. Wi-Fi
+// gives up 2 KiB of replay and H2 prints live only. Every line goes out live.
+pub const report_len = if (pair.is_h2) 0 else if (pair.connected) pair.connected_report_len else if (@import("pair_options").wifi) image.report_len - 2048 else image.report_len;
 
 // No panic path may run from flash while the cache is off.
 pub const panic = std.debug.no_panic;

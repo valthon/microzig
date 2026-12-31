@@ -119,11 +119,30 @@ fn discard_acl() linksection(".ram_text") callconv(.c) void {
 
 var installed_hci: [2]Callback = undefined;
 
+// A body of its own: LLVM merges equal functions and keeps the smaller alignment.
+fn fault_stage() align(256) linksection(".ram_text") callconv(.c) void {
+    asm volatile ("ebreak");
+}
+
 fn register_retirement() linksection(".ram_text") callconv(.c) void {
     @as(*volatile [2]Callback, &installed_hci).* = .{ discard_event, discard_acl };
 }
 
 comptime {
+    for (.{ "esp_fault_entry", "esp_riscv.fault.last_resort" }) |name|
+        @export(&fault_stage, .{ .name = name });
+    if (options.case == .fault_stage_misaligned) asm (
+        \\.pushsection .ram_text, "ax"
+        \\.balign 256
+        \\nop
+        \\nop
+        \\.globl "esp_riscv.fault.stopped"
+        \\.type "esp_riscv.fault.stopped", @function
+        \\"esp_riscv.fault.stopped": ret
+        \\.size "esp_riscv.fault.stopped", . - "esp_riscv.fault.stopped"
+        \\.popsection
+    ) else @export(&fault_stage, .{ .name = "esp_riscv.fault.stopped" });
+    @export(if (options.case == .fault_finish_flash) &in_flash else &event_ram, .{ .name = "esp_riscv.fault.finish" });
     if (wifi_fixture or options.case == .missing_hci_drop_aliases) {
         @export(&fault_reporter, .{ .name = "hal.radio.fatal.panic" });
         @export(&coex_osi, .{ .name = "hal.radio.coex.adapter" });

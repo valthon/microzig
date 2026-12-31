@@ -2,6 +2,9 @@
 pub const Case = enum {
     /// Every callback and everything it reaches stays in RAM.
     clean,
+    fault_finish_flash,
+    /// A trap stage that mtvec cannot hold.
+    fault_stage_misaligned,
     /// One branch leaves a pointer unknown and the other points it at flash; both reach a load.
     branch_join,
     /// A flash address passed in a0 to a tail-called RAM helper that reads through it.
@@ -84,6 +87,8 @@ pub const Case = enum {
     pub fn diagnostic(case: Case) ?[]const u8 {
         return switch (case) {
             .clean, .clean_direct_boot_copy => null,
+            .fault_finish_flash => "callback esp_riscv.fault.finish is outside RAM code",
+            .fault_stage_misaligned => "is not aligned to 256 bytes",
             .branch_join,
             .tail_call_argument,
             .stack_spill,
