@@ -60,7 +60,7 @@ const QuarantinePanic = struct {
 pub const std_options = microzig.std_options(.{ .logFn = coex_bench.log });
 pub const esp_ieee802154_portable: radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
 pub const microzig_options: microzig.Options = .{
-    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = if (is_h2) 6144 else 8192 } },
+    .cpu = .{ .on_fatal = .halt, .interrupt_stack = .{ .enable = true, .size = if (is_h2) 6144 else 8192 } },
     .interrupts = .{
         .Exception = .{ .c = trap_handler },
         .interrupt26 = if (options.wifi) radio.wifi_connect_154_interrupt_handler else null,

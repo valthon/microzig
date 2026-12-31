@@ -38,7 +38,12 @@ const usb_serial_jtag = if (microzig.config.has_hal and @hasDecl(microzig.hal, "
 else
     struct {};
 
+pub const fault = @import("esp_riscv/fault.zig");
+pub const panic_fallback = fault.panic_fallback;
+pub const finish_panic = fault.finish;
+
 pub const CPU_Options = struct {
+    on_fatal: @import("esp_riscv/fault_policy.zig").Action = .restart,
     /// If not enabled, interrupts will use same stack. Otherwise, the
     /// interrupt handler will switch to a custom stack after pushing the
     /// TrapFrame. Nested interrupts use the interrupt stack as well. This
@@ -505,18 +510,13 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
         var interrupt_jump_asm: []const u8 = "";
         var interrupt_c_stubs_asm: []const u8 = "";
 
+        @export(&fault.entry, .{ .name = "esp_fault_entry" });
+        if (lp_companion_enabled and microzig.options.cpu.on_fatal != .halt)
+            @compileError("ESP32-C6 LP companion requires on_fatal = .halt");
         if (has_clic) {
             @setEvalBranchQuota(10_000);
-            interrupt_jump_asm = ".rept 17\n.word _clic_reserved_stub\n.endr\n";
-            @export(&unhandled, .{ .name = "_clic_unhandled_c" });
-            interrupt_c_stubs_asm =
-                \\_clic_reserved_stub:
-                \\    addi sp, sp, -16*4
-                \\    sw ra, 0(sp)
-                \\    la ra, _clic_unhandled_c
-                \\    j trap_common
-                \\
-            ++ clic.stub_alignment ++ ".globl clic_exception_entry\nclic_exception_entry:\n";
+            interrupt_jump_asm = ".rept 17\n.word esp_fault_entry\n.endr\n";
+            interrupt_c_stubs_asm = clic.stub_alignment ++ ".globl clic_exception_entry\nclic_exception_entry:\n";
         }
 
         const usj_slot = if (@hasDecl(usb_serial_jtag, "interrupt_slot") and @hasDecl(usb_serial_jtag, "interrupt_handler")) usb_serial_jtag.interrupt_slot else null;
@@ -535,7 +535,15 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
                 if (configured != null)
                     @compileError("ESP32-C6 LP companion reserves HP interrupt 31");
                 break :companion_irq .{ .c = &companion_hp_irq };
-            } else configured orelse .{ .c = &unhandled };
+            } else configured orelse {
+                if (!has_clic)
+                    interrupt_jump_asm = interrupt_jump_asm ++ ".balign 4\nj esp_fault_entry\n"
+                else if (std.mem.eql(u8, field_name, "Exception"))
+                    interrupt_c_stubs_asm = interrupt_c_stubs_asm ++ "j esp_fault_entry\n"
+                else
+                    interrupt_jump_asm = interrupt_jump_asm ++ ".word esp_fault_entry\n";
+                continue;
+            };
             switch (handler) {
                 .naked => |naked_handler| {
                     @export(naked_handler, .{
@@ -672,6 +680,7 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
 
 fn _core1_vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void {
     const table, const stubs = comptime blk: {
+        @export(&unhandled, .{ .name = "_clic_unhandled_c" });
         var table: []const u8 = ".rept 17\n.word _core1_reserved_stub\n.endr\n";
         var stubs: []const u8 = "_core1_reserved_stub:\naddi sp, sp, -64\nsw ra, 0(sp)\nla ra, _clic_unhandled_c\nj trap_common\n";
         for (@typeInfo(InterruptOptions).@"struct".field_names) |name| {
@@ -704,40 +713,13 @@ pub fn prepare_panic() void {
     interrupt.disable_interrupts();
     if (multicore_enabled and chip_specific.core_id() == 1)
         microzig.hal.system.multicore.secondary_fault(.exception);
+    fault.begin(.panic);
     if (@hasDecl(usb_serial_jtag, "logger") and @hasDecl(usb_serial_jtag.logger, "prepare_panic"))
         usb_serial_jtag.logger.prepare_panic();
 }
 
-fn unhandled(frame: *TrapFrame) linksection(".ram_text") callconv(.c) void {
-    if (multicore_enabled and chip_specific.core_id() == 1)
-        microzig.hal.system.multicore.secondary_fault(.unhandled_trap);
-    prepare_panic();
-    if (has_clic) {
-        const context = clic_context(frame);
-        const line = interrupt.current_line(frame);
-        if (context.is_interrupt()) {
-            std.log.err("unhandled interrupt {} occurred!", .{line});
-        } else {
-            std.log.err("unhandled exception {d} at {x}, mtval {x}", .{ line, context.mepc, context.mtval });
-        }
-        @panic("unhandled trap");
-    }
-
-    const mcause = csr.mcause.read();
-    if (mcause.is_interrupt != 0) {
-        std.log.err("unhandled interrupt {} occurred!", .{mcause.code});
-    } else {
-        const exception: Exception = @fromBackingInt(@truncate(mcause.code));
-        std.log.err("unhandled exception {s} occurred at {x}!", .{ @tagName(exception), csr.mepc.read_raw() });
-
-        switch (exception) {
-            .InstructionFault => std.log.err("faulting address: {x}", .{csr.mtval.read_raw()}),
-            .LoadFault => std.log.err("faulting address: {x}", .{csr.mtval.read_raw()}),
-            else => {},
-        }
-    }
-
-    @panic("unhandled trap");
+fn unhandled(_: *TrapFrame) linksection(".ram_text") callconv(.c) void {
+    microzig.hal.system.multicore.secondary_fault(.unhandled_trap);
 }
 
 fn _handle_interrupt(

@@ -16,6 +16,9 @@
 //! packed unaligned literal pointers, fallthrough past a function's declared end,
 //! or addresses supplied at runtime.
 //! For C6 direct boot, also check that startup copies every initialized RAM section.
+//! Every mode walks the four fatal trap roots without flash exits and checks
+//! that the three trap vectors among them have the alignment that mtvec needs.
+//! --fault-only stops there.
 //! In --clock mode, check only that the shared extended clock sections are in
 //! RAM and their call and data references stay there, except for the fatal exit.
 //! In --esp154 mode, check the linked slot-29 handler and its TX launch closure,
@@ -166,7 +169,7 @@ const Image = struct {
 };
 
 const WalkPolicy = enum { general, budgeted, esp154, c3_sleep };
-const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, crypto, usj, usj_c3, usj_zero, usj_zero_c3, c3_sleep, radio_fatal_only };
+const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, crypto, usj, usj_c3, usj_zero, usj_zero_c3, c3_sleep, radio_fatal_only, fault_only };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -189,7 +192,9 @@ pub fn main(init: std.process.Init) !void {
         options = rest;
         break;
     }
-    var mode: Mode = if (radio_fatal_only) .radio_fatal_only else .scheduler;
+    const fault_only = options.len == 1 and std.mem.eql(u8, options[0], "--fault-only");
+    if (fault_only) options = options[1..];
+    var mode: Mode = if (fault_only) .fault_only else if (radio_fatal_only) .radio_fatal_only else .scheduler;
     if (options.len != 0 and !radio_fatal_only) {
         if (std.mem.eql(u8, options[0], "--ble")) {
             mode = .scheduler_and_ble;
@@ -265,7 +270,23 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
     const image = try load(arena, bytes);
     var failures: usize = 0;
     var roots: std.ArrayList(Symbol) = .empty;
+    for ([_][]const u8{ "esp_fault_entry", "esp_riscv.fault.last_resort", "esp_riscv.fault.stopped", "esp_riscv.fault.finish" }) |name| {
+        const symbol = image.named(name) orelse {
+            std.log.err("missing fault routine {s}", .{name});
+            failures += 1;
+            continue;
+        };
+        try add_root(arena, image, &roots, symbol, &failures);
+        // `finish` is called. The other three go into mtvec, which drops the low 8 bits of an address.
+        if (!std.mem.endsWith(u8, name, ".finish") and symbol.addr % 256 != 0) {
+            std.log.err("trap vector {s} at 0x{x} is not aligned to 256 bytes", .{ name, symbol.addr });
+            failures += 1;
+        }
+    }
+    failures += try walk(arena, image, roots.items, .esp154);
+    roots.clearRetainingCapacity();
     switch (mode) {
+        .fault_only => return failures,
         .c3_sleep => {
             try check_c3_retention(image);
             for ([_][]const u8{ "hal.sleep_c3_deep.request", "hal.sleep_c3_deep.rtc_ticks_ram", "hal.sleep_c3_deep.Undo.restore", "hal.sleep_c3_deep.park_cpu" }) |name| {
@@ -709,6 +730,7 @@ fn add_radio_fatal_roots(arena: std.mem.Allocator, image: Image, roots: *std.Arr
         if (instance_of(symbol.name, "hal.radio.fatal.stop")) {
             steps += 1;
         } else if (!instance_of(symbol.name, "hal.radio.fatal.panic") and
+            !instance_of(symbol.name, "hal.radio.fatal.assertion") and
             !instance_of(symbol.name, "hal.radio.ble.npl.fail") and !controller_fail(symbol.name) and
             !instance_of(symbol.name, "hal.radio.heap_record.slot_failed_stop") and
             !instance_of(symbol.name, "hal.radio.heap_record.snapshot") and
@@ -1231,9 +1253,7 @@ fn allowed_exit(name: []const u8) bool {
         "hal.rtos.fail",
         "hal.clocks.esp32_h2_ble.fail_unpinned",
         "hal.lp_companion_hp.fail_lp_access",
-    }) or (std.mem.startsWith(u8, base, "hal.radio.ble.controller.Core(") and
-        std.mem.endsWith(u8, base, ").fail_assertion")) or
-        clock_panic(name);
+    }) or clock_panic(name);
 }
 
 fn clock_panic(name: []const u8) bool {
@@ -1254,7 +1274,10 @@ fn ram_section(section: Section) bool {
     const end = @as(u64, addr) + section.size;
     const in_sram = (addr >= 0x4038_0000 and end <= 0x403c_e400) or
         (addr >= 0x3fc8_0000 and end <= 0x3fcc_e400) or
-        (addr >= 0x4080_0000 and end <= 0x4086_e610);
+        (addr >= 0x4080_0000 and end <= 0x4086_e610) or
+        // ESP-IDF v6.1.1 soc/{esp32p4,esp32s31}/include/soc/soc.h
+        (addr >= 0x4ff0_0000 and end <= 0x4ffc_0000) or
+        (addr >= 0x2f00_0000 and end <= 0x2f08_0000);
     return in_sram and !section.flash and one_of(section.name, &.{
         ".ram.text.c3_sleep",   ".ram.text",                  ".ram_text",             ".ram.text.wifi",          ".data",              ".data.wifi",           ".bss",
         ".ram.ieee802154.coex", ".ram.ieee802154.rtos_fault", ".ram.ieee802154.const", ".ram.ieee802154.helpers", ".ram.ble_heap.text", ".ram.ble_heap.rodata",
@@ -1395,6 +1418,13 @@ fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol),
     if (!ram_section(section)) {
         std.log.err("{s} at 0x{x} references unknown section {s}", .{ item.name, site, section.name });
         return 1;
+    }
+    // The interrupt stack is an object in the executable vector section.
+    // The report compares the saved sp with its base, never calls it.
+    if (kind == .address and std.mem.eql(u8, item.name, "esp_riscv.fault.dump_stack")) {
+        for (image.symbols) |stack| {
+            if (!stack.function and target == stack.addr and std.mem.eql(u8, stack.name, "esp_riscv.interrupt_stack")) return 0;
+        }
     }
     const containing = try image.symbols_at(arena, target);
     if (kind != .address or (item.function and section.code)) {

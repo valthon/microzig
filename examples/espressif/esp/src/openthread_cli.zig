@@ -24,7 +24,7 @@ pub const esp_ieee802154_portable: hal.radio.Portable802154 = .{ .wake = .cpu_in
 pub const ieee802154_enhanced = true;
 pub const rng_sar_entropy = true;
 pub const microzig_options: microzig.Options = .{
-    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+    .cpu = .{ .on_fatal = .halt, .interrupt_stack = .{ .enable = true, .size = 8192 } },
     .interrupts = .{
         .interrupt29 = portable.interrupt_handler,
         .interrupt30 = if (is_h2) null else hal.radio.interrupt_handler,

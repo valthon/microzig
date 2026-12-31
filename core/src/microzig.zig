@@ -61,18 +61,21 @@ pub fn assert(expr: bool, opts: AssertOptions) void {
 /// `logFn` (see `std_options`) gets `std.log.defaultLog`, which writes to stderr through
 /// `std.Options.debug_io`. Unless the root declares `std_options_debug_io`, that is a
 /// `std.Io.Threaded`, which does not compile for a freestanding target, so such a firmware
-/// panics without a report.
+/// needs a port fallback to report a panic.
 const panic_logs = builtin.os.tag != .freestanding or
     std.options.logFn != std.log.defaultLog or
     @hasDecl(root, "std_options_debug_io");
 
 /// The microzig default panic handler. Reports the panic through `std.log` when `std.log` can
-/// run (see `panic_logs`), then disables interrupts and loops endlessly.
+/// run (see `panic_logs`). Ports can supply a fallback and a terminal action.
 pub const panic = std.debug.FullPanic(struct {
     pub fn panic_fn(message: []const u8, first_trace_address: ?usize) noreturn {
         // A port may need to abandon an interrupted logger before fatal output.
         // This hook must mask interrupts and must only be used on fatal paths.
         if (@hasDecl(cpu, "prepare_panic")) cpu.prepare_panic();
+
+        if (@hasDecl(cpu, "panic_fallback"))
+            cpu.panic_fallback(message, first_trace_address orelse @returnAddress(), panic_logs, std.options.logFn == no_op_log);
 
         if (panic_logs) {
             std.log.err("panic: {s}", .{message});
@@ -96,6 +99,7 @@ pub const panic = std.debug.FullPanic(struct {
             @breakpoint();
         }
 
+        if (@hasDecl(cpu, "finish_panic")) cpu.finish_panic();
         hang();
     }
 }.panic_fn);

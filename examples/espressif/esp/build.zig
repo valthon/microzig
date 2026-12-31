@@ -1370,6 +1370,7 @@ pub fn build(b: *std.Build) void {
             .lp_halt => "ESP32-C6 LP companion uses guarded interrupt wait or PMU sleep",
             .lp_i2c_probe => "ESP32-C6 LP I2C transfers require the LP I2C descriptor",
             .bench_watchdog_disable => "companion bench must preserve its RTC watchdog deadline",
+            .bench_fault_restart => "ESP32-C6 LP companion requires on_fatal = .halt",
             .bench_app_restart => "companion bench must use reset_companion_bench",
             .bench_raw_sleep => "companion bench must use enter_companion_bench_deep_sleep",
             .bench_sleep_request => "'request_sleep' is not marked 'pub'",
@@ -1426,6 +1427,7 @@ pub fn build(b: *std.Build) void {
         mb.install_firmware(lp, .{ .format = .elf });
 
         const hp = add_hp_companion(b, mb, b.fmt("esp32_c6_{s}", .{name}), optimize, settings, lp);
+        if (optimize == .small) _ = check_fault_path(b, ram_placement_checker, hp);
         install_image(mb, hp, app_partition_size);
         mb.install_firmware(hp, .{ .format = .elf });
     }
@@ -1464,6 +1466,7 @@ pub fn build(b: *std.Build) void {
         });
         hp.exe.root_module.addOptions("lp_echo_options", settings);
         hp.exe.root_module.addAnonymousImport("lp_image", .{ .root_source_file = lp.get_emitted_bin(.binary) });
+        if (optimize == .small) _ = check_fault_path(b, ram_placement_checker, hp);
         install_image(mb, hp, app_partition_size);
         mb.install_firmware(hp, .{ .format = .elf });
     }
@@ -1597,6 +1600,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "p4_sd_card", .file = "src/p4_sd_card.zig", .chips = &.{.esp32_p4} },
         .{ .name = "p4_ethernet_echo", .file = "src/p4_ethernet_echo.zig", .chips = &.{.esp32_p4} },
         .{ .name = "p4_sd_ethernet", .file = "src/p4_sd_ethernet.zig", .chips = &.{.esp32_p4} },
+        .{ .name = "selftest_fault", .file = "src/selftest_fault.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2, .esp32_p4, .esp32_s31 } },
+        .{ .name = "selftest_fault_no_panic", .file = "src/selftest_fault.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2, .esp32_p4, .esp32_s31 } },
+        .{ .name = "selftest_fault_halt", .file = "src/selftest_fault.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2, .esp32_p4, .esp32_s31 } },
         .{ .name = "selftest_p4", .file = "src/selftest_p4.zig", .chips = &.{.esp32_p4} },
         .{ .name = "s31_user_mode", .file = "src/s31_user_mode.zig", .chips = &.{.esp32_s31} },
         .{ .name = "selftest_s31_mmu", .file = "src/selftest_s31_mmu.zig", .chips = &.{.esp32_s31} },
@@ -2084,6 +2090,10 @@ pub fn build(b: *std.Build) void {
                     if (wifi_pair) add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), "hal.radio.ieee802154_pause.run", stacks.admission_task(enhanced, optimize));
                     add_stack_check(b, stack_depth_checker, fw, b.getInstallStep(), "_interrupt29_handler_c", stacks.interrupt(enhanced, optimize));
                 }
+            } else if (optimize == .small) {
+                ram_placement_images += 1;
+                const check = check_fault_path(b, ram_placement_checker, fw);
+                ram_placement_step.dependOn(check);
             }
 
             // The Wi-Fi library gives its task 3584 bytes. The event path may take half: the library's
@@ -2251,6 +2261,12 @@ pub fn build(b: *std.Build) void {
                 fw.exe.root_module.addOptions("sleep_test_options", options);
             }
 
+            if (std.mem.eql(u8, example.file, "src/selftest_fault.zig")) {
+                const options = b.addOptions();
+                options.addOption(bool, "halt", std.mem.endsWith(u8, example.name, "_halt"));
+                options.addOption(bool, "no_panic", std.mem.endsWith(u8, example.name, "_no_panic"));
+                fw.exe.root_module.addOptions("fault_options", options);
+            }
             if (std.mem.eql(u8, example.file, "src/selftest_s31.zig")) {
                 const options = b.addOptions();
                 options.addOption(bool, "rtos_fault", s31_rtos_fault);
@@ -2445,6 +2461,7 @@ pub fn build(b: *std.Build) void {
             options.addOption(u8, "run", coex_run);
             fw.exe.root_module.addOptions("pair_options", options);
         }
+        if (optimize == .small) _ = check_fault_path(b, ram_placement_checker, fw);
         if (example.ble_options) add_ble_options(b, fw, ble_scan_seconds, ble_peer_name);
         if (example.ble_options or example.antenna_option) add_antenna_option(b, fw, antenna);
 
@@ -2457,7 +2474,7 @@ pub fn build(b: *std.Build) void {
                 @tagName(coex_isolation), selected,
             });
     }
-    add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size, antenna);
+    add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size, antenna, ram_placement_checker);
     add_openthread_examples(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker);
     add_openthread_wifi_bench(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, wifi_ssid, wifi_password, wifi_auth);
     add_thread_ble_commissioning(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, stack_depth_checker, stacks.interrupt(true, .small));
@@ -2674,6 +2691,7 @@ fn add_zigbee_examples(
     selected: ?[]const u8,
     app_partition_size: ?u32,
     antenna: Antenna,
+    ram_placement_checker: *std.Build.Step.Compile,
 ) void {
     const ZigbeeExample = struct { name: []const u8, role: ZigbeeRole, radio: bool = true };
     const zigbee_examples = [_]ZigbeeExample{
@@ -2708,6 +2726,7 @@ fn add_zigbee_examples(
             fw.exe.use_llvm = true;
             fw.exe.use_lld = true;
             fw.exe.link_gc_sections = true;
+            if (optimize == .small) _ = check_fault_path(b, ram_placement_checker, fw);
             fw.exe.root_module.addImport("zigbee", dependency.module("zigbee"));
             if (is_xiao) {
                 add_antenna_option(b, fw, antenna);
@@ -2900,6 +2919,17 @@ const Example = struct {
     chips: []const Chip = &.{ .esp32_c3, .esp32_c6 },
 };
 
+// Images with a scheduler, radio or peripheral check already walk these roots.
+fn check_fault_path(b: *std.Build, checker: *std.Build.Step.Compile, fw: *MicroBuild.Firmware) *std.Build.Step {
+    fw.exe.root_module.strip = false;
+    fw.exe.link_emit_relocs = true;
+    const check = b.addRunArtifact(checker);
+    check.addFileArg(fw.exe.getEmittedBin());
+    check.addArg("--fault-only");
+    b.getInstallStep().dependOn(&check.step);
+    return &check.step;
+}
+
 /// Install `fw` in its preferred format. With -Dapp_partition_size, an ESP app
 /// image is packaged for that slot size; other formats have no app slot.
 fn install_image(mb: *MicroBuild, fw: *MicroBuild.Firmware, app_partition_size: ?u32) void {
@@ -3034,6 +3064,7 @@ const LpDeepRefusal = enum {
     lp_i2c_probe,
     bench_watchdog_disable,
     bench_app_restart,
+    bench_fault_restart,
     bench_raw_sleep,
     bench_sleep_request,
     bench_rom_cpu,
@@ -3041,7 +3072,7 @@ const LpDeepRefusal = enum {
 
     pub fn hp_bench(self: LpDeepRefusal) bool {
         return switch (self) {
-            .bench_watchdog_disable, .bench_app_restart, .bench_raw_sleep, .bench_sleep_request, .bench_rom_cpu, .bench_rom_system => true,
+            .bench_watchdog_disable, .bench_app_restart, .bench_fault_restart, .bench_raw_sleep, .bench_sleep_request, .bench_rom_cpu, .bench_rom_system => true,
             else => false,
         };
     }

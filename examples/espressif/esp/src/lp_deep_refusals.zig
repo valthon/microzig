@@ -9,7 +9,7 @@ pub const std_options = if (options.hp_bench)
 else
     @import("std").Options{};
 pub const panic = if (options.lp) hal.lp_companion.panic else microzig.panic;
-pub const microzig_options: microzig.Options = .{ .hal = if (options.lp) .{
+pub const microzig_options: microzig.Options = .{ .cpu = if (options.lp) .{} else .{ .on_fatal = if (options.refusal == .bench_fault_restart) .restart else .halt }, .hal = if (options.lp) .{
     .lp_companion_descriptor = .{},
 } else .{
     .lp_companion_descriptor = switch (options.refusal) {

@@ -835,11 +835,9 @@ inline fn admit_scheme() bool {
     return true;
 }
 
-// This slot can run with the cache disabled. Halt locally with interrupts
-// masked so the exception vector and flash-backed panic path are never entered.
-fn controller_assert(_: u32, _: [*:0]const u8, _: u32, _: u32) linksection(".ram_text") callconv(.c) void {
-    if (pair_selected) fatal.panic("BLE controller assertion");
-    @import("ble/abi.zig").halt_cache_off();
+// IDF v6.1.1 controller/esp32c6/bt.c passes the line and function name.
+fn controller_assert(line: u32, function: [*:0]const u8, _: u32, _: u32) linksection(".ram_text") callconv(.c) void {
+    fatal.assertion(function, line);
 }
 
 pub const interrupt_handler = Hci.interrupt_handler;

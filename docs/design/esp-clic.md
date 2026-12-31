@@ -76,7 +76,7 @@ Sources:
 - **Vectoring.**
   - `mtvec` holds the exception entry with mode 3, 64-byte aligned (IDF `riscv/vectors_clic.S:45-50`).
   - `mtvt` is 64-byte aligned (`vectors_clic.S:67`). `mtvt[16 + N]` holds the address of `_interruptN_stub` for a C
-    handler, or of the naked handler itself. `mtvt[0..16]` hold the `unhandled` stub. Slot 16 has no MicroZig interrupt number.
+    handler, or of the naked handler itself. On core 0, reserved and unassigned slots point directly to [fault.entry](esp-fault.md). Slot 16 has no MicroZig interrupt number.
   - `clic.zig:init` sets `SHV` on lines 16..47.
   - The generator keeps `_vector_table`'s slot injection (USJ logger, LP companion, `expect_handler`). It emits table
     words instead of `j` instructions.
@@ -87,7 +87,7 @@ Sources:
   - There is no software threshold raise.
 - **C exceptions.** As on C3/C6/H2, a custom C exception handler runs with MIE clear. It
   can write `csr.mepc` to select the resume address, which the exception stub leaves in place
-  for `mret`. The default exception handler reports the saved frame and panics.
+  for `mret`. Without a handler the exception entry jumps to `fault.entry` before touching the interrupted stack.
 - **Naked handlers.** The hardware enters a naked handler with `MIE` clear, `MIL` = its level, and `mepc`/`mcause` set
   for its own `mret`.
   - Contract: by its `mret`, `mepc` and `mcause` (MPIL, MPP, MPIE) hold what they held at entry, or what a saved
@@ -118,7 +118,7 @@ Sources:
 | `entry(L)` | `MIE` clear, `MIL` *L*, old level in `mcause.MPIL` | SHV fetch of `mtvt[line]` | stub sets `MIE` after saving | the stub |
 | `handler(L)` | `MIE` set, `MIL` *L* | `entry(L)` | handler return | the handler |
 | `exit` | `MIE` clear | handler return | `mret` | the stub |
-| `exception` | `MIE` clear, at `mtvec` | a synchronous trap | a custom C handler returns, or the default handler panics | the exception entry |
+| `exception` | `MIE` clear, at `mtvec` | a synchronous trap | a custom C handler returns, or the fault path takes over | the exception entry |
 
 ### Ownership
 
@@ -139,7 +139,7 @@ Sources:
 | level line, level ≤ max(*L*, *T*) | pending | pending | pending | pending | as above |
 | edge line | not reachable in phase 1: `set_type(.edge)` panics | | | | open question below |
 | FROM_CPU pend (level) | taken | pending | taken if higher | pending | handler writes 0 to its `FROM_CPU_n` register |
-| exception | `exception` | `exception` | `exception` | `exception` | custom handler handles the cause and can advance MEPC; default panics |
+| exception | `exception` | `exception` | `exception` | `exception` | custom handler handles the cause and can advance MEPC; default reports and restarts or halts |
 
 ### Entry points × phases
 
@@ -176,7 +176,7 @@ not specific to a chip with a CLIC.
 | --- | --- | --- | --- |
 | `esp_riscv.zig:init_interrupts` | threshold `.zero`; every line `.lowest`, level type, disabled | clean state | same calls; line 22 written directly |
 | `esp_riscv.zig:_handle_interrupt` | `get_priority`, threshold raise to *p* + 1 when *p* < 15 | software nesting | hardware nesting; no threshold write, no literal 15 |
-| `esp_riscv.zig:unhandled` | `mcause.code` | line number | `current_line(frame)` |
+| `esp_riscv/fault.zig:report` | raw `mcause` saved by `entry` | interrupt bit and cause | low 12 bits hold the cause, upper bits include saved state |
 | `usb_serial_jtag.zig:caller_masked` | `!MIE or threshold != .zero` | a pend would not be taken now | calls `interrupt.dispatch_masked()` (below) |
 | `usb_serial_jtag.zig`, the service handler's setup; `rtos.zig:init` | `set_priority(slot, dispatch_priority)` (`.lowest`) | lowest taken level | level 1, the lowest taken level |
 | `rtos.zig:interrupt_handler` (naked), `rtos.zig:interrupt_identity` | entry contract; `mcause.code` | nesting identity | phase 3: the naked handler captures its own line before setting MIE, following the naked context contract above |

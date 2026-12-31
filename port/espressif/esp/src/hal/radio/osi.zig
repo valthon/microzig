@@ -189,7 +189,12 @@ pub fn export_symbols() void {
     @export(&strnlen, .{ .name = "strnlen", .linkage = .weak });
     @export(&strrchr, .{ .name = "strrchr", .linkage = .weak });
 
-    @export(&__assert_func, .{ .name = "__assert_func", .linkage = .weak });
+    // libnet80211 and libpp use wifi_assert, libwpa_supplicant uses
+    // __assert_func. H2 BLE supplies its own export in esp32_h2_bluetooth.
+    if (microzig.options.hal.radio.radios.wifi) {
+        @export(&blob_osi.wifi_assert, .{ .name = "wifi_assert" });
+        @export(&__assert_func, .{ .name = "__assert_func", .linkage = .weak });
+    }
 
     @export(&malloc, .{ .name = "malloc", .linkage = .weak });
     @export(&calloc, .{ .name = "calloc", .linkage = .weak });
