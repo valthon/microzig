@@ -413,8 +413,9 @@ lists it in neither its scanned channels nor its energy values (`zdo_mgmt_ed_sca
 results, replay `shadow` with the radio disabled, `enable`, mark the phase's receive or sleep
 `unapplied`, pump. If `enable` fails, `fatal`. Faults are counted.
 
-**TX power.** The ESP portable radio starts at the chip's maximum, as ESP-IDF does
-([esp-ieee802154.md](esp-ieee802154.md)), and the adapter leaves it there unless the
+**TX power.** The ESP portable radio starts with the default of each channel
+([esp-ieee802154.md](esp-ieee802154.md)): the chip's maximum, as in ESP-IDF, and less on the C6's
+channel 26. The adapter leaves it there unless the
 application sets a value through `ezb_set_tx_power`. The adapter saves that value for replay and
 forwards it immediately when the radio can accept settings. A rejected value follows the radio
 error path.

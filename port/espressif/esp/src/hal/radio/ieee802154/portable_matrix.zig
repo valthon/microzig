@@ -4620,6 +4620,41 @@ test "TX admission pins every launch field through backoff, reassessment and ACK
     }
 }
 
+test "the default power is lower on the C6's channel 26 until the application sets one" {
+    const is_h2 = @import("portable-host-options").is_h2;
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    for ([_]u8{ 25, 26 }) |channel| {
+        const power: i8 = if (channel == 26 and !is_h2) 15 else 20;
+        try scenario.step(.{ .receive = channel }, &.{});
+        const reply = try scenario.dispatch(.get_power, &.{});
+        try std.testing.expectEqual(power, reply.sample);
+        try scenario.step(null, &.{ packet(.read, &requesting, channel), latch(.read, .rx_end) });
+        try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+        try std.testing.expectEqual(power, scenario.mac.acks[scenario.mac.ack_count - 1].power);
+    }
+    // An application's own value counts on every channel, the frame's before it.
+    for ([_]?i8{ null, 20, 20 }, [_]?i8{ null, null, 18 }, [_]i8{ if (is_h2) 20 else 15, 20, 18 }) |set, frame, power| {
+        var sender: Scenario = .{};
+        try sender.setup(.I);
+        if (set) |dbm| try sender.step(.{ .setting = .{ .power = dbm } }, &.{});
+        var request = tx(&data, 26, false, 0);
+        request.tx.tx_power = frame;
+        try sender.step(request, &.{});
+        try expect_tx_launch(&sender, .{
+            .chained = false,
+            .channel = 26,
+            .power = power,
+            .threshold = -75,
+            .cca_mode = .energy,
+            .ack_wait_us = 0,
+        });
+        // The radio still has its first channel for reception.
+        const reply = try sender.dispatch(.get_power, &.{});
+        try std.testing.expectEqual(set orelse power, reply.sample);
+    }
+}
+
 test "mutation detection / removed event masks" {
     for ([_]Call{ .{ .receive = 12 }, tx(&requesting, 15, true, 0), .cca }) |call| {
         var scenario: Scenario = .{};

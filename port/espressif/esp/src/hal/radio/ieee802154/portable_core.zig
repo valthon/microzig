@@ -350,16 +350,26 @@ pub const Evidence = struct {
     clear: bool = true,
 };
 
+/// The chip's maximum, as in ESP-IDF v6.1.1 esp_ieee802154_pib.c:ieee802154_pib_init. The C6 can
+/// lose most frames that it sends on channel 26 above 15 dBm, with ESP-IDF's driver too.
+inline fn default_power(channel: u8) i8 {
+    return if (!is_h2 and channel == 26) 15 else 20;
+}
+
 pub const Settings = struct {
     filter: wire.Filter = .{},
     idle: bool = true,
-    /// The chip's maximum, as in ESP-IDF v6.1.1 esp_ieee802154_pib.c:ieee802154_pib_init.
-    power: i8 = 20,
+    /// The application's own value for every channel, null for `default_power`.
+    power: ?i8 = null,
     threshold: i8 = -75,
     match_enabled: bool = false,
     short: [16]?u16 = @splat(null),
     /// With the opt-in, in the words that the ACK step compares.
     extended: if (enhanced) ack_first.Extended else [16]?[8]u8 = if (enhanced) .{} else @splat(null),
+
+    inline fn power_on(self: *const Settings, channel: u8) i8 {
+        return self.power orelse default_power(channel);
+    }
 
     /// The occupied and the empty entries of `extended`.
     pub fn extended_addresses(self: *const Settings) [16]?[8]u8 {
@@ -1441,7 +1451,7 @@ pub const State = struct {
         const settings_for_arm = self.arm_settings();
         var filter = settings_for_arm.filter;
         if (comptime enhanced) filter.coordinator = filter.coordinator or filter.accept_unaddressed;
-        out.add(.{ .configure_rx = .{ .channel = channel, .auto_ack = !filter.promiscuous, .filter = filter, .ack_power = settings_for_arm.power } });
+        out.add(.{ .configure_rx = .{ .channel = channel, .auto_ack = !filter.promiscuous, .filter = filter, .ack_power = settings_for_arm.power_on(channel) } });
         self.route(out, hw_events.rx);
         out.add(.{ .install_rx_dma = slot });
         out.add(.fence);
@@ -2338,7 +2348,7 @@ pub const State = struct {
             .config = .{
                 .chained = chained,
                 .channel = request.channel,
-                .power = request.power orelse self.settings().power,
+                .power = request.power orelse self.settings().power_on(request.channel),
                 .threshold = self.settings().threshold,
                 .cca_mode = .energy,
                 .ack_wait_us = if (wire.ack_requested(bytes)) wire.ack_wait_us(bytes) else 0,
@@ -4391,7 +4401,7 @@ pub const State = struct {
             },
             .fault_pending => return .{ .fault = if (self.installed) self.queue.fault else .{} },
             .get_promiscuous => return .{ .value = self.installed and self.settings().filter.promiscuous },
-            .get_tx_power => return .{ .sample = if (self.installed) self.settings().power else 0 },
+            .get_tx_power => return .{ .sample = if (self.installed) self.settings().power_on(self.active_channel()) else 0 },
             .get_cca_threshold => return .{ .sample = if (self.installed) self.settings().threshold else -75 },
             else => unreachable,
         }
@@ -4560,7 +4570,7 @@ pub const State = struct {
             .state => return .{ .state = self.logical_state() },
             .receive_sensitivity => return .{ .sample = self.sensitivity_dbm },
             .get_promiscuous => return .{ .value = self.installed and self.settings().filter.promiscuous },
-            .get_tx_power => return .{ .sample = if (self.installed) self.settings().power else 0 },
+            .get_tx_power => return .{ .sample = if (self.installed) self.settings().power_on(self.active_channel()) else 0 },
             .get_cca_threshold => return .{ .sample = if (self.installed) self.settings().threshold else -75 },
             .fault_pending => return .{ .fault = if (self.installed) self.queue.fault else .{} },
             // With the opt-in `receive_at` is served below.
@@ -4683,7 +4693,7 @@ pub const State = struct {
                     .config = .{
                         .chained = request.cca,
                         .channel = request.channel,
-                        .power = request.power orelse self.settings().power,
+                        .power = request.power orelse self.settings().power_on(request.channel),
                         .threshold = self.settings().threshold,
                         .cca_mode = .energy,
                         .ack_wait_us = if (wire.ack_requested(bytes)) wire.ack_wait_us(bytes) else 0,

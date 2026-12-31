@@ -633,7 +633,7 @@ pub const Model = struct {
                         self.air.rx = frame;
                         if (self.air.ack_index == null) {
                             if (binding.legacy_ack(frame)) |ack| {
-                                const index = self.launch_ack(binding.lease, binding.settings.power, ack);
+                                const index = self.launch_ack(binding.lease, binding.settings.power_for(binding.channel), ack);
                                 if (self.reception) |*rx| if (rx.air_ack == null) {
                                     rx.air_ack = index;
                                 };
@@ -943,6 +943,12 @@ pub const Model = struct {
         if (self.receive_after()) |flag| flag.* = false;
     }
 
+    fn channel_in_use(self: *const Model) u8 {
+        if (self.sender) |sender| return sender.config.channel;
+        if (self.measure) |measure| return measure.channel;
+        return if (self.reception) |rx| rx.channel else self.channel;
+    }
+
     /// The terminal turns idle RX on, on the channel of its TX.
     fn apply_receive_after(self: *Model, sender: *const Sender, status: Radio.TxStatus) void {
         if (!enhanced or !sender.request.receive_after or status == .aborted) return;
@@ -1126,7 +1132,7 @@ pub const Model = struct {
                 .config = .{
                     .chained = request.csma_ca,
                     .channel = request.channel,
-                    .power = request.tx_power orelse self.settings.power,
+                    .power = request.tx_power orelse self.settings.power_for(request.channel),
                     .threshold = self.settings.threshold,
                     .cca_mode = .energy,
                     .ack_wait_us = if (!header.ack) 0 else if (header.version == 2) 4512 else 864,
@@ -1365,7 +1371,7 @@ pub const Model = struct {
                         self.armed = .A;
                         self.bound(self.now +% (192 + 4256 + 320));
                         self.spend_counter(rx, reception.ack.?);
-                        rx.air_ack = self.launch_ack(rx.lease, rx.settings.power, reception.ack.?);
+                        rx.air_ack = self.launch_ack(rx.lease, rx.settings.power_for(rx.channel), reception.ack.?);
                         return null;
                     },
                 }
@@ -1394,7 +1400,7 @@ pub const Model = struct {
                             }
                             if (!enhanced) self.emit(.{ .pending = ack.pending });
                         } else {
-                            rx.air_ack = self.launch_ack(rx.lease, rx.settings.power, ack);
+                            rx.air_ack = self.launch_ack(rx.lease, rx.settings.power_for(rx.channel), ack);
                             self.emit(.dma_own_ack);
                             self.reach(.ack_dma);
                             self.emit(.fence);
@@ -2331,7 +2337,7 @@ pub const Model = struct {
                     .config = .{
                         .chained = request.csma_ca,
                         .channel = request.channel,
-                        .power = request.tx_power orelse self.settings.power,
+                        .power = request.tx_power orelse self.settings.power_for(request.channel),
                         .threshold = self.settings.threshold,
                         .cca_mode = .energy,
                         .ack_wait_us = if (!header.ack) 0 else if (header.version == 2) 4512 else 864,
@@ -2362,7 +2368,7 @@ pub const Model = struct {
             .state => return .{ .state = self.backbone() },
             .sensitivity => return .{ .sample = if (enhanced and @import("portable-host-options").is_h2) -102 else -104 },
             .get_promiscuous => return .{ .value = self.installed and self.settings.promiscuous },
-            .get_power => return .{ .sample = if (self.installed) self.settings.power else 0 },
+            .get_power => return .{ .sample = if (self.installed) self.settings.power_for(self.channel_in_use()) else 0 },
             .get_threshold => return .{ .sample = if (self.installed) self.settings.threshold else -75 },
             .fault_pending => return .{ .fault = self.sticky },
             .poll => |mode| return .{ .event = self.poll(mode) },

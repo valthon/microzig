@@ -164,10 +164,16 @@ pub const Settings = struct {
     accept_unaddressed: bool = false,
     promiscuous: bool = false,
     idle: bool = true,
-    power: i8 = 20,
+    /// The application's value. Unset, the driver sends at 20 dBm, on a C6's channel 26 at 15.
+    power: ?i8 = null,
     threshold: i8 = -75,
     match_enabled: bool = false,
     entries: [32]?Radio.Address = @splat(null),
+
+    pub fn power_for(self: *const Settings, channel: u8) i8 {
+        if (self.power) |power| return power;
+        return if (channel == 26 and !@import("portable-host-options").is_h2) 15 else 20;
+    }
 
     fn accepts(self: *const Settings, frame: Header) bool {
         if (frame.kind == 2) return false;
