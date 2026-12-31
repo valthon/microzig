@@ -25,6 +25,7 @@ pub fn power_up() analog.Error!void {
     // moved to PCR; do not reset the ADC/temperature shared registers.
     shared.modify(&PCR.SARADC_CONF, .{ .SARADC_REG_CLK_EN = 1, .SARADC_REG_RST_EN = 0 });
     try configure_locked(true);
+    @import("phy_power.zig").public = true;
 }
 
 pub inline fn configure_locked(comptime first_power_up: bool) analog.Error!void {
