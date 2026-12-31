@@ -1,0 +1,12 @@
+.{
+    .name = .thread_border_router,
+    .version = "0.0.0",
+    .fingerprint = 0x1af3e06bec8a2554,
+    .dependencies = .{
+        .openthread = .{ .path = "../openthread" },
+        .lwip = .{ .path = "../lwip" },
+        .foundationlibc = .{ .path = "../foundation-libc" },
+        .drivers = .{ .path = "../../drivers" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "include", "src", "test", "README.md" },
+}

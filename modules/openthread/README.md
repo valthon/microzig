@@ -58,6 +58,9 @@ with bitfields. Process pending work when `node.wake()` reports it, or when
 sleep entry must handle notifications racing with sleep. To release a node,
 disable Thread, IPv6, and the link before calling `node.deinit()`.
 
+In a network with a border router, a node gives itself an address in each prefix that the network data
+offers for it (SLAAC). That is the address at which the LAN reaches the node.
+
 A router holds up to 10 children; `max_children` changes that, and the settings store grows with
 it. Set `commissioner = true` on a device that admits joiners.
 

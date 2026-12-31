@@ -9,6 +9,13 @@ const Adapter = @import("radio.zig").Adapter;
 pub const Crypto = @import("crypto_hooks.zig").Crypto;
 
 pub const c = @import("c");
+pub const border_router_enabled = options.border_router;
+/// Context for the border router's instance-aware platform callbacks.
+pub fn border_router_context(instance: *c.otInstance) *?*anyopaque {
+    if (!border_router_enabled) @compileError("build OpenThread with border_router enabled");
+    return &routing.from(instance).border_router;
+}
+
 pub const abi = @import("abi.zig");
 pub const settings = @import("settings.zig");
 /// OpenThread's command line, with the package's `cli` option.

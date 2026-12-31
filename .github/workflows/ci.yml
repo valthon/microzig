@@ -174,13 +174,16 @@ jobs:
       - name: Fetch dependencies
         uses: ./.github/actions/fetch-deps
         with:
-          dirs: modules/openthread examples/silabs/efr32
+          dirs: modules/openthread modules/thread-border-router examples/silabs/efr32
       - name: Check libc formatting
         run: zig build test
         working-directory: modules/foundation-libc
       - name: Test the OpenThread platform
         run: zig build test -j4
         working-directory: modules/openthread
+      - name: Test Thread border routing
+        run: zig build test -j4
+        working-directory: modules/thread-border-router
       - name: Test MG24 examples and Spinel over simulated RAIL
         run: zig build test -j4
         working-directory: examples/silabs/efr32

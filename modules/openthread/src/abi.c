@@ -347,3 +347,51 @@ otLinkMetrics microzig_radio_metrics(uint8_t flags)
         .mReserved = flags & 16,
     };
 }
+
+#if MICROZIG_OPENTHREAD_BORDER_ROUTER
+#include <openthread/border_routing.h>
+#include <openthread/netdata.h>
+
+otError microzig_ot_next_on_mesh(otInstance *instance, otNetworkDataIterator *iter, otIp6Prefix *prefix,
+                                 bool *on_mesh)
+{
+    otBorderRouterConfig entry;
+    otError result = otNetDataGetNextOnMeshPrefix(instance, iter, &entry);
+    if (result == OT_ERROR_NONE)
+    {
+        *prefix = entry.mPrefix;
+        *on_mesh = entry.mOnMesh;
+    }
+    return result;
+}
+
+otError microzig_ot_next_external_route(otInstance *instance, otNetworkDataIterator *iter, otIp6Prefix *prefix,
+                                       int8_t *preference)
+{
+    otExternalRouteConfig entry;
+    otError result = otNetDataGetNextRoute(instance, iter, &entry);
+    if (result == OT_ERROR_NONE)
+    {
+        *prefix = entry.mPrefix;
+        *preference = entry.mPreference;
+    }
+    return result;
+}
+
+otError microzig_ot_next_infra_prefix(otInstance *instance, otBorderRoutingPrefixTableIterator *iter,
+                                     otIp6Prefix *prefix, otIp6Address *router, bool *on_link,
+                                     int8_t *preference, uint32_t *lifetime)
+{
+    otBorderRoutingPrefixTableEntry entry;
+    otError result = otBorderRoutingGetNextPrefixTableEntry(instance, iter, &entry);
+    if (result == OT_ERROR_NONE)
+    {
+        *prefix = entry.mPrefix;
+        *router = entry.mRouter.mAddress;
+        *on_link = entry.mIsOnLink;
+        *preference = entry.mIsOnLink ? 0 : entry.mRoutePreference;
+        *lifetime = entry.mValidLifetime;
+    }
+    return result;
+}
+#endif

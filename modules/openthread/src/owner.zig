@@ -28,6 +28,7 @@ pub const Owner = struct {
     aes: if (is_rcp) Aes else ?Aes,
     settings: if (is_rcp) void else Settings,
     instance: ?*c.otInstance = null,
+    border_router: if (options.border_router) ?*anyopaque else void = if (options.border_router) null else {},
     next: ?*Owner = null,
     slot: u3 = 0,
     pending: std.atomic.Value(bool) = .init(false),

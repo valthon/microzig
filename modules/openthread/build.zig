@@ -9,6 +9,7 @@ const Features = struct {
     multiple: bool = false,
     commissioner: bool = false,
     cli: bool = false,
+    border_router: bool = false,
     max_children: u16 = 10,
     platform_printf: bool = false,
     csl: bool = true,
@@ -28,11 +29,13 @@ pub fn build(b: *std.Build) void {
         .multiple = b.option(bool, "multiple_instances", "Enable multiple instances on the host") orelse false,
         .commissioner = b.option(bool, "commissioner", "Let the device admit joiners") orelse false,
         .cli = b.option(bool, "cli", "Include OpenThread's command line") orelse false,
+        .border_router = b.option(bool, "border_router", "Enable infrastructure IPv6 border routing (FTD only)") orelse false,
         .max_children = b.option(u16, "max_children", "Children a router can hold (default: 10)") orelse 10,
         .platform_printf = b.option(bool, "platform_printf", "Use the image's snprintf and vsnprintf") orelse false,
         .csl = b.option(bool, "csl", "Coordinated sampled listening, which needs a radio with timed operations (default: on)") orelse true,
     };
 
+    if (features.border_router and features.role != .ftd) @panic("border_router requires the FTD role");
     const upstream = b.dependencyLazy("openthread", .{}) catch return;
     if (fixture_profile != 0) {
         // The adapter alone, for a port's host tests over its own driver. The
@@ -81,6 +84,8 @@ pub fn build(b: *std.Build) void {
     configure(b, tests.root_module, sources, b.graph.host, optimize, .{ .multiple = true, .commissioner = true, .cli = true, .sha256_block = true, .p256_multiply = true });
     _ = add_test_microzig(b, tests.root_module, b.graph.host, optimize);
     tests.root_module.addCMacro("OPENTHREAD_CONFIG_LOG_LEVEL_INIT", "OT_LOG_LEVEL_CRIT");
+    // Only the call that publishes a prefix. The nodes keep the configuration of a plain node.
+    tests.root_module.addCMacro("OPENTHREAD_CONFIG_BORDER_ROUTER_ENABLE", "1");
     tests.root_module.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", if (optimize == .debug) "1" else "0");
     tests.root_module.addImport("sim", b.createModule(.{
         .root_source_file = b.path("test/sim.zig"),
@@ -271,10 +276,17 @@ fn configure(
     }
     if (features.cli) code.addCMacro("MICROZIG_OPENTHREAD_CLI", "1");
     code.addCMacro("MICROZIG_OPENTHREAD_CSL", if (features.csl) "1" else "0");
+    if (features.border_router) code.addCMacro("MICROZIG_OPENTHREAD_BORDER_ROUTER", "1");
     code.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
     code.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
 
-    code.addCSourceFiles(.{ .root = sources.upstream.path("src/core"), .files = sources.core, .flags = cxx_flags });
+    for (sources.core) |file| {
+        const source = if (features.border_router and std.mem.eql(u8, file, "border_router/rx_ra_tracker.cpp"))
+            b.path("src/rx_ra_tracker.cpp")
+        else
+            sources.upstream.path("src/core").path(b, file);
+        code.addCSourceFile(.{ .file = source, .flags = cxx_flags });
+    }
     code.addCSourceFile(.{ .file = b.path("src/shim.cpp"), .flags = cxx_flags });
     if (features.cli) {
         code.addCSourceFiles(.{ .root = sources.upstream.path("src/cli"), .files = sources.cli, .flags = cxx_flags });
@@ -317,6 +329,7 @@ fn configure_platform(
     options.addOption(u16, "max_children", features.max_children);
     options.addOption(bool, "cli", features.cli);
     options.addOption(bool, "csl", features.csl);
+    options.addOption(bool, "border_router", features.border_router);
     options.addOption(bool, "sha256_block", features.sha256_block);
     options.addOption(bool, "p256_multiply", features.p256_multiply);
     module.addOptions("openthread_options", options);

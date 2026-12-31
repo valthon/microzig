@@ -51,7 +51,7 @@ lwIP lacks five things for this, and the module supplies each without a change t
 | --- | --- | --- |
 | It ignores route information options | networks behind other border routers are unreachable | `LWIP_HOOK_IP6_ROUTE` and `LWIP_HOOK_ND6_GET_GW` read the route table ([routes](#9-routes)) |
 | Its neighbour advertisements never set the Router flag | RFC 4861 §7.2.5: a host that sees the flag clear stops using the sender as a router | the backbone netif's output wrapper sets the flag, and corrects the checksum, while the phase is `routing` or `grace` |
-| It does not see the router advertisements that this node sends | no address or on-link prefix for the prefix this node advertises | the module gives the backbone netif a copy of each one |
+| It does not see the router advertisements that this node sends | no address or on-link prefix for the prefix this node advertises | the module applies each local Prefix Information Option to the on-link table and SLAAC addresses without registering an ND6 router |
 | It has no address translation for IPv4 | NAT64 needs an address of its own | decision 3 |
 | It accepts a packet for any of its addresses on any netif | the LAN could reach services that the application bound to a mesh-local address, and send as the border router itself | the backbone filter below |
 
@@ -112,7 +112,7 @@ resulting aborts.
 `modules/openthread` gains the build option `border_router`, which sets OpenThread's options; the
 module requires it. Features can be turned off one at a time, for memory: `nat64`, `prefix_delegation`,
 `discovery_proxy`, `multicast_forwarding`. All default to on, as in ESP-IDF. An image that uses neither
-module is unchanged.
+module is unchanged. The switches arrive with their respective steps.
 
 ### 6. lwIP options
 
@@ -125,16 +125,22 @@ module is unchanged.
 | `LWIP_HOOK_FILENAME` | the module's header | the four hooks |
 | `LWIP_NETIF_EXT_STATUS_CALLBACK` | 1 | link and address events |
 | `LWIP_NETIF_LOOPBACK`, `LWIP_MULTICAST_TX_OPTIONS` | 1 | mDNS hears its own multicasts, with `UDP_FLAGS_MULTICAST_LOOP` on its control blocks |
+| `LWIP_IPV6_SEND_ROUTER_SOLICIT`, `LWIP_ND6_ALLOW_RA_UPDATES` | 1, lwIP's defaults | the LAN's routers and MTU are learned again after an outage |
 | local port ranges | decision 3 | NAT64 |
 | `LWIP_MDNS_RESPONDER` | 0 | port 5353 belongs to OpenThread's mDNS |
 
-The module checks them at compile time.
+The module checks the options used by each step at compile time. Routing also requires IPv6 MLD
+and autoconfiguration and a fixed lwIP pbuf pool. Include the configured hook header from
+`lwipopts.h` so the bindings can verify that it includes the module's hooks.
+The backbone input hook reports Packet Too Big for an oversized packet routed to Thread,
+including ICMPv6 informational messages. It suppresses answers to ICMPv6 errors under RFC 4443
+§2.4(e). Routing does not forward backbone multicast to Thread.
 
 ## Code map
 
 Files in `modules/thread-border-router/`:
 
-- `src/root.zig:Border_Router`: lifecycle, phases, `process`.
+- `src/root.zig:BorderRouter`: lifecycle, phases, `process`.
 - `src/thread_netif.zig`: the Thread netif: addresses, groups, packets in both directions.
 - `src/infra.zig`: `otPlatInfraIf*`: neighbour discovery messages, DHCPv6 client socket.
 - `src/udp.zig`, `src/mdns.zig`: `otPlatUdp*` and `otPlatMdns*` over lwIP's raw UDP.
@@ -145,31 +151,54 @@ Files in `modules/thread-border-router/`:
 
 ## Invariants
 
-- **One terminal per packet.** Each packet is forwarded, delivered, or dropped and counted by cause.
+- **One terminal per packet.** Each packet that the module takes is handed over to lwIP, handed over to
+  OpenThread, or dropped and counted by cause, once. An output that returns an error is a drop. An
+  output that accepts the packet ends the module's part: lwIP may still hold it for an unresolved
+  neighbour and give it up, so no counter of the module claims that a packet was transmitted. A neighbour
+  discovery message that OpenThread cannot send is counted by the module too, since OpenThread ignores the
+  failure of its probes. What a stop finds in the inbox is freed and counted.
 - **Bounded inbox.** The inbox holds a fixed number of packets and a separate fixed number of state
   changes. A full packet queue drops the packet. State changes are flags and never drop.
+  Once OpenThread takes a forwarded packet, it lets it wait 1000 ms for transmission. After that it
+  marks the congestion on an ECN-capable packet, which it drops at 2000 ms, and drops any other.
+  ESP-IDF forwards for as long. OpenThread's own 500 ms leave less room for a radio shared with Wi-Fi.
 - **No link-local or mesh-local traffic across.** A packet with a link-local source or destination, or a
-  mesh-local one, is never forwarded in either direction. The backbone filter and lwIP's zone check stop
-  it on the way in, `Ip6::PassToHost` and the output wrapper on the way out.
-- **No spoofing into the mesh.** The backbone filter drops sources that belong to the mesh. It must,
+  mesh-local one, is never forwarded in either direction. The input filter, which covers every netif but
+  the Thread one, and lwIP's zone check stop it on the way in, `Ip6::PassToHost` and the output wrapper on the way out.
+- **No spoofing into the mesh.** The input filter drops sources that belong to the mesh. It must,
   since OpenThread lets the border router's own addresses pass. Every packet from lwIP enters OpenThread
   as host-untrusted, the application's own too, as on POSIX, so nothing has to tell them apart.
 - **Neighbour discovery is checked.** Only messages with hop limit 255, a valid checksum (RFC 4861 §6.1,
   §7.1) and a link-local source (`infra_if.h`) reach OpenThread. The sent ones have all three.
 - **The Thread netif is never the default netif.**
 - **Addresses have one owner.** OpenThread's address callback alone changes the Thread netif's
-  addresses. The callback is removed before OpenThread is stopped.
-- **Thread outlives the backbone.** Loss of the backbone stops no Thread function.
-- **Goodbye before silence.** A requested stop withdraws what this node advertised before it takes down
-  the link that carries the withdrawal.
+  addresses. Multicast groups use MLD membership instead. The task reconciles unicast removals
+  after the callbacks finish, so a remove/add pair for a preference change keeps the address
+  valid. Failed MLD joins are retried while the subscription exists. The callback is removed
+  before OpenThread is stopped.
+- **Thread outlives the backbone.** Loss of the backbone stops no Thread function, and the search for it
+  leaves Thread its share of the radio ([section 4](#4-entry-points--phases)).
+- **Goodbye before silence.** A requested stop sends the final advertisement three times before it takes down
+  the backbone, unless the link was lost or the LAN reset since the request. The advertisement sets the mesh route lifetimes to zero and the on-link prefixes’
+  preferred lifetimes to zero. The on-link prefixes retain their remaining valid lifetimes.
 - **Bounded memory.** Packets of the mesh use OpenThread's fixed buffer pool, never the heap that Wi-Fi
-  allocates from. A flood on either side costs packets, not the other radio's memory.
+  allocates from. A flood on either side costs packets, not the other radio's memory. On their way to
+  the LAN they use lwIP's buffer pool, which Wi-Fi also receives into. lwIP keeps a packet there while it
+  looks for the neighbour, so the number that may wait is limited to half of the pool: the neighbour's
+  answer always finds a buffer, also when a Thread node keeps sending to a host that is gone.
+- **Reception does not wait for the stack.** The Wi-Fi task copies a frame into a buffer and queues it for
+  lwIP's task without the core lock, whose owner may be sending through that same Wi-Fi task. While
+  802.15.4 has the radio the access point keeps the station's frames, and then sends them in one burst.
+  Messages and mailbox take 32 frames, as ESP-IDF's mailbox does, and the buffers as many short ones, less
+  what then waits for a neighbour.
 
 ## Loss while Wi-Fi is active
 
-One radio serves both networks. While the station is connected, the arbiter keeps 802.15.4 reception
-closed for more than half of each 102.4 ms period
-([coexistence](esp-ieee802154-coex.md#fair-time-sharing-with-a-connected-station), Rule 2). What that
+One radio serves both networks. While the station is awake, the arbiter keeps 802.15.4 reception
+closed for more than half of each 102.4 ms period, whether or not Wi-Fi has traffic
+([coexistence](esp-ieee802154-coex.md#fair-time-sharing-with-a-connected-station), Rule 2). The station
+therefore uses [modem sleep](esp-radio.md) (`.min`): when idle it wakes only for the access point's
+beacons and leaves the rest to Thread. With traffic it stays awake, and the closed part returns. What that
 means for each kind of traffic follows from the sender's retries
 ([OpenThread on the C6](esp-openthread.md#12-coexistence-on-the-c6)):
 
@@ -178,8 +207,11 @@ means for each kind of traffic follows from the sender's retries
   closed for up to 61 ms) leaves no measurable loss.
 - **Acknowledged unicast from a sender with the IEEE default of 4 close attempts.** A third to a half of
   the frames can be lost; they recover above the MAC.
-- **Broadcast to the C6.** No retry: more than half are lost. It matters for what only a neighbouring
-  router sends: route advertisements and multicast data. A child sends multicasts to its parent as
+- **Broadcast to the C6.** The MAC does not retry it: those that meet a beacon are lost while the station
+  sleeps, and more than half while it is awake. It matters for what only a neighbouring router sends:
+  route advertisements, multicast data, and address queries. A router sends a query twice, tens of
+  milliseconds apart. When both are lost, it waits 15 s or more before it asks again
+  (`tmf.h:OPENTHREAD_CONFIG_TMF_ADDRESS_QUERY_INITIAL_RETRY_DELAY`). A child sends multicasts to its parent as
   unicast. A router that has not heard its neighbour for 100 s asks it by unicast before it drops the
   link (`mle_ftd.cpp:HandleTimeTick`).
 
@@ -190,7 +222,8 @@ off in the same run:
 | --- | --- | --- |
 | Echo to and from a neighbouring router and a child, one frame and fragmented | at most 1 % lost | the slot explains none; more points at a defect |
 | The same while Wi-Fi is saturated | at most 5 % lost | an application protocol that sends a message five times then rarely loses one |
-| Broadcasts received by the C6 | no more lost than the closed share of the period plus 5 percentage points | the slot explains the share, the margin covers frames cut at its edges |
+| Broadcasts received by the C6, Wi-Fi idle | at most 20 % lost | an address query, sent twice, then fails about once in 25 times |
+| The same while Wi-Fi has traffic | no more lost than the closed share of the period plus 5 percentage points | the slot explains the share, the margin covers frames cut at its edges |
 | Links to neighbouring routers and children, partitions | none lost | recovery must stay below the level that applications see |
 | Sleepy child, polling or CSL | stays attached; at most 1 % of downlink messages lost | parents repeat a frame over four polls or windows |
 | Attaching a child | at most twice the time without Wi-Fi, at the median | the first request is a broadcast, which it repeats |
@@ -199,35 +232,35 @@ off in the same run:
 A limit is judged on enough messages that one loss is well below it: at least 500 for 1 %.
 
 **Which parent a child chooses.** A child asks for a parent with one broadcast a round, and the C6 hears
-fewer than half of them while the station is connected. A child in reach of another router therefore
+fewer than half of them while the station has traffic. A child in reach of another router therefore
 often joins that one, and reaches the border router through the mesh. Where the C6 is the only router
 the child asks again, which costs a few seconds at most. ESP-IDF has the same split of the radio, with
 normal 802.15.4 reception at the lowest priority, and recommends a second chip for a product
 (`coexist.rst`, `ot_br/README.md`). Ours keeps the single chip usable and leaves the second chip as
 remedy 3.
 
-`bench_openthread_wifi` is the image to measure them with: it has OpenThread's command line for the
-echo requests and counts what the arbiter took. If a limit is missed, these are the remedies, in order
-of cost:
+`bench_border_router` measures them: it has OpenThread's command line, sends IPv4 echo requests as
+load and counts what the arbiter took. `bench_openthread_wifi` is the control, without routing and
+with Wi-Fi off until asked. If a limit is missed, these are the remedies, in order of cost:
 
 1. Raise the reception's priority once a frame has started, so that the arbiter does not cut it.
-2. [Wi-Fi modem sleep](esp-radio.md), so that an idle station gives its slot back. The default
-   with both radios is `.min`. The comparison bench selects `.none`.
+2. The longer modem sleep `.max`, with which the station skips beacons, at the cost of Wi-Fi latency and
+   of LAN broadcasts.
 3. A second chip as the Thread radio.
 
 ## Design tables
 
 ### 1. Phases
 
-`Border_Router.phase`, written only by the OpenThread task.
+`BorderRouter.phase`, written only by the OpenThread task.
 
 | Phase | Thread | Backbone | Entered by | Left by |
 | --- | --- | --- | --- | --- |
 | `stopped` | off | not used | `init`, end of `stopping` | `start` |
-| `thread_only` | running | none yet, or lost longer than the grace time | `start`; grace time over | backbone ready; `stop` |
+| `thread_only` | running | none yet, lost with a LAN reset, or open without a link-local address | `start`; a new epoch; link-local address lost | backbone ready; `stop` |
 | `routing` | running | link up with a link-local address | backbone ready | backbone lost; `stop` |
-| `grace` | running | lost, for less than the grace time | backbone lost | backbone ready, on the same netif; grace time over; `stop` |
-| `stopping` | finishing | in use for the withdrawal, if the link is up | `stop` | the last step of "Stop, in order" |
+| `grace` | running | lost, for less than the grace time | backbone lost | backbone ready, on the same netif; a new epoch; `stop` |
+| `stopping` | finishing | carries the withdrawal and packets Thread nodes still send while the link is up. Accepts no new packets for the mesh | `stop` | the last step of "Stop, in order" |
 
 OpenThread sees the backbone as running in `routing` and `grace`. In `grace` its packets to the
 backbone are dropped at the closed link. It exists because the core drops its SRP registry's LAN side,
@@ -256,8 +289,10 @@ returns.
 | `phase`, deadlines | OpenThread task | OpenThread task | none |
 | `advertise_router` (set in `routing` and `grace`) | OpenThread task | backbone output wrapper, on any task | atomic |
 | inbox packets and their running number | lwIP callbacks, under the core lock | OpenThread task | the inbox's critical section |
-| inbox state flags (link, IPv4 address, IPv6 addresses, stop), each with its place in the queue | lwIP callbacks, `stop` | OpenThread task | the inbox's critical section; cleared before the state they announce is read |
-| route table | OpenThread task | lwIP hooks | lwIP's core lock |
+| backbone record, with the epoch | status callback; `process` for a reset at the end of the grace time | OpenThread task, output wrapper | lwIP core lock, in one hold with the clock sample |
+| the epoch OpenThread has seen | OpenThread task | OpenThread task | none |
+| inbox stop flag and its place in the packet queue | `stop` | OpenThread task | lwIP core lock |
+| route table | OpenThread task; a LAN reset removes the backbone's routes | lwIP hooks | lwIP's core lock |
 | Thread netif's addresses and groups | OpenThread task | lwIP | lwIP's core lock |
 | UDP and raw control blocks | OpenThread task | lwIP | lwIP's core lock |
 | packet from a UDP callback or taken by the IPv4 hook | lwIP until queued, then the OpenThread task, which frees it | OpenThread task | ownership passes with the queue entry; a full queue frees it at once |
@@ -271,8 +306,8 @@ A copy is made at each crossing: lwIP buffers are never handed to OpenThread, no
 | Event | `stopped` | `thread_only` | `routing` | `grace` | `stopping` |
 | --- | --- | --- | --- | --- | --- |
 | backbone up with a link-local address | note | `routing` | none | `routing`; `otPlatMdnsHandleHostAddressRemoveAll`, then report every address, so that no old one stays | none |
-| backbone down | note | none | `grace`, arm its deadline | none | skip the wait for goodbyes |
-| grace time over | impossible | impossible | impossible | tell OpenThread; `thread_only` | impossible |
+| backbone down | record | record | `grace` | none | end the withdrawal |
+| new epoch ([backbone record](#3-events--phases)) | impossible | none, OpenThread's prefix table is empty | `thread_only`, then `routing` if the link is ready | the same | end the withdrawal |
 | IPv4 address changed | note | note; applied on `routing` | give the translator the new address, which ends its mappings | the same | ignore |
 | IPv4 address lost | note | `otNat64ClearIp4Cidr` | the same | the same | ignore |
 | IPv6 address changed | note | note | report to mDNS | note; reported on return | ignore |
@@ -284,16 +319,74 @@ A copy is made at each crossing: lwIP buffers are never handed to OpenThread, no
 | network data or an own address changed (`otSetStateChangedCallback`), or the route check is due | impossible | compare the routes | the same | the same | ignore |
 | `Node` calls `fatal` | the application's hook; it does not return | the same | the same | the same | the same |
 
-**Latched work.** Each state flag carries a place in the packet queue: the number of packets queued up
-to the moment it was set, taken in the same critical section that queues a packet. The task handles
-packets in the old phase until it has reached the place of the earliest flag, then applies that flag,
-and judges every later packet by the new phase. A flag that is set again before it was applied keeps its
-first place, because the task reads the state itself and not the event. The flag for a lost link is its
-own, apart from the one for a changed state: the task goes from `routing` to `grace` at its place even
-if the link is already back, and then applies the state it reads. So a short loss is not missed, and the
-addresses are reported again after it. The packets keep their order with the changes, the router
-solicitation that follows a link's return is not lost, and traffic that keeps the inbox full holds a
-change or a `stop` back by one inbox at most.
+**Backbone record.** Two stacks know the LAN: lwIP (routers, neighbours, on-link prefixes, destination
+cache, dynamic addresses) and OpenThread (its prefix table). lwIP can use a link in the moment it returns,
+the OpenThread task sees it later. So the lwIP side is reset where lwIP reports the link, and the
+OpenThread side catches up.
+
+The record belongs to the lwIP core lock. It holds: set up or down, link up or down, the time of the last
+loss, a count of losses, and an *epoch*, the number of LAN resets. The backbone is *open* when it is set up
+with its link up, and *ready* when it is open and has a valid link-local address. A loss is the end of
+"open". `init` reads the first two fields from the netif in the hold of the core lock that
+registers the status callback, since lwIP reports no state that already holds. From then on only the
+callback changes them. "Set up or down" comes from the argument of a
+status event, never from the netif's flag: lwIP clears the flag after the callback, and a reset inside
+the callback causes nested address events that would read it as still set. The callback for a netif that is
+set down records the loss before it resets the LAN. Only these three places reset the LAN, each under one
+hold of the core lock:
+
+| Where | When |
+| --- | --- |
+| status callback, backbone open again | the outage lasted the grace time or longer, and was not reset yet |
+| status callback, netif set down | always: lwIP forgets its neighbours, routers and prefixes there itself, whatever the outage's length |
+| `process` | the grace time of a loss that still lasts is over, once per loss |
+
+A *LAN reset* clears lwIP's routers, neighbours, on-link prefixes and destination cache for the backbone,
+invalidates its dynamic IPv6 addresses, sets its IPv6 MTU back to the interface's (lwIP itself only ever
+lowers it), restarts solicitation, removes the backbone's routes from the
+route table, and counts up the epoch. Static addresses and the link-local address stay. In `stopped` the
+module resets nothing: lwIP alone uses the backbone, and `start` begins with an empty prefix table.
+
+A driver can hand over a frame of the new LAN before the application reports the link. The IPv6 input
+hook, which lwIP calls before anything else, therefore drops and counts what comes from a backbone that is
+not open in the record. So nothing is learned before the reset, and nothing learned after it is erased. An
+open backbone that is not ready yet passes IPv6 in both directions: lwIP checks its link-local address for
+duplicates then.
+The dropped advertisement comes again: both stacks solicit routers when the link returns, OpenThread
+three times, 4 s apart, and it repeats a solicitation that could not be sent.
+
+`process` copies the record under the core lock and compares the epoch with the one OpenThread has seen.
+If it is newer, the task reports the backbone as not running to OpenThread, which empties the prefix
+table, and then, if the link is ready, as running again, which starts the solicitations. This holds also
+when the backbone went down and came back between two calls. Until then the two epochs differ, and:
+
+- neighbour discovery messages carry the epoch in which they arrived, and reach OpenThread only if it is
+  the one that OpenThread has seen;
+- `otPlatInfraIfSendIcmp6Nd` fails, so that no old prefix goes to the new LAN or into lwIP. The comparison
+  shares one hold of the core lock with the entry of an own prefix into lwIP and with the sending, in every
+  phase;
+- a route table collected from OpenThread is installed without the backbone's routes. The comparison is
+  made in the hold of the core lock that installs it.
+
+A loss of the link that ends within the grace time preserves discovery in both stacks. The IPv6 MTU is
+an exception: lwIP restores the physical interface MTU on link down and learns the advertised MTU again
+from a Router Advertisement answering its solicitation after link up. Leave this refresh to lwIP.
+The outage is judged by the times of the
+events, not by when `process` runs. The module takes it for the same LAN, as lwIP does. An application that
+moves the netif to another LAN sets it down and up, which always resets. An open backbone that loses only
+its link-local address resets nothing: the phase becomes `thread_only` until there is one again.
+
+**A closed link carries nothing.** While the backbone is not open, the route hook returns no backbone
+route, and each place where the module hands a packet to the backbone drops and counts it: the IPv6 output
+wrapper, the translator's IPv4 packets, and OpenThread's IPv4 datagrams. The check and the hand-over share
+one hold of the core lock. The packet does not reach lwIP's neighbour or ARP queue, which would send it
+after the return. The routes stay in the table for the rest of the grace time.
+
+**Loss during `stopping`.** Any loss after `stop`, seen by the count, ends the repeats of the final
+advertisement, also if the link is back. The first sending and every repeat also need equal epochs: a
+withdrawal still carries the on-link prefix with its remaining valid lifetime, which another LAN's hosts
+would take up. In `stopping` OpenThread does not catch up with a new epoch, so the withdrawal ends there.
+The stop request keeps its reserved place in the packet queue.
 
 **A reset without `stop`.** The dataset, the router role, frame counters and the advertised on-link
 prefixes are in the settings store, so the node returns under the same addresses. The neighbours see a
@@ -310,15 +403,37 @@ router that was silent for a few seconds. Services register again when the SRP s
 | `deinit` | run | `Busy` | `Busy` | `Busy` | `Busy` |
 | `ot*` calls by the application | on the OpenThread task only | the same | the same | the same | only reads |
 
-The application reports nothing about the link: the module follows the netif through lwIP's extended
-status callback. The application still owns Wi-Fi and sets the netif's link state. It starts the Wi-Fi
-driver before `start`: the driver's first start keeps the OpenThread task from running for most of a
-second, far beyond the gap in table 5. Later connects and disconnects do not.
+The module follows the netif through lwIP's extended status callback. The application still owns Wi-Fi
+and sets the netif's link state, on a task of its own. It starts the Wi-Fi driver before `start`: the
+driver's first start keeps the OpenThread task from running for most of a second, far beyond the gap in
+table 5. The first association does the same while it derives the key, so the application also waits
+for the first attempt to end, for at most ten seconds. The OpenThread task runs `process` for its own
+pending work, for the router's wake hook, and at a fixed interval for the route and phase timers.
+
+On the ESP32-C6 a connection keeps 802.15.4 quiet only while the station associates and exchanges keys,
+and lets it listen between those ([shared connect](esp-ieee802154-coex.md#shared-connect)). After four
+unanswered frames a neighbouring router stops using the link until it hears this node again, so the image
+keeps that default. The driver's own search for the access point scans all channels without a rest, and
+repeats for as long as the access point is away. So the application searches first: one channel at a time
+with a rest after each once Thread runs, the channel of the last association first. It requests a
+connection only once the access point has answered, on that channel. After an access point has refused
+the station the search rests for 1 s, after each further refusal twice as long, up to 32 s. From the
+second refusal on it also goes past that access point, to another one of the same name
+(`thread_wifi_search.zig`).
 
 **Stop, in order.** With the backbone link down, steps 1 and 2 still run but nothing is waited for.
 
-1. Disable border routing. The core sends its last advertisement, which withdraws its prefixes and routes,
-   and disables the SRP server, which takes the mesh's services out of mDNS. Disable the border agent,
+1. Disable border routing. The core sends its last advertisement, withdrawing the mesh routes and
+   deprecating its on-link prefixes. The core sends it once, but nothing acknowledges a multicast frame
+   on Wi-Fi, and a host that misses it keeps the routes for up to 30 minutes. While the epochs are equal
+   and no link was lost since the `stop` request, the module therefore keeps the message, since the core
+   cannot build it again, and sends it three times in all, 3 s apart. A send that fails is tried again in
+   `process` for up to one second. Steps 2 and 3 start after the first copy and run beside the others;
+   step 4 waits for the last. As soon as one of the two conditions changes, the module drops the message,
+   counts it and continues immediately.
+   OpenThread schedules its initial router solicitations and advertisements itself.
+   Disabling border routing disables the SRP server, which takes the mesh's services out of
+   mDNS. Disable the border agent,
    whose own service goes the same way.
 2. Wait the goodbye time. mDNS repeats a goodbye after 1 s and reports no completion; the wait covers
    the first two.
@@ -340,9 +455,10 @@ A service that the application itself registers with mDNS is the application's t
 | --- | --- | --- | --- |
 | Grace time | 10 s | design choice: longer than a reassociation, far shorter than the lifetime of the routes that hosts hold | `grace` |
 | Goodbye time | 1.5 s | mDNS announces a removal at 0, 1 and 3 s (`mdns.cpp:UpdateStateAfterAnswer`) | step 2 of a stop |
+| Final advertisement | 3 copies, 3 s apart | RFC 4861 §6.2.5, §6.2.6 and §10 | step 1 of a stop, which takes about 6 s |
 | Detach with notice | 1 s at most | `mle.hpp:Detacher::kTimeout` | step 3 of a stop |
-| Route check | 5 s, and after each neighbour discovery message | design choice: OpenThread reports no change of its prefix table, and drops a silent router on its own timers | [routes](#9-routes) |
-| Gap between `process` calls | 100 ms at most | [openthread.md](openthread.md#5-timing-budget), a child's wait for polled data | the task's priority against lwIP and Wi-Fi |
+| Route check | 5 s, and after each neighbour discovery message in either direction | design choice: OpenThread reports no change of its prefix table, and drops a silent router on its own timers | [routes](#9-routes) |
+| Gap between `process` calls | 100 ms at most in steady state. A late first WPA2 association can cost one gap of a second or two per boot while the Wi-Fi worker derives the key. | [openthread.md](openthread.md#5-timing-budget), a child's wait for polled data | the task's priority against lwIP and Wi-Fi |
 | Upstream DNS query | answered or cancelled by OpenThread's timer | `OPENTHREAD_CONFIG_DNSSD_QUERY_TIMEOUT` | `dns_upstream.zig` |
 | Timed 802.15.4 operations beside Wi-Fi | enhanced C6 at 160 MHz in ReleaseSmall | [esp-openthread.md](esp-openthread.md), proposal 6 | `Node.init` requires timed TX and receive windows |
 
@@ -357,14 +473,14 @@ Costs on top of a full Thread node with a Wi-Fi station, from a trial build:
 | Part | RAM | Choice |
 | --- | --- | --- |
 | Message buffers | 128 bytes each | 100, against 44 in a node and OpenThread's 256 for a border router. A full-size packet takes about eleven |
+| lwIP MLD groups (`MEMP_NUM_MLD6_GROUP`) | one pool entry per group per netif | one solicited-node group for every IPv6 address slot on each MLD netif, up to 24 mirrored Thread groups, backbone ff02::2, and all other application or lwIP memberships. Reserve all entries at build time because lwIP does not retry a solicited-node join that fails during address detection |
 | Address cache | about 35 bytes an entry | 64 entries; OpenThread's default for a border router is 256 |
 | NAT64 | about 200 bytes a mapping | 32 mappings; OpenThread's default is 254 |
 | Routing manager, SRP, DNS-SD, mDNS, border agent | a few KiB of static state, the rest on the heap | the heap grows with the services on the LAN and the mesh |
 
-The example has no command line's output buffer and a smaller main stack than the measurement image.
-Together those cover the static growth. The heap must keep room for a Wi-Fi reconnection at any time:
-OpenThread's share of it is capped, and an allocation past the cap fails as `NO_BUFS`, which OpenThread
-handles.
+The example has no command line and a main stack of 12 KiB, which cover the static growth. The heap must
+keep room for a Wi-Fi reconnection at any time: OpenThread's share of it is capped, and an allocation
+past the cap fails as `NO_BUFS`, which OpenThread handles.
 
 The image is larger than 1 MB, so the example has its own partition table. It fits a 4 MB flash.
 
@@ -376,10 +492,11 @@ The image is larger than 1 MB, so the example has its own partition table. It fi
 | RFC 4861 §7.2.4 | the Router flag is set in every neighbour advertisement of a router | solicited and unsolicited, checksum checked; clear outside `routing` and `grace` |
 | RFC 4191 §3.1 | route choice by longest prefix, then preference | overlapping prefixes from two routers; a withdrawn one |
 | RFC 4007 §9 | no forwarding out of a zone | link-local and mesh-local, as source and destination, both ways |
-| RFC 8200 §5 | a packet over the Thread link's 1280 bytes gets "packet too big" | UDP of 1280 and 1281 bytes |
+| RFC 8200 §5 | a packet over the Thread link's 1280 bytes gets "packet too big" | 1280-byte IPv6 traffic and 1281-byte UDP and ICMPv6 echo |
 | RFC 6146 §3.5 | a binding is not shared between two flows | two Thread nodes with the same source port |
 | RFC 791 §3.1 | NAT64 input takes only whole, valid packets for this host | an acknowledgment padded to Ethernet's minimum; a broadcast; a wrong checksum; first and later fragments |
 | RFC 4861 §6.2.6 | a router solicitation is answered | one on the LAN |
+| RFC 4861 §6.2.5 | a stop sends up to three final advertisements, at least 3 s apart | the first lost on the LAN; the link lost between two |
 | RFC 6762 §11 | mDNS answers only peers on the link | a query from off the link |
 
 ### 8. Consumer trace

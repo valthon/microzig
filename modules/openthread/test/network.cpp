@@ -1,3 +1,6 @@
+#include <string.h>
+#include <openthread/border_router.h>
+#include <openthread/ip6.h>
 #include "common/settings.hpp"
 #include "instance/instance.hpp"
 #include "thread/key_manager.hpp"
@@ -45,4 +48,29 @@ extern "C" bool microzig_test_stored_sequence(otInstance *instance, uint32_t *se
 
     *sequence = info.GetKeySequence();
     return true;
+}
+
+// The prefix is fd00:abcd::/64, flagged as a border router flags the one it routes.
+extern "C" otError microzig_test_publish_prefix(otInstance *instance)
+{
+    otBorderRouterConfig config = {};
+    config.mPrefix.mPrefix.mFields.m8[0] = 0xfd;
+    config.mPrefix.mPrefix.mFields.m8[2] = 0xab;
+    config.mPrefix.mPrefix.mFields.m8[3] = 0xcd;
+    config.mPrefix.mLength = 64;
+    config.mPreferred = config.mSlaac = config.mOnMesh = config.mStable = true;
+    otError error = otBorderRouterAddOnMeshPrefix(instance, &config);
+    return error == OT_ERROR_NONE ? otBorderRouterRegister(instance) : error;
+}
+
+extern "C" bool microzig_test_routed_address(otInstance *instance, otIp6Address *found)
+{
+    const uint8_t prefix[8] = {0xfd, 0, 0xab, 0xcd};
+    for (const otNetifAddress *address = otIp6GetUnicastAddresses(instance); address; address = address->mNext)
+        if (memcmp(address->mAddress.mFields.m8, prefix, sizeof(prefix)) == 0 && address->mValid)
+        {
+            *found = address->mAddress;
+            return true;
+        }
+    return false;
 }

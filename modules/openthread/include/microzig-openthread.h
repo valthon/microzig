@@ -1,5 +1,8 @@
 // The OpenThread C API an application sees as `openthread.c`.
 #include <openthread/instance.h>
+#include <openthread/border_routing.h>
+#include <openthread/netdata.h>
+#include <openthread/platform/infra_if.h>
 #include <openthread/dataset.h>
 #include <openthread/commissioner.h>
 #include <openthread/dataset_ftd.h>
@@ -24,3 +27,9 @@
 #include <openthread/platform/radio.h>
 #include <openthread/platform/settings.h>
 #include "abi-layout.h"
+
+/* Bit-field-free views for Zig consumers of the routing tables. */
+otError microzig_ot_next_on_mesh(otInstance *, otNetworkDataIterator *, otIp6Prefix *, bool *);
+otError microzig_ot_next_external_route(otInstance *, otNetworkDataIterator *, otIp6Prefix *, int8_t *);
+otError microzig_ot_next_infra_prefix(otInstance *, otBorderRoutingPrefixTableIterator *,
+                                     otIp6Prefix *, otIp6Address *, bool *, int8_t *, uint32_t *);

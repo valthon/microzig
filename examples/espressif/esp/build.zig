@@ -227,6 +227,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(coex_udp_loss_tests).step);
+    for ([_][]const u8{ "src/thread_border_router_control.zig", "src/thread_border_router_console.zig", "src/thread_wifi_startup.zig", "src/thread_wifi_search.zig" }) |source| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(source),
+            .target = b.graph.host,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+
     const lwip_host = b.createModule(.{ .root_source_file = b.path("src/lwip/test/lwip.zig") });
     const esp_host = b.createModule(.{ .root_source_file = b.path("src/lwip/test/microzig.zig") });
     esp_host.addImport("lwip", lwip_host);
@@ -2459,8 +2467,10 @@ pub fn build(b: *std.Build) void {
     }
     add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size, antenna);
     add_openthread_examples(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker);
-    add_openthread_wifi_bench(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, wifi_ssid, wifi_password, wifi_auth);
     add_thread_ble_commissioning(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, stack_depth_checker, stacks.interrupt(true, .small));
+    inline for ([_]ThreadWifiImage{ .bench_openthread_wifi, .thread_border_router, .bench_border_router }) |image| {
+        add_openthread_wifi_image(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker, wifi_ssid, wifi_password, wifi_auth, image);
+    }
 }
 
 /// OpenThread's command line as a Full and a Minimal Thread Device. The radio driver offers the
@@ -2517,8 +2527,16 @@ fn add_openthread_examples(
     }
 }
 
-/// OpenThread beside a Wi-Fi station on the ESP32-C6, to measure what the shared radio costs.
-fn add_openthread_wifi_bench(
+const ThreadWifiImage = enum {
+    /// Measures what the shared radio costs.
+    bench_openthread_wifi,
+    thread_border_router,
+    /// The border router with a console that measures it.
+    bench_border_router,
+};
+
+/// OpenThread beside a Wi-Fi station on the ESP32-C6.
+fn add_openthread_wifi_image(
     b: *std.Build,
     mb: *MicroBuild,
     selected: ?[]const u8,
@@ -2528,10 +2546,22 @@ fn add_openthread_wifi_bench(
     wifi_ssid: []const u8,
     wifi_password: []const u8,
     wifi_auth: []const u8,
+    comptime image: ThreadWifiImage,
 ) void {
     const optimize: std.builtin.OptimizeMode = .small;
-    const name = "bench_openthread_wifi";
+    const name = @tagName(image);
     if (selected) |pattern| if (std.mem.indexOf(u8, name, pattern) == null) return;
+    const routing = image != .bench_openthread_wifi;
+    const console = image != .thread_border_router;
+    const router: ?*std.Build.Dependency = if (routing) b.dependency("thread_border_router", .{}) else null;
+    const include_dir = if (router) |dep| blk: {
+        const headers = b.addWriteFiles();
+        const dir = headers.addCopyDirectory(b.path("src/lwip/include"), "include", .{ .exclude_extensions = &.{"lwipopts.h"} });
+        _ = headers.addCopyFile(b.path("src/lwip/include/lwipopts.h"), "include/lwipopts_common.h");
+        _ = headers.addCopyFile(b.path("src/lwip/router_lwipopts.h"), "include/lwipopts.h");
+        _ = headers.addCopyFile(dep.path("include/thread_border_router_hooks.h"), "include/thread_border_router_hooks.h");
+        break :blk dir;
+    } else b.path("src/lwip/include");
     // Beyond the ESP-IDF single-app slot.
     const app_size = app_partition_size orelse 0x1c0000;
     const settings_size = 0x5000;
@@ -2539,39 +2569,44 @@ fn add_openthread_wifi_bench(
     const max_app_size = 0x400000 - 0x10000 - settings_size;
     if (app_size > max_app_size)
         std.process.fatal("-Dapp_partition_size leaves no room for the settings of " ++ name ++ ": 0x{x} at most", .{@as(u32, max_app_size)});
-    const table = b.addWriteFiles().add("bench_openthread_wifi_partitions.bin", &partition_table_with("openthread", settings_size, app_size));
-    b.getInstallStep().dependOn(&b.addInstallFile(table, "firmware/bench_openthread_wifi_partitions.bin").step);
+    const table_name = b.fmt("{s}_partitions.bin", .{name});
+    const table = b.addWriteFiles().add(table_name, &partition_table_with("openthread", settings_size, app_size));
+    b.getInstallStep().dependOn(&b.addInstallFile(table, b.fmt("firmware/{s}", .{table_name})).step);
     for ([_]TargetEnum{ .esp32_c6, .xiao_esp32_c6 }) |target_enum| {
         const desc = target_enum.get_target_desc(mb);
         const fw = mb.add_firmware(.{
             .name = b.fmt("{s}_{s}", .{ desc.prefix, name }),
             .target = mb.ports.esp.with_portable_ieee802154_coex(desc.target),
             .optimize = optimize,
-            .root_source_file = b.path("src/bench_openthread_wifi.zig"),
+            .root_source_file = b.path("src/" ++ name ++ ".zig"),
         });
         const target = fw.exe.root_module.resolved_target.?;
         const openthread = b.dependencyLazy("openthread", .{
             .target = target,
             .optimize = optimize,
             .role = .ftd,
-            .commissioner = true,
-            .cli = true,
+            .commissioner = !routing,
+            .cli = console,
             .sha256_block = true,
             .p256_multiply = true,
             .platform_printf = true,
             .image = b.fmt("{s}_{s}", .{ desc.prefix, name }),
+            .border_router = routing,
         }) catch return;
         fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
-        fw.add_app_import("openthread_console", b.createModule(.{
+        if (!routing) fw.add_app_import("openthread_console", b.createModule(.{
             .root_source_file = b.dependency("example_support", .{}).path("openthread_console.zig"),
             .imports = &.{.{ .name = "lines", .module = b.createModule(.{
                 .root_source_file = b.dependency("example_support", .{}).path("lines.zig"),
             }) }},
         }), .{});
+        if (routing and console) fw.add_app_import("openthread_console", b.createModule(.{
+            .root_source_file = b.path("src/thread_border_router_console.zig"),
+        }), .{});
         const lwip = b.dependency("lwip", .{
             .target = target,
             .optimize = optimize,
-            .include_dir = b.path("src/lwip/include"),
+            .include_dir = include_dir,
             .c_macros = &[_][]const u8{"LWIP_RAW=1"},
         }).module("lwip");
         lwip.linkLibrary(b.dependency("foundation_libc", .{
@@ -2582,6 +2617,13 @@ fn add_openthread_wifi_bench(
             .printf = false,
         }).artifact("foundation"));
         fw.exe.root_module.addImport("lwip", lwip);
+        if (router) |dep| fw.exe.root_module.addImport("thread_border_router", b.createModule(.{
+            .root_source_file = dep.module("thread_border_router").root_source_file.?,
+            .imports = &.{
+                .{ .name = "openthread", .module = openthread.module("openthread") },
+                .{ .name = "lwip", .module = lwip },
+            },
+        }));
         const options = b.addOptions();
         options.addOption([]const u8, "ssid", wifi_ssid);
         options.addOption([]const u8, "password", wifi_password);

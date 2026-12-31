@@ -41,7 +41,9 @@ pub const c = struct {
     pub const NETIF_FLAG_IGMP = 32;
     pub const NETIF_FLAG_MLD6 = 64;
 
-    pub const struct_pbuf = extern struct { tot_len: u16 = 1 };
+    pub const struct_pbuf = extern struct { tot_len: u16 = 1, payload: [32]u8 = undefined };
+    pub const PBUF_RAW = 0;
+    pub const PBUF_POOL = 1;
     pub const struct_netconn = extern struct { unused: u8 = 0 };
     pub const netconn = struct_netconn;
     pub const netbuf = extern struct { unused: u8 = 0 };
@@ -50,6 +52,7 @@ pub const c = struct {
     const LinkOutput = *const fn ([*c]netif, [*c]struct_pbuf) callconv(.c) err_t;
     pub const struct_netif = extern struct {
         name: [2]u8 = undefined,
+        input: ?*const fn ([*c]struct_pbuf, [*c]netif) callconv(.c) err_t = null,
         linkoutput: ?LinkOutput = null,
         output: ?LinkOutput = null,
         output_ip6: ?LinkOutput = null,
@@ -174,6 +177,48 @@ pub const c = struct {
         @memset(dst[0..count], 0);
         return count;
     }
+
+    pub fn pbuf_alloc(_: c_int, len: u16, _: c_int) ?*struct_pbuf {
+        RxTest.in_use += 1;
+        RxTest.buffer = .{ .tot_len = len };
+        return &RxTest.buffer;
+    }
+
+    pub fn pbuf_take(p: *struct_pbuf, bytes: [*]const u8, len: u16) err_t {
+        @memcpy(p.payload[0..len], bytes[0..len]);
+        return ERR_OK;
+    }
+
+    pub fn pbuf_free(_: *struct_pbuf) u8 {
+        RxTest.in_use -= 1;
+        return 1;
+    }
+
+    /// One pool buffer, and an input function that queues it or refuses it.
+    pub const RxTest = struct {
+        var buffer: struct_pbuf = .{};
+        pub var in_use: usize = 0;
+        pub var queue_full: bool = false;
+        var queued: ?struct { packet: *struct_pbuf, on: *netif } = null;
+
+        pub fn reset() void {
+            in_use = 0;
+            queue_full = false;
+            queued = null;
+        }
+
+        pub fn input(packet: [*c]struct_pbuf, on: [*c]netif) callconv(.c) err_t {
+            if (queue_full or queued != null) return ERR_MEM;
+            queued = .{ .packet = packet, .on = on };
+            return ERR_OK;
+        }
+
+        /// The one frame that `input` queued for `on`.
+        pub fn received(on: *netif) ?[]const u8 {
+            const frame = queued orelse return null;
+            return if (frame.on == on) frame.packet.payload[0..frame.packet.tot_len] else null;
+        }
+    };
 
     pub fn ip4addr_ntoa(_: *const ip4_addr_t) [*:0]const u8 {
         return "192.0.2.1";
