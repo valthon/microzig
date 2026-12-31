@@ -52,14 +52,32 @@ inline fn wait(ctrl: Control) error{AnalogTimeout}!void {
     return error.AnalogTimeout;
 }
 
-inline fn update(comptime slave: Slave, reg: u8, mask: u8, value: u8) error{AnalogTimeout}!void {
-    const ctrl = select(slave);
+inline fn read(ctrl: Control, comptime slave: Slave, reg: u8) error{AnalogTimeout}!u8 {
     try wait(ctrl);
     ctrl.write(.{ .SLAVE_ID = @backingInt(slave), .REGISTER = reg, .DATA = 0, .WRITE = 0, .BUSY = 0 });
     try wait(ctrl);
-    const data = (ctrl.read().DATA & ~mask) | value;
+    return ctrl.read().DATA;
+}
+
+inline fn update(comptime slave: Slave, reg: u8, mask: u8, value: u8) error{AnalogTimeout}!void {
+    const ctrl = select(slave);
+    const data = (try read(ctrl, slave, reg) & ~mask) | value;
     ctrl.write(.{ .SLAVE_ID = @backingInt(slave), .REGISTER = reg, .DATA = data, .WRITE = 1, .BUSY = 0 });
     try wait(ctrl);
+}
+
+/// Caller holds the interrupt mask. The modem's register clock is on.
+/// soc/esp32h2/include/soc/regi2c_brownout.h: a low and a high reference.
+pub fn write_brownout_threshold(code: u3) error{AnalogTimeout}!void {
+    const bus = Bus.begin();
+    defer bus.end();
+    try update(.pmu, 19, 0xfc, @as(u8, code) << 5 | @as(u8, code) << 2);
+}
+
+pub fn read_brownout_threshold() error{AnalogTimeout}!u3 {
+    const bus = Bus.begin();
+    defer bus.end();
+    return @truncate(try read(select(.pmu), .pmu, 19) >> 2);
 }
 
 pub fn handoff_regulators() error{AnalogTimeout}!void {

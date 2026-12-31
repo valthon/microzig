@@ -79,7 +79,7 @@ Paths in this table are relative to `port/espressif/esp/src/hal/`.
 | `pcnt/s31.zig`, `pcnt/esp32_s31.zig` | Pure configuration and register words, with a group owner for paused or counting units and polled watchpoints. |
 | `mcpwm/s31.zig`, `mcpwm/esp32_s31.zig` | Pure configuration checks and register words, with a group owner for the PWM units, their fault brakes and the capture channels. The `s31_mcpwm_checks.zig` self-test exercises the GPIO matrix loopback. |
 | `adc/s31.zig`, `adc/esp32_s31.zig` | Reuse weight folding and voltage fitting for reads and DMA words. The controller owns both SARs and their reference, and keeps the LP AHB GDMA RX channel from first claim until teardown. |
-| `regi2c_s31.zig` | Shared masked analog-bus transactions for ADC and PSRAM. |
+| `regi2c_s31.zig` | Shared masked analog-bus transactions for ADC, PSRAM and the brown-out detector. |
 | `s31_adc_checks.zig` | No-wire GPIO voltage, controller lifecycle and TRNG health checks. |
 
 No new `drivers/src/base/` interface is proposed. Existing

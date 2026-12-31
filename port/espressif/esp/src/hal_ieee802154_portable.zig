@@ -8,6 +8,7 @@ pub const lp_core = common.lp_core;
 pub const lp_companion_enabled = common.lp_companion_enabled;
 pub const lp_companion = common.lp_companion;
 pub const sleep = common.sleep;
+pub const brownout = common.brownout;
 pub const cache = common.cache;
 pub const ldo = common.ldo;
 pub const sdmmc = common.sdmmc;

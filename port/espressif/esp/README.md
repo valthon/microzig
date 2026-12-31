@@ -704,6 +704,21 @@ heap region minus a 16 KiB stack reserve (`core/src/allocator.zig`, `heap` and
 Lifecycle evidence is under "Wi-Fi station and RTOS"; NVS evidence is under
 "NVS board self-test".
 
+### Brown-out detector
+
+At startup the HAL sets the brown-out detector as an ESP-IDF application does:
+a system reset when the supply stays below ESP-IDF's default level, about
+2.5 V on most chips. The radio and the flash are held off
+while the supply is low. The bootloader's own setting resets the chip on a
+single low sample, at about 2.7 V on the ESP32-C6, so a short dip during a
+radio transmission can be enough.
+
+`microzig_options.hal.brownout` selects another level (`.{ .reset_below =
+.@"2.92V" }`), `.off` or `.unchanged`. `hal.brownout.init()` changes it later,
+and `hal.brownout.active_level()` reads it back. Raise the level if the
+circuit around the chip needs a higher supply; the self-test
+`selftest_brownout` needs no wiring.
+
 ### ESP32-C6 software restart
 
 `hal.system.restart()` restarts an ESP32-C6 through ROM and never returns.

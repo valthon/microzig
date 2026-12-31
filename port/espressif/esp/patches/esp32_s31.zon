@@ -3094,6 +3094,7 @@
                 .{ .name = "READ_MASK", .offset_bits = 0, .size_bits = 24 },
             } },
             .{ .name = "ANA_CONF2", .offset_bytes = 0x20, .size_bits = 32, .fields = .{
+                .{ .name = "ULP_MST_SEL", .offset_bits = 10, .size_bits = 1 },
                 .{ .name = "SAR_MASTER_MST_SEL", .offset_bits = 11, .size_bits = 1 },
                 .{ .name = "SAR_SLAVE_MST_SEL", .offset_bits = 12, .size_bits = 1 },
                 .{ .name = "MPLL_MST_SEL", .offset_bits = 16, .size_bits = 1 },
