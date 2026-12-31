@@ -85,7 +85,7 @@ const Model = struct {
 
 const Store = kv.Store(*Model, u8, .{ .sector_count = 2, .max_value_len = 4 });
 
-test "KV surfaces an invisible first-open program failure and retries the erased unit once" {
+test "KV surfaces an invisible first-open program failure and erases that sector before it is used" {
     var flash: Model = .{ .fail_next = true };
     var original: Store = .{};
     try std.testing.expectError(error.ControllerFault, original.init(&flash));
@@ -98,15 +98,17 @@ test "KV surfaces an invisible first-open program failure and retries the erased
     var after: Store = .{};
     try after.init(&flash);
     try std.testing.expectEqual(@as(?u32, 0x12345678), try after.fetch_as(1, u32));
-    try std.testing.expectEqual(@as(u8, 2), flash.attempts[failed / 8]);
-    try std.testing.expectEqual(@as(usize, 0), flash.erases);
+    try std.testing.expectEqual(@as(u8, 1), flash.attempts[failed / 8]);
+    // One erase for each of the two opens that began the sector.
+    try std.testing.expectEqual(@as(usize, 2), flash.erases);
 }
 
-test "KV surfaces an invisible append-header program failure and retries the erased unit once" {
+test "KV surfaces an invisible append-header program failure and programs the erased unit once more" {
     var flash: Model = .{};
     var original: Store = .{};
     try original.init(&flash);
     try original.store_as(1, @as(u32, 0x11111111));
+    const erases = flash.erases;
     flash.fail_next = true;
     try std.testing.expectError(error.ControllerFault, original.store_as(1, @as(u32, 0x22222222)));
     const failed = flash.fault_target.?;
@@ -120,7 +122,7 @@ test "KV surfaces an invisible append-header program failure and retries the era
     try after.init(&flash);
     try std.testing.expectEqual(@as(?u32, 0x22222222), try after.fetch_as(1, u32));
     try std.testing.expectEqual(@as(u8, 2), flash.attempts[failed / 8]);
-    try std.testing.expectEqual(@as(usize, 0), flash.erases);
+    try std.testing.expectEqual(erases, flash.erases);
 }
 
 test "packing programs over any word, skips all-ones and leaves the upper half erased" {

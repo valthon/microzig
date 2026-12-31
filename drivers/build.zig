@@ -5,6 +5,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const asserts = b.option(bool, "asserts", "Enable panic on driver assertion") orelse false;
 
+    const kv_store_effort = b.option(usize, "kv-store-effort", "How many times as many random runs of the key-value store tests") orelse 1;
+
     const options = b.addOptions();
     options.addOption(bool, "asserts", asserts);
 
@@ -28,6 +30,23 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(test_suite);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+
+    const kv_store_mod = b.createModule(.{ .root_source_file = b.path("src/kv_store.zig"), .target = target, .optimize = .safe });
+    const kv_store_options = b.addOptions();
+    kv_store_options.addOption(usize, "effort", kv_store_effort);
+    const kv_store_test = b.addTest(.{
+        .name = "kv-store",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kv_store_test.zig"),
+            .target = target,
+            // The runs are many.
+            .optimize = .safe,
+            .imports = &.{.{ .name = "kv_store", .module = kv_store_mod }},
+        }),
+        .use_llvm = true,
+    });
+    kv_store_test.root_module.addOptions("options", kv_store_options);
+    test_step.dependOn(&b.addRunArtifact(kv_store_test).step);
 
     const observation_runners = b.addWriteFiles();
     for ([_][]const u8{ "none", "writes", "echo_peer" }) |mode| {

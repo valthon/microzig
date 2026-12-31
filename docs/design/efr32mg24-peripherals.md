@@ -474,13 +474,12 @@ A program goes over whatever the target words read, as the store's backend
 contract asks, and skips all-ones words.
 Surface a failed operation even if its target still reads erased or the
 mutation landed. The store reopens and interprets the flash just as after
-a cut. A still-erased unit may be programmed once more, including a first
-header word, a format marker or the final commit unit. This works for at
-most one invisible program attempt per unit per erase, whether it ended
-in a reported error or a reset. A second invisible attempt on the same
-unit exhausts the allowance even though readback still shows erased.
-Repeated invisible attempts per unit are outside the contract, as are
-unstable torn cells. ([KV fault model](kv-store.md), RM §6.3.12.)
+a cut. In a sector that it goes on using, it programs some units again
+that a cut or an error left behind, whatever they read. One cut or error
+leads to at most two programs of a double-word. Two of them before the
+page is erased again can make three, which exceeds the allowance even
+though readback may still show erased ([limits](kv-store.md#limits), RM
+§6.3.12).
 
 ### Radio coexistence
 
@@ -640,9 +639,9 @@ placement is checked in the linked image before running the flash tests.
   changing its target. Then erase the known dirty page, check
   every byte and verify image and adjacent page sentinels. Exercise an
   injected invisible program failure in the KV backend trace on initial open
-  and at an append header. Return the error, reopen without erasing an
-  otherwise blank target, and verify that the retry issues one program and
-  persists the value. (RM §§6.3, 6.3.12, [KV fault model](kv-store.md).)
+  and at an append header. Return the error, reopen, and verify that the first
+  case erases the sector before it is used and the second programs the failed
+  double-word once more without an erase, and that both persist the value. (RM §§6.3, 6.3.12, [KV fault model](kv-store.md).)
 
 - **KV reset.** Use an image-bound journal and prove each planned watchdog cut
   reached the selected boundary. Replace and remove distinct keys through

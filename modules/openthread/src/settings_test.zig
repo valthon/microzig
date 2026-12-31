@@ -173,16 +173,18 @@ fn populated_image() !Image {
     try s.add(vendor, &.{4});
     // Fill the active sector to force compaction on the next append.
     for (0..36) |_| try s.set(single, &.{5});
+    try expect(Flash.erase_size - s.store.append_offset % Flash.erase_size < comptime kv_store.value_size(*Flash, settings.Key, .{ .sector_count = 2, .max_value_len = settings.max_value_len }, 2) + 8);
     return image;
 }
 
 test "settings power cuts at every program and erase" {
-    const patterns = [_]Flash.Pattern{ .none, .seeded, .all };
+    const patterns = [_]Flash.Pattern{ .none, .seeded, .all, .undecided };
     const populated = try populated_image();
     const blank: Image = @splat(0xff);
     for (std.enums.values(Operation)) |op| {
         var image = if (op == .init) blank else populated;
-        var flash: Flash = .{ .mem = &image };
+        var cells: [image.len]Flash.Cell = @splat(.{});
+        var flash: Flash = .{ .mem = &image, .cells = &cells, .reading = .chance };
         var s: Settings = .{};
         if (op != .init) try s.init(&flash);
         const before_image = image;
@@ -196,6 +198,7 @@ test "settings power cuts at every program and erase" {
         for (0..mutations) |cut| {
             for (patterns) |pattern| {
                 image = before_image;
+                cells = @splat(.{});
                 if (op != .init) try s.init(&flash);
                 flash.arm(cut, .{ .cut = pattern }, cut);
                 try expect_error(error.PowerLoss, op.run(&s, &flash));
@@ -222,7 +225,7 @@ test "settings power cuts at every program and erase" {
                         try expect_equal(9, value[0]);
                     } else |err| try expect_equal(error.NotFound, err);
                 }
-                try expect(!flash.dirty_program);
+                try expect(!flash.over_programmed);
             }
         }
     }
@@ -291,6 +294,43 @@ test "checked geometry leaves room for each single-valued setting after filling 
     }
     for ([_]u16{ 1, 2, 3, 4, 7, 8, 11, 12, 13, 15, 17, 18 }) |key| {
         try s.set(key, &payload);
+    }
+}
+
+test "a full settings store of version 1 is converted in every tree configuration" {
+    const Sectors = kv_store.TestFlash(4, 4, 4096);
+    // ESP and nRF52840, then EFR32.
+    inline for (.{ .{ 5, 10 }, .{ 4, 7 } }) |row| {
+        const sectors, const max_children = row;
+        const tree: settings.Config = .{ .max_children = max_children };
+        const options = comptime settings.store_options(*Sectors, sectors, tree);
+        var image: [sectors * Sectors.erase_size]u8 = @splat(0xff);
+        var flash: Sectors = .{ .mem = &image };
+        var old: kv_store.version_1.Store(*Sectors, settings.Key, options) = .{};
+        try old.init(&flash);
+        // A value begins with the value format.
+        const value = [_]u8{1} ++ @as([settings.max_value_len - 1]u8, @splat(0x55));
+        const single_keys = [_]u16{ 1, 2, 3, 4, 7, 8, 11, 12, 13, 15, 17, 18 };
+        // The second round leaves superseded records behind.
+        for (0..2) |_| {
+            for (single_keys) |key| try old.store(.{ .key = key, .slot = 0 }, &value);
+            for (settings.default_multi_keys) |key| {
+                for (0..max_children) |slot| try old.store(.{ .key = key, .slot = @intCast(slot) }, &value);
+            }
+        }
+
+        var s: settings.SettingsWithConfig(kv_store.Store(*Sectors, settings.Key, options), tree) = .{};
+        try s.init(&flash);
+        for (single_keys) |key| {
+            var payload: [settings.max_value_len]u8 = undefined;
+            var len: u16 = payload.len;
+            try s.get(key, 0, &payload, &len);
+            try std.testing.expectEqualSlices(u8, value[1..], payload[0..len]);
+        }
+        for (settings.default_multi_keys) |key| {
+            try s.get(key, max_children - 1, null, null);
+            try expect_error(error.NoSpace, s.add(key, value[1..]));
+        }
     }
 }
 
