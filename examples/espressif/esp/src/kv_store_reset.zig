@@ -1,6 +1,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const workload = @import("kv_store_reset_workload");
+const rtc_ticks = @import("rtc_ticks.zig").rtc_ticks;
 const hal = microzig.hal;
 const peripherals = microzig.chip.peripherals;
 const Flash = hal.drivers.Flash;
@@ -31,7 +32,7 @@ const Board = struct {
     pub fn seed() error{}!u32 {
         // Mix in the independent RTC clock for C6 when only its
         // pseudo-random source is available (see hal.rng.random_u32).
-        return hal.rng.random_u32() ^ @as(u32, @truncate(hal.clocks.sleep.rtc_ticks()));
+        return hal.rng.random_u32() ^ @as(u32, @truncate(rtc_ticks()));
     }
 
     pub fn exercise(session: anytype, flash: Flash) !void {
@@ -43,7 +44,7 @@ const Board = struct {
 
     pub fn arm(delay_us: u32) WatchdogError!void {
         // Same calibrated stage-0 hold as selftest_rwdt.zig (C3 TRM v1.4
-        // §12.2.2.2, C6 TRM v1.2 §15.2.2.2).
+        // §12.2.2.2, C6 TRM v1.2 §15.2.2.2, H2 TRM v1.2 §14.2.2.2).
         const hold = @max(1, (slow_hz * delay_us / 1_000_000) >> hold_shift);
         if (hold > std.math.maxInt(u32)) return error.InvalidWatchdogHold;
         hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
@@ -60,10 +61,11 @@ const Board = struct {
 };
 
 /// The RWDT is in the RTC domain, so a core reset keeps it armed (C3 TRM v1.4
-/// §12.2.2.2, C6 TRM v1.2 Table 15.2-1); with a millisecond hold the C3
-/// reset-looped in ROM on the bench. A system reset also resets the RTC peripherals, including
-/// the RWDT, as flash boot protection relies on (C3 §12.2.2.4, C6
-/// §15.2.2.4). See docs/design/kv-store.md, "ESP cut watchdog".
+/// §12.2.2.2, C6 TRM v1.2 Table 15.2-1, H2 TRM v1.2 Table 14.2-1). With a
+/// millisecond hold an ESP32-C3 then resets again and again in ROM. A system
+/// reset also resets the RTC peripherals, including the RWDT, as flash boot
+/// protection relies on (C3 §12.2.2.4, C6 §15.2.2.4, H2 §§14.2.2.4, 7.1.3).
+/// See docs/design/kv-store.md, "ESP cut watchdog".
 fn cut_stages(hold: u32) [4]hal.wdt.RtcStage {
     return .{
         .{ .timeout = hold, .action = .reset_system },
@@ -82,10 +84,10 @@ comptime {
 }
 
 fn calibrate() error{WatchdogClockStopped}!void {
-    const rtc_before = hal.clocks.sleep.rtc_ticks();
+    const rtc_before = rtc_ticks();
     const us_before = hal.time.get_time_since_boot().to_us();
     hal.time.sleep_ms(100);
-    const rtc_elapsed = hal.clocks.sleep.rtc_ticks() -% rtc_before;
+    const rtc_elapsed = rtc_ticks() -% rtc_before;
     const us_elapsed = hal.time.get_time_since_boot().to_us() - us_before;
     if (rtc_elapsed == 0 or us_elapsed == 0) return error.WatchdogClockStopped;
     slow_hz = @as(u64, rtc_elapsed) * 1_000_000 / us_elapsed;
@@ -95,7 +97,7 @@ fn calibrate() error{WatchdogClockStopped}!void {
 extern const _start: u8;
 extern const esp_app_desc: u8;
 
-// ESP-IDF v5.4, components/hal/{esp32c3,esp32c6}/include/hal/mmu_ll.h
+// ESP-IDF v5.4, components/hal/{esp32c3,esp32c6,esp32h2}/include/hal/mmu_ll.h
 // and components/soc/*/include/soc/ext_mem_defs.h describe the entry layouts.
 fn image_start(app_desc_addr: u32) error{UnknownImageLayout}!u32 {
     // elf2image puts the DROM segment containing esp_app_desc immediately
@@ -193,8 +195,8 @@ pub fn main() void {
         peripherals.RTC_CNTL.RESET_STATE.read().RESET_CAUSE_PROCPU
     else
         peripherals.LP_CLKRST.RESET_CAUSE.read().RESET_CAUSE;
-    // C3 TRM v1.4 §6.1.4 and C6 TRM v1.2 §8.1.4. A power cycle or
-    // EN reset produces the chip power-on reset cause; 0x10 is an RWDT
+    // C3 TRM v1.4 §6.1.4, C6 TRM v1.2 §8.1.4 and H2 TRM v1.2 §7.1.4 and
+    // Table 7.1-1. A power cycle or EN reset produces the chip power-on reset cause; 0x10 is an RWDT
     // system reset. Flash boot protection also produces 0x10, but only a
     // journal with a pending cut accepts it.
     const boot: workload.Boot = switch (cause) {

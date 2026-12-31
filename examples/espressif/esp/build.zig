@@ -1478,7 +1478,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "bench_coex_register_ownership", .file = "src/coex_ieee802154.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .coex_peer = .wifi, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         .{ .name = "bench_coex_shared_reset", .file = "src/coex_ieee802154.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
         .{ .name = "bench_coex_startup_admission", .file = "src/coex_ieee802154.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
-        .{ .name = "kv_store_reset", .file = "src/kv_store_reset.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
+        .{ .name = "kv_store_reset", .file = "src/kv_store_reset.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .features = .{ .image_boot_only = true } },
         // Radio heap exhaustion bench faults (docs/design/esp-radio.md, "Test plan").
         .{ .name = "bench_heap_fault_wifi_timer", .file = "src/bench_heap_fault.zig", .chips = &.{.esp32_c3}, .heap_fault = .{ .site = "timer_setfn", .radios = .wifi }, .features = .{ .image_boot_only = true } },
         .{ .name = "bench_heap_fault_ble_eventq", .file = "src/bench_heap_fault.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .ble = true, .heap_fault = .{ .site = "npl_eventq_init", .radios = .ble }, .features = .{ .image_boot_only = true } },

@@ -2614,8 +2614,8 @@ References: ESP-IDF `components/nvs_flash/src/nvs_types.*`,
 
 In `examples/espressif/esp`, build
 `zig build -Doptimize=ReleaseSmall -Dexample=kv_store_reset`. Use
-`esp32_c3_kv_store_reset.bin` or `esp32_c6_kv_store_reset.bin` as the
-application in the board's ESP-IDF flash layout. Add a dedicated unencrypted
+`esp32_c3_kv_store_reset.bin`, `esp32_c6_kv_store_reset.bin` or
+`esp32_h2_kv_store_reset.bin` as the application in the board's ESP-IDF flash layout. Add a dedicated unencrypted
 entry to the partition table, for example `kv_reset,data,0x40,,0x3000,`.
 The test checks the partition table and refuses a region that overlaps the
 running image. Reserve that partition for the self-test.

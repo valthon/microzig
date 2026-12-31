@@ -15,7 +15,7 @@ read. It is not a file system, does not encrypt, and levels wear only across its
 
 **Status:** the code writes format version 2 and converts a store of version 1 when it opens it. Host tests
 cover both. With version 2 and the conversion, the [reset self-test](#evidence) has passed on a board of
-each of these: ESP32-C6, nRF52840 (internal and QSPI flash) and EFR32MG24. The images
+each of these: ESP32-C6, ESP32-H2, nRF52840 (internal and QSPI flash) and EFR32MG24. The images
 for the ESP32-C3 and the RP2350 have not run with version 2, and the RP2040 has no such image.
 
 Version 1 assumed that the bits a cut leaves read the same on every boot, and that a cut erase only turns
@@ -48,7 +48,7 @@ fail to open.
   define their own adapter over `hal.flash.DataRegion`, with the ESP geometry above.
 - `kv_store_reset.zig` in `examples/raspberrypi/rp2xxx/src/` (Pico 2 W),
   `examples/nordic/nrf5x/src/` (XIAO nRF52840 Sense, both flashes) and
-  `examples/espressif/esp/src/` (ESP32-C3, ESP32-C6), and `examples/silabs/efr32/src/kv_selftest.zig`
+  `examples/espressif/esp/src/` (ESP32-C3, ESP32-C6, ESP32-H2), and `examples/silabs/efr32/src/kv_selftest.zig`
   (XIAO MG24): board self-tests over `examples/shared/kv_store_reset_workload.zig`. After the cuts it
   measures the cost of open and store with `kv_store_costs.zig` and `stack_probe.zig` beside it.
 
@@ -647,7 +647,7 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
   notice it and the store has to return the value before it. The stack figure is the deepest word
   that the run wrote, the call itself and interrupts on the same stack included. It is not an upper bound:
   a frame can hold words that were never written, and another path can go deeper.
-- The Pico 2 W, XIAO nRF52840 Sense and ESP32-C3/C6 images use reserved scratch
+- The Pico 2 W, XIAO nRF52840 Sense and ESP32-C3/C6/H2 images use reserved scratch
   with a separate verdict journal. They check every test key on reboot after
   an interrupted store, remove, compaction or upgrade. The program cuts
   include the last slot of a compaction. The journal starts with the running image's CRC-32.
@@ -670,7 +670,7 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
   command, which erases the journal, and only a planned watchdog reset resumes it.
   A soft reset keeps a running watchdog (nRF52840 PS v1.11 §5.3.6.8). The image
   lets that of another program expire first.
-- Pico 2 W and ESP32-C3/C6 cut after the selected page or word program returns,
+- Pico 2 W and ESP32-C3/C6/H2 cut after the selected page or word program returns,
   or before issuing the selected sector erase. Their executable NOR is
   readable on reset. See RP2350 Datasheet §§2.2.2 and 12.14.5, ESP32-C3 TRM
   v1.4 §27.1, and ESP32-C6 TRM v1.2 §28.1. These cuts fall after a program has returned.
@@ -684,7 +684,7 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
   | Chip | Erase | Program |
   | --- | --- | --- |
   | RP2350 (Pico 2 W) | before the command | after it has returned |
-  | ESP32-C3/C6 | before the command | after it has returned |
+  | ESP32-C3/C6/H2 | before the command | after it has returned |
   | nRF52840, internal flash | can fall inside | between words |
   | nRF52840, external flash | can fall inside the wait for the command, which the flash finishes | the same |
   | EFR32MG24 | before the command | after it has returned |
@@ -695,11 +695,12 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
 
   | Stage-0 action | RWDT after the reset | Next boot | Reset cause |
   | --- | --- | --- | --- |
-  | core reset | still armed: the RTC domain is not reset, and the stages loop back to stage 0 | on the ESP32-C3 bench, a reset loop in ROM before the app could disable it | 0x09 |
+  | core reset | still armed: the RTC domain is not reset, and the stages loop back to stage 0 | on an ESP32-C3 a reset loop in ROM, before the app can disable it | 0x09 |
   | system reset | reset with the RTC peripherals; flash boot protection takes over | normal | 0x10 |
 
   C3 TRM v1.4 §§12.2.2.2 and 12.2.2.4 and Table 6.1-1, C6 TRM v1.2 Table 15.2-1,
-  §15.2.2.4 and Table 8.1-1. The images use a system reset, and a comptime check
+  §15.2.2.4 and Table 8.1-1, H2 TRM v1.2 Table 14.2-1, §§14.2.2.4 and 7.1.3 and Table 7.1-1. The reset
+  loop is a measurement on the ESP32-C3 only. The images use a system reset, and a comptime check
   rejects any other reset action in the cut stages. Prior art: flash boot
   protection itself; ESP-IDF v6.1.1 `esp_panic_handler_enable_rtc_wdt`
   (`components/esp_system/panic.c`), which uses the same stage-0 action; and
