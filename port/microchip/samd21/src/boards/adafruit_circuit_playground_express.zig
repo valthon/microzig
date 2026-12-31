@@ -11,6 +11,14 @@ const Pin = hal.gpio.Pin;
 /// There is no crystal: buttons and accelerometer use the oscillator pins (DS Table 7-3).
 pub const clock: hal.clocks.Config = .{ .source = .dfll48m_usb };
 
+/// The least supply of the chip while the board has enough at its input, for `hal.brown_out`.
+///
+/// The regulator is an AP2112K-3.3 (Diodes DS39724 Rev. 2-2, table "AP2112-3.3 Electrical Characteristics"). It holds
+/// 3.251 V to 3.350 V, and may lose about 20 mV with its full load, 20 mV over the temperature and 6 mV with its input.
+/// Its input has to be 0.4 V above that, which a battery has no longer when it is nearly empty, and its full load is
+/// 0.6 A, which all NeoPixels at full white can take.
+pub const least_supply_mv = 3200;
+
 fn pa(number: u5) Pin {
     return .{ .port = .a, .number = number };
 }

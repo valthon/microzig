@@ -34,6 +34,8 @@
 | `sleep_self_test` checks that the CPU wakes from Idle 0 on time and that no interrupt is slept over | yes | no |
 | `standby_self_test` checks the same for Standby, and that `hal.time` is right after it | yes | no |
 | `standby_driver_self_test` uses the drivers before and after a standby, and asks for one while they work | yes | no |
+| `brown_out_self_test` sets the level of the brown-out detector, and checks that no reset follows | yes | no |
+| `kv_store_self_test` checks that the key-value store in the internal flash survives resets | yes | no |
 | `usb_self_test` and `usb_self_test_interrupt` check the USB driver, polled and in the interrupt, with a script on the host | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
@@ -112,6 +114,8 @@ The first four bytes name the test:
 - `LP21`: sleep (low power)
 - `SB21`: standby
 - `SD21`: drivers and the standby
+- `BO21`: brown-out detector
+- `KV21`: key-value store
 - `US21`: USB
 
 ### Self-test console
@@ -138,10 +142,13 @@ the board opens the drive. `spi_flash_self_test` first puts back what it has cha
   after the start, and stops it before its first reset. So the script reports that the test no longer answers, or finds
   no port at all, and the result is in the record. `rtc_self_test` does the same from about five seconds after the start.
   `sleep_self_test` starts it for its last check, after about half a minute, and keeps it to the end.
-  `standby_self_test` starts it after about a minute, only until it has calibrated the RTC.
+  `standby_self_test` starts it after about a minute, only until it has calibrated the RTC. `brown_out_self_test` has it
+  from the start until its first reset.
 - `off`: there is no console. `standby_driver_self_test` has none, because USB prevents a standby.
   `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
-  script](#usb-self-test). With `-Dself-test-clock=osc8m` no test has a console, because USB needs the other clock.
+  script](#usb-self-test). `kv_store_self_test` resets the chip several times a second, which would end the console. It
+  is on USB only for five seconds at its start and after every hundredth reset, so that the host can end it. With
+  `-Dself-test-clock=osc8m` no test has a console, because USB needs the other clock.
 
 Nothing answers if a test hangs with interrupts masked or in an interrupt handler. Then the watchdog ends it.
 
@@ -570,6 +577,91 @@ amplifier of the speaker off. Nothing may touch the board or be connected to the
 
 Read the result as for the [watchdog self-test](#watchdog-self-test): slow blinks and a [record](#standby-driver-record)
 whose fail mask is zero, a fail mask that names the checks, or a [hang record](#hang-record).
+
+## Brown-out self-test
+
+`brown_out_self_test` sets the level of the brown-out detector `BOD33` with `hal.brown_out`. It never sets a level that
+the board's regulated supply could reach, and before it lets the detector reset the chip, it looks:
+
+- The detector runs without an action, first at the level to come and then at the highest one that is still below the
+  least supply of the board. Meanwhile the NeoPixels go on and off as a load. If the supply is below the level at a single
+  moment, the test puts the setting back that it found and ends as failed.
+- `hal.brown_out.set` sets the level, with a reset as the action, and the test reads it back. The load goes on, and no
+  reset may come.
+- `hal.brown_out.check` has to refuse a level that is too low, a detector without an action and one that is off.
+  The flash driver of a settings store has to refuse the same, unless the program says that the supply is guarded
+  elsewhere.
+- After a system reset request the level has to be the delivered one again. The test sets it once more, sleeps in standby a
+  number of times, in which the detector is off, and lets the watchdog reset the chip. After that the level has to be the
+  delivered one, too.
+
+The pixels blink white while the test looks at the supply, and again with the detector armed. Do not press the reset
+button and do not disconnect the board before the drive opens and the red LED blinks. The test writes nothing to the
+user row, which holds the delivered level, and nothing to the flash but its record.
+
+If the detector resets the chip after all, the bootloader starts with the delivered level, and the test ends as failed with
+that reset in the [record](#brown-out-record).
+
+The test has not run on a board. It shows that the detector leaves a good supply alone, not that it acts on a falling one.
+
+## Key-value store self-test
+
+`kv_store_self_test` keeps seven keys in a store (`microzig.drivers.kv_store`) in the internal flash and lets the
+watchdog reset the chip while the store writes a page or erases a sector. After each reset it opens the store again. The
+key in work has to read its old or its new value, the same one at every later start, and every other key its own.
+
+It resets the chip some hundred times:
+
+- a few times to measure when the watchdog's reset comes,
+- during page writes in a row outside the store, and then during erases of that row. This is the control. It finds the
+  window, the moments at which a reset leaves a part of the operation. The search begins at the start and at the end of
+  the driver's call, and goes outside if the window is not between them. Then resets inside have to leave a part, twice at
+  least. Otherwise a reset would not stop the chip at work, and the resets below would prove nothing,
+- while the store works: two thirds of these at page writes, half of them while the store moves its values to a new
+  sector, and one third at sector erases. Three of four are cut in the window, or close to it. The other cuts come at
+  moments from before the start of an operation to after its end. Every other one comes without a finished change since
+  the one before,
+- at the page that makes a change valid, at the moment at which its last bit is open. Then the test opens the store many
+  times without letting it write to the flash. That is the control for the repair: the key in work has to read its old
+  value at some of these starts and its new one at others. After that the store opens and repairs as in a program, and all
+  later starts have to agree. These cuts go on until enough of them have shown both answers, or up to a limit,
+- now and then after some seconds on USB. The frames of a host change the pace of the CPU clock, by which the test
+  counts, so the reset after them is for no operation.
+
+It takes a few minutes until the drive opens, and longer with a bootloader that waits after each reset. The LED stays
+dark until the blinks at the end. Do not press the reset button and do not disconnect the board before: a reset that the
+test did not cause ends it as failed, and without power the run is lost.
+
+The test uses the flash from 0x3E000 to 0x3F8FF, which the linker leaves out of the image, and erases what is there. It
+ends if a row reaches 500 erases, which is 2 % of the 25,000 cycles that the flash is good for at least (DS40001882L
+Table 37-43).
+
+Read the result like that of the [watchdog self-test](#watchdog-self-test). The [record](#key-value-store-record) says
+where the window is, how many resets came inside an operation, and what they left of it. If only checks 2 to 6 fail, the
+store did nothing wrong, but the resets did not try it enough to prove that. Run it again.
+
+The test does not touch the brown-out detector, and tells the driver that something else guards the supply.
+
+The test has passed on a Circuit Playground Express. Every value and every answer outlived the resets inside page writes
+and row erases, and the control without the repair gave both answers. The brown-out detector had the level with which
+the chip is delivered. A reset is not a loss of power: the supply stays good, and what a falling supply leaves in the
+flash is not tested. See [the evidence in the design](../../../docs/design/kv-store.md#evidence).
+
+A program of your own can use the store like this, with `Key` as an enum of its settings:
+
+```zig
+const Settings = microzig.hal.drivers.InternalFlash(.{ .start = 0x3f000, .end = 0x40000 });
+var store: microzig.drivers.kv_store.Store(Settings, Key, .{ .sector_count = 2, .max_value_len = 64 }) = .{};
+
+// At each start, since every reset brings the delivered level back.
+try microzig.hal.brown_out.set(.{ .supply_mv = microzig.board.least_supply_mv });
+try store.init(try Settings.init(.{}));
+```
+
+End the flash of its target at the start of the region, as `with_reserved_memory` in `build.zig` does. Otherwise it does
+not compile. The flash must not be written while the supply is too low for the CPU, so `Settings.init` returns an error
+if the brown-out detector does not guard it. If another part resets the chip in time, leave out `set` and write
+`Settings.init(.{ .supply_guard = .elsewhere })`. See [Supply](../../../docs/design/samd21.md#supply).
 
 ## USB self-test
 
@@ -1560,6 +1652,119 @@ an idle for another reason, all reasons that they gave as the bits of `power.Hol
 | 9 | A hold of the application does, until the last one is released |
 | 10 | A time less than 2 ms away does |
 | 11 | After every call the masks, the sleep mode, SysTick, the wake lines and the RTC driver are as before |
+
+### Brown-out record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `42 4F 32 31` (`BO21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14–0x18 | PM.RCAUSE at the start of the test, and that of a reset which the test did not cause, or zero |
+| 0x1C | DSU.DID. Bits 8 to 11 are the silicon revision, 0 for A |
+| 0x20 | SYSCTRL.BOD33 as the test found it |
+| 0x24–0x28 | The two words of the user row |
+| 0x2C–0x38 | The detector without an action, at the level to come: the level, reads of its status, how many of them saw a supply below the level, and 1 if the interrupt flag has kept such a moment |
+| 0x3C–0x48 | The same at the highest level below the least supply |
+| 0x4C | SYSCTRL.BOD33 after `set` |
+| 0x50–0x54 | Error of `set`, and its time in CPU cycles |
+| 0x58 | 1 if the supply was below the level while the detector was armed |
+| 0x5C–0x6C | Errors of `check`: as found, after `set`, with a low level, without an action, with the detector off |
+| 0x70–0x74 | PM.RCAUSE after the system reset request and after the reset by the watchdog |
+| 0x78–0x7C | SYSCTRL.BOD33 after these |
+| 0x80 | First error of a driver |
+| 0x84 | Sleeps in standby with the armed detector |
+| 0x88–0x8C | SYSCTRL.BOD33 after them, and 1 if the supply was below the level |
+| 0x90–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+The errors are 0 none, 1 `SupplyTooLow`, 2 `Timeout`, 3 `BrownOutDetectorOff`, 4 `BrownOutWithoutReset`,
+5 `BrownOutLevelTooLow`, 6 one of another driver, and 7 `NotRestored`.
+Error 8 means that the flash driver of a settings store does not say the same as `check`.
+
+| Bit | Check |
+| --- | --- |
+| 0 | At both levels the detector was ready and saw no low supply |
+| 1 | `set` returned no error, the register has the setting, and `check` accepts it |
+| 2 | No low supply and no reset while the detector was armed and the load came and went |
+| 3 | `check` refused the three settings that do not guard the flash |
+| 4 | After the system reset request the cause was right and the level was the delivered one |
+| 5 | All sleeps were standbys, with no low supply after them, and the setting was still there |
+| 6 | As bit 4, for the watchdog |
+
+### Key-value store record
+
+A field of 16 bits has the lower address first. Moments are in CPU cycles from the start of the driver's call.
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `4B 56 32 31` (`KV21`) |
+| 0x04 | Version, currently 4 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | PM.RCAUSE at the start of the test |
+| 0x18–0x1C | SYSCTRL.BOD33 and NVMCTRL.CTRLB, as the test found them |
+| 0x20–0x24 | CPU cycles of a page write as the store does it, and of a row erase |
+| 0x28 | Two fields of 16 bits: the shortest and the longest time in µs from the start of the watchdog to its reset, of the starts that measured it without USB |
+| 0x2C | Two fields of 16 bits: bits after a page write and after a row erase without a reset, 512 and 2,048 if they are complete |
+| 0x30 | Two fields of 16 bits: undecided bits, which did not read the same 64 times, after all resets in page writes of the control, and in row erases |
+| 0x34–0x38 | Window of a page write, signed: the last reset that left nothing, and the first that left all of it |
+| 0x3C–0x40 | The same for a row erase |
+| 0x44–0x47 | One byte each for the control of the page write: all resets, those that left a part, those that came before the driver's call or after it, and the resets of the search |
+| 0x48–0x4B | The same for the row erase |
+| 0x4C–0x50 | The earliest and the latest moment, signed, that a page write of the store was cut at in the window |
+| 0x54 | Two fields of 16 bits: resets that the test has seen, and all changes of the store |
+| 0x58–0x63 | Six fields of 16 bits for the 120 resets at page writes of the store: how many came inside the write, how many of those left nothing, a part, or all of it, how many left undecided bits, and the most of these |
+| 0x64–0x6F | The same for the 60 resets at sector erases |
+| 0x70–0x7B | The same for the resets at the page that makes a change valid |
+| 0x7C | Two fields of 16 bits: how often the key in work then had its old and its new value |
+| 0x80 | Two fields of 16 bits: resets after the store had returned, and resets inside an operation without a finished change since the one before |
+| 0x84 | 16 bits: resets after which starts without the repair gave both answers |
+| 0x86 | Two fields of 16 bits: starts without the repair, and starts that had to agree after it |
+| 0x8A | 16 bits: the most page writes to a row between two complete erases |
+| 0x8C–0x93 | Four fields of 16 bits: erases of each of the three sectors, and of the row outside the store |
+| 0x94 | Two fields of 16 bits: bytes of stack that `init` and a change of the store used |
+| 0x98 | 16 bits: µs of an `init` without a repair |
+| 0x9A | 32 bits: µs of the longest `init` after a reset |
+| 0x9E | 16 bits: µs of the shortest change |
+| 0xA0 | µs of the longest change, with a compaction, before the first reset |
+| 0xA4 | Why the test ended early, or zero |
+| 0xA8 | Detail of that |
+| 0xAC | DSU.DID. Bits 8 to 11 are the silicon revision, 0 for A |
+| 0xB0 | 16 bits: µs from the start of the watchdog to its reset in the first start, which had USB on |
+| 0xB2 | 16 bits: resets after a time on USB, for no operation |
+| 0xB4 | 16 bits: cuts after which the page that makes a change valid read as complete at times and not at others |
+| 0xB6–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | A page write and a row erase take no longer than the data sheet allows, and a store goes round its sectors and opens again without a reset |
+| 1 | The watchdog resets the chip within the limits of `times`, and nothing else does |
+| 2 | At least two resets left a part of a page write, and one without a reset completes |
+| 3 | The same for a row erase |
+| 4 | At least half of the resets at page writes of the store came inside one, at least 20 left a part of it, and at least 10 left undecided bits |
+| 5 | The same for sector erases |
+| 6 | After at least 4 resets, starts without the repair gave both answers |
+| 7 | After each reset the key in work had its old or its new value, the same at every later start, and every other key its own |
+| 8 | No sector was erased 500 times, and no row was written more than eight times between two erases |
+
+| Early end | Meaning | Detail |
+| --- | --- | --- |
+| 1 | The store returned an error | 1 `TransferTooLarge`, 2 `OutOfRegion`, 3 `Unaligned`, 4 `NotErased`, 5 `Timeout`, 6 `ProgrammingError`, 7 `LockError`, 8 `NvmError`, 9 `VerifyFailed`, 10 `Corrupt`, 11 `NotOpen`, 12 `FormatMismatch`, 13 `EmptyValue`, 14 `ValueTooLong`, 15 `NoSpace`, 16 `BufferTooSmall` |
+| 2 | A reset that the test did not cause | PM.RCAUSE |
+| 3 | The RAM did not outlive a reset | |
+| 4 | A reset did not come, or not in time | CPU cycles, or zero |
+| 5 | The watchdog did not start | |
+| 6 | The row outside the store does not work | as for 1 |
+| 7 | The store did not come to an operation that a reset is for | |
+| 8 | A key has lost its value | the key, and in the upper half 0 for no value or 1 for another one |
+| 9 | The key in work has neither its old nor its new value | as for 8 |
+| 10 | The store had returned, and the key has its old value | as for 8 |
+| 11 | A sector was erased 500 times | the sector, or 3 for the row outside the store |
+| 12 | A key reads its old value at one time and its new one at another | as for 8 |
+| 13 | The store wants to write to a row for the ninth time since its last erase | the row, from 0 |
 
 ### USB record
 

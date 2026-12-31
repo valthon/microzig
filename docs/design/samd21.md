@@ -37,6 +37,9 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
 - `port/microchip/samd21/src/hal/calibration.zig`: factory calibration values and serial number.
 - `port/microchip/samd21/src/hal/gpio.zig`, `hal/flash.zig`, `hal/drivers.zig`: pins, internal
   flash, and the adapters to the base driver interfaces.
+- `port/microchip/samd21/src/hal/brown_out.zig:set`: the level at which a falling supply resets the chip. `check`:
+  whether that level guards the flash. `restore`: puts an earlier setting back. `Group`: the levels of the data sheet in
+  millivolts. See [Supply](#supply). `hal/clock_config.zig:least_supply_mv`: what a CPU clock and its wait states need.
 - `port/microchip/samd21/src/hal/dmac.zig`: DMA channels, described in [DMAC](samd21-dmac.md).
 - `port/microchip/samd21/src/hal/events.zig`: the owner of each channel of the event system. Its registers belong
   to these drivers, and nobody resets it.
@@ -54,7 +57,7 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
 - `port/microchip/samd21/src/hal/atomic.zig`: the atomic library calls the compiler emits, since
   ARMv6-M has no exclusive access instructions. Portable drivers use them.
 - `port/microchip/samd21/src/boards/adafruit_circuit_playground_express.zig`: pin names, the
-  clock choice and `reset_to_bootloader`.
+  clock choice, `reset_to_bootloader` and `least_supply_mv`, the least regular supply of the chip.
 
 ## Relation to the SAMD51 port
 
@@ -92,7 +95,8 @@ instance's name.
   inaccessible while protecting PM (DS 11.6.1 and 16.6.2.6). A root `init` that
   replaces it calls `hal.init` first, or accepts that no HAL driver may be used.
   DS 10.3 and 17.6 tie brown-out configuration and oscillator calibration to the
-  part and its supply, so startup preserves those settings. DS 15.6.3.4 write
+  part and its supply, so startup preserves those settings. An image that knows its
+  board [raises the brown-out level](#supply) itself. DS 15.6.3.4 write
   locks and an always-on watchdog survive a software handoff. The previous image
   must leave a usable supply and arrange service for an inherited watchdog.
 - **Rates are comptime.** `clocks.main_hz` comes from the selected `Config`. No driver measures
@@ -165,6 +169,7 @@ instance's name.
 | Offset of the time | `time.advance`, only upward; step 1 clears it | `time`, any context | critical section, the same as for `epoch` |
 | `NVMCTRL.CTRLB` | `hal.init` | hardware | whole-register write, twice in startup and nowhere else. `SLEEPPRM` is `DISABLED` each time |
 | `NVMCTRL` page buffer and command | `flash` | `flash` | one caller at a time; load, command and wait are one critical section |
+| `SYSCTRL.BOD33` | the hardware at every reset, from the user row; then `brown_out`, for the image | `brown_out.check`, for the driver of a flash storage | foreground only, one call at a time. No critical section: no handler of the HAL uses the register. `hal.init` leaves it alone |
 
 ### Startup sequence
 
@@ -304,6 +309,8 @@ RTC afterwards.
 | `power.sleep` | no | yes, with interrupts on | no: `NotForeground` |
 | `gpio` | yes | yes | yes |
 | `flash` | no | yes | no |
+| `brown_out.set`, `configure`, `restore` | yes: they need no time base, only registers. Their waits are bounded by a count | yes. After an error of `set` or `configure` the setting that was found is back, with its action | no |
+| `brown_out.check`, `level_of`, `read_control`, `read_status` | yes | yes | yes, but not while `set` runs |
 
 With `time_base = .none`, the `time` functions are compile errors that name the option.
 
@@ -315,7 +322,8 @@ With `time_base = .none`, the `time` functions are compile errors that name the 
 | OSC8M start | 3.3 µs maximum | DS Table 37-57 |
 | Interrupts masked | under 262 ms | SysTick period |
 | Flash page program, row erase | 2.5 ms, 6 ms maximum; code running from flash stalls | DS Table 37-45 |
-| Page programs per row between erases | 8 | DS 37.12, note to Table 37-42 |
+| Page programs per row between erases | 8; 4 on parts for 105 °C | DS 37.12, note to Table 37-42; DS 38.7 |
+| Start of the brown-out detector | 2.2 µs typical | DS Table 37-23 |
 
 ### Spec rules
 
@@ -330,6 +338,8 @@ With `time_base = .none`, the `time` functions are compile errors that name the 
 | `NVMCTRL.ADDR` counts 16-bit units | DS 22.6.4.5.1 | `flash` |
 | After loading the page buffer and issuing Write Page, read once from flash as the AHB0 barrier; clear the page buffer before loading it | DS 22.6.4.3.1, 22.6.4.4 | `flash` |
 | Clear `PROGE`, `LOCKE` and `NVME` before a command and check them after it | DS 22.8 | `flash`, as separate errors, then a read-back |
+| The level of `BOD33` changes only while the detector is off, or it can reset the chip | DS 17.8.14 | `brown_out`: off without an action, then the new level, then on, then the action |
+| `BOD33` ignores a write while an earlier one synchronizes | DS 17.6.9.3 | `brown_out` waits for `PCLKSR.B33SRDY` before and after each write, and then reads the register back |
 | Disable the SysTick interrupt before entering Standby; run the sleep instruction from RAM or with `SLEEPPRM` 3 | ER 1.5.7, 1.5.8 | `SLEEPPRM` in startup steps 3 and 10. `power` turns the SysTick interrupt off around a standby and nothing else enters one |
 | `SLEEPPRM` must be 3 before the Idle 1, Idle 2 or Standby modes | ER 1.14.2 | startup steps 3 and 10, on every revision. The item does not name Idle 0, the mode of a bare WFI |
 
@@ -401,11 +411,98 @@ The value `0x87EEB07C` there makes every reset stay in the bootloader.
 A bare-chip target keeps the whole flash, leaves out the same RAM and produces an ELF for a debug probe. The board
 target produces a UF2 file for family `SAMD21`.
 
+### Storage above the image
+
+A program that keeps data in the internal flash takes it from the end, and the linker must leave it out. A target
+derived from the board's does that: end its flash region where the storage starts, as `with_reserved_memory` in
+`examples/microchip/samd21/build.zig` does for the self-tests. An image that grows into the storage then fails to link.
+`hal.drivers.InternalFlash` compares its region with that end at comptime. A region that starts lower, in the image or
+the bootloader, does not compile, and neither does one that ends beyond the flash. A UF2 file that covers only the
+image leaves the storage as it is, since the bootloader erases only the rows in the file.
+
 The bootloader's drive holds `CURRENT.UF2`, a copy of the whole flash from 0 to `0x40000`. An
 image can therefore leave a result in flash and have it read back without a debug probe.
 `startup_self_test` does this with the last row, which its linker script leaves out of flash.
 Copying a UF2 to the drive erases only the rows that the file covers, so an earlier result stays
 until the test overwrites it.
+
+## Supply
+
+A CPU at 48 MHz with one wait state needs 2.7 V (DS Table 37-42). Below that it may read wrong instructions, also while it
+writes the flash. The brown-out detector `BOD33` has to reset it before, and the level with which the chip is delivered acts
+only at about 1.65 V. So a program that writes the flash raises the level first:
+
+```zig
+try hal.brown_out.set(.{ .supply_mv = board.least_supply_mv });
+```
+
+`set` takes the least supply that the board has in regular operation. From then on the detector resets the chip before the
+supply falls below the voltage that the clock and the wait states of the image need, or below `floor_mv` if that is given.
+It chooses the least level that does this for the chip's revision, which it reads from `DSU.DID`. If any revision could
+trip at the board's supply, the call does not compile.
+
+| Least supply for the CPU | Revisions | Level | Resets below, at least | Never resets above |
+| --- | --- | --- | --- | --- |
+| 1.62 V: up to 14 MHz without a wait state, 28 MHz with one, 42 MHz with two, 48 MHz with three | A to F (DS Table 37-21) | 6 | 1.62 V | 1.745 V |
+| | G and later (DS Table 37-22) | 7 | 1.62 V | 1.795 V |
+| 2.7 V: up to 24 MHz without a wait state, 48 MHz with one | A to F | 39 | 2.72 V | 2.92 V |
+| | G and later | 41 | 2.712 V | 3.07 V |
+
+"Resets below" is the least `VBOD-` and "never resets above" is the greatest `VBOD+`, so tolerance and hysteresis are
+inside. The data sheet has them for the levels 6, 7, 39 and 48 only. For a level between two of these the driver takes the
+straight line between them and adds a margin of one step, 34 mV (DS Table 37-23), on both sides. That is why revision G
+takes level 41 and not 40. There is no table for revisions after G, and the driver treats them as G.
+
+**On the Circuit Playground Express the level is far enough from the supply.** Its regulator holds 3.2 V at least, with
+its tolerance, load, temperature and input taken together (`least_supply_mv` in the board file has the sum and its
+source). That is 280 mV above the greatest `VBOD+` on revisions A to F, and 130 mV on G. The level does act when the
+board runs from a battery that is nearly empty, since the regulator then follows the battery down, or when a load goes
+beyond what the regulator can give. Then the chip restarts with the level of the user row. A bootloader that sets a
+level itself may wait there for the supply. If the image starts, `set` returns `SupplyTooLow` until the supply is back,
+and the level that it found stays in force. If that is the delivered one, the image runs on with it, so a program that
+got this error must not write the flash. A board with a lower supply can use three wait states or a slower clock, which
+need 1.62 V.
+
+### The brown-out detector
+
+| Phase | Entered by | What a supply below the level does |
+| --- | --- | --- |
+| As found | every reset: the user row gives `ENABLE`, `ACTION`, `HYST` and `LEVEL` (DS 10.3.1 and 17.6.9.1, Tables 10-7 and 16-2). A bootloader may then have set another level | resets the chip, if the user row or the bootloader says so. As delivered that is at level 7, or at level 34 on parts qualified to AEC-Q100 (DS Table 10-7) |
+| Off | `set`, with `ACTION` cleared in the same write | nothing |
+| Watching | `ENABLE` with the new level and without an action | sets `PCLKSR.BOD33DET`. `set` waits for a run of reads that are ready and good, longer than the detector's start |
+| Armed | the action, in a last write | resets the chip, with the cause `brown_out_supply` |
+| Put back, which ends as As found | an error in Off or Watching | nothing until the last write, which has the action again. That write waits for no good supply, so a supply below the level that was found resets the chip then |
+
+| Event | As found, armed | Off, watching |
+| --- | --- | --- |
+| The supply falls below the level | reset; the level of the user row is back | no reset for the new level. `set` puts the setting back that it found, whatever level that has, and returns `SupplyTooLow` |
+| A reset of any kind | the level of the user row is back, so every start of the image calls `set` | the same |
+| Standby | the detector is off unless `RUNSTDBY` is set, and starts again at the wake | cannot happen: `set` runs in the foreground and does not sleep |
+| The register takes no write, or the detector never gets ready | noticed by the next `set` | `Timeout`, and the setting that was found is back |
+| It does not take the setting that was found either | cannot happen | `NotRestored`: the detector may be off or without an action until the next reset |
+
+- **The chip is not guarded for the time of `set`**, most of which is the run of good reads. An image calls it before it
+  writes flash.
+- **`set` writes the register only.** The user row keeps the delivered level, so a level that does not fit a board is gone
+  with the next reset, and the bootloader never runs with it. The other side is that the bootloader writes flash with the
+  level that it has chosen itself: newer versions of `uf2-samdx1` set level 39, older ones do not touch the detector.
+- **That a reset by software or by the watchdog brings the delivered level back is a reading of the data sheet.** It names
+  the power-on reset (17.6.9.1) and "a device reset" (10.3.1), and Table 16-2 has these resets clear all of the chip but a
+  few blocks, of which `SYSCTRL.BOD33` is none. `brown_out_self_test` asks the chip. If the level stayed, the bootloader
+  would run with it, and an image would not notice.
+- **Standby keeps its old behavior.** `set` leaves `RUNSTDBY` as it finds it, and that is 0 after a reset. No driver
+  writes flash in standby, and the CPU does not run.
+- **ER 1.21.1 does no harm.** After an external or a watchdog reset between `VBOD-` and `VBOD+` the chip runs on without
+  the hysteresis. The CPU is safe there, since `VBOD-` is above its need.
+- **ER 1.20.2 does not apply.** It concerns the interrupt, which nothing uses.
+- **A debugger that is attached at power-up masks the reset** (DS 17.5.5), and `check` cannot see that.
+
+`check` reads the detector's setting, the revision and the present wait states, and returns an error if the detector is off,
+samples only, has no reset as its action, or acts too late. It is for a driver that writes flash. It says nothing about the
+supply itself: `set` has looked at that.
+
+The driver of the [key-value store](kv-store.md#geometry-of-the-samd21) calls `check` when it starts. A detector that acts
+during a flash operation cuts it, and the store recovers from such a cut.
 
 ## Peripherals the board needs
 
@@ -454,6 +551,8 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/watchdog.zig` ([watchdog](samd21-watchdog.md)) | a program that has to recover from a hang | nothing |
 | `hal/rtc.zig` ([RTC](samd21-low-power.md#rtc)) | a program that needs the date across resets, or an alarm | a USB host for `calibrate` |
 | `hal/power.zig` ([low power](samd21-low-power.md)) | a program that waits for interrupts or for a time | `hal/rtc.zig` for a sleep until a time |
+| `hal/brown_out.zig` ([Supply](#supply)) | a program that writes flash | nothing |
+| `InternalFlash` in `hal/drivers.zig` ([key-value store](kv-store.md#geometry-of-the-samd21)) | settings that outlive a loss of power | `hal/flash.zig`, and `hal/brown_out.zig` or another guard of the supply; `hal/watchdog.zig` for the self-test only |
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
@@ -546,6 +645,16 @@ self-test (`spi_flash_self_test`, record magic `FL21`) prefers the last blank se
 - The examples build the same test for the board target. There it also shows that the image runs
   behind the bootloader, with its vector table at `0x2000`, and `CURRENT.UF2` returns the record.
 - A run from reset cannot show the writes that restore a reset value. The example's README lists them.
+- `hal/brown_out_tests.zig` runs `set` on a model of the detector: writes that are lost while one synchronizes, a
+  start-up time in which the flags are those of before, a reset when the supply is below an armed level or the level
+  changes while the detector is on, and every tolerance of the part. No supply and no part lets the change reset the
+  chip. After each error the register holds the setting that was found with its action, for settings of a user row, of a
+  bootloader and others. Each write in turn is one that the detector does not take. `check` is tested against each
+  setting that does not guard the flash, for both groups of revisions.
+- `brown_out_self_test` measures on the board that the supply is above the level, and above a higher one, before it arms
+  the detector. It also asks which resets bring the delivered level back. It has not run on a board: an emulator with a model
+  of the detector runs it, and with a supply that is too low, a detector that never gets ready or a level that outlives
+  a reset it fails without a loop of resets. That a falling supply does reset the chip rests on the data sheet.
 - `SPI_NOR` has host tests on a model of the chips (`drivers/src/storage/spi_nor_test.zig`): identities, page limits,
   a chip that can't be selected yet, is busy, refuses write enable or never gets ready, and a bus error at each transfer.
   `spi_flash_self_test` has passed on a Circuit Playground Express with silicon revision D, with this driver and an
@@ -571,6 +680,11 @@ self-test (`spi_flash_self_test`, record magic `FL21`) prefers the last blank se
   core needs only a critical section.
 - Adafruit `uf2-samdx1` (MIT): the memory layout, the reset flag, and the DFLL sequence with USB
   recovery on this board.
+- `uf2-samdx1`, in its newer versions, also sets `BOD33` at each start: level 39 with the hysteresis and without an
+  action, a wait until `PCLKSR.BOD33DET` is clear, and then the reset as the action. `brown_out.set` takes over this
+  order, which resets nothing on the way. Different here: bounded waits, an error instead of a wait for the supply, the
+  earlier setting back after an error, a level from the clock and the revision, and no moment without the detector
+  between the look and the action.
 - Adafruit ArduinoCore-samd (LGPL, read for behavior only): the same clock order, and the
   calibration fallbacks. It uses a 1 ms SysTick interrupt; one interrupt every 262 ms costs less.
 - CircuitPython `ports/atmel-samd` (MIT): saves the locked `FINE` value in flash on boards without a
@@ -584,8 +698,7 @@ self-test (`spi_flash_self_test`, record magic `FL21`) prefers the last blank se
 
 - [Interrupt handling](interrupts.md): the SysTick handler is a HAL default interrupt.
 - [Base driver interfaces](base-interfaces.md): the GPIO and clock adapters.
-- [Key-value flash store](kv-store.md): `hal.flash` is shaped to become a backend. A 64-byte write
-  unit keeps the store within eight programs per row.
+- [Key-value flash store](kv-store.md): `InternalFlash` in `hal/drivers.zig` is its backend for the internal flash.
 
 ## Open questions
 

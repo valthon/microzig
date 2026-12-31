@@ -22,6 +22,7 @@ pub const dac_audio = @import("hal/dac_audio.zig");
 pub const usb = @import("hal/usb.zig");
 pub const watchdog = @import("hal/watchdog.zig");
 pub const reset = @import("hal/reset.zig");
+pub const brown_out = @import("hal/brown_out.zig");
 pub const rtc = @import("hal/rtc.zig");
 pub const power = @import("hal/power.zig");
 pub const drivers = @import("hal/drivers.zig");
