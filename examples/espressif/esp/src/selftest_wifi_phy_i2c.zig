@@ -199,7 +199,8 @@ fn change_station_state(wifi: *wifi_driver.Wifi, comptime state: wifi_driver.Sta
 }
 
 fn establish_stopped(wifi: *wifi_driver.Wifi, gpa: std.mem.Allocator) !void {
-    try wifi.init(gpa, .{});
+    // An idle radio has no periodic PHY tracking to sample beside.
+    try wifi.init(gpa, .{ .disconnected_power_save = false });
     try wifi.set_mode(.sta);
     // Stopping a never-started station posts no event. Prime it with an
     // uncounted start and stop to establish the first observed stopped phase.

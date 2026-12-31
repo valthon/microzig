@@ -113,6 +113,17 @@ pub const InitConfig = struct {
     /// coexistence `Wifi.init` on the running owner returns before checking it.
     power_save_mode: PowerSaveMode = .none,
 
+    /// Let a started station without an access point turn its radio off while nothing uses it, as
+    /// ESP-IDF does by default (`CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE`). Scans, joins and
+    /// transmissions turn it on again. An open ESP-NOW session keeps it on, or shares the air with
+    /// the other radio of a coexistence image.
+    ///
+    /// ESP-NOW without an access point needs it in coexistence images: only with it does Wi-Fi ask
+    /// for air time, and without it ESP-NOW receives nothing while the 802.15.4 radio receives.
+    ///
+    /// A radio that is off is no entropy source for `hal.rng`.
+    disconnected_power_save: bool = true,
+
     /// Country info. If .auto the country info of the AP to which the station
     /// is connected is used.
     country_info: CountryInfo = .auto,
@@ -2159,7 +2170,7 @@ fn make_init_config(
         .beacon_max_len = c.WIFI_SOFTAP_BEACON_MAX_LEN,
         .mgmt_sbuf_num = c.WIFI_MGMT_SBUF_NUM,
         .feature_caps = wifi_feature_caps,
-        .sta_disconnected_pm = false,
+        .sta_disconnected_pm = config.disconnected_power_save,
         .espnow_max_encrypt_num = c.CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM,
         .tx_hetb_queue_num = 3,
         .dump_hesigb_enable = false,
@@ -2336,8 +2347,9 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
     f._timer_disarm = osi.timer_disarm;
     f._timer_arm_us = osi.timer_arm_us;
     if (!callbacks.host_test and radio.coex_enabled) f._coex_schm_get_phase_by_idx = @import("coex.zig").coex_schm_get_phase_by_idx;
-    // ESP32-C6 only: modem sleep retention hooks. Sleep isn't supported, so these must not be
-    // called; stubs instead of null so a call shows up in the log instead of jumping to 0.
+    // ESP32-C6 only: hooks to retain the modem's registers while it is powered down. This port keeps
+    // it powered, so these must not be called; stubs instead of null so a call shows up in the log
+    // instead of jumping to 0.
     if (!callbacks.host_test and @hasField(c.wifi_osi_funcs_t, "_regdma_link_set_write_wait_content")) {
         f._regdma_link_set_write_wait_content = osi.regdma_link_set_write_wait_content;
         f._sleep_retention_find_link_by_id = osi.sleep_retention_find_link_by_id;
@@ -4457,6 +4469,12 @@ test "the driver init configuration does not advertise WPA3 SAE" {
     var osi_funcs: c.wifi_osi_funcs_t = undefined;
     const init_config = make_init_config(.{}, &osi_funcs, undefined);
     try std.testing.expectEqual(@as(u64, 0), init_config.feature_caps & wifi_enable_wpa3_sae);
+}
+
+test "the driver init configuration carries the disconnected power save setting" {
+    var osi_funcs: c.wifi_osi_funcs_t = undefined;
+    try std.testing.expect(make_init_config(.{}, &osi_funcs, undefined).sta_disconnected_pm);
+    try std.testing.expect(!make_init_config(.{ .disconnected_power_save = false }, &osi_funcs, undefined).sta_disconnected_pm);
 }
 
 test "the soft-AP station count must lie within the blob's station list" {
