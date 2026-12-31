@@ -6,6 +6,7 @@
 #include <mbedtls/ecjpake.h>
 #include <mbedtls/error.h>
 #include <mbedtls/platform.h>
+#include <openthread/platform/crypto.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,21 @@ static int failing_rng(void *state, unsigned char *out, size_t len)
     (void) out;
     (void) len;
     return *(int *) state;
+}
+
+/* The image RNG the dispatcher draws secret muladd terms' blinding from: this
+ * definition replaces OpenThread's weak one, which needs an initialized
+ * instance, with a seeded stream that a test can make fail. */
+static uint32_t image_seed = 23;
+static int image_rng_fails;
+static size_t image_rng_calls;
+
+otError otPlatCryptoRandomGet(uint8_t *aBuffer, uint16_t aSize)
+{
+    ++image_rng_calls;
+    if (image_rng_fails) return OT_ERROR_FAILED;
+    (void) rng(&image_seed, aBuffer, aSize);
+    return OT_ERROR_NONE;
 }
 
 #define CHECK(expr) do { if (!(expr)) { ret = __LINE__; goto cleanup; } } while (0)
@@ -308,7 +324,7 @@ int microzig_test_ecp_whole_routes(void)
     size_t length, client_length, server_length;
     mbedtls_ecp_keypair key, generator_key;
     mbedtls_ecp_point peer, copy, result, expected, untouched;
-    mbedtls_mpi scalar, other, r, s;
+    mbedtls_mpi scalar, other, one, minus_one, r, s;
     mbedtls_ecjpake_context client, server;
     int ret = 0;
     mbedtls_ecp_keypair_init(&key);
@@ -320,6 +336,8 @@ int microzig_test_ecp_whole_routes(void)
     mbedtls_ecp_point_init(&untouched);
     mbedtls_mpi_init(&scalar);
     mbedtls_mpi_init(&other);
+    mbedtls_mpi_init(&one);
+    mbedtls_mpi_init(&minus_one);
     mbedtls_mpi_init(&r);
     mbedtls_mpi_init(&s);
     mbedtls_ecjpake_init(&client);
@@ -331,6 +349,8 @@ int microzig_test_ecp_whole_routes(void)
     mbedtls_ecp_group *group = &key.MBEDTLS_PRIVATE(grp);
     CHECK(mbedtls_mpi_lset(&scalar, 3) == 0);
     CHECK(mbedtls_mpi_lset(&other, 5) == 0);
+    CHECK(mbedtls_mpi_lset(&one, 1) == 0);
+    CHECK(mbedtls_mpi_lset(&minus_one, -1) == 0);
     CHECK(microzig_sw_ecp_mul_restartable(group, &peer, &scalar, &group->G, rng, &seed, NULL) == 0);
     CHECK(mbedtls_ecp_copy(&copy, &group->G) == 0);
 
@@ -370,28 +390,77 @@ int microzig_test_ecp_whole_routes(void)
     ROUTE(mbedtls_ecdsa_verify(&generator_key.MBEDTLS_PRIVATE(grp), hash, sizeof(hash),
                                &generator_key.MBEDTLS_PRIVATE(Q), &r, &s), 0, 0, 1, NO_STEP);
 
-    /* The default multiply-add entry is classified secret and never whole. */
-    ROUTE(mbedtls_ecp_muladd(group, &result, &other, &group->G, &scalar, &peer), 0, 0, 0, SOME_STEP);
+    /* The default multiply-add entry is secret: each term the provider takes
+     * whose scalar is above one is one secret whole call, blinded with one
+     * image RNG draw, and the other term and the sum run in the software copy
+     * with no step. Here the generator object's term is not taken. */
+    size_t draws = image_rng_calls;
+    ROUTE(mbedtls_ecp_muladd(group, &result, &other, &group->G, &scalar, &peer), 0, 1, 0, NO_STEP);
     CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+    CHECK(image_rng_calls == draws + 1);
+    /* Both terms above one and taken: two secret whole calls. */
+    draws = image_rng_calls;
+    ROUTE(mbedtls_ecp_muladd(group, &result, &other, &copy, &scalar, &peer), 0, 2, 0, NO_STEP);
+    CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+    CHECK(image_rng_calls == draws + 2);
+    /* A secret term is taken on its own scalar: the other term's one, minus one
+     * or a generator object does not stop it. */
+    CHECK(microzig_sw_ecp_muladd_restartable(group, &expected, &one, &copy, &scalar, &peer, NULL) == 0);
+    ROUTE(mbedtls_ecp_muladd(group, &result, &one, &copy, &scalar, &peer), 0, 1, 0, NO_STEP);
+    CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+    CHECK(microzig_sw_ecp_muladd_restartable(group, &expected, &scalar, &peer, &minus_one, &copy, NULL) == 0);
+    ROUTE(mbedtls_ecp_muladd(group, &result, &scalar, &peer, &minus_one, &copy), 0, 1, 0, NO_STEP);
+    CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+    /* No term above one, or none the provider takes: no whole call, no draw,
+     * the steps. A public request still needs both scalars above one. */
+    draws = image_rng_calls;
+    CHECK(microzig_sw_ecp_muladd_restartable(group, &expected, &one, &peer, &minus_one, &copy, NULL) == 0);
+    ROUTE(mbedtls_ecp_muladd(group, &result, &one, &peer, &minus_one, &copy), 0, 0, 0, SOME_STEP);
+    CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+    CHECK(microzig_sw_ecp_muladd_restartable(group, &expected, &other, &group->G, &one, &peer, NULL) == 0);
+    ROUTE(mbedtls_ecp_muladd(group, &result, &other, &group->G, &one, &peer), 0, 0, 0, SOME_STEP);
+    CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+    CHECK(microzig_sw_ecp_muladd_restartable(group, &expected, &one, &peer, &other, &copy, NULL) == 0);
+    ROUTE(microzig_ecp_verify_muladd(group, &result, &one, &peer, &other, &copy, NULL), 0, 0, 0, SOME_STEP);
+    CHECK(mbedtls_ecp_point_cmp(&result, &expected) == 0);
+    CHECK(image_rng_calls == draws);
+
+    /* The image RNG's failure fails the request closed with
+     * MBEDTLS_ERR_ECP_RANDOM_FAILED: no step, no software, the output stays. */
+    CHECK(sentinel_point(group, &untouched) == 0);
+    image_rng_fails = 1;
+    CHECK(mbedtls_ecp_copy(&result, &untouched) == 0);
+    ROUTE(mbedtls_ecp_muladd(group, &result, &other, &group->G, &scalar, &peer),
+          MBEDTLS_ERR_ECP_RANDOM_FAILED, 1, 0, NO_STEP);
+    CHECK(mbedtls_ecp_point_cmp(&result, &untouched) == 0);
+    ROUTE(mbedtls_ecp_muladd(group, &result, &other, &copy, &scalar, &peer),
+          MBEDTLS_ERR_ECP_RANDOM_FAILED, 1, 0, NO_STEP);
+    CHECK(mbedtls_ecp_point_cmp(&result, &untouched) == 0);
+    image_rng_fails = 0;
+    CHECK(microzig_sw_ecp_muladd_restartable(group, &expected, &other, &group->G, &scalar, &peer, NULL) == 0);
 
     /* EC-JPAKE: every multiplication by a point other than the generator
-     * object is one secret whole call, the key derivation's last among them. */
+     * object is one secret whole call, and so is every multiply-add term above
+     * one by such a point: one in each round-one proof check (h·X; r·G is the
+     * generator object's), two in each round-two check (its base is not the
+     * group's generator object), and the key derivation's m_xm2_s·Xp2 before
+     * its last multiplication. */
     CHECK(mbedtls_ecjpake_setup(&client, MBEDTLS_ECJPAKE_CLIENT, MBEDTLS_MD_SHA256,
                                 MBEDTLS_ECP_DP_SECP256R1, hash, sizeof(hash)) == 0);
     CHECK(mbedtls_ecjpake_setup(&server, MBEDTLS_ECJPAKE_SERVER, MBEDTLS_MD_SHA256,
                                 MBEDTLS_ECP_DP_SECP256R1, hash, sizeof(hash)) == 0);
     ROUTE(mbedtls_ecjpake_write_round_one(&client, wire, sizeof(wire), &length, rng, &seed), 0, 0, 0, SOME_STEP);
-    ROUTE(mbedtls_ecjpake_read_round_one(&server, wire, length), 0, 0, 0, SOME_STEP);
+    ROUTE(mbedtls_ecjpake_read_round_one(&server, wire, length), 0, 2, 0, ANY_STEP);
     ROUTE(mbedtls_ecjpake_write_round_one(&server, wire, sizeof(wire), &length, rng, &seed), 0, 0, 0, SOME_STEP);
-    ROUTE(mbedtls_ecjpake_read_round_one(&client, wire, length), 0, 0, 0, SOME_STEP);
+    ROUTE(mbedtls_ecjpake_read_round_one(&client, wire, length), 0, 2, 0, ANY_STEP);
     ROUTE(mbedtls_ecjpake_write_round_two(&server, wire, sizeof(wire), &length, rng, &seed), 0, 2, 0, ANY_STEP);
-    ROUTE(mbedtls_ecjpake_read_round_two(&client, wire, length), 0, 0, 0, SOME_STEP);
+    ROUTE(mbedtls_ecjpake_read_round_two(&client, wire, length), 0, 2, 0, ANY_STEP);
     ROUTE(mbedtls_ecjpake_write_round_two(&client, wire, sizeof(wire), &length, rng, &seed), 0, 2, 0, ANY_STEP);
-    ROUTE(mbedtls_ecjpake_read_round_two(&server, wire, length), 0, 0, 0, SOME_STEP);
+    ROUTE(mbedtls_ecjpake_read_round_two(&server, wire, length), 0, 2, 0, ANY_STEP);
     ROUTE(mbedtls_ecjpake_derive_secret(&client, client_secret, sizeof(client_secret),
-                                        &client_length, rng, &seed), 0, 1, 0, ANY_STEP);
+                                        &client_length, rng, &seed), 0, 2, 0, ANY_STEP);
     ROUTE(mbedtls_ecjpake_derive_secret(&server, server_secret, sizeof(server_secret),
-                                        &server_length, rng, &seed), 0, 1, 0, ANY_STEP);
+                                        &server_length, rng, &seed), 0, 2, 0, ANY_STEP);
     CHECK(client_length == sizeof(client_secret) && client_length == server_length);
     CHECK(memcmp(client_secret, server_secret, client_length) == 0);
 
@@ -443,6 +512,8 @@ cleanup:
     mbedtls_ecp_point_free(&untouched);
     mbedtls_mpi_free(&scalar);
     mbedtls_mpi_free(&other);
+    mbedtls_mpi_free(&one);
+    mbedtls_mpi_free(&minus_one);
     mbedtls_mpi_free(&r);
     mbedtls_mpi_free(&s);
     return ret;

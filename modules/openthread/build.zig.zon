@@ -24,5 +24,6 @@
         },
         .drivers = .{ .path = "../../drivers" },
         .foundationlibc = .{ .path = "../foundation-libc" },
+        .p256_ct = .{ .path = "../p256-ct" },
     },
 }

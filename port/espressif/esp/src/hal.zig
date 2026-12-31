@@ -152,6 +152,7 @@ comptime {
         } else if (radios.ble) {
             _ = @import("esp-h2-ble-archives");
         }
+        @import("hal/ecc/policy.zig").validate(compatibility.chip, microzig.options.hal.ecc);
         // Keep otherwise unused register accessors in firmware compile coverage.
         if (!compatibility.has_clic and compatibility.chip != .esp32_h2)
             @export(&compile_check_accessors, .{ .name = "esp_compile_check_accessors" });
@@ -184,6 +185,9 @@ pub const HAL_Options = struct {
     /// owns unit 1 either way. See docs/design/esp-systimer-guard.md.
     systimer_guard: guard_config.Mode = .auto,
     radio: if (compatibility.has_clic) S31_RadioOptions else radio.Options = .{},
+    /// The secret P-256 policy of `hal.ecc`: `secret_policy` and `secret_policy_not_default`
+    /// (docs/design/esp-ecc-blinding.md, Secret policy).
+    ecc: @import("hal/ecc/policy.zig").Options = .{},
     /// Recover USB Serial/JTAG at startup after RWDT core reset on C6 or watchdog reset on H2.
     /// Disable when the application manages USB recovery itself.
     recover_usb_at_startup: bool = true,

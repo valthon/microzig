@@ -928,7 +928,9 @@ fn hold_point(group: *c.mbedtls_ecp_group, expected: std.crypto.ecc.P256, label:
     report(label, ok, cycles);
 }
 
-fn measure_multiplications(group: *c.mbedtls_ecp_group, comptime holds: bool, comptime report: anytype, comptime print: anytype) void {
+/// `whole` is the route setting's: there the multiply-add's peer term is one `secret` whole
+/// multiplication.
+fn measure_multiplications(group: *c.mbedtls_ecp_group, comptime holds: bool, whole: bool, comptime report: anytype, comptime print: anytype) void {
     comparing = true;
     defer comparing = false;
     var scalar: c.mbedtls_mpi = undefined;
@@ -973,7 +975,7 @@ fn measure_multiplications(group: *c.mbedtls_ecp_group, comptime holds: bool, co
     if (holds) {
         hold_point(group, expected_sum, "ecp_muladd_hold", c.mbedtls_ecp_muladd, .{ &scalar, &group.G, &scalar, &p }, report, print);
     } else {
-        report("ecp_muladd_compare", point_compare(group, expected_sum, "ecp_muladd", .muladd, false, .{ &scalar, &group.G, &scalar, &p }, print), 0);
+        report("ecp_muladd_compare", point_compare(group, expected_sum, "ecp_muladd", .muladd, whole, .{ &scalar, &group.G, &scalar, &p }, print), 0);
     }
 }
 
@@ -1075,7 +1077,7 @@ pub fn run(comptime print: anytype, boot: Boot) void {
             Check.check("sha_consumers_compare", compare_sha_consumers(print), counter.read() -% start_sha_compare);
         }
         Check.begin("ecp_compare");
-        measure_multiplications(&group, false, Check.check, print);
+        measure_multiplications(&group, false, setting == .whole, Check.check, print);
         Check.begin("ecdh_shared");
         const start_ecdh = counter.read();
         Check.check("ecdh_shared", compare_ecdh(&group, setting == .whole, print), counter.read() -% start_ecdh);
@@ -1098,7 +1100,7 @@ pub fn run(comptime print: anytype, boot: Boot) void {
         }
     }
     Check.begin("ecp_holds");
-    measure_multiplications(&group, true, Check.check, print);
+    measure_multiplications(&group, true, true, Check.check, print);
     Check.begin("whole_qualification");
     // Minutes long, past the 32-bit cycle counter's wrap at 64 MHz: no elapsed figure.
     Check.check("whole_qualification", qualification.run(&group, print), 0);

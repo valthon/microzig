@@ -4,6 +4,7 @@ const microzig = @import("microzig");
 const abi = @import("abi.zig");
 const npl = @import("npl.zig");
 const security_hardware = @import("smp_hardware.zig");
+const controller_p256 = @import("controller_p256.zig");
 const rtos = @import("../../rtos.zig");
 const rng = @import("../../rng.zig");
 const blob_osi = @import("../blob_osi.zig");
@@ -679,7 +680,7 @@ pub fn Core(comptime Chip: type) type {
 
         pub fn test_callback_errors() !void {
             if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
-            try security_hardware.test_failures();
+            try controller_p256.test_declined(ext_funcs);
             const Fake = struct {
                 fn interrupt(_: ?*anyopaque) callconv(.c) void {}
             };
@@ -1005,7 +1006,9 @@ pub fn Core(comptime Chip: type) type {
 }
 
 /// IDF retains this table and reads its slots at call time. The caller
-/// places it in DRAM, matching IDF v6.1.1 bt.c ext_funcs_ro.
+/// places it in DRAM, matching IDF v6.1.1 bt.c ext_funcs_ro. The P-256
+/// slots decline unless the image sets `hal.radio.ble_controller_p256`
+/// (`controller_p256.zig`).
 pub fn ext_hooks(comptime Hooks: type) abi.ExtFuncs {
     return .{
         .intr_alloc = Hooks.intr_alloc,
@@ -1016,8 +1019,8 @@ pub fn ext_hooks(comptime Hooks: type) abi.ExtFuncs {
         .task_delete = Hooks.task_delete,
         .assert = Hooks.assertion,
         .random = if (host_test) undefined else Hooks.random,
-        .ecc_key = if (host_test) undefined else security_hardware.controller_key,
-        .ecc_dh = if (host_test) undefined else security_hardware.controller_dh,
+        .ecc_key = if (controller_p256.enabled) security_hardware.controller_key else controller_p256.Declined.key,
+        .ecc_dh = if (controller_p256.enabled) security_hardware.controller_dh else controller_p256.Declined.dh,
         .reset_modem = if (host_test) undefined else Hooks.reset_modem,
     };
 }

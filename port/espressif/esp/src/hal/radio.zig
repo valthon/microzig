@@ -49,6 +49,16 @@ pub const Options = struct {
     /// error, instead of handing the blob a null. IDF's
     /// `HEAP_ABORT_WHEN_ALLOCATION_FAILS` for the blob-facing slots.
     fail_stop_on_allocation_failure: bool = false,
+    /// Answer an external host's HCI LE Read Local P-256 Public Key and
+    /// LE Generate DHKey (Bluetooth Core v6.2 Vol 4 Part E §7.8.36,
+    /// §7.8.37) with the HAL's P-256 on the ECC engine, through the BLE
+    /// controller's ext-funcs P-256 hooks. Without it both commands get
+    /// an HCI Command Status of Unknown HCI Command (0x01) and the HAL
+    /// logs a warning naming this option; the image then links no P-256
+    /// for the controller. The Zig host's SMP needs no option: it runs
+    /// P-256 through `bluetooth.SecurityProvider`. The C3 has no BLE
+    /// controller in this HAL and ignores it.
+    ble_controller_p256: bool = false,
 };
 
 const serialize_init = coex_enabled or (compatibility.chip == .esp32_c6 and microzig.options.hal.radio.radios.ble);

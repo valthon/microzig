@@ -685,22 +685,35 @@ Per-image policy preserves recovery for valid operations; invalid input and RNG 
 returned as their own errors rather than hidden by a catch-all. Entropy still has no fallback.
 
 **Whole multiplication binding.** The descriptor's `p256.multiply` is `ecc_provider.multiply`,
-an adapter over `hal.ecc.multiply` (verify-then-multiply) that serves `public` requests only, with
-`generator = true` because the accelerator takes the generator like any other point. A whole
-capability needs a measured cost for each mode it serves (OpenThread §5, timing table), so the
-image binds it through the nRF image's qualification-record rule
+an adapter that serves `public` requests over `hal.ecc.multiply` (verify-then-multiply) and
+`secret` requests over `hal.ecc`'s secret path by the image's secret policy
+([ESP ECC blinding](esp-ecc-blinding.md), Secret policy), with `generator = true` because the
+accelerator takes the generator like any other point. The `public` mode needs a measured cost
+(OpenThread §5, timing table), so the image binds it through the nRF image's qualification-record
+rule
 (`examples/nordic/nrf5x/src/whole_multiply_binding.zig`, [nRF CC310](nrf-cc310.md), Binding),
 reimplemented in `examples/espressif/esp/src/ecc_binding.zig` with an ESP key:
 
 | Image | Binding | Record entry |
 | --- | --- | --- |
-| `openthread_cli_ftd`, `openthread_cli_mtd`, `bench_openthread_wifi`, `thread_ble_commissioning` | The entry for the image's chip (C6 or H2) and optimize mode binds `public_max_us`; no entry binds nothing, and the module is built without whole dispatch. The adapter reads the chip revision at run time and declines a request on any revision but the entry's, so software takes it | `{ chip, optimize, revision, public_max_us }`: what one run measured under exactly that key, on the chip revision of that run, naming the board in a comment. `public_max_us` is the largest hold of a `public` request with its software retry. An entry has no secret cost, so no record can bind `secret` requests. At most one entry per key and no zero cost, checked when `build.zig` runs. |
+| `openthread_cli_ftd`, `openthread_cli_mtd`, `bench_openthread_wifi`, `thread_ble_commissioning` | The public entry for the image's chip (C6 or H2) and optimize mode binds `public_max_us`; with no public entry the `public` mode is unbound. The adapter reads the chip revision at run time and declines a `public` request on any revision but the entry's, so software takes it. `secret` service is bound on every key but Debug, with or without a secret entry: `ecc_provider.start()` selects the candidate secret entry of the policy OpenThread runs where its revision and eFuse state are the board's, which gives the secret cost and the record status `qualified`; otherwise the cost is the no-entry cost (`ecc_binding.no_entry_cost`, the test cost, a cost no admission accepts) and the status `no record` | Public: `{ chip, optimize, revision, public_max_us }`: what one run of the KAT image measured under exactly that key, on the chip revision of that run, which its `build_key` line printed, naming the board in a comment. `public_max_us` is the largest hold of a `public` request with its software retry. At most one per key, no zero cost. Secret (`esp_secret_record`): `{ chip, optimize, policy, revision, force_const_time, secret_max_us }`, from one passing secret qualification of that policy ([ESP ECC blinding](esp-ecc-blinding.md#evidence)) on the revision and `EFUSE_ECC_FORCE_CONST_TIME` state its `build_key` line printed. `secret_max_us` is the largest secret `mbedtls_ecp_mul` on that policy's path the qualification measured, alone or as a hold with its software retry; a secret muladd term's hold, whose fault retry is the whole muladd in software, is not measured ([Timing budget](esp-ecc-blinding.md#timing-budget)). At most one per `(chip, optimize, policy)`, no zero cost, none under Debug, none for `none` and none for a C6 `blinded_secure` or `secure_only`. Both checked when `build.zig` runs |
+| `openthread_ecc_kat` | Both modes at a cost no admission accepts, whatever the record holds | None |
 
-In a CLI image whose key has no entry in the record (`esp_whole_multiply_record` in
-`examples/espressif/esp/build.zig`), every P-256 operation runs in Mbed
-TLS software. The nRF binding and qualification rules stay in the nRF tree: they key on its TRNG
+In a CLI image whose key has no public entry in the record (`esp_whole_multiply_record` in
+`examples/espressif/esp/build.zig`), every `public` P-256 operation runs in Mbed TLS software;
+`secret` operations run on the accelerator by the policy, at the no-entry cost where the secret
+record (`esp_secret_record`, in `examples/espressif/esp/src/ecc_secret_record.zig`) has no entry for the board. The nRF binding and qualification rules stay in the nRF tree: they key on its TRNG
 mode and harvest states, which the ESP image does not have, so the ESP tree restates the rule
 rather than importing it.
+
+The record holds two ReleaseSmall entries, from runs of the KAT image on an ESP32-H2-Zero
+(ESP32-H2 v1.2) and a XIAO ESP32-C6 (ESP32-C6 v0.1), on both of which `public` qualified. An
+entry's key names the chip and the revision, not the board, so the CLI and Wi-Fi bench images
+of every board with that chip bind it, and the accelerator takes `public` requests on any board whose chip has
+that revision: an ESP32-C6 v0.1 on a DevKit as on a XIAO. On any other revision, such as an
+ESP32-C6 v0.0 or v0.2 or an earlier ESP32-H2, the adapter declines and software takes every
+`public` request. A key holds at most one entry, so a run on another revision can replace an entry but
+not join it.
 
 The adapter (`examples/espressif/esp/src/ecc_multiply.zig`, host-tested against a fake engine)
 answers each request as follows. The dispatcher has already checked in constant time that the
@@ -709,7 +722,8 @@ can only mean what the table says:
 
 | Request or HAL result | Provider answer | Why |
 | --- | --- | --- |
-| `secret` request | `unavailable`, the accelerator untouched | No blinding (Secret scalars and RNG, below); Mbed TLS software takes it |
+| `secret` request, secret service not bound (Debug, the KAT image's own path) | `unavailable`, the accelerator untouched | Mbed TLS software takes it (Secret scalars and RNG, below) |
+| `secret` request, secret service bound | the secret path's outcome with the request's RNG, on every revision: `hal.ecc.multiply_secret` where OpenThread runs the image's policy, `hal.ecc.multiply_blinded` where it runs `blinded` in its place (under `none`, under an explicit `secure_only` or `blinded_secure` on an H2 before 1.2, and before `start`) | [ESP ECC blinding](esp-ecc-blinding.md), Per consumer; an RNG failure is `rng_failed` with its status, never software |
 | Product | `done`; the bridge checks it is on the curve | |
 | `error.Busy` | `unavailable` | Another caller owns the accelerator; nothing was written |
 | `error.Timeout` | `hardware_fault` | Retried in software under `retry_software` |
@@ -721,12 +735,51 @@ foreground, where the provider and the command line both run. The command line's
 prints those counts with the provider's fault and retry counts and the image's binding, so a
 bench run reads whether the accelerator served the `public` requests or software took them.
 
+**KAT image.** `openthread_ecc_kat` (XIAO ESP32-C6 and ESP32-H2) runs once after the node's
+`init`, inside its scope, and needs no operator input. It prints `SELFTEST ecc_kat` lines up to
+a `DONE` line, then repeats the report for a host that opens the port later. It checks the
+adapter's answers on the accelerator, then runs known answers through Mbed TLS's entry points
+(NIST CAVP KAS ECC CDH and SigVer, RFC 6979 A.2.5, a verification against an off-curve key, and
+the Mbed TLS ECP and EC-JPAKE self-tests) at three dispatcher settings: the image's adapter, no
+bound mode, and the dispatcher's whole route with every request, `secret` and `public`, sent to
+`hal.ecc.multiply_constant_latency`, the call main's former hook made. That setting is not
+main's routing, which went through main's own `ecp_alt.c`; on an H2 before revision 1.2 the call
+declines and software takes every request. Each case must make exactly the whole requests
+`ecc_kat_rules.zig` expects for the chip and revision the run prints: at that setting every
+request reaches the provider, and on an H2 before revision 1.2 none completes
+(`main_way=declines`), elsewhere every one does. The slowdown's accelerator side, below, follows
+the same rule, and its copy of main's multiply-add, which stops at the first term that fails,
+attempts there one term of two. The `public` qualification follows the nRF image's: verifications
+on the whole route, the dispatcher's software route and the reference copy, each call counted
+and then timed on the same inputs. Each round then times one whole-route verification whose
+second accelerator call, the last a verification makes, reports a fault after the accelerator
+ran it, so that the dispatcher recomputes the request in software; the provider must count one
+fault and one retry. The whole route qualifies when its largest timed call is below the smallest
+of each other route, and the run prints the `public_max_us` an entry would carry, with the chip
+revision: the larger of the largest counted `run` interval and the largest of those faulted
+verifications, plus one microsecond. The verification encloses the multiply-add's hold with its
+retry, so the figure bounds it from above. The image also times the secret operations
+OpenThread makes (key generation, ECDH and EC-JPAKE multiplication, ECDSA signing, EC-JPAKE's
+proof check) in software against main's accelerator routing, as the slowdown's copy of main's
+`ecp_alt.c` made them, for the cost of keeping them in software. Last, it checks SHA-256 on the
+accelerator through Mbed TLS (`sha_kat.zig`): every message length up to two blocks and one
+byte, in one update and in three, with the blocks each must run; a context cloned part way with
+both copies continued in turn; RFC 4231 HMAC-SHA-256 cases 1 to 7 and RFC 5869 HKDF-SHA-256
+A.1 to A.3; and, for each block of four messages, a fault reported on that block, after which
+the call must finish in software with the same digest, one fault and one retry counted. Each
+repeat of the report is a `SELFTEST ecc_kat REPORT bytes=<n> crc32=<hex>` line and then the
+whole report, written in one piece once the buffer is empty, so a host keeps the first copy
+whose length and CRC-32 match and discards one it joined part way. The image ran ReleaseSmall on an
+ESP32-H2-Zero (ESP32-H2 v1.2) and a XIAO ESP32-C6 (ESP32-C6 v0.1): on both every check passed,
+`public` qualified and `secret` did not (no blinding), and the record's entries come from those
+runs.
+
 | Operation | Entry and provider capability | Hardware and document | Recovery |
 | --- | --- | --- | --- |
 | AES-128 block | Existing `otPlatCryptoAes*`, per-node `.aes` over `hal.aes.crypt` | AES, C6/H2 TRM v1.2 ch.19 | Existing software AES after a foreground hook error; radio Resolve retains its separate budget and failure rules. |
 | SHA-256 | Full `MBEDTLS_SHA256_ALT` context → common streaming adapter → `hal.sha` block function | State restored/read back per block, C6/H2 TRM v1.2 §23.4.2.1, interleaved hashing | Retain pre-call checkpoint; retry the same update bytes or finish padding in software after cleanup, with no partial state committed. |
 | HMAC-SHA-256, HKDF, DRBG, DTLS | Existing Mbed TLS composition over the same SHA context | HMAC eFuse-only keys, both TRMs ch.21 functional description, cannot key general Thread/DTLS HMAC | SHA policy applies; no second OpenThread hash/HMAC route. |
-| P-256 multiply | Common public `ecp_mul`/restartable dispatcher → `public` requests to the whole capability where the record binds one, otherwise Mbed TLS software | ECC scalar operation in verify-then-multiply mode, C6/H2 TRM v1.2 §20.4.2 | Valid accepted hardware faults retry in private hardware-free Mbed TLS, after cleanup. A capability no record entry binds, or a chip revision other than the entry's, chooses software before acceptance; `hal.ecc.multiply` itself serves every revision. |
+| P-256 multiply | Common `ecp_mul`/restartable dispatcher → `public` requests to the whole capability where the record binds one, otherwise Mbed TLS software; `secret` requests to the secret path by the policy on every key but Debug | ECC scalar operation in verify-then-multiply mode, C6/H2 TRM v1.2 §20.4.2; the secret path's engine calls ([ESP ECC blinding](esp-ecc-blinding.md)) | Valid accepted hardware faults retry in private hardware-free Mbed TLS, after cleanup. A `public` mode no record entry binds, or a chip revision other than the entry's, chooses software before acceptance; `hal.ecc.multiply` itself serves every revision. A `secret` request without a record entry for the board is served at the no-entry cost, not sent to software. |
 | P-256 muladd | Common dispatcher, two eligible multiplies and one software add; otherwise upstream composition | C6 has no standalone add (§20.4.2); H2 has it (§20.4.2.5), but this adapter does not require it | Retry the complete request from original inputs; preserve zero/±1 shortcuts and legal infinity results. |
 | Random | Existing `otPlatEntropyGet` → proposal 10 | RNG, C6 TRM v1.2 ch.26, H2 ch.27 | No source means `fatal`. |
 
@@ -745,9 +798,14 @@ not silently converted into a blocking hardware call. No per-node SHA/P-256 fiel
 
 **Secret scalars and RNG.** The former whole hook discarded Mbed TLS's RNG and sent secret C6
 scalars to a variable-latency engine. The unified contract requires constant-time secret service
-and blinding using the passed RNG. An ESP whole capability therefore serves only public requests.
-Secret key generation, ECDSA signing and all EC-JPAKE arithmetic use Mbed TLS software until a
-reviewed provider meets that contract. ECDSA verify's public linear combination reaches a bound
+and blinding using the passed RNG, or, under OpenThread §5's amendment, an engine whose vendor
+documents constant latency. The ESP whole capability serves secret key generation, ECDSA signing
+and EC-JPAKE multiplication on `hal.ecc`'s secret path by the policy OpenThread runs: `blinded`
+(the passed RNG blinds the scalar), `blinded_secure`, or `secure_only` (the H2's documented
+security mode, the engine given the key), never `none`, under which OpenThread runs `blinded`
+([ESP ECC blinding](esp-ecc-blinding.md), Secret policy and Per consumer). Its start line says
+which value runs, on which chip revision, and whether that triple has a record entry
+(`qualified`) or not (`no record`). ECDSA verify's public linear combination reaches a bound
 capability through the explicitly public verification entry (a force-include binding on
 `ecdsa.c`'s verification muladd call, tested separately from EC-JPAKE and signing). Generic ECP
 calls default to secret classification; a null RNG is never evidence of public data. This
@@ -758,15 +816,18 @@ H2 revision ≥1.2 offers `ECC_MULT_SECURITY_MODE` (H2 TRM v1.2 §20.4.3; ESP-ID
 `components/esp_hal_security/esp32h2/include/hal/ecc_ll.h`), and `hal.ecc.multiply_constant_latency`
 declines on earlier revisions. On v0.0 and v0.1 point multiplication does not run in constant
 time (ESP32-H2 Series SoC Errata, ECC-11400, "Timing Attack-Related Security Vulnerability"). Both
-concern secret scalars, which the adapter declines; its `public` requests use plain
-`hal.ecc.multiply` on every revision.
-C6 has no equivalent mode (C6 TRM v1.2 §20.7). A constant-latency mode alone does not satisfy the
-blinding contract. Enabling secret hardware later requires both RNG/blinding integration and
-side-channel review; do not infer eligibility from a function name. BLE's existing HAL/SMP API
-is outside this migration.
+concern secret scalars: the H2's default policy is `secure_only` from 1.2 and `blinded` below it,
+and on an H2 before 1.2 OpenThread runs an explicit `secure_only` or `blinded_secure` as `blinded`.
+The adapter's `public` requests use plain `hal.ecc.multiply` on every revision.
+C6 has no equivalent mode (C6 TRM v1.2 §20.9 Register 20.5); its default and only OpenThread
+values are `blinded` and, run as `blinded`, `none`. Do not infer eligibility from a function
+name. BLE's HAL/SMP adapter calls `hal.ecc.multiply_secret` under the same policy. The secret
+path for both chips, the policy and the qualification that records its entries are designed in
+[ESP32-C6/H2 ECC blinded secret multiplication](esp-ecc-blinding.md).
 
 The provider is image-wide because Mbed TLS entry points lack a Node identity. Multiple nodes
-and host tests share its immutable capabilities/policy, with independent hash contexts; host
+and host tests share its capabilities/policy, immutable but for the secret cost, record status
+and path its `start()` sets once before OpenThread's first request, with independent hash contexts; host
 roots supply explicit fake providers. HAL ownership arbitrates against other chip users.
 Whole calls include validation, randomness, cleanup and possible software retry in their hold
 budget. BLE coexistence admission follows OpenThread §5; enabling interrupts during ECC polling
@@ -2404,6 +2465,7 @@ cost table that `portable_launch_costs.zig` keeps for each chip.
 | SAR settle | design constant from the switch-on to the first word that counts, at least one SAR sampling cycle | design choice; C6 TRM v1.2 §26.3, H2 TRM v1.2 §27.3; GAP-rng | the SAR read check |
 | Entropy arm length, retry deadline | ED duration ≥ RX ramp + the draw's words at that spacing + guard, so a draw that is not preempted needs one arm; each ED_ABORT or fault without a checked word charges the programmed ED duration, including a fault before admission; a checked word resets the charge; owner waits, driver STOP, scheduling gaps, coexistence refusals and normal ED_DONE add no charge | design choice; GAP-rng | `entropy_fill`; at `retry_us` charged, `EntropyUnavailable` |
 | Flash sector erase with masked interrupts | the flash part's datasheet value; about 45 ms on a XIAO ESP32-C6 and 20 ms on an ESP32-H2-Zero | flash datasheet; GAP-erase | openthread.md table 5 poll timeout |
+| Whole P-256 multiplication hold of a `public` request, its software retry included | 280 402 µs on an ESP32-H2 v1.2, 325 374 µs on an ESP32-C6 v0.1, ReleaseSmall | `public_max_us` of one `openthread_ecc_kat` run on an ESP32-H2-Zero and one on a XIAO ESP32-C6 (§9) | the record entries, which bind `public` requests to the accelerator in the CLI images (§9) |
 
 `hal.ecc` computes with interrupts enabled (`hal/ecc.zig`), so it adds no masked section.
 

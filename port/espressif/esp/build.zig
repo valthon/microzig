@@ -92,6 +92,13 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const esp_image_dep = b.dependency("microzig/tools/esp-image", .{});
     const esp_image_mod = esp_image_dep.module("esp_image");
 
+    // hal/ecc.zig's blinded multiplication on the C6 and H2, at ReleaseFast whatever the image's
+    // optimize mode: Gate G1 holds for that build (modules/p256-ct).
+    const p256_ct_mod = b.dependency("p256_ct", .{
+        .target = b.resolveTargetQuery(esp_rv32imac_target),
+        .optimize = .fast,
+    }).module("p256_ct");
+
     const esp_wifi_sys_dep = b.lazyDependency("esp-wifi-sys", .{}) orelse return null;
     const esp_wifi_driver_mod = make_esp_wifi_driver_module(b, esp_wifi_sys_dep, "esp32c3", esp32_c3_zig_target);
 
@@ -215,6 +222,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .name = "esp-wifi-driver",
                     .module = esp32_c6_wifi_driver_mod,
                 },
+                .{ .name = "p256_ct", .module = p256_ct_mod },
             }) catch @panic("OOM"),
         },
         .linker_script = .{
@@ -281,6 +289,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .module = esp_image_mod,
                 },
                 .{ .name = "esp-h2-radio-blobs", .module = h2_blobs },
+                .{ .name = "p256_ct", .module = p256_ct_mod },
             }) catch @panic("OOM"),
         },
         .linker_script = .{
@@ -1397,6 +1406,33 @@ pub fn build(b: *std.Build) void {
     empty_selection.expect_errors = .{ .contains = "hal.radio.radios requires one selected radio" };
     test_step.dependOn(&empty_selection.step);
 
+    // Each option set `hal.ecc` refuses must fail to compile with its message, the whole line
+    // (docs/design/esp-ecc-blinding.md, Secret policy, Failures name the revision).
+    const ecc_policy = b.createModule(.{ .root_source_file = b.path("src/hal/ecc/policy.zig") });
+    for ([_]struct { name: []const u8, chip: []const u8, options: []const u8, message: []const u8 }{
+        .{ .name = "blinded-unacknowledged", .chip = "esp32_h2", .options = ".secret_policy = .blinded", .message = "hal.ecc.secret_policy = .blinded leaves the default secret P-256 policy: set hal.ecc.secret_policy_not_default = true to acknowledge it (docs/design/esp-ecc-blinding.md, Secret policy)" },
+        .{ .name = "secure-only-unacknowledged", .chip = "esp32_h2", .options = ".secret_policy = .secure_only", .message = "hal.ecc.secret_policy = .secure_only leaves the default secret P-256 policy: set hal.ecc.secret_policy_not_default = true to acknowledge it (docs/design/esp-ecc-blinding.md, Secret policy)" },
+        .{ .name = "none-unacknowledged", .chip = "esp32_c6", .options = ".secret_policy = .none", .message = "hal.ecc.secret_policy = .none leaves the default secret P-256 policy: set hal.ecc.secret_policy_not_default = true to acknowledge it (docs/design/esp-ecc-blinding.md, Secret policy)" },
+        .{ .name = "acknowledgement-without-value", .chip = "esp32_h2", .options = ".secret_policy_not_default = true", .message = "hal.ecc.secret_policy_not_default = true with no hal.ecc.secret_policy: name the value it acknowledges, or remove it" },
+        .{ .name = "c6-secure-only", .chip = "esp32_c6", .options = ".secret_policy = .secure_only, .secret_policy_not_default = true", .message = "hal.ecc.secret_policy = .secure_only needs the ECC security mode, which the ESP32-C6 does not have (C6 TRM v1.2 §20.9 Register 20.5, SECURITY_MODE reserved)" },
+        .{ .name = "c6-blinded-secure", .chip = "esp32_c6", .options = ".secret_policy = .blinded_secure, .secret_policy_not_default = true", .message = "hal.ecc.secret_policy = .blinded_secure needs the ECC security mode, which the ESP32-C6 does not have (C6 TRM v1.2 §20.9 Register 20.5, SECURITY_MODE reserved)" },
+        .{ .name = "c3-any-policy", .chip = "esp32_c3", .options = ".secret_policy = .blinded, .secret_policy_not_default = true", .message = "ECC requires ESP32-C6 or ESP32-H2" },
+    }) |case| {
+        const object = b.addObject(.{
+            .name = b.fmt("ecc-policy-{s}", .{case.name}),
+            .root_module = b.createModule(.{
+                .root_source_file = selections.add(
+                    b.fmt("ecc-policy-{s}.zig", .{case.name}),
+                    b.fmt("comptime {{\n    @import(\"policy\").validate(.{s}, .{{ {s} }});\n}}\n", .{ case.chip, case.options }),
+                ),
+                .target = b.graph.host,
+            }),
+        });
+        object.root_module.addImport("policy", ecc_policy);
+        object.expect_errors = .{ .contains = case.message };
+        test_step.dependOn(&object.step);
+    }
+
     const nvs_crash_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/nvs_crash_test.zig"),
@@ -1654,17 +1690,26 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    const ecc_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/hal/ecc.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    ecc_tests.root_module.addImport("microzig", b.createModule(.{
-        .root_source_file = b.path("src/hal/test_ecc_h2_microzig.zig"),
-    }));
-    test_step.dependOn(&b.addRunArtifact(ecc_tests).step);
+    // The ECC driver and the BLE SMP's P-256 operations on each chip's register model; p256-ct at
+    // ReleaseFast, as images import it.
+    const ecc_p256_ct = b.dependency("p256_ct", .{ .target = target, .optimize = .fast }).module("p256_ct");
+    for ([_][]const u8{ "src/hal/test_ecc_h2_microzig.zig", "src/hal/test_ecc_c6_microzig.zig" }) |fake| {
+        const ecc_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/test_ecc.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        ecc_tests.root_module.addImport("microzig", b.createModule(.{
+            .root_source_file = b.path(fake),
+        }));
+        ecc_tests.root_module.addImport("p256_ct", ecc_p256_ct);
+        ecc_tests.root_module.addImport("shared-registers", b.createModule(.{
+            .root_source_file = b.path("src/shared_registers.zig"),
+        }));
+        test_step.dependOn(&b.addRunArtifact(ecc_tests).step);
+    }
 
     const h2_clock_tests = b.createModule(.{
         .root_source_file = b.path("src/hal/test_clocks_h2.zig"),

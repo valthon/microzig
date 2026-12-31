@@ -149,3 +149,4 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [EFR32MG24 Bluetooth LE controller](efr32-ble.md) | the vendor link layer behind `HCI_Transport`: its interrupt, memory, random numbers and packet encryption |
 | [CI selection and image comparison](ci.md) | when jobs run, port selection from the build files, package cache, firmware image comparison |
 | [nRF52840 CryptoCell CC310](nrf-cc310.md) | register-level P-256 and SHA-256 for BLE SMP and OpenThread, comptime opt-in |
+| [ESP32-C6/H2 ECC blinded secret multiplication](esp-ecc-blinding.md) | multiplicative scalar blinding on the ECC accelerator, shared branch-free P-256 primitive and two-call driver and their gates, secret-point rule, RNG contract and failure, per-revision timing qualification, C6 feasibility image (design) |

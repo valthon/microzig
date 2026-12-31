@@ -25,6 +25,7 @@ jobs:
       esp_image: ${{ steps.paths.outputs.esp_image }}
       release: ${{ steps.paths.outputs.release }}
       rtt: ${{ steps.paths.outputs.rtt }}
+      p256_ct: ${{ steps.paths.outputs.p256_ct }}
       printer: ${{ steps.paths.outputs.printer }}
       stm32: ${{ steps.paths.outputs.stm32 }}
       network: ${{ steps.paths.outputs.network }}
@@ -58,6 +59,7 @@ jobs:
           esp_image=$all
           release=$all
           rtt=$all
+          p256_ct=$all
           printer=$all
           stm32=$all
           network=$all
@@ -73,6 +75,7 @@ jobs:
                   esp_image=true
                   release=true
                   rtt=true
+                  p256_ct=true
                   printer=true
                   stm32=true
                   network=true
@@ -114,6 +117,7 @@ jobs:
             echo "esp_image=$esp_image"
             echo "release=$release"
             echo "rtt=$rtt"
+            echo "p256_ct=$p256_ct"
             echo "printer=$printer"
             echo "stm32=$stm32"
             echo "network=$network"
@@ -175,6 +179,9 @@ jobs:
         uses: ./.github/actions/fetch-deps
         with:
           dirs: modules/openthread examples/silabs/efr32
+      # zig build test runs Gate G1 over the bridge's curve checks.
+      - name: Install llvm-objdump for Gate G1
+        uses: ./.github/actions/llvm-objdump
       - name: Check libc formatting
         run: zig build test
         working-directory: modules/foundation-libc
@@ -282,6 +289,22 @@ jobs:
       - name: Unit Test RTT
         run: zig build test
         working-directory: modules/rtt
+
+  unit-test-p256-ct:
+    needs: changes
+    if: needs.changes.outputs.p256_ct == 'true'
+    name: Test p256-ct and Gate G1
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup Zig
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
+      - name: Install llvm-objdump for Gate G1
+        uses: ./.github/actions/llvm-objdump
+      - name: Host tests and Gate G1 with its controls
+        run: zig build test
+        working-directory: modules/p256-ct
 
   test-printer:
     needs: changes

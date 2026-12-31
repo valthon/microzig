@@ -13,6 +13,8 @@ pub const Options = struct {
     radios: selection.Radios = .{ .wifi = false },
     /// See the C3/C6 `radio.Options.fail_stop_on_allocation_failure`.
     fail_stop_on_allocation_failure: bool = false,
+    /// See the C3/C6 `radio.Options.ble_controller_p256`.
+    ble_controller_p256: bool = false,
 };
 
 pub const wifi = unsupported("wifi");
