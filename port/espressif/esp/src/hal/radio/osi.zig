@@ -183,7 +183,9 @@ pub fn esp_fill_random(buf: [*c]u8, len: usize) callconv(.c) void {
 /// Some are weaklinks which can be overriten.
 pub fn export_symbols() void {
     if (pair_selected)
-        @export(&@import("../temperature/esp32_c6_coex.zig").phy_set_tsens_power, .{ .name = "phy_set_tsens_power" });
+        @export(&@import("../temperature/esp32_c6_coex.zig").phy_set_tsens_power, .{ .name = "phy_set_tsens_power" })
+    else if (!coex_chip.is_h2)
+        @export(&@import("../temperature/phy_power.zig").phy_set_tsens_power, .{ .name = "phy_set_tsens_power" });
     @export(&strcasecmp, .{ .name = "strcasecmp", .linkage = .weak });
     @export(&strlen, .{ .name = "strlen", .linkage = .weak });
     @export(&strnlen, .{ .name = "strnlen", .linkage = .weak });
@@ -1377,7 +1379,7 @@ pub fn wifi_disable_ac_ax() callconv(.c) bool {
 }
 
 /// ESP32-C6 BB/MAC sleep retention attach/detach. IDF returns 1 without CONFIG_MAC_BB_PD,
-/// which this port never enables (no modem sleep).
+/// which this port never enables: the modem stays powered while its radio is off.
 pub fn wifi_sleep_retention_unsupported() callconv(.c) i32 {
     return 1;
 }

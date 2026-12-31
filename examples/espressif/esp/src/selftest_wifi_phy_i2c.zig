@@ -1,5 +1,6 @@
 //! ESP32-C3 Wi-Fi PHY and die-temperature bus stress over USB Serial/JTAG.
-//! The station starts and stops without connecting. No AP or wiring is needed.
+//! The station starts and stops without connecting. No AP or wiring is needed. The sensor must keep
+//! its power when the radio closes.
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
@@ -198,7 +199,8 @@ fn change_station_state(wifi: *wifi_driver.Wifi, comptime state: wifi_driver.Sta
 }
 
 fn establish_stopped(wifi: *wifi_driver.Wifi, gpa: std.mem.Allocator) !void {
-    try wifi.init(gpa, .{});
+    // An idle radio has no periodic PHY tracking to sample beside.
+    try wifi.init(gpa, .{ .disconnected_power_save = false });
     try wifi.set_mode(.sta);
     // Stopping a never-started station posts no event. Prime it with an
     // uncounted start and stop to establish the first observed stopped phase.
@@ -253,13 +255,14 @@ fn run() !void {
         const entered = after_hooks.entered -% before_hooks.entered;
         const exited = after_hooks.exited -% before_hooks.exited;
         const phy_ok = entered != 0 and entered == exited;
-        const sensor_ok = samples.plausible != 0 and samples.invalid_dac == 0;
+        const powered = microzig.chip.peripherals.APB_SARADC.APB_TSENS_CTRL.read().TSENS_PU != 0;
+        const sensor_ok = samples.plausible != 0 and samples.invalid_dac == 0 and powered;
         passed +%= @intFromBool(wifi_error == null and phy_ok and sensor_ok);
 
         std.log.info("SELFTEST wifi_phy_i2c wifi: {s} cycle={d} {s}", .{ result(wifi_error == null), cycle, if (wifi_error) |err| @errorName(err) else "started and stopped" });
         std.log.info("SELFTEST wifi_phy_i2c hooks: {s} entered={d} exited={d}", .{ result(phy_ok), entered, exited });
-        std.log.info("SELFTEST wifi_phy_i2c temperature: {s} settling={d} invalid_dac={d} invalid_raw={d} plausible={d} last_celsius={?d:.1}", .{
-            result(sensor_ok), samples.settling, samples.invalid_dac, samples.invalid_raw, samples.plausible, samples.last_c,
+        std.log.info("SELFTEST wifi_phy_i2c temperature: {s} settling={d} invalid_dac={d} invalid_raw={d} plausible={d} last_celsius={?d:.1} powered_after_stop={}", .{
+            result(sensor_ok), samples.settling, samples.invalid_dac, samples.invalid_raw, samples.plausible, samples.last_c, powered,
         });
         report_summary(cycle, passed);
         // StaStop can precede an error in hardware shutdown. Any lifecycle

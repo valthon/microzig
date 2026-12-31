@@ -32,6 +32,7 @@ pub fn init() void {
         rom.regi2c_write_mask(0x69, 0, 6, 3, 0, 15);
         ADC.TSENS_CTRL2.modify(.{ .TSENS_CLK_SEL = 1, .TSENS_XPD_WAIT = 2 });
         ADC.APB_TSENS_CTRL.modify(.{ .TSENS_CLK_DIV = 6, .TSENS_IN_INV = 0, .TSENS_PU = 1 });
+        @import("phy_power.zig").public = true;
     }
     // TRM §34.3.3 asks for settling after XPD_WAIT. Allow 10 ms before
     // reading; there is no ready bit. XTAL avoids RC_FAST frequency drift.

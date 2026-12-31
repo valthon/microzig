@@ -1654,7 +1654,9 @@ point with `wpa3_personal` or `wpa2_wpa3_personal` authentication, or a station 
 since such an access point also offers WPA2. WPA3 needs a supplicant built with SAE and an
 elliptic-curve crypto backend.
 
-Only `.none` power save is supported on C6; modem/light sleep retention is not implemented.
+While connected, only `.none` power save is supported on C6; modem/light sleep retention is not
+implemented. A started station without an access point turns its radio off while nothing uses it, on
+both chips; `InitConfig.disconnected_power_save` turns that off.
 Wi-Fi initialization returns `CpuClockNotPll` unless the hardware CPU source is PLL
 (C6 TRM v1.2 §8.2.4.4), including when a custom HAL initialization selects clocks. Radio initialization restores MODEM_APB
 access after `system.init` and configures the modem clock maps in the existing analog module.
@@ -1931,7 +1933,7 @@ Wake sources (TRM Table 12.4-1, with the EXT1 omission below):
 
 An initialized Wi-Fi stack (including a stopped stack) or any outstanding Wi-Fi/BB/PHY clock
 reference returns `error.RadioActive` before USB or sleep configuration changes. Deinitialize the
-stack and release PHY references first. There is no automatic modem sleep or connected Wi-Fi
+stack and release PHY references first. There is no connected modem sleep or Wi-Fi
 retention. The guard uses the ownership recorded by `hal/analog/esp32_c6.zig` and the OSI PHY
 lifecycle; direct radio-register users must quiesce their hardware themselves.
 
@@ -3802,7 +3804,10 @@ Pass the Wi-Fi handle to `Session.init`. It returns `WifiNotStarted` until a sta
 in a BLE-only image. In a C6 Wi-Fi + BLE image ESP-NOW runs over Wi-Fi. ESP-IDF
 v5.5.1 rates ESP-NOW transmit beside BLE as stable and receive as stable only in
 STA mode (`docs/en/api-guides/coexist.rst:38-40, 116-119`), so use the station
-interface there. Use one stationary, caller-owned `Session`, from one task;
+interface there. In a C6 Wi-Fi + 802.15.4 image without an access point, ESP-NOW and a
+receiving 802.15.4 radio share the air, so either misses a part of its frames: repeat
+what must arrive. Keep `InitConfig.disconnected_power_save` on there, or ESP-NOW receives
+nothing while the 802.15.4 radio receives. Use one stationary, caller-owned `Session`, from one task;
 do not move/copy it, call the vendor ESP-NOW API directly, or stop/reconfigure
 Wi-Fi while it owns the radio. `deinit` precedes Wi-Fi stop/deinit, discards the
 queues, and removes the vendor peer table. It returns `Busy` without changing
@@ -3871,8 +3876,10 @@ A local v2 maximum does not establish a remote peer's capability; keep payloads
 at most 250 bytes for v1 interoperability.
 
 `set_wake_window(u16)` forwards the header's millisecond wake window setting.
-It does not enable modem sleep or establish a wake interval. Other power controls
-remain in Wi-Fi; C6 modem sleep is unsupported by this port, as documented above.
+It does not enable modem sleep or establish a wake interval, and without an interval only a
+window of 0 changes anything: ESP-NOW then no longer keeps the radio on, so an unconnected
+station with `InitConfig.disconnected_power_save` stops receiving. Other power controls
+remain in Wi-Fi; C6 modem sleep while connected is unsupported by this port, as documented above.
 No additional ESP-NOW power knob is exposed by this wrapper.
 
 #### Two-board self-test

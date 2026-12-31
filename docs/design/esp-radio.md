@@ -110,6 +110,12 @@ only weak lock or critical-section hooks. The C3/C6 radio exports them from comm
 init. The H2 blob module exports them when linked by the H2 probe. The pinned package
 keeps the blob ABI used by the existing radio adapters.
 
+The archives also define a weak `phy_set_tsens_power`, through which the library switches the die
+temperature sensor off when it closes the radio. On the C3 and C6
+`port/espressif/esp/src/hal/temperature/phy_power.zig` replaces it, so that the sensor stays on once
+the application has called `hal.temperature.init`. Images with 802.15.4 beside another radio have
+their own replacement ([shared radio](esp-ieee802154-coex.md)).
+
 **Keep the counts separate.** The common count tracks successful acquires. The coexistence PHY
 uses per-modem flags under its mutex. The first enable opens the PHY, runs calibration on first
 use or restores it on wake, and arms tracking. Only the last enabled modem's disable disarms
@@ -841,7 +847,8 @@ The ESP port's `test` step (`port/espressif/esp/build.zig:build`) runs these hos
   the die-temperature DAC and raw output under one guard. Only samples between the
   Wi-Fi started event and the call to stop count toward the temperature result.
   Each cycle needs a plausible reading and reports invalid raw samples, invalid DAC
-  codes and samples discarded while settling. The sampler waits 300 µs from observing a
+  codes and samples discarded while settling. The sensor must still have power after the
+  stop. The sampler waits 300 µs from observing a
   range change or power-on before using the output.
   [ESP-IDF v6.1.1 range change](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hal_ana_conv/temperature_sensor_hal.c#L74-L80)
   USB Serial/JTAG also reports Wi-Fi start/stop and balanced hook counts for the whole
