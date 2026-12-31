@@ -46,12 +46,6 @@ pub fn build(b: *std.Build) !void {
         }
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
-    const workload_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-    }) });
-    test_step.dependOn(&b.addRunArtifact(workload_tests).step);
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
     const ap_security = b.option(
         enum { open, wpa_psk, wpa2_psk, wpa3_sae },
@@ -61,6 +55,16 @@ pub fn build(b: *std.Build) !void {
     const ap_run_s = b.option(u32, "ap_run_s", "net-access_point: reboot into the flash firmware after this many seconds (default 0, never)") orelse 0;
 
     const mz_dep = b.dependency("microzig", .{});
+    const support = b.dependency("example_support", .{});
+    const workload_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = support.path("kv_store_reset_workload.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    const host_microzig = b.createModule(.{ .root_source_file = support.path("kv_store_test_microzig.zig") });
+    host_microzig.addImport("drivers", mz_dep.builder.dependency("drivers", .{}).module("drivers"));
+    workload_tests.root_module.addImport("microzig", host_microzig);
+    test_step.dependOn(&b.addRunArtifact(workload_tests).step);
     const mb = MicroBuild.init(b, mz_dep) orelse return;
 
     const raspberrypi = mb.ports.rp2xxx.boards.raspberrypi;

@@ -44,6 +44,10 @@ const Board = struct {
         frame.flush();
     }
 
+    pub fn now_us() u64 {
+        return hal.time.get_time_since_boot();
+    }
+
     pub fn seed() error{}!u32 {
         return hal.clocks.cycles();
     }

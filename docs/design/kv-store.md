@@ -14,7 +14,9 @@ It is not ESP-IDF NVS: ESP keeps `hal.nvs`, whose format ESP-IDF and its tools
 read. It is not a file system, does not encrypt, and levels wear only across its own sectors.
 
 **Status:** the code writes format version 2 and converts a store of version 1 when it opens it. Host tests
-cover both.
+cover both. With version 2 and the conversion, the [reset self-test](#evidence) has passed on a board of
+each of these: ESP32-C6, nRF52840 (internal and QSPI flash) and EFR32MG24. The images
+for the ESP32-C3 and the RP2350 have not run with version 2, and the RP2040 has no such image.
 
 Version 1 assumed that the bits a cut leaves read the same on every boot, and that a cut erase only turns
 zeros into ones. Where that is wrong, it can return different values at different reads, lose a key, or
@@ -47,7 +49,8 @@ fail to open.
 - `kv_store_reset.zig` in `examples/raspberrypi/rp2xxx/src/` (Pico 2 W),
   `examples/nordic/nrf5x/src/` (XIAO nRF52840 Sense, both flashes) and
   `examples/espressif/esp/src/` (ESP32-C3, ESP32-C6), and `examples/silabs/efr32/src/kv_selftest.zig`
-  (XIAO MG24): board self-tests over `examples/shared/kv_store_reset_workload.zig`.
+  (XIAO MG24): board self-tests over `examples/shared/kv_store_reset_workload.zig`. After the cuts it
+  measures the cost of open and store with `kv_store_costs.zig` and `stack_probe.zig` beside it.
 
 ## Invariants
 
@@ -625,13 +628,29 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
   offsets, initialization failures and flash error propagation. The tests of the Thread settings and of
   the Zigbee datasets run on `TestFlash`. They also convert a version 1 store that holds every record at
   its greatest length, for each configuration in this tree.
-- The [shared workload](../../examples/shared/kv_store_reset_workload.zig)
-  tests verdict replay, image changes, journal erase for reruns, journal
-  erase and start-write failures, and the required results of boundary cuts in the RP2xxx examples' host test step.
+- The host tests of the [shared workload](../../examples/shared/kv_store_reset_workload.zig) run in the
+  RP2xxx examples' test step. They cover verdict replay, image changes, journal erase for reruns,
+  journal erase and start-write failures, the required results of boundary cuts, and the whole workload
+  on `TestFlash` at write sizes 4, 16 and 256, with every planned cut reached, the measurement included.
+  The same workload runs with power cuts inside the selected operation that leave bits undecided. In
+  the mode with cuts between operations the flash has done exactly the planned programs at a cut, and
+  no erase at an erase cut.
+- The workload has two halves. The first starts from an erased region. The second starts from a store that
+  the writer of version 1 makes in the same region, with superseded values and a removed key, and its first
+  cut is in the open that converts it.
+- When every cut has passed, the workload measures the open and the store without cuts: the time, the
+  stack, the programs and the erases of an open that converts a store of version 1, an open with little
+  and with much in the active sector, a store that appends and a store that compacts. The open after each
+  cut is measured too. Every step has a verdict: the values read back, version 1 refuses the converted
+  store, and a clean open changes nothing. Two positive controls go with them. The stack probe has to
+  find an array of a known size. When one byte of the newest value reads inverted, the value check has to
+  notice it and the store has to return the value before it. The stack figure is the deepest word
+  that the run wrote, the call itself and interrupts on the same stack included. It is not an upper bound:
+  a frame can hold words that were never written, and another path can go deeper.
 - The Pico 2 W, XIAO nRF52840 Sense and ESP32-C3/C6 images use reserved scratch
   with a separate verdict journal. They check every test key on reboot after
-  an interrupted store, remove or compaction. The program cuts include the
-  compaction ready unit. The journal starts with the running image's CRC-32.
+  an interrupted store, remove, compaction or upgrade. The program cuts
+  include the last slot of a compaction. The journal starts with the running image's CRC-32.
   Pico and XIAO hash the linker-bounded flash range including the initialized
   data load image. ESP hashes the active app's flash-format image, including
   RAM-loaded segments, from its MMU mapping through the image trailer.
@@ -654,8 +673,23 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
 - Pico 2 W and ESP32-C3/C6 cut after the selected page or word program returns,
   or before issuing the selected sector erase. Their executable NOR is
   readable on reset. See RP2350 Datasheet §§2.2.2 and 12.14.5, ESP32-C3 TRM
-  v1.4 §27.1, and ESP32-C6 TRM v1.2 §28.1. On every board an append must have
-  its new value at the final program cut.
+  v1.4 §27.1, and ESP32-C6 TRM v1.2 §28.1. These cuts fall after a program has returned.
+  The open after such a cut must then do what the plan says: write nothing after the last program of an
+  operation and before the erase of a purge, and repair after every other cut.
+  On every board an append must have its new value after a cut at the commit unit or the proof unit, and its
+  old value after any earlier one.
+- A cut between operations shows that the sequence is right on the chip, not that undecided bits are
+  handled. Where the reset falls:
+
+  | Chip | Erase | Program |
+  | --- | --- | --- |
+  | RP2350 (Pico 2 W) | before the command | after it has returned |
+  | ESP32-C3/C6 | before the command | after it has returned |
+  | nRF52840, internal flash | can fall inside | between words |
+  | nRF52840, external flash | can fall inside the wait for the command, which the flash finishes | the same |
+  | EFR32MG24 | before the command | after it has returned |
+
+  The RP2040 has no such image.
 - ESP cut watchdog. The cut is the RTC watchdog (RWDT) stage 0 with a hold of
   0.5 to 16 ms, so the stage-0 action decides whether the next boot is safe:
 

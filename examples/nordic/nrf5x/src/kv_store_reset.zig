@@ -153,6 +153,8 @@ const Board = struct {
         harness.log(fmt, args);
     }
 
+    /// The workload asks for the time around every operation that it measures, which also keeps the
+    /// watchdog fed.
     pub fn now_us() u64 {
         const now = GuardPort.now_us();
         guard.poll_at(now);
@@ -171,6 +173,8 @@ const Board = struct {
         try session.exercise(Board, context.flash, 0, "internal");
         const flash = try init_qspi();
         try session.exercise(Board, flash, 1, "qspi");
+        try session.measure(Board, context.flash, 0, "internal");
+        try session.measure(Board, flash, 1, "qspi");
         try qspi.deinit();
     }
 

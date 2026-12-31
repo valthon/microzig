@@ -24,6 +24,10 @@ const Board = struct {
     pub const log = std.log.info;
     pub const region_count = 1;
 
+    pub fn now_us() u64 {
+        return hal.time.get_time_since_boot().to_us();
+    }
+
     pub fn seed() error{}!u32 {
         // Mix in the independent RTC clock for C6 when only its
         // pseudo-random source is available (see hal.rng.random_u32).
@@ -31,8 +35,10 @@ const Board = struct {
     }
 
     pub fn exercise(session: anytype, flash: Flash) !void {
+        const name = @tagName(hal.compatibility.chip);
         try calibrate();
-        try session.exercise(Board, flash, 0, if (is_c3) "esp32_c3" else "esp32_c6");
+        try session.exercise(Board, flash, 0, name);
+        try session.measure(Board, flash, 0, name);
     }
 
     pub fn arm(delay_us: u32) WatchdogError!void {
