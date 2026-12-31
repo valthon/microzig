@@ -36,6 +36,7 @@ const log = std.log.scoped(.esp_radio);
 // they format into an 80-byte buffer, strip trailing whitespace and call __esp_radio_printf.
 comptime {
     @import("phy_i2c.zig").export_symbols();
+    @export(&@import("../temperature/phy_power.zig").phy_set_tsens_power, .{ .name = "phy_set_tsens_power" });
     @export(&blob_output, .{ .name = "__esp_radio_printf" });
     @export(&blob_puts, .{ .name = "puts", .linkage = .weak });
 }

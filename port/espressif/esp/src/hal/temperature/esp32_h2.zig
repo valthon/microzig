@@ -76,6 +76,7 @@ inline fn power_up_range(range: Range) analog.Error!void {
     adc.APB_TSENS_CTRL.modify(.{ .TSENS_CLK_DIV = 6, .TSENS_IN_INV = 0, .TSENS_PU = 1 });
     // esp_driver_tsens/src/temperature_sensor.c enables hardware sampling.
     adc.APB_TSENS_SAMPLE.modify(.{ .TSENS_SAMPLE_EN = 1 });
+    @import("phy_power.zig").public = true;
 }
 
 /// Continuous output after init. ESP-IDF v6.1.1 temperature_sensor_ll.h

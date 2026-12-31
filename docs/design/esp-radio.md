@@ -111,7 +111,7 @@ init. The H2 blob module exports them when linked by the H2 probe. The pinned pa
 keeps the blob ABI used by the existing radio adapters.
 
 The archives also define a weak `phy_set_tsens_power`, through which the library switches the die
-temperature sensor off when it closes the radio. On the C3 and C6
+temperature sensor off when it closes the radio.
 `port/espressif/esp/src/hal/temperature/phy_power.zig` replaces it, so that the sensor stays on once
 the application has called `hal.temperature.init`. Images with 802.15.4 beside another radio have
 their own replacement ([shared radio](esp-ieee802154-coex.md)).
