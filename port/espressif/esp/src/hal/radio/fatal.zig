@@ -8,6 +8,7 @@ pub const vote_timeout = "shared radio vote enable lock timed out";
 pub const join_timeout = "common release timer worker join timed out";
 pub const clock_readback = "common release clock readback mismatch";
 pub const timer_setfn = "radio timer_setfn: out of memory";
+pub const phy_calibration = "radio PHY calibration: out of memory";
 pub const npl_alloc = "BLE NPL allocation failed";
 pub const npl_event_pool = "BLE NPL event pool exhausted";
 pub const heap_exhausted = "radio heap allocation failed";

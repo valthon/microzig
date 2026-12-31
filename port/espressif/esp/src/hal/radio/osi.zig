@@ -1599,6 +1599,17 @@ const phy = struct {
         last_tracking_us = get_time_since_boot().to_us();
     }
 
+    /// The Wi-Fi blob sets its task's stack size and calibrates in that task, where this
+    /// buffer would take about half of the stack. ESP-IDF v6.1.1
+    /// esp_phy/src/phy_init.c esp_phy_load_cal_and_init allocates it too, and
+    /// aborts when it cannot.
+    fn create_calibration_data() *c.esp_phy_calibration_data_t {
+        const data = callback_allocator().create(c.esp_phy_calibration_data_t) catch
+            fatal.stop(fatal.phy_calibration);
+        @memset(std.mem.asBytes(data), 0);
+        return data;
+    }
+
     fn enable() void {
         mutex.lock();
         defer mutex.unlock();
@@ -1612,8 +1623,9 @@ const phy = struct {
                 phy_init_param_set(1);
                 // Keep the PLL used by USB-Serial-JTAG during full calibration.
                 phy_bbpll_en_usb(true);
-                var cal_data: c.esp_phy_calibration_data_t = std.mem.zeroes(c.esp_phy_calibration_data_t);
-                _ = c.register_chipv7_phy(&phy_init_data_default, &cal_data, c.PHY_RF_CAL_FULL);
+                const cal_data = create_calibration_data();
+                defer callback_allocator().destroy(cal_data);
+                _ = c.register_chipv7_phy(&phy_init_data_default, cal_data, c.PHY_RF_CAL_FULL);
                 calibrated = true;
             }
             if (compatibility.chip == .esp32_c6) clocks_c6.calibration_clocks_set_enabled(false);
@@ -1653,8 +1665,9 @@ const phy = struct {
             } else {
                 phy_init_param_set(1);
                 phy_bbpll_en_usb(true);
-                var cal_data: c.esp_phy_calibration_data_t = std.mem.zeroes(c.esp_phy_calibration_data_t);
-                _ = c.register_chipv7_phy(&phy_init_data_default, &cal_data, c.PHY_RF_CAL_FULL);
+                const cal_data = create_calibration_data();
+                defer callback_allocator().destroy(cal_data);
+                _ = c.register_chipv7_phy(&phy_init_data_default, cal_data, c.PHY_RF_CAL_FULL);
                 calibrated = true;
             }
             clocks_c6.calibration_clocks_set_enabled(false);

@@ -1,10 +1,11 @@
 //! Wi-Fi calls in modes without a station: no AP, peer or wiring needed.
 //! Starts a hidden soft-AP for about a second (demonstration passphrase).
-//! Expected: SELFTEST wifi_modes DONE pass=11 fail=0. Every case line and the
+//! Expected: SELFTEST wifi_modes DONE pass=12 fail=0. Every case line and the
 //! DONE line repeat every 3 s, so a late console still sees all of them.
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
+const stack_usage = @import("stack_usage.zig");
 const rtos = hal.rtos;
 const wifi_driver = hal.radio.wifi;
 
@@ -21,7 +22,10 @@ pub const microzig_options: microzig.Options = .{
         .interrupt31 = rtos.interrupt_handler,
     },
     .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
-    .hal = .{ .rtos = .{ .enable = true } },
+    .hal = .{
+        .rtos = .{ .enable = true, .paint_stack_byte = 0xa5 },
+        .radio = .{ .wifi = .{ .on_event = note_wifi_task } },
+    },
 };
 
 comptime {
@@ -30,9 +34,9 @@ comptime {
 
 const suite = "wifi_modes";
 const names = [_][]const u8{
-    "init",            "mode_after_init", "protocol_null", "start_null",
-    "disconnect_null", "connect_null",    "ap_start",      "disconnect_ap",
-    "connect_ap",      "stop",            "deinit",
+    "init",            "mode_after_init", "protocol_null",   "start_null",
+    "disconnect_null", "connect_null",    "ap_start",        "disconnect_ap",
+    "connect_ap",      "stop",            "wifi_task_stack", "deinit",
 };
 const Result = struct {
     passed: bool = false,
@@ -41,6 +45,24 @@ const Result = struct {
 };
 var results: [names.len]Result = @splat(.{});
 var current: usize = 0;
+
+/// The task that the Wi-Fi blob created. Its events come from there.
+var wifi_task: std.atomic.Value(?*rtos.Task) = .init(null);
+/// The least of its stack that must stay untouched.
+const wifi_task_margin = 1024;
+
+fn note_wifi_task(_: wifi_driver.Event) void {
+    const task = rtos.get_current_task();
+    if (std.mem.eql(u8, task.name orelse return, "wifi")) wifi_task.store(task, .release);
+}
+
+/// The first start calibrates the radio in the Wi-Fi task, its deepest call.
+fn check_wifi_task_stack() !void {
+    const task = wifi_task.load(.acquire) orelse return error.NoWifiTask;
+    const untouched = stack_usage.task_untouched(task);
+    std.log.info("STACK task=wifi size={d} untouched={d}", .{ task.stack.len, untouched });
+    if (untouched < wifi_task_margin) return error.StackMargin;
+}
 
 pub fn main() void {
     // A console opened after the reset still sees the first case run, and a
@@ -136,6 +158,9 @@ fn exercise(gpa: std.mem.Allocator) !void {
     pass(try expect_error(error.WifiMode, wifi.connect()));
 
     try wifi.stop();
+    pass("ok");
+
+    try check_wifi_task_stack();
     pass("ok");
 
     // A failed deinit leaves the driver using `gpa`; `report_loop` reports it and never
