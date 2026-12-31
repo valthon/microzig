@@ -39,6 +39,7 @@ else
     .alarm2;
 const coex = @import("../ieee802154_coex.zig");
 const coex_chip = @import("../coex_chip.zig");
+const pause = @import("../ieee802154_pause.zig");
 const pair_enabled = variant.pair;
 const bench_diagnostics = pair_enabled and coex.bench_diagnostics;
 const root = @import("root");
@@ -1227,6 +1228,13 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             if (ack_bench) self.launch_bench_state.ack.before_look(self, state, exit);
             if (comptime core.enhanced) self.extended.samples.look(self, state);
             if (ack_bench) self.launch_bench_state.ack.after_look(self, state);
+            if (comptime pause.releases_status) record_activity(state);
+        }
+
+        // Not inlined: each service would carry a copy, and its frame on the interrupt stack. In
+        // RAM in every image, because the interrupt runs it.
+        noinline fn record_activity(state: *const core.State) linksection(".iram1.esp154") void {
+            pause.record_activity_locked(state.activity());
         }
 
         pub inline fn bench_raw_ticks(self: *Self) ?ack_first.Ticks {

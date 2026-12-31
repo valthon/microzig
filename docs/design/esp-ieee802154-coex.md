@@ -37,6 +37,9 @@ triple. The hardware qualification below evaluates the supported workload profil
   `osi.zig:pair_schm_status_bit_set/clear` forwarders. Use
   `ieee802154_admission.zig` for service and serialization and the ordinary
   portable Sleep, Enable and idle-RX settings paths.
+- `radio/ieee802154_pause.zig` holds the admission task, which runs association
+  pauses and makes the status changes of [Status during Sleep](#status-during-sleep).
+  `radio/coex_sleep_status.zig` decides those changes.
 - `examples/espressif/esp/scripts/coex_wifi_control.py` judges a qualification
   session's unexplained Wi-Fi echo loss against its interleaved Wi-Fi-only
   control from the bench logs, under
@@ -182,8 +185,9 @@ protocol. The pinned core counts successful enables and sets the active flag
 above one owner. The triple adds a third independent vote. Dropping to two keeps
 the active flag set and dropping to one clears it. Route Wi-Fi OSI and BLE direct
 requests through the existing per-protocol vote owner. Portable Enable holds its
-own vote and status through Sleep and a temporary reset park. Withdraw them only
-on verified Disable or fault retirement. Keep Wi-Fi and BLE registration ready
+own vote through Sleep and a temporary reset park. Withdraw vote and status
+on verified Disable or fault retirement. In an image with Wi-Fi the status alone
+is also released in a longer Sleep ([Status during Sleep](#status-during-sleep)). Keep Wi-Fi and BLE registration ready
 before a vote makes their scheme callbacks reachable. Coalesce duplicate
 requests, unwind only the failing protocol's successful acquisitions on verified
 rollback and retain its vote if producer retirement is unverified.
@@ -845,7 +849,7 @@ Resolve never waits on a software grant or extends an admitted deadline for a gr
 | --- | --- | --- | --- |
 | Common ref, release permit and routing claim | FG | FG and IRQ route lookup | Single calling task, masked route publication, common mutex for ref commit. Quarantine pins route ownership |
 | BLE session and route admission | BLE lifecycle task publishes the session. HCI and callback entries acquire and release route ownership | Host calls, IRQ dispatcher, HCI, NPL and scheme callbacks | Publish a fence under the entry guard. Drain before freeing arguments or reusing the controller. Bookkeeping and gates reachable with cache off stay resident |
-| Shared scheme votes and 802.15.4 status | Protocol task hooks | Protocol lifecycle and scheduler blob | Serialize common pre-init and final release. Serialize each vote with its protocol lifecycle. Do not hold a lock through callbacks that can reacquire it |
+| Shared scheme votes and 802.15.4 status | Protocol task hooks. In an image with Wi-Fi the admission task changes the 802.15.4 status between Enable and Disable ([Status during Sleep](#status-during-sleep)) | Protocol lifecycle and scheduler blob | Serialize common pre-init and final release. Serialize each vote with its protocol lifecycle. Do not hold a lock through callbacks that can reacquire it |
 | Shared clock, PHY and BTBB leases | Common lifecycle owns arbiter; FG and protocol adapters own their leases | FG, Resolve and timer/PHY worker | Common mutex and named clock votes above, using clock mask, PHY mutex and BTBB mutex. Rollback and final release verify timer retirement before gate removal |
 | TSENS power and continuous temperature configuration | Task-context PHY adapter and public C6 temperature HAL | PHY tracking and public reads | Same PHY mutex for both paths. Preserve public ownership and power on last-modem retirement |
 | Register policy, applied PTI and arm identity | Resolve owns `COEX_PTI`, including `CLOSE_RF_SEL`, and lends the word to K | Resolve and MAC arbiter | Same mask as arm actions. Save the defined bits before K, hold bit 8 at the qualified zero during K and verify all defined bits after restoring policy |
@@ -1718,7 +1722,7 @@ waiters before final common release can proceed.
 
 **Sleep and restore.** Run ordinary Sleep once. It settles earned evidence
 and owed ACKs, runs Close recovery as needed, and retains the healthy MAC's
-RF lease, scheme enrollment and queued results. A clear after claim still
+RF lease, coexistence vote and queued results. A clear after claim still
 lets Sleep settle before resume. Admission retains the idle policy and
 active idle-RX intent where Sleep clears the request. The public Sleep
 return and events keep their ordinary behavior. The pause takes no
@@ -2086,7 +2090,8 @@ every Wi-Fi and portable MAC image.
   stage line logs the reconnect count
   (`coex_qualification.zig:Reconnect`).
 - *Scan coexistence term.* The pinned `libcoexist.a` picks its scheme by
-  the 802.15.4 status bit, and the bit stays set through the pause. The
+  the 802.15.4 status bit. The pause keeps the bit as it found it, and it
+  is set where the MAC listened before. The
   scan stage and the connect call's internal scan then get only Wi-Fi's
   share `s` of the scan scheme's period. The scan budget becomes
   14 × (360 + 30) ms / `s`, and the association budget grows by the same
@@ -2102,6 +2107,166 @@ every Wi-Fi and portable MAC image.
   `bank_exhausted` rule in
   [Qualification inputs and scoring](#qualification-inputs-and-scoring)
   (`coex_qualification.zig:WifiStartup.bank_us`).
+
+### Status during Sleep
+
+While the 802.15.4 status is set, the pinned scheme keeps a share of each
+period for 802.15.4, whether its MAC listens or sleeps. In an image with Wi-Fi,
+the port clears the status once the MAC has slept for `sleep_release_us`, and
+sets it again when the MAC leaves Sleep. The 802.15.4 vote stays. ESP-IDF sets
+the status once and never clears it.
+
+`Portable802154.sleep_release_us` is 10,000 by default. Null holds the status
+through Sleep, as ESP-IDF does. Zero clears it as soon as the admission task
+runs. Other values are rounded up to scheduler ticks. The delay keeps a client
+that sleeps between the frames of one exchange from changing the scheme for
+each frame.
+
+Images without Wi-Fi keep the status through Sleep. They have no admission
+task, and no station gains from the release.
+
+`coex_schm_status_bit_set` and `coex_schm_status_bit_clear` take the arbiter's
+lock without a timeout, so neither an ISR nor masked code can call them. The
+MAC leaves Sleep in both. The coexistence admission task therefore makes every
+change between Enable and Disable, and the driver only records what the MAC does
+and wakes it. No operation waits for the status. The first operation after
+Sleep starts with the hardware's packet priorities but no share of its own.
+
+The driver records one of three activities at the end of each service: *off*
+(phase D, with or without quarantine), *asleep* since a time, or *awake*.
+Asleep means that the reducer has no transmission, receive, open window, ACK,
+idle-receive request or measurement. It is not the public state: a CCA or an
+entropy measurement started in Sleep reports `sleep`, and the MAC is awake. A
+window that is only queued leaves the MAC asleep. A queued transmission makes
+it awake.
+
+The task wants the status set when the MAC is awake, and clear when it has been
+asleep for the delay. With the MAC off it wants no change: the client's
+lifecycle call or the fault cleanup withdraws the status. The task compares only
+when no other admission work is pending, and records the activity itself in the
+same critical section just before. A MAC that the pause resumes into receive is
+therefore awake at the compare, and one that a clock fault turned off is off. The
+task makes a change only
+when `pause_transition_available_locked` holds (no peer transition or Wi-Fi
+rollback pending, `rf_transition` free), no client has a lifecycle turn and no
+association pause holds the MAC. It takes
+`rf_transition` in the same critical section and runs one vendor call without
+the mask. After each call it compares again, so a change of activity during a
+call starts the opposite call next.
+
+An association pause keeps the status that it found. The pause's own Sleep and
+resume thus never change the scheme while the station connects.
+
+A clear only selects the next scheme. A set while Wi-Fi's only status bit is
+scan (0x1), connecting (0x2) or connectionless (0x40) also restarts the
+scheme's phases. A radio that sleeps and wakes in a scan would restart them at
+each wake, and 802.15.4's phase would never come. The task therefore starts no
+clear while Wi-Fi scans or connects, nor for 1 ms after Wi-Fi clears any of these bits:
+Wi-Fi clears all of its bits and then sets one, also between two channels of a
+scan. A set stays allowed. A radio that sleeps through the scan leaves its air
+to it, and one that wakes takes its share back once and keeps it until the scan
+ends.
+
+Wi-Fi has the connectionless bit for as long as a module such as ESP-NOW is
+registered and the station neither scans, connects nor is connected. That may
+never end, so the task clears the status there too, but only after a Sleep of at
+least 1 s. A radio that wakes more often keeps its share and never restarts the
+phases.
+
+A set also runs the registered Wi-Fi and Bluetooth
+callbacks in the calling task. No callback path takes `rf_transition`: only
+MAC retirement, `Wifi.start` and Wi-Fi shutdown do.
+
+#### Status phases
+
+| Phase | Arbiter | Entered by | Left by | Owner of the transition |
+| --- | --- | --- | --- | --- |
+| None | Clear, no vote | Init, Disable, Deinit, a failed Enable, fault cleanup | Enable has voted and set the status | Client lifecycle task or fault cleanup |
+| Held | Set, vote held | Enable, or the set call has returned | The task wants the status clear and may change it | Admission task |
+| Releasing | Clear call in progress | From Held | The call returns: always to Released | Admission task |
+| Released | Clear, vote held | The clear call has returned | The task wants the status set and may change it | Admission task |
+| Restoring | Set call in progress | From Released | The call returns: always to Held | Admission task |
+
+Disable, a failed Enable and fault cleanup move Held or Released to None. They
+hold `rf_transition`, so they cannot meet Releasing or Restoring. They clear the
+status whether it is set or not: clearing a clear bit changes no scheme. A
+quarantined MAC keeps its RF, its vote and the status it had.
+
+#### Status ownership
+
+| Field | Written by | Read by | Guard |
+| --- | --- | --- | --- |
+| Target: none, held or released. Releasing already has `released`, Restoring already has `held` | Client lifecycle task at enroll and unenroll, admission task when it starts a call | Driver at the end of a service, admission task | Interrupt mask |
+| Activity: off, asleep since a time, or awake | Driver at the end of a service, in any context | Admission task | Interrupt mask |
+| Whether Wi-Fi scans or connects, or has only a connectionless module, and when a clear may follow it | The status calls that Wi-Fi makes through the port's adapter. The end of the Wi-Fi session resets it | Admission task | Interrupt mask |
+| The vendor's status bit | Client lifecycle task before it publishes the enrollment and, with `rf_transition`, when it withdraws it. Admission task with `rf_transition` between them | Vendor scheme | As written |
+
+#### Status events × phases
+
+"Wake" means the coalesced admission wake, which is kept until the task has
+looked at the activity and the target again.
+
+| Event | None | Held | Releasing | Released | Restoring | Consumption |
+| --- | --- | --- | --- | --- | --- | --- |
+| Newly asleep | Record | Record and wake. The task waits for the rest of the delay | Impossible as the first event. After a wake in the same phase: record and wake | Record and wake. Reached when a blocked restore is overtaken by a new Sleep: nothing is left to restore | Record and wake. The delay runs from the recorded time | The task compares under the mask |
+| Newly awake | Record | Record. No wake: the task's timed wait finds nothing due | Record and wake | Record and wake | Record | As above |
+| Newly off (Disable, Deinit, fault) | Record | Record. No call | Record. No opposite call follows | Record. No call | Record. No opposite call follows | Base lifecycle or cleanup withdraws both under `rf_transition`. A quarantined MAC keeps them |
+| The delay ends | Nothing | Start Releasing if the task may change the status, else wait for the wake of whatever blocks it | Impossible | Nothing | Impossible | Timed wait on the admission wake |
+| Wi-Fi sets scan, connecting or connectionless | Record | Record. No clear until a scan or connect ends, or until a Sleep of 1 s beside a connectionless module | Record. The call completes | Record. A wake still restores | Record | The task compares under the mask |
+| Wi-Fi clears that bit | Record | Record the time and wake. A due clear waits for 1 ms more | Record | Record | Record the time and wake | As above. Without the time, Wi-Fi's next clear counts |
+| A change is blocked by `rf_transition`, a peer transition, a client's lifecycle turn or a pause | Nothing | Stay | Impossible | Stay | Impossible | The end of each of them wakes the task. Until then it waits without a timeout for the status: a due delay never makes a wait of zero |
+| Association pause claimed or released | Impossible | Stay. A delay that ended in the pause is due at its end if the MAC is still asleep | The claim waits: the same task runs both | Stay | As Releasing | The release wakes the task |
+| A peer claims a shared reset | Base | No change until the transition ends | The call completes. It touches only the arbiter, and its lock orders it against the peer's own calls | No change until the transition ends | As Releasing | `settle_peer` wakes the task |
+| The clock cannot be read | Nothing | Stay | Impossible | Restore needs no clock | Impossible | A failed read never releases the status |
+
+#### Status entry points × phases
+
+| Call | None | Held | Releasing | Released | Restoring |
+| --- | --- | --- | --- | --- | --- |
+| `enable` | Vote, set, publish Held. The end of the client's turn wakes the task, whose own service records the MAC asleep | Base | Base | Base. It arms nothing by itself, so the MAC stays asleep | Base |
+| `transmit`, `receive`, `energy_scan`, `cca`, idle receive on, an opening window, entropy measurement | Base refusal | Run | Run, then wake the task | Run, then wake the task | Run |
+| `receive_at` | Base refusal | Run. Awake only when the window opens | Same | Same | Same |
+| `sleep`, idle receive off | Base refusal | Run, and the delay starts if the MAC is now asleep | Same | Same | Same |
+| `disable`, `deinit` | Base | Withdraw both | Wait for the lock, then withdraw both | Withdraw both | Wait for the lock, then withdraw both |
+| `Wifi.start`, `Wifi.stop` | Run | Run | Wait for the lock | Run | Wait for the lock |
+
+#### Status timing budget
+
+| Interval | Budget | What depends on it |
+| --- | --- | --- |
+| From awake to the status set | No guarantee. Usually the admission task's wake and one vendor call | Nothing waits. The first frame may lose more of its attempts to Wi-Fi |
+| The same while `Wifi.start`, `Wifi.stop` or a Wi-Fi rollback runs | Until the call gives `rf_transition` up or the teardown ends. A stop that drains its transmissions can take seconds | The MAC works without a share. The station has no traffic to protect either |
+| Mask time added to a service | One comparison of the MAC's state. On a change, also a clock read and a task wake | It follows the ACK work of the service, which keeps the budget measured for it. It can delay the next interrupt, so the ACK timing bench runs with the release enabled |
+| From asleep to the status cleared | `sleep_release_us` or more, at least 1 s beside a connectionless module without a station connection, and not before 1 ms after Wi-Fi clears one of its three bits | Nothing |
+
+#### Status contract
+
+| Rule | Evidence |
+| --- | --- |
+| Each call ends in the phase it was made for, and a change of activity inside it is followed by the opposite call | Host test "a change of activity during a status call starts the opposite call" |
+| Off never causes a call: Disable, a cleaned fault and a quarantined fault, each from Released | Host test "a MAC that is turned off after a release gets no status back" |
+| A CCA from Sleep counts as awake, though its public state is `sleep` | Host test "activity counts work that the public state calls sleep" |
+| Released, awake and asleep again while the lock is held makes no call | Host test "a blocked status change waits for the end of what blocks it" |
+| A blocked due change waits without a timeout and starves no other task | The same test |
+| No call while a client's turn, a peer transition or a Wi-Fi rollback is pending, one after it | The same test |
+| A pause that resumes the MAC into receive causes no call, and one that leaves it asleep one clear | Host test "an association pause keeps the status that it found" |
+| Enable without another call releases the status after the delay | Host test "a sleeping MAC releases its status after the delay and takes it back when it wakes" |
+| A MAC that wakes in a scan gets one set and no clear until the scan ends | Host test "a MAC that wakes in a scan changes its status once until the scan ends" |
+| A connectionless module delays the clear and does not prevent it | Host test "beside ESP-NOW only a long Sleep gives the status up" |
+| The end of a Wi-Fi session ends its scan | Host test "the end of a Wi-Fi session ends the scan it was in" |
+| Zero, the largest delay and a failed clock read | Host tests in `coex_sleep_status.zig` |
+| Wi-Fi gets its air time in Sleep, and a radio that wakes often still sends and receives | Board run against null, in alternate rounds |
+| Scans find as many access points, associations succeed as often and 802.15.4 receives as much meanwhile | Board run against null, with the MAC cycling through Sleep |
+| The task's stack holds the vendor calls | Stack high-water mark in the same runs |
+
+#### Status prior art
+
+| Source | What it does | Used here |
+| --- | --- | --- |
+| ESP-IDF `esp_coex_wifi_i154_enable` | Votes and sets the status once. No driver, OpenThread port or example clears it | The two vendor calls and their order at Enable. Holding the status through Sleep is kept as an option |
+| esp-hal `esp-radio` | Sets packet priorities for 802.15.4 and never sets the status | Nothing |
+| [Association pause](#wi-fi-association-pause) | One admission task owns every MAC change that a scheme edge causes. ISRs and clients only record and wake | The task, its wake and its guard |
+| [Shared reset transaction](#shared-reset-transaction) | `rf_transition` excludes RF retirement from Wi-Fi entry | The same lock excludes status changes from both |
 
 ## Prior art
 
@@ -2260,7 +2425,7 @@ calls are outside the port bindings.
 | --- | --- | --- |
 | libcoexist | `esp_err_t esp_coex_adapter_register(coex_adapter_funcs_t *funcs)`, `esp_err_t coex_pre_init(void)` | `esp_coexist_internal.h`, common adapter startup |
 | libcoexist | `esp_err_t coex_init(void)`, `void coex_deinit(void)`, `esp_err_t coex_enable(void)`, `void coex_disable(void)` | `esp_coexist_internal.h`, existing protocol lifecycle requests and counted votes. Actual scheme setup is in pre-init |
-| libcoexist | `void esp_coex_ieee802154_status_enable(void)`, `void esp_coex_ieee802154_status_disable(void)` | `esp_coex_i154.h`, enroll and withdraw once per enabled lease |
+| libcoexist | `void esp_coex_ieee802154_status_enable(void)`, `void esp_coex_ieee802154_status_disable(void)` | `esp_coex_i154.h`, enroll and withdraw an enabled lease, and the changes of [Status during Sleep](#status-during-sleep) in an image with Wi-Fi |
 | libcoexist | `void esp_coex_ieee802154_txrx_pti_set(ieee802154_coex_event_t event)`, `void esp_coex_ieee802154_ack_pti_set(ieee802154_coex_event_t event)` | `esp_coex_i154.h`, TX/RX scenes and ACK MIDDLE |
 | libcoexist | `void esp_coex_ieee802154_coex_break_notify(void)` | `esp_coex_i154.h`, consume TX break |
 | libcoexist | `void coex_hw_timer_set(uint8_t idx, uint8_t src, uint8_t pti, uint32_t latency, uint32_t periodic)`, `void coex_hw_timer_enable(uint8_t idx)`, `void coex_hw_timer_disable(uint8_t idx)` | C6 `bt/controller/esp32c6/bt.c` declarations for the BLE reset hook in BLE-bearing selections |

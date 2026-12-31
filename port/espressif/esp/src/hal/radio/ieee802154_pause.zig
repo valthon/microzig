@@ -7,6 +7,7 @@ const episode = @import("association_episode.zig");
 const wiring = @import("association_wiring.zig");
 const timer = @import("timer.zig");
 const fatal = @import("fatal.zig");
+const sleep_status = @import("coex_sleep_status.zig");
 const host_test = @import("callback_context.zig").host_test;
 const Radio = if (host_test) TestRadio else @import("ieee802154/portable.zig").Radio;
 const enhanced = if (host_test) false else @import("ieee802154/portable_enhanced.zig").enabled;
@@ -48,6 +49,7 @@ var wake: rtos.PriorityWaitQueue = .{};
 var cleanup_waiters: rtos.PriorityWaitQueue = .{};
 var client_turns: usize = 0;
 var clock_failed = false;
+var status: sleep_status.State = .{};
 
 pub fn init(gpa: std.mem.Allocator) !void {
     if (builtin.mode == .debug and !host_test)
@@ -92,6 +94,7 @@ pub inline fn install_locked() void {
 pub fn remove_locked() void {
     if (!state.installed) return;
     state.remove(if (state.held()) live_clock() else 0);
+    status.retire_wifi();
     signal_locked();
 }
 
@@ -117,9 +120,12 @@ pub fn station_connected_locked() void {
 }
 
 pub fn observe_status(set: bool, kind: u32, mask: u32) linksection(".iram1.esp154") void {
-    if (!episode.observes(kind, mask)) return;
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    if (comptime releases_status) {
+        if (status.record_wifi(set, kind, mask, timer.PauseDeadline.now)) signal_locked();
+    }
+    if (!episode.observes(kind, mask)) return;
     if (!set and !state.can_clear()) return;
     const now = ingress_clock_locked() orelse return;
     if (set) state.set(now) else state.clear(now);
@@ -165,6 +171,24 @@ pub fn signal_locked() linksection(".iram1.esp154") void {
     if (!running) return;
     pending = true;
     wake_worker_locked();
+}
+
+/// Whether this image releases the 802.15.4 status in Sleep.
+pub const releases_status = (selected or host_test) and Radio.sleep_release_us != null;
+
+/// The client lifecycle task publishes the status that it has set, or withdraws it before it
+/// clears it.
+pub fn status_enrolled(enrolled: bool) void {
+    if (comptime !releases_status) return;
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    status.target = if (enrolled) .held else .none;
+}
+
+/// The end of a driver service, in any context.
+pub inline fn record_activity_locked(activity: sleep_status.Activity) void {
+    if (comptime !releases_status) return;
+    if (status.record(activity, timer.PauseDeadline.now)) signal_locked();
 }
 
 inline fn wake_worker_locked() void {
@@ -254,7 +278,9 @@ const Worker = struct {
     pub const enter = microzig.interrupt.enter_critical_section;
 
     pub fn next_locked() wiring.WorkerWork(Radio) {
-        while (task == null or (running and !pending)) wake.wait(null);
+        while (task == null or (running and !pending)) {
+            if (wait_locked()) |target| return .{ .status = target };
+        }
         if (!running) return .stop;
         pending = false;
         if (clock_failed) fatal.panic("association pause deadline clock failed");
@@ -266,6 +292,44 @@ const Worker = struct {
         return .idle;
     }
 
+    /// Wait for the next wake, or return the status to change to. Not inlined: the driver's Sleep
+    /// and resume run on this task's stack below `run`, whose frame therefore has to stay small.
+    noinline fn wait_locked() ?sleep_status.Target {
+        switch (if (task == null) .idle else next_status_locked()) {
+            .change => |target| {
+                // The lock is free, so this does not wait. `change_status` gives it up.
+                admission.rf_transition.lock();
+                status.target = target;
+                return target;
+            },
+            .wait => |us| wake.wait(.from_us_at_least(@intCast(us))),
+            .idle => wake.wait(null),
+        }
+        return null;
+    }
+
+    fn next_status_locked() sleep_status.Next {
+        if (comptime !releases_status) return .idle;
+        const mac = Radio.pause_incumbent_locked() orelse return .idle;
+        // A clock fault can turn the MAC off without a service.
+        _ = status.record(mac.pause_activity_locked(), timer.PauseDeadline.now);
+        const next = status.next(timer.PauseDeadline.now(), Radio.sleep_release_us.?);
+        // Whatever blocks a change signals its end.
+        if (next == .change and (pinned != null or client_turns != 0 or
+            !admission.pause_transition_available_locked())) return .idle;
+        return next;
+    }
+
+    pub noinline fn change_status(target: sleep_status.Target) void {
+        defer admission.unlock_rf_transition();
+        if (comptime !releases_status) unreachable;
+        switch (target) {
+            .held => Vendor.status_enable(),
+            .released => Vendor.status_disable(),
+            .none => unreachable,
+        }
+    }
+
     pub fn cleaned_locked(handle: *Radio) void {
         wiring.complete_cleanup_locked(&state, &pinned, handle);
         var higher = false;
@@ -273,6 +337,12 @@ const Worker = struct {
         rtos.reschedule_if_needed(higher, false);
         signal_locked();
     }
+};
+
+const Vendor = if (host_test) TestVendor else struct {
+    const coex = @import("ieee802154_coex.zig");
+    const status_enable = coex.esp_coex_ieee802154_status_enable;
+    const status_disable = coex.esp_coex_ieee802154_status_disable;
 };
 
 // Not inlined: the stack depth check starts at this symbol.
@@ -337,6 +407,13 @@ const TestRadio = struct {
     ended_after: [3]usize = @splat(0),
     /// How long Sleep takes.
     sleep_us: u64 = 0,
+    activity: sleep_status.Activity = .awake,
+
+    const sleep_release_us: ?u32 = 10_000;
+
+    fn pause_activity_locked(self: *const TestRadio) sleep_status.Activity {
+        return self.activity;
+    }
 
     pub fn pause_begin_service_locked(self: *TestRadio) void {
         self.services += 1;
@@ -363,6 +440,7 @@ const TestRadio = struct {
 
     fn pause_sleep_locked(self: *TestRadio) void {
         self.sleeps += 1;
+        self.activity = .asleep;
         self.sampled_in[0] = self.services;
         if (self.sleep_us != 0) TestWorker.set_time(live_clock() + self.sleep_us);
     }
@@ -377,10 +455,36 @@ const TestRadio = struct {
         self.resumes += 1;
         self.sampled_in[1] = self.services;
         self.restored_idle = idle;
+        if (idle) self.activity = .awake;
     }
 
     pub fn pause_cleanup_rf(_: *TestRadio) void {
         unreachable;
+    }
+};
+
+const TestVendor = struct {
+    var calls: std.ArrayList(sleep_status.Target) = .empty;
+    var storage: [8]sleep_status.Target = undefined;
+    var during: ?*const fn () void = null;
+
+    fn reset() void {
+        calls = .initBuffer(&storage);
+        during = null;
+    }
+
+    fn status_enable() void {
+        call(.held);
+    }
+
+    fn status_disable() void {
+        call(.released);
+    }
+
+    fn call(target: sleep_status.Target) void {
+        std.debug.assert(!admission.rf_transition.is_idle());
+        calls.appendAssumeCapacity(target);
+        if (during) |hook| hook();
     }
 };
 
@@ -399,6 +503,8 @@ pub const TestWorker = struct {
         task = &self.worker;
         state.install();
         running = true;
+        status = .{};
+        TestVendor.reset();
     }
 
     pub fn deinit(_: *TestWorker) void {
@@ -410,6 +516,7 @@ pub const TestWorker = struct {
         running = false;
         pending = false;
         wake = .{};
+        status = .{};
         systimer.TestTimeline.reset();
         rtos.TestScheduler.init(&caller);
     }
@@ -421,6 +528,27 @@ pub const TestWorker = struct {
     pub fn step() !void {
         try std.testing.expect(pending);
         try std.testing.expect(wiring.worker_step(Worker));
+    }
+
+    /// Run the worker until it would wait. Returns how long it would.
+    fn run_status(self: *TestWorker, now_us: u64, activity: sleep_status.Activity) !sleep_status.Next {
+        set_time(now_us);
+        self.mac.activity = activity;
+        record_activity_locked(activity);
+        return run_until_wait();
+    }
+
+    fn run_until_wait() !sleep_status.Next {
+        for (0..16) |_| {
+            const next = Worker.next_status_locked();
+            if (!pending and next != .change) return next;
+            try std.testing.expect(wiring.worker_step(Worker));
+        }
+        return error.WorkerSpins;
+    }
+
+    fn expect_calls(expected: []const sleep_status.Target) !void {
+        try std.testing.expectEqualSlices(sleep_status.Target, expected, TestVendor.calls.items);
     }
 
     pub fn settle_stop() !void {
@@ -630,4 +758,209 @@ test "the worker's Sleep and resume in one turn share one service" {
     try t.expectEqual([2]?usize{ 1, 1 }, worker.mac.sampled_in);
     // And its end comes after both.
     try t.expectEqual([3]usize{ 1, 1, 1 }, worker.mac.ended_after);
+}
+
+test "a sleeping MAC releases its status after the delay and takes it back when it wakes" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    var worker: TestWorker = .{};
+    worker.init();
+    defer worker.deinit();
+
+    // Enable leaves the MAC asleep, and the end of the client's turn wakes the task.
+    begin_client();
+    worker.mac.activity = .asleep;
+    TestWorker.set_time(1_000);
+    status_enrolled(true);
+    end_client();
+    try t.expectEqual(sleep_status.Next{ .wait = 10_000 }, try TestWorker.run_until_wait());
+    try TestWorker.expect_calls(&.{});
+    try t.expectEqual(.idle, try worker.run_status(11_000, .asleep));
+    try TestWorker.expect_calls(&.{.released});
+    try t.expectEqual(.idle, try worker.run_status(12_000, .awake));
+    try TestWorker.expect_calls(&.{ .released, .held });
+    // A short Sleep changes nothing.
+    try t.expectEqual(sleep_status.Next{ .wait = 10_000 }, try worker.run_status(13_000, .asleep));
+    try t.expectEqual(.idle, try worker.run_status(22_999, .awake));
+    try t.expectEqual(.idle, try worker.run_status(50_000, .awake));
+    try TestWorker.expect_calls(&.{ .released, .held });
+}
+
+test "a change of activity during a status call starts the opposite call" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const Fixture = struct {
+        var mac: *TestRadio = undefined;
+
+        fn turn() void {
+            const activity: sleep_status.Activity = switch (TestVendor.calls.items.len) {
+                // Awake in the clear call, and in the set call asleep again.
+                1 => .awake,
+                2 => .asleep,
+                else => return,
+            };
+            mac.activity = activity;
+            record_activity_locked(activity);
+        }
+    };
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    var worker: TestWorker = .{};
+    worker.init();
+    defer worker.deinit();
+    Fixture.mac = &worker.mac;
+    TestVendor.during = Fixture.turn;
+    status_enrolled(true);
+    _ = try worker.run_status(0, .asleep);
+    try t.expectEqual(sleep_status.Next{ .wait = 10_000 }, try worker.run_status(10_000, .asleep));
+    try TestWorker.expect_calls(&.{ .released, .held });
+    try t.expectEqual(.idle, try worker.run_status(20_000, .asleep));
+    try TestWorker.expect_calls(&.{ .released, .held, .released });
+}
+
+test "a MAC that is turned off after a release gets no status back" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    for ([_]bool{ true, false }) |recorded| {
+        var worker: TestWorker = .{};
+        worker.init();
+        defer worker.deinit();
+        status_enrolled(true);
+        _ = try worker.run_status(0, .asleep);
+        _ = try worker.run_status(10_000, .asleep);
+        // A restore waits for the lock when the MAC faults, with or without a service to record it.
+        admission.rf_transition.lock();
+        _ = try worker.run_status(10_100, .awake);
+        worker.mac.activity = .off;
+        if (recorded) record_activity_locked(.off);
+        admission.unlock_rf_transition();
+        try t.expectEqual(.idle, try TestWorker.run_until_wait());
+        try TestWorker.expect_calls(&.{.released});
+        status_enrolled(false);
+        try t.expectEqual(sleep_status.Target.none, status.target);
+    }
+}
+
+test "a blocked status change waits for the end of what blocks it" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const Block = enum { client, rf, peer, wifi_rollback };
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    for (std.enums.values(Block)) |block| {
+        errdefer std.debug.print("blocked by {t}\n", .{block});
+        var worker: TestWorker = .{};
+        worker.init();
+        defer worker.deinit();
+        status_enrolled(true);
+        _ = try worker.run_status(0, .asleep);
+        switch (block) {
+            .client => begin_client(),
+            .rf => admission.rf_transition.lock(),
+            .peer, .wifi_rollback => try admission.claim_live_peer_locked(),
+        }
+        if (block == .wifi_rollback) admission.settle_peer(.wifi_rollback);
+        // Due, but the wait has no timeout: a wait of zero would starve the task that blocks it.
+        try t.expectEqual(.idle, try worker.run_status(20_000, .asleep));
+        try TestWorker.expect_calls(&.{});
+        switch (block) {
+            .client => end_client(),
+            .rf => admission.unlock_rf_transition(),
+            .peer, .wifi_rollback => admission.settle_peer(.idle),
+        }
+        try t.expect(pending);
+        try t.expectEqual(.idle, try TestWorker.run_until_wait());
+        try TestWorker.expect_calls(&.{.released});
+        // Awake and asleep again while the lock is held: nothing is left to restore.
+        admission.rf_transition.lock();
+        _ = try worker.run_status(20_100, .awake);
+        _ = try worker.run_status(20_200, .asleep);
+        admission.unlock_rf_transition();
+        try t.expectEqual(.idle, try TestWorker.run_until_wait());
+        try TestWorker.expect_calls(&.{.released});
+    }
+}
+
+test "an association pause keeps the status that it found" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    for ([_]bool{ true, false }) |listening| {
+        errdefer std.debug.print("listening {}\n", .{listening});
+        var worker: TestWorker = .{ .mac = .{ .idle = listening } };
+        worker.init();
+        defer worker.deinit();
+        status_enrolled(true);
+        _ = try worker.run_status(100, if (listening) .awake else .asleep);
+        const request = connect_requested_locked(true, false).?;
+        try t.expectEqual(.idle, try worker_past_delay(&worker));
+        try t.expectEqual(episode.Phase.paused, state.status.phase);
+        try TestWorker.expect_calls(&.{});
+        TestWorker.set_time(60_000);
+        connect_failed_locked(request);
+        try t.expectEqual(.idle, try TestWorker.run_until_wait());
+        try t.expectEqual(@as(usize, 1), worker.mac.resumes);
+        try TestWorker.expect_calls(if (listening) &.{} else &.{.released});
+    }
+}
+
+fn worker_past_delay(worker: *TestWorker) !sleep_status.Next {
+    _ = try TestWorker.run_until_wait();
+    return worker.run_status(50_000, worker.mac.activity);
+}
+
+test "a MAC that wakes in a scan changes its status once until the scan ends" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    var worker: TestWorker = .{};
+    worker.init();
+    defer worker.deinit();
+    status_enrolled(true);
+    _ = try worker.run_status(0, .asleep);
+    try t.expectEqual(.idle, try worker.run_status(10_000, .asleep));
+    try TestWorker.expect_calls(&.{.released});
+    var now: u64 = 20_000;
+    for (0..3) |_| {
+        // The library does this for each channel.
+        TestWorker.set_time(now);
+        observe_status(false, 0, 0xffff);
+        observe_status(true, 0, 0x1);
+        _ = try worker.run_status(now, .awake);
+        _ = try worker.run_status(now + 1_000, .asleep);
+        try t.expectEqual(.idle, try worker.run_status(now + 90_000, .asleep));
+        try TestWorker.expect_calls(&.{ .released, .held });
+        now += 100_000;
+    }
+    TestWorker.set_time(now);
+    observe_status(false, 0, 0xffff);
+    observe_status(true, 0, 0x4);
+    try t.expect(pending);
+    _ = try TestWorker.run_until_wait();
+    try t.expectEqual(.idle, try worker.run_status(now + 1_000, .asleep));
+    try TestWorker.expect_calls(&.{ .released, .held, .released });
+}
+
+test "the end of a Wi-Fi session ends the scan it was in" {
+    if (!host_test) return error.SkipZigTest;
+    const t = std.testing;
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    var worker: TestWorker = .{};
+    worker.init();
+    defer worker.deinit();
+    status_enrolled(true);
+    _ = try worker.run_status(0, .asleep);
+    observe_status(true, 0, 0x1);
+    try t.expectEqual(.idle, try worker.run_status(50_000, .asleep));
+    try TestWorker.expect_calls(&.{});
+    remove_locked();
+    try t.expectEqual(.idle, try TestWorker.run_until_wait());
+    try TestWorker.expect_calls(&.{.released});
 }
