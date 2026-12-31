@@ -12,20 +12,36 @@ const packet = @import("packet.zig");
 const routes = @import("routes.zig");
 const thread_netif = @import("thread_netif.zig");
 const services = @import("services.zig");
+const nat = @import("nat64.zig");
 
 comptime {
+    _ = nat;
+
     if (!openthread.border_router_services)
         @compileError("build OpenThread with border_router_services enabled for Thread border routing");
     if (!enabled(c.LWIP_UDP) or !enabled(c.LWIP_IPV4) or !enabled(c.LWIP_IGMP) or !enabled(c.LWIP_DNS) or
         !enabled(c.LWIP_NETIF_LOOPBACK) or !enabled(c.LWIP_MULTICAST_TX_OPTIONS) or
         (@hasDecl(c, "LWIP_MDNS_RESPONDER") and enabled(c.LWIP_MDNS_RESPONDER)) or enabled(c.ARP_QUEUEING) or
         !enabled(c.CHECKSUM_CHECK_UDP) or !enabled(c.CHECKSUM_GEN_UDP) or
-        c.MEMP_NUM_UDP_PCB < services.reserved_udp_endpoints + services.application_udp_endpoints + 2 + 4 + c.LWIP_DHCP + c.DNS_MAX_SOURCE_PORTS or
+        c.MEMP_NUM_UDP_PCB < services.reserved_udp_endpoints + services.application_udp_endpoints + 2 + 4 + @as(usize, @intFromBool(openthread.prefix_delegation)) + c.LWIP_DHCP + c.DNS_MAX_SOURCE_PORTS or
         c.MEMP_NUM_MLD6_GROUP < 2 * c.LWIP_IPV6_NUM_ADDRESSES + 24 + 2 + 4 or c.MEMP_NUM_IGMP_GROUP < 2 or
         enabled(c.IP_REASSEMBLY) or enabled(c.LWIP_IPV6_REASS) or c.LWIP_LOOPBACK_MAX_PBUFS == 0 or enabled(c.SO_REUSE_RXTOALL))
         @compileError("lwIP service options must match the Thread border router README");
     if (!@hasDecl(c, "MICROZIG_THREAD_BORDER_ROUTER_HOOKS"))
         @compileError("include LWIP_HOOK_FILENAME from lwipopts.h and include thread_border_router_hooks.h in that hook header");
+    if (openthread.nat64) {
+        if (!enabled(c.MICROZIG_NAT64) or
+            c.UDP_LOCAL_PORT_RANGE_START != 32768 or c.UDP_LOCAL_PORT_RANGE_END != 49151 or
+            c.TCP_LOCAL_PORT_RANGE_START != 32768 or c.TCP_LOCAL_PORT_RANGE_END != 49151)
+            @compileError("reserve ports 49152..65535 for NAT64");
+        for ([_]u16{ 0, 1023, 1024, 16383, 32767, 32768, 49150, 49151, 49152, 65535 }) |port| {
+            const expected = (port & 0x3fff) + 32768;
+            if (c.UDP_ENSURE_LOCAL_PORT_RANGE(port) != expected or c.TCP_ENSURE_LOCAL_PORT_RANGE(port) != 32768 + port % 16383)
+                @compileError("seed UDP in 32768..49151 and TCP in 32768..49150");
+            if (enabled(c.DNS_PORT_ALLOWED(port)) != (port >= 1024 and port < 49152))
+                @compileError("limit randomized DNS ports to 1024..49151");
+        }
+    }
     if (!enabled(c.LWIP_IPV6) or !enabled(c.LWIP_IPV6_SCOPES) or !enabled(c.LWIP_IPV6_FORWARD) or
         c.LWIP_IPV6_NUM_ADDRESSES < 12 or !enabled(c.LWIP_MULTICAST_PING) or !enabled(c.LWIP_ICMP6) or
         !enabled(c.LWIP_RAW) or !enabled(c.LWIP_IPV6_MLD) or !enabled(c.LWIP_IPV6_AUTOCONFIG) or
@@ -77,6 +93,8 @@ pub const BorderRouter = struct {
     // Keep uninitialized packet storage out of the Services initializer.
     // The C6 linker places its constant copy in RAM.
     service_payload: [services.payload_capacity]u8 = undefined,
+    pd: if (openthread.prefix_delegation) services.Endpoint else void = if (openthread.prefix_delegation) .{} else {},
+    translator: if (openthread.nat64) nat.State else void = if (openthread.nat64) .{} else {},
     index: u8,
     raw: [*c]c.raw_pcb = null,
     owned_output: [*c]c.pbuf = null,
@@ -90,6 +108,7 @@ pub const BorderRouter = struct {
     scratch: union(enum) {
         idle,
         collecting: routes.Table,
+        outgoing: [packet.mtu]u8,
         withdrawal: infra.Advertisement,
     } = .idle,
     detach_started: bool = false,
@@ -185,6 +204,9 @@ pub const BorderRouter = struct {
         ot_call(ot.otDnssdUpstreamQuerySetEnabled, .{ self.instance, true });
         ot_call(ot.otBorderAgentSetEnabled, .{ self.instance, true });
         errdefer ot_call(ot.otBorderAgentSetEnabled, .{ self.instance, false });
+        if (openthread.nat64) nat.enable(self, true);
+        if (openthread.prefix_delegation) ot_call(ot.otBorderRoutingDhcp6PdSetEnabled, .{ self.instance, true });
+        errdefer self.disable_extensions();
         try check(ot_call(ot.otBorderRoutingSetEnabled, .{ self.instance, true }));
         errdefer rollback(ot_call(ot.otBorderRoutingSetEnabled, .{ self.instance, false }));
         try check(ot_call(ot.otIp6SetEnabled, .{ self.instance, true }));
@@ -275,6 +297,7 @@ pub const BorderRouter = struct {
                 .stop => try self.begin_stop(now_ms),
             }
         }
+        if (openthread.nat64) nat.process(self, now_ms);
         self.services.drain(self);
         if (self.phase != .stopped and self.phase != .stopping) self.services.reconcile(self, now_ms);
         if (self.phase == .stopping) {
@@ -421,6 +444,7 @@ pub const BorderRouter = struct {
     }
 
     fn close_backbone(self: *BorderRouter) !void {
+        if (openthread.nat64) nat.clear(self);
         self.notify_at = 0;
         if (self.notified) try check(ot_call(ot.otPlatInfraIfStateChanged, .{ self.instance, self.index, false }));
         self.notified = false;
@@ -449,9 +473,14 @@ pub const BorderRouter = struct {
             record.epoch == self.stop_epoch and record.losses == self.stop_losses;
     }
 
+    fn disable_extensions(self: *BorderRouter) void {
+        if (openthread.nat64) nat.enable(self, false);
+        if (openthread.prefix_delegation) ot_call(ot.otBorderRoutingDhcp6PdSetEnabled, .{ self.instance, false });
+    }
     fn begin_stop(self: *BorderRouter, now_ms: u64) !void {
         if (self.phase == .stopped or self.phase == .stopping) return;
         self.set_phase(.stopping);
+        self.disable_extensions();
         self.goodbye_deadline_ms = if (self.backbone_joined) now_ms +| 1500 else now_ms;
         self.detach_started = false;
         try check(ot_call(ot.otBorderRoutingSetEnabled, .{ self.instance, false }));
@@ -580,7 +609,8 @@ fn rollback(result: ot.otError) void {
 
 fn status_changed(netif: [*c]c.netif, reason: c.netif_nsc_reason_t, args: [*c]const c.netif_ext_callback_args_t) callconv(.c) void {
     const self = thread_netif.router_for(netif) orelse return;
-    const changed = c.LWIP_NSC_LINK_CHANGED | c.LWIP_NSC_STATUS_CHANGED | c.LWIP_NSC_IPV6_SET | c.LWIP_NSC_IPV6_ADDR_STATE_CHANGED | c.LWIP_NSC_IPV4_SETTINGS_CHANGED;
+    const changed = c.LWIP_NSC_IPV4_ADDRESS_CHANGED | c.LWIP_NSC_LINK_CHANGED | c.LWIP_NSC_STATUS_CHANGED | c.LWIP_NSC_IPV6_SET | c.LWIP_NSC_IPV6_ADDR_STATE_CHANGED | c.LWIP_NSC_IPV4_SETTINGS_CHANGED;
+    if (openthread.nat64 and reason & c.LWIP_NSC_IPV4_ADDRESS_CHANGED != 0) self.translator.generation +%= 1;
     if (reason & changed == 0) return;
     const admin = if (reason & c.LWIP_NSC_STATUS_CHANGED != 0) args.*.status_changed.state != 0 else null;
     const carrier = if (reason & c.LWIP_NSC_LINK_CHANGED != 0) args.*.link_changed.state != 0 else null;
@@ -600,4 +630,36 @@ test {
     _ = infra;
     std.testing.refAllDecls(BorderRouter);
     _ = @import("network_test.zig");
+}
+
+pub const Nat64Status = struct { prefix: ot.otIp6Prefix, local: bool };
+
+pub fn nat64_status(r: *BorderRouter) ?Nat64Status {
+    if (!openthread.nat64 or r.phase == .stopped or r.phase == .stopping) return null;
+    var prefix: ot.otIp6Prefix = undefined;
+    if (!ot_call(microzig_ot_preferred_nat64, .{ r.instance, &prefix })) return null;
+    var local: ot.otIp6Prefix = undefined;
+    const serving = ot_call(ot.otNat64GetTranslatorState, .{r.instance}) == ot.OT_NAT64_STATE_ACTIVE and
+        ot_call(ot.otNat64GetIp6Prefix, .{ r.instance, &local }) == ot.OT_ERROR_NONE and same_prefix(prefix, local);
+    return .{ .prefix = prefix, .local = serving };
+}
+
+extern fn microzig_ot_preferred_nat64(instance: *ot.otInstance, prefix: *ot.otIp6Prefix) bool;
+extern fn microzig_ot_pd_prefix(instance: *ot.otInstance, prefix: *ot.otIp6Prefix) ot.otError;
+
+fn same_prefix(a: ot.otIp6Prefix, b: ot.otIp6Prefix) bool {
+    // NAT64 and OMR prefix lengths are byte aligned.
+    const len = a.mLength / 8;
+    return a.mLength == b.mLength and std.mem.eql(u8, a.mPrefix.mFields.m8[0..len], b.mPrefix.mFields.m8[0..len]);
+}
+
+pub fn delegated_omr(r: *BorderRouter) ?ot.otIp6Prefix {
+    if (!openthread.prefix_delegation or r.phase == .stopped or r.phase == .stopping) return null;
+    var pd: ot.otIp6Prefix = undefined;
+    var favored: ot.otIp6Prefix = undefined;
+    var preference: ot.otRoutePreference = undefined;
+    if (ot_call(microzig_ot_pd_prefix, .{ r.instance, &pd }) != ot.OT_ERROR_NONE or
+        ot_call(ot.otBorderRoutingGetFavoredOmrPrefix, .{ r.instance, &favored, &preference }) != ot.OT_ERROR_NONE or
+        !same_prefix(pd, favored) or !ot_call(ot.otNetDataContainsOmrPrefix, .{ r.instance, &pd })) return null;
+    return pd;
 }

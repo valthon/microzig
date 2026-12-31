@@ -59,3 +59,18 @@ extern "C" otError microzig_ot_aes_free(otCryptoContext *context)
     mbedtls_aes_free(static_cast<mbedtls_aes_context *>(context->mContext));
     return OT_ERROR_NONE;
 }
+
+#if OPENTHREAD_CONFIG_NAT64_TRANSLATOR_ENABLE
+// Use the same Network Data selection as the DNS client, including ties.
+extern "C" bool microzig_ot_preferred_nat64(otInstance *instance, otIp6Prefix *prefix)
+{
+    ot::NetworkData::ExternalRouteConfig route;
+    auto &leader = static_cast<ot::Instance *>(instance)->Get<ot::NetworkData::Leader>();
+    if (leader.FindPreferredNat64Prefix(route) != ot::kErrorNone)
+    {
+        return false;
+    }
+    *prefix = route.mPrefix;
+    return true;
+}
+#endif

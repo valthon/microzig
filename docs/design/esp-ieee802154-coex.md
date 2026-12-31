@@ -2780,8 +2780,12 @@ All flags default off. Following ESP-IDF v6.1.1 esp_wifi/linker.lf, `power_save`
 moves .wifislpiram, `receive` moves .wifirxiram, `hot_path` moves .wifi0iram
 and `extra` moves .wifiextrairam. The shared .wifislprxiram needs both
 `power_save` and `receive`, and .wifiorslpiram needs both `power_save` and
-`hot_path`. Both border routers choose power_save and receive, trading sleep
-current and RX throughput for SRAM. Keep the remaining vendor IRQ sections
+`hot_path`. Both border routers choose power_save, receive and hot_path, trading
+sleep current and Wi-Fi throughput for SRAM. Thread carries far less than
+Wi-Fi either way. Some vendor functions mask interrupts through
+wifi_int_disable for a few instructions, ppTask among them. From flash each
+of these sections can add a few cache line fills to the 802.15.4 interrupt
+latency, as those in vendor code that always runs from flash do. Keep the remaining vendor IRQ sections
 resident. Debug coexistence builds retain
 symbols and use size optimization for the common code. The BLE-only pair HAL
 uses checked optimization. In Wi-Fi coexistence images the HAL also uses size

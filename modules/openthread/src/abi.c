@@ -350,6 +350,15 @@ otLinkMetrics microzig_radio_metrics(uint8_t flags)
 
 #if MICROZIG_OPENTHREAD_BORDER_ROUTER
 #include <openthread/border_routing.h>
+#if OPENTHREAD_CONFIG_BORDER_ROUTING_DHCP6_PD_ENABLE
+otError microzig_ot_pd_prefix(otInstance *instance, otIp6Prefix *prefix)
+{
+    otBorderRoutingPrefixTableEntry entry;
+    otError result = otBorderRoutingGetPdOmrPrefix(instance, &entry);
+    if (result == OT_ERROR_NONE) *prefix = entry.mPrefix;
+    return result;
+}
+#endif
 #include <openthread/netdata.h>
 
 otError microzig_ot_next_on_mesh(otInstance *instance, otNetworkDataIterator *iter, otIp6Prefix *prefix,

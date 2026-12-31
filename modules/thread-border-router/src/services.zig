@@ -25,7 +25,7 @@ extern fn igmp_joingroup_netif(netif: *c.netif, address: *const c.ip4_addr_t) c.
 extern fn igmp_leavegroup_netif(netif: *c.netif, address: *const c.ip4_addr_t) c.err_t;
 
 pub const Endpoint = struct {
-    kind: enum { udp, mdns, dns } = .udp,
+    kind: enum { udp, mdns, dns, pd } = .udp,
     // Only the OpenThread task resolves this pointer.
     socket: ?*ot.otUdpSocket = null,
     reserved: bool = false,
@@ -227,6 +227,7 @@ pub const Services = struct {
                 };
                 ot_call(ot.otPlatMdnsHandleReceive, .{ router.instance, message, datagram.unicast, &address });
             },
+            .pd => if (openthread.prefix_delegation) ot_call(ot.otPlatInfraIfDhcp6PdClientHandleReceived, .{ router.instance, message, router.index }) else unreachable,
             .dns => unreachable,
         }
     }
@@ -268,6 +269,7 @@ pub const Services = struct {
             for (self.udp[reserved_udp_endpoints..]) |*entry| self.ensure_binding(entry);
             for (&self.groups) |*slot| if (slot.*) |*group| group.ensure(router);
             self.listen(router);
+            if (openthread.prefix_delegation and router.pd.kind == .pd) ensure_pd(router);
             router.unlock_core();
         }
         if (router.phase != .routing) return;
@@ -291,6 +293,7 @@ pub const Services = struct {
     }
 
     pub fn finish(self: *Services, router: *Router) void {
+        if (openthread.prefix_delegation) stop_pd(router);
         close_mdns(router);
         for (self.groups) |entry| if (entry) |group| self.leave_groups(group.socket);
         for (&self.udp) |*endpoint| {
@@ -435,7 +438,13 @@ fn receive(context: ?*anyopaque, pcb: [*c]c.udp_pcb, p: [*c]c.pbuf, source: [*c]
         services.counts.oversized +%= 1;
         return;
     }
-    if (!valid_udp_header(p, source.*.type == c.IPADDR_TYPE_V6) or (endpoint.kind != .udp and length < dns_header)) {
+    const ipv6 = source.*.type == c.IPADDR_TYPE_V6;
+    const invalid = switch (endpoint.kind) {
+        .udp => false,
+        .mdns, .dns => length < dns_header,
+        .pd => !backbone or !ipv6 or port != 547 or length < 4,
+    };
+    if (invalid or !valid_udp_header(p, ipv6)) {
         services.counts.invalid +%= 1;
         return;
     }
@@ -455,8 +464,7 @@ fn receive(context: ?*anyopaque, pcb: [*c]c.udp_pcb, p: [*c]c.pbuf, source: [*c]
         services.counts.full +%= 1;
         return;
     };
-    const v6 = source.*.type == c.IPADDR_TYPE_V6;
-    const header: [*]const u8 = if (v6) @ptrCast(c.ip_data.current_ip6_header) else @ptrCast(c.ip_data.current_ip4_header);
+    const header: [*]const u8 = if (ipv6) @ptrCast(c.ip_data.current_ip6_header) else @ptrCast(c.ip_data.current_ip4_header);
     services.entries[(services.head + services.count) % services.entries.len] = .{
         .endpoint = endpoint,
         .generation = endpoint.generation,
@@ -469,10 +477,10 @@ fn receive(context: ?*anyopaque, pcb: [*c]c.udp_pcb, p: [*c]c.pbuf, source: [*c]
             .mPeerAddr = from_ip(source),
             .mSockPort = pcb.*.local_port,
             .mPeerPort = port,
-            .mHopLimit = if (v6) header[7] else header[8],
+            .mHopLimit = if (ipv6) header[7] else header[8],
             .flags = .{
                 .is_host_interface = backbone,
-                .ecn = @truncate(if (v6) header[1] >> 4 else header[1]),
+                .ecn = @truncate(if (ipv6) header[1] >> 4 else header[1]),
             },
         },
         .len = length,
@@ -947,4 +955,58 @@ export fn microzig_pending(instance: *ot.otInstance) bool {
 export fn microzig_recovering(instance: *ot.otInstance) bool {
     const router = from_instance(instance) orelse return false;
     return router.services.registration_retry[1] != null;
+}
+
+pub export fn otPlatInfraIfDhcp6PdClientSetListeningEnabled(instance: ?*ot.otInstance, enable: bool, index: u32) void {
+    if (!openthread.prefix_delegation) return;
+    const router = @import("infra.zig").lookup_context(instance, index) orelse return;
+    router.lock_core();
+    defer router.unlock_core();
+    if (!enable) return stop_pd(router);
+    router.pd.kind = .pd;
+    ensure_pd(router);
+}
+
+fn stop_pd(router: *Router) void {
+    close(&router.pd);
+    router.pd.kind = .udp;
+}
+
+fn ensure_pd(router: *Router) void {
+    const ep = &router.pd;
+    if (ep.pcb != null) return;
+    const result = bind_pcb(ep, router, .{ .local = lw.ip6_as_ip(.{}), .port = 546, .netif = router.backbone });
+    if (result != c.ERR_OK) {
+        close(ep);
+        if (result == c.ERR_USE) router.services.counts.port_in_use +%= 1 else router.services.counts.no_buffer +%= 1;
+    }
+}
+
+pub export fn otPlatInfraIfDhcp6PdClientSend(instance: ?*ot.otInstance, message: *ot.otMessage, dest: *const ot.otIp6Address, index: u32) void {
+    defer ot_call(ot.otMessageFree, .{message});
+    if (!openthread.prefix_delegation) return;
+    const router = @import("infra.zig").lookup_context(instance, index) orelse return;
+    // The client sends from its timer on the OpenThread task. Do not
+    // overwrite a pending withdrawal if shutdown has already started.
+    if (router.scratch != .idle) {
+        router.lock_core();
+        router.services.counts.closed +%= 1;
+        router.unlock_core();
+        return;
+    }
+    router.scratch = .{ .outgoing = undefined };
+    defer router.scratch = .idle;
+    const payload = read_message(message, router.scratch.outgoing[0..max_payload]);
+    router.lock_core();
+    defer router.unlock_core();
+    if (router.pd.pcb == null) {
+        router.services.counts.closed +%= 1;
+        return;
+    }
+    const bytes = payload orelse {
+        router.services.counts.oversized +%= 1;
+        return;
+    };
+    const address = lw.ip6_as_ip(lw.address(dest.mFields.m8, router.backbone));
+    _ = send(&router.pd, router.backbone, &address, null, 547, bytes);
 }

@@ -80,19 +80,23 @@ OpenThread answers echo requests for RLOCs and ALOCs only. lwIP answers the othe
 ### 3. NAT64 shares the Wi-Fi address by port range
 
 The translator runs with port translation on the backbone's one IPv4 address, as a /32. It
-takes ports 49152 to 65535 (`nat64_translator.hpp:kMinTranslationPort`). lwIP's ephemeral UDP and TCP
-ports move to 32768 to 49151, so the destination port alone says whose an IPv4 packet is, and the choice
+takes ports 49152 to 65535 (`nat64_translator.hpp:kMinTranslationPort`). lwIP's automatic TCP, UDP and DNS
+ports stay below 49152, so the destination port alone says whose an IPv4 packet is, and the choice
 needs no lookup in OpenThread. Echo replies are told apart by identifier in the same way. An
 application must not bind an IPv4 port in the translator's range, nor use an echo identifier in it.
 
-lwIP defines the range's start, end and rounding together, so `lwipopts.h` sets all three for UDP and for
-TCP: `*_LOCAL_PORT_RANGE_START` 0x8000, `*_END` 0xbfff and `*_ENSURE_LOCAL_PORT_RANGE(port)`
-`(((port) & 0x3fff) + 0x8000)`. The stock rounding would leave the range.
+The hook header sets both local port ranges to start at 32768 and end at 49151.
+In lwIP 2.2.1, `udp_new_port` compares the old port to the end before incrementing,
+so UDP seeds with `32768 + (random & 0x3fff)`. `tcp_new_port` increments first
+and wraps on equality. Seed TCP with `32768 + random % 16383` so both the seed
+and allocated port stay below 49151. The DNS resolver binds its own random
+port, retrying until `DNS_PORT_ALLOWED` accepts a value from 1024 through 49151.
 
 `LWIP_HOOK_IP4_INPUT` runs before lwIP has checked anything. It takes a packet only if it came in on the
 backbone, the header is whole and its checksum right, the destination is the backbone's own address, the
 protocol is UDP, TCP or an ICMP echo reply, and the port or identifier is in the translator's range. It
-cuts the packet to its total length first, since OpenThread refuses Ethernet's padding. Every other
+copies only the IPv4 total length, excluding Ethernet padding. Before translation, lwIP checks TCP, ICMP
+and nonzero UDP checksums. Count and drop failures. Every other
 packet stays lwIP's. A fragment does too: a later one has no port, so a fragmented IPv4 datagram does not
 cross NAT64. It is lost, as is an answer to a translated flow that arrives as an ICMP error.
 
@@ -100,7 +104,12 @@ mDNS is told the backbone's IPv6 addresses only. OpenThread takes the border age
 translator's range, so a commissioner that picked an IPv4 address from the announcement would fail.
 mDNS itself still runs over both IP versions.
 
-If the backbone announces a NAT64 prefix of its own, the routing manager prefers it.
+Enable NAT64 once the translator has the backbone IPv4 address. Clear mappings immediately on address loss,
+but keep the local prefix for the ten-second backbone grace period. Without an IPv4 address enable NAT64 only while
+OpenThread favors a prefix from the backbone, whose translator needs no IPv4 address here. A short backbone
+outage keeps that prefix for the same grace period. With an infrastructure-derived favored OMR
+prefix (for example, a delegated prefix), OpenThread prefers a valid PREF64 from a backbone router
+advertisement. With a locally generated OMR prefix it keeps the local NAT64 prefix.
 
 ### 4. One task owns OpenThread
 
@@ -195,10 +204,10 @@ Files in `modules/thread-border-router/`:
 - **Goodbye before silence.** A requested stop sends the final advertisement three times before it takes down
   the backbone, unless the link was lost or the LAN reset since the request. The advertisement sets the mesh route lifetimes to zero and the on-link prefixes’
   preferred lifetimes to zero. The on-link prefixes retain their remaining valid lifetimes.
-- **Bounded memory.** OpenThread owns 100 message buffers of 128 bytes. Before forwarding
+- **Bounded memory.** OpenThread owns 108 message buffers of 128 bytes. Before forwarding
   from the LAN, charge a head and enough continuations for the packet. Leave 64
   buffers for a probe and response, including the copy of additional records
-  made during transmission. Count a refused packet in `drops.mesh`. If fewer
+  made during transmission. Count a refused packet in `drops.mesh` or `translator.drops.buffers`. If fewer
   than 64 remain, mDNS timers retry after 20 ms without advancing their state.
   Drop and count received mDNS datagrams until a pass fits.
 
@@ -411,7 +420,7 @@ Call `otBorderRoutingInit` with the backbone netif's index, as not running: ever
 other call of its API needs it, and repeating it does nothing. Enable the receive filter and set the
 echo mode. Set the callbacks for packets, addresses and state. Enable the SRP server's automatic mode
 (`otSrpServerSetAutoEnableMode`), which ties it to border routing. Enable upstream
-queries in the DNS-SD server and enable the border agent. Enable NAT64 and
+queries in the DNS-SD server and enable the border agent. Install the NAT64 callback and enable
 prefix delegation when configured. Enable border routing (`otBorderRoutingSetEnabled`), which is off by default and
 waits for the backbone. Enable IPv6 and Thread.
 
@@ -666,7 +675,7 @@ Costs on top of a full Thread node with a Wi-Fi station, from a trial build:
 
 | Part | RAM | Choice |
 | --- | --- | --- |
-| Message buffers | 128 bytes each | 100, against 44 in a node and OpenThread's 256 for a border router. A full-size packet takes about eleven |
+| Message buffers | 128 bytes each | 108, against 44 in a node and OpenThread's 256 for a border router. A full-size packet takes about eleven |
 | lwIP MLD groups (`MEMP_NUM_MLD6_GROUP`) | one pool entry per group per netif | one solicited-node group for every IPv6 address slot on each MLD netif, up to 24 mirrored Thread groups, backbone ff02::2, and all other application or lwIP memberships. Reserve all entries at build time because lwIP does not retry a solicited-node join that fails during address detection |
 | Address cache | about 35 bytes an entry | 64 entries; OpenThread's default for a border router is 256 |
 | NAT64 | about 200 bytes a mapping | 32 mappings; OpenThread's default is 254 |
@@ -678,9 +687,10 @@ Costs on top of a full Thread node with a Wi-Fi station, from a trial build:
 | Application platform sockets on the LAN | 4 |
 | mDNS | 2 |
 | Upstream DNS | 4 |
+| DHCPv6 prefix delegation | 1 while listening |
 | DHCPv4, lwIP DNS and other application sockets | Add their configured maximum |
 
-The example needs 14 for the module, plus one for DHCPv4 and the configured
+The example needs 15 for the module, plus one for DHCPv4 and the configured
 `DNS_MAX_SOURCE_PORTS` for lwIP DNS. Check the sum at build time. Reserve the four
 built-ins at run time as well. Size the group pools for the memberships of table 8
 in addition to the address and mirrored memberships.
@@ -796,8 +806,10 @@ Retire the previous generation before changing servers. Release the transaction 
 before reporting completion. A cancellation can also concern a transaction that the
 core allocated before discovering that no server was available.
 
-The later prefix-delegation step can use the same builder and reconciler for its
-infrastructure socket.
+The DHCPv6 client uses the same builder and reconciler for its backbone socket.
+Its receive path shares the service inbox. NAT64 replies use a separate single
+slot so a burst cannot occupy the routing inbox. DHCPv6 and IPv4 output borrow
+the task's route collection storage while no withdrawal is pending.
 
 ### 9. Routes
 

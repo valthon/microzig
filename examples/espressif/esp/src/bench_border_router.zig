@@ -175,8 +175,30 @@ fn restart(loader: bool) noreturn {
     hal.system.restart();
 }
 
+const border = @import("thread_border_router");
+
 fn print_router() void {
     const router = &app.router;
+    const ot = thread.c;
+    const instance = router.instance;
+    if (thread.nat64) {
+        var counters: ot.otNat64ProtocolCounters = undefined;
+        var errors: ot.otNat64ErrorCounters = undefined;
+        ot.otNat64GetCounters(instance, &counters);
+        ot.otNat64GetErrorCounters(instance, &errors);
+        cli.out.print("nat64 state={s} 4to6={d} 6to4={d}\r\n", .{ ([_][]const u8{ "disabled", "not-running", "idle", "active" })[ot.otNat64GetTranslatorState(instance)], counters.mTotal.m4To6Packets, counters.mTotal.m6To4Packets });
+        if (border.nat64_status(router)) |status| {
+            const prefix = status.prefix;
+            cli.out.print("nat64 prefix={f} local={}\r\n", .{ Control.Prefix{ .address = prefix.mPrefix.mFields.m8, .length = prefix.mLength }, status.local });
+        } else cli.out.write("nat64 prefix=none local=false\r\n");
+        for ([_][]const u8{ "unknown", "illegal", "unsupported", "no_mapping" }, errors.mCount4To6, errors.mCount6To4) |name, a, b| cli.out.print("nat64.{s} 4to6={d} 6to4={d}\r\n", .{ name, a, b });
+    }
+    if (thread.prefix_delegation) {
+        cli.out.print("pd state={s}\r\n", .{([_][]const u8{ "disabled", "stopped", "running", "idle" })[ot.otBorderRoutingDhcp6PdGetState(instance)]});
+        if (border.delegated_omr(router)) |entry| {
+            cli.out.print("pd prefix={f}\r\n", .{Control.Prefix{ .address = entry.mPrefix.mFields.m8, .length = entry.mLength }});
+        } else cli.out.write("pd prefix=none\r\n");
+    }
     // out.print only appends to the bounded console ring. USB I/O happens
     // later, after releasing the lock protecting this view of the routes.
     c.LOCK_TCPIP_CORE();
@@ -184,6 +206,9 @@ fn print_router() void {
     const record = router.backbone_record;
     const table = &router.table;
     const drops = router.drops;
+    if (thread.nat64) inline for (comptime std.meta.fieldNames(@TypeOf(router.translator.drops))) |name| {
+        cli.out.print("nat64.{s}: {d}\r\n", .{ name, @field(router.translator.drops, name) });
+    };
     const datagrams = router.services.counts;
     Control.print_epochs(cli.out.print, @tagName(router.phase), record.epoch, router.seen_epoch, router.stop_epoch, record.losses, record.reset_loss, router.stop_losses);
     const shown = @min(table.count, 24);

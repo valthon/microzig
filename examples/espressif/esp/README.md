@@ -212,7 +212,7 @@ track the observed carrier transition to within a few tens of milliseconds in st
 
 | Command | Effect |
 | --- | --- |
-| `router status` | Phase, epochs, loss counts, routes and every router drop counter |
+| `router status` | Phase, epochs, routes, NAT64 prefix, translator state and counters by cause, drops, delegated prefix, PD state |
 | `router stop`, `router start` | Request graceful stop, or start once the router reaches `stopped` |
 | `wifi disconnect [ms]`, `wifi connect [ms]` | Set station association intent. With a duration, reverse it that many milliseconds after the carrier reaches the requested state |
 | `netif down`, `netif up` | Change the backbone's lwIP administrative state |
@@ -364,3 +364,30 @@ and check for a fresh DHCP discovery and lease. Repeat with a brief carrier-only
 outage using `wifi disconnect 1000` and check that lwIP revalidates the lease. On an
 IPv4 LAN run `tcpdump -ni <lan-interface> 'ip and udp port 5353'` during an mDNS browse
 and use the bench `memory` command to observe the lowest free radio heap through reassociation.
+
+### IPv4 and prefix delegation on the C6
+
+Both border router images enable NAT64 and DHCPv6 prefix delegation.
+Use `-Dnat64=false` or `-Dprefix_delegation=false` to omit either feature.
+Reserve port 546 for DHCPv6 and IPv4 ports and echo identifiers 49152–65535
+for NAT64. See the [integration guide](../../../modules/thread-border-router/README.md#ipv4-hosts-and-delegated-prefixes)
+for DNS client settings.
+
+On the bench, use `router status` after Wi-Fi gets its address. The NAT64
+prefix comes from Thread Network Data. `local=true` means this translator
+serves it. The PD line shows a delegated prefix only when it is the favored
+OMR prefix published in Network Data. Both lines show `prefix=none` after
+`router stop`. On a Thread
+peer run `netdata show`, then `dns resolve <A-only-name>` through the router
+with NAT64 allowed. Run `ping <synthesized-address>`, `udp open` and
+`udp send <synthesized-address> 7777 hello` against an IPv4 echo server.
+On the LAN use `tcpdump -ni <interface> 'icmp or udp port 7777 or udp port 547'`
+to check the Wi-Fi source address and DHCPv6 exchanges. Compare
+`router status` and the peer's `ipaddr` during delegation, renewal and withdrawal.
+
+The images run the Wi-Fi hot path from flash. The RAM this frees holds the
+state of the translator, and the radio heap keeps its size. Check `memory`
+and `stats` before and after `load 10 1200`, concurrent peer traffic,
+`wifi disconnect 3000` and `wifi disconnect 15000`. Stop load with `load 0 0`.
+Record the lowest free heap and untouched stack during reassociation. The main stack and lwIP radio
+heap reserve are each 12 KiB. OpenThread services have 48 KiB.

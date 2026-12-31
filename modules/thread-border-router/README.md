@@ -33,7 +33,7 @@ Use these settings in `lwipopts.h`.
 | `IP_REASSEMBLY`, `LWIP_IPV6_REASS`, `SO_REUSE_RXTOALL`, `LWIP_MDNS_RESPONDER` | 0 |
 | `CHECKSUM_CHECK_UDP`, `CHECKSUM_GEN_UDP` | 1 |
 | `ARP_QUEUEING` | 0 |
-| `MEMP_NUM_UDP_PCB` | At least 14 + `LWIP_DHCP` + `DNS_MAX_SOURCE_PORTS`, plus the application's raw lwIP sockets |
+| `MEMP_NUM_UDP_PCB` | At least 14 + one for prefix delegation when enabled + `LWIP_DHCP` + `DNS_MAX_SOURCE_PORTS`, plus the application's raw lwIP sockets |
 | `MEMP_NUM_IGMP_GROUP` | At least 2, plus other IPv4 memberships |
 
 Include `LWIP_HOOK_FILENAME` from `lwipopts.h` after defining the options.
@@ -130,3 +130,36 @@ processing OpenThread and the router while they send the goodbyes. When
 OpenThread task inside the node's scope before releasing either netif.
 
 Run the host tests with `zig build test`.
+
+## IPv4 hosts and delegated prefixes
+
+The OpenThread dependency defaults both `.nat64` and `.prefix_delegation`
+to `.border_router`. Either can be set to false independently. When disabling
+NAT64 also define `MICROZIG_NAT64 0` before including the hook header.
+When disabling prefix delegation omit its UDP control block.
+
+The IPv4 hook shares the backbone address with 32 OpenThread mappings.
+The hook header limits automatic TCP ports to 32768–49150, UDP ports to
+32768–49151 and randomized DNS source ports to 1024–49151. IPv4 ports and
+ICMP echo identifiers 49152–65535 belong to the translator. Applications
+must not explicitly bind those ports or choose those identifiers. The
+compile-time checks cover lwIP's automatic choices only.
+A mapping ends when the address changes, the LAN resets or routing stops.
+A carrier outage shorter than ten seconds preserves mappings if the address
+stays assigned. IPv4 fragments and ICMP errors do not cross the translator.
+One 1280-byte receive slot holds a complete IP packet without Ethernet padding.
+While occupied, further replies increment `translator.drops.full`. The task
+uses its route collection scratch space for IPv4 output.
+
+On a Thread node, use the router as the DNS server and allow NAT64 in the
+OpenThread DNS client (`OT_DNS_NAT64_ALLOW`). When the AAAA lookup has no
+address, the client can request A records and synthesize IPv6 addresses
+with the preferred NAT64 prefix from Thread Network Data. Send IPv6 to
+that result. The upstream proxy relays the DNS answers unchanged. For an
+IPv4 literal use `otNat64SynthesizeIp6Address` on the node.
+
+Leave UDP port 546 free on the backbone. The OpenThread DHCPv6 client
+requests a prefix from port 547 and manages renewal, deprecation and
+fallback to a local OMR prefix. Replies share the bounded service inbox
+and its 1232-byte payload limit. No DHCPv6 server is required for local
+Thread routing.

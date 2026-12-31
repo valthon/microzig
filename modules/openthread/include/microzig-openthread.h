@@ -1,6 +1,7 @@
 // The OpenThread C API an application sees as `openthread.c`.
 #include <openthread/instance.h>
 #include <openthread/border_routing.h>
+#include <openthread/nat64.h>
 #include <openthread/border_agent.h>
 #include <openthread/border_agent_ephemeral_key.h>
 #include <openthread/dnssd_server.h>
