@@ -20,13 +20,15 @@ pub const init = app.init;
 pub const protect = microzig.interrupt.enter_critical_section;
 extern fn esp_rom_software_reset_system() callconv(.c) noreturn;
 
-var heap: [86 * 1024]u8 align(16) = undefined;
+extern fn microzig_heap_capacity() c_uint;
+extern fn microzig_free_heap() c_uint;
+extern fn microzig_lowest_heap() c_uint;
+
+var heap: [79 * 1024]u8 align(16) = undefined;
 var timer: Control.WifiTimer = .{};
 pub var access_point_absent: std.atomic.Value(bool) = .init(false);
 var pending_reset: ?struct { at_us: u64, loader: bool } = null;
 var probe_started = false;
-var dhcp_running = false;
-var retry_at: u64 = 0;
 var next_echo: u64 = 0;
 var last_load: u32 = 0;
 
@@ -35,7 +37,7 @@ comptime {
 }
 
 pub fn main() void {
-    app.boot(&heap, 12 * 1024, measure) catch |err| radio_fatal_error(@errorName(err));
+    app.boot(&heap, 12 * 1024, measure, 1) catch |err| radio_fatal_error(@errorName(err));
     thread.cli.init(platform.node.instance, cli.out.reply);
     while (true) {
         // Command formatting must unwind before the next routing pass.
@@ -53,24 +55,13 @@ fn measure(link: bool) void {
             Probe.init() catch return;
             probe_started = true;
         }
-        if (link and c.netif_is_up(&platform.netif) != 0) {
-            if (!dhcp_running and now >= retry_at) {
-                retry_at = now + 250_000;
-                const result = c.dhcp_start(&platform.netif);
-                dhcp_running = result == c.ERR_OK;
-                if (result == c.ERR_MEM) _ = platform.counters.dhcp_refused.fetchAdd(1, .monotonic);
-            }
-        } else if (dhcp_running) {
-            c.dhcp_stop(&platform.netif);
-            dhcp_running = false;
-            retry_at = 0;
-        }
     }
+    app.dhcp_poll(link);
     const load = Probe.load.load(.acquire);
     const period = @as(u64, load >> 16) * 1000;
     if (load != last_load) next_echo = now;
     last_load = load;
-    if (link and dhcp_running and period != 0 and now >= next_echo and Probe.ready()) {
+    if (link and app.dhcp_ready() and period != 0 and now >= next_echo and Probe.ready()) {
         next_echo = if (now - next_echo < period) next_echo + period else now + period;
         Probe.send(@truncate(load));
     }
@@ -89,7 +80,7 @@ pub fn radio_fatal(cause: thread.FatalCause) noreturn {
 fn radio_fatal_error(reason: []const u8) noreturn {
     std.log.err("border router: {s}", .{reason});
     while (true) {
-        cli.out.send();
+        _ = cli.out.send();
         hal.rtos.sleep(.from_ms(10));
     }
 }
@@ -117,8 +108,10 @@ pub fn router_stats() void {
 
 pub fn router_command(input: []const u8) bool {
     if (std.mem.eql(u8, input, "memory")) {
-        cli.out.print("main stack: {d} of {d} bytes never used\r\nradio heap: {d} of {d} bytes free\r\nDone\r\n> ", .{
-            platform.stack.untouched(), platform.stack.len(), platform.shared_heap.heap.free_heap(), heap.len,
+        const usage = platform.shared_heap.heap.usage();
+        cli.out.print("main stack: {d} of {d} bytes never used\r\nradio heap: {d} of {d} bytes free\r\nradio heap lowest free: {d} bytes\r\nservices heap: {d} of {d} bytes free\r\nservices heap lowest free: {d} bytes\r\nDone\r\n> ", .{
+            platform.stack.untouched(), platform.stack.len(),     platform.shared_heap.heap.free_heap(), heap.len, usage.pool - usage.peak_used,
+            microzig_free_heap(),       microzig_heap_capacity(), microzig_lowest_heap(),
         });
         return true;
     }
@@ -145,7 +138,7 @@ fn execute(command: Control.Command) !void {
         .invalid => unreachable,
         .status => print_router(),
         .start => try app.start(),
-        .stop => app.router.stop(),
+        .stop => app.stop(),
         .wifi => |request| {
             const failure = platform.failure.load(.acquire);
             if (failure != 0) return @errorFromInt(failure);
@@ -191,14 +184,19 @@ fn print_router() void {
     const record = router.backbone_record;
     const table = &router.table;
     const drops = router.drops;
+    const datagrams = router.services.counts;
     Control.print_epochs(cli.out.print, @tagName(router.phase), record.epoch, router.seen_epoch, router.stop_epoch, record.losses, record.reset_loss, router.stop_losses);
-    for (table.entries[0..table.count]) |route| {
+    const shown = @min(table.count, 24);
+    for (table.entries[0..shown]) |route| {
         const prefix: Control.Prefix = .{ .address = route.prefix.address, .length = route.prefix.length };
         cli.out.print("route: {f} {t} preference={d}", .{ prefix, std.meta.activeTag(route.via), route.preference });
         if (route.via == .router) cli.out.print(" via {f}", .{Control.Prefix{ .address = route.via.router, .length = 128 }});
         cli.out.write("\r\n");
     }
+    if (shown < table.count) cli.out.print("routes not shown: {d}\r\n", .{table.count - shown});
     cli.out.print("drop.route_table: {d}\r\n", .{table.dropped});
     inline for (comptime std.meta.fieldNames(@TypeOf(drops))) |name|
         cli.out.print("drop.{s}: {d}\r\n", .{ name, @field(drops, name) });
+    inline for (comptime std.meta.fieldNames(@TypeOf(datagrams))) |name|
+        cli.out.print("datagram.{s}: {d}\r\n", .{ name, @field(datagrams, name) });
 }

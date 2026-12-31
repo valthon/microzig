@@ -25,9 +25,12 @@ comptime {
     _ = platform;
 }
 
-var heap: [101 * 1024]u8 align(16) = undefined;
+const border_agent_vendor = "MicroZig";
+const border_agent_model = "ESP32-C6";
+
+var heap: [88 * 1024]u8 align(16) = undefined;
 pub fn main() void {
-    boot(&heap, 12 * 1024, null) catch |err| halt(@errorName(err));
+    boot(&heap, 12 * 1024, dhcp_poll, 10) catch |err| halt(@errorName(err));
     while (true) {
         _ = process();
         flush_log();
@@ -54,8 +57,8 @@ var output_buffer: [768]u8 = undefined;
 var output_len: usize = 0;
 
 // Keep startup and each processing pass off the permanent main frame.
-pub noinline fn boot(storage: []align(16) u8, stack_len: usize, comptime service: ?fn (bool) void) !void {
-    try platform.setup(storage, stack_len, station_priority, wifi_config, service);
+pub noinline fn boot(storage: []align(16) u8, stack_len: usize, comptime service: ?fn (bool) void, comptime interval_ms: u32) !void {
+    try platform.setup(storage, stack_len, station_priority, wifi_config, service, interval_ms);
     {
         const scope = node.enter();
         defer scope.leave();
@@ -64,17 +67,109 @@ pub noinline fn boot(storage: []align(16) u8, stack_len: usize, comptime service
             .unlock = unlock,
             .now_ms = now_ms,
             .wake = wake,
+            .lan_reset = lan_reset,
+            .transmit_room = transmit_room,
         });
     }
     try start();
     rtos.change_priority(rtos.get_current_task(), thread_priority);
 }
 
+const c = @import("lwip").c;
+extern fn dns_getserver(index: u8) *const c.ip_addr_t;
+extern fn dns_setserver(index: u8, address: *const c.ip_addr_t) void;
+
+const radio_heap_reserve = 12 * 1024;
+
+fn transmit_room(_: ?*anyopaque, payload_bytes: usize) bool {
+    // Include lwIP's pbuf and transport headroom, alignment, and the
+    // shared allocator's malloc prefix, block metadata and rounding.
+    const allocation = payload_bytes + @as(usize, c.PBUF_TRANSPORT) + @sizeOf(c.pbuf) + 64;
+    return platform.shared_heap.heap.free_heap() >= radio_heap_reserve + allocation;
+}
+
+var dhcp_restart = false;
+var retry_at: u64 = 0;
+const Dhcp = @import("thread_router_dhcp.zig");
+var dns_slots: [c.DNS_MAX_SERVERS]Dhcp.Server(c.ip_addr_t, same_dns) = @splat(.{});
+
+// Only DHCP's calls are redirected here and lwIP holds the core lock.
+export fn microzig_router_dhcp_dns(index: u8, address: *const c.ip_addr_t) void {
+    if (index < dns_slots.len and c.ip_data.current_input_netif == &platform.netif)
+        dns_slots[index].bound(dns_getserver(index).*, address.*);
+    dns_setserver(index, address);
+}
+
+fn same_dns(a: *const c.ip_addr_t, b: *const c.ip_addr_t) bool {
+    return a.type == b.type and switch (a.type) {
+        c.IPADDR_TYPE_V4 => a.u_addr.ip4.addr == b.u_addr.ip4.addr,
+        c.IPADDR_TYPE_V6 => std.mem.eql(u32, &a.u_addr.ip6.addr, &b.u_addr.ip6.addr) and a.u_addr.ip6.zone == b.u_addr.ip6.zone,
+        else => true,
+    };
+}
+
+fn dhcp_state() ?u8 {
+    const client = c.netif_dhcp_data(&platform.netif);
+    return if (client != null) client.*.state else null;
+}
+
+export fn microzig_router_dhcp_reset(netif: *c.netif) void {
+    if (netif != &platform.netif) return;
+    for (&dns_slots, 0..) |*slot, i| {
+        if (slot.reset(dns_getserver(@intCast(i)).*)) |address| dns_setserver(@intCast(i), &address);
+    }
+}
+
+fn lan_reset(_: ?*anyopaque, admin_down: bool) void {
+    dhcp_restart = admin_down or Dhcp.running(dhcp_state());
+    clear_lease();
+}
+
+fn clear_lease() void {
+    microzig_router_dhcp_reset(&platform.netif);
+    if (!Dhcp.running(dhcp_state())) return;
+    // Remove the old LAN's address. The station task owns DHCP stop/start.
+    const zero = std.mem.zeroes(c.ip4_addr_t);
+    c.netif_set_addr(&platform.netif, &zero, &zero, &zero);
+}
+
+pub fn dhcp_poll(link: bool) void {
+    c.LOCK_TCPIP_CORE();
+    defer c.UNLOCK_TCPIP_CORE();
+    const action = Dhcp.action(dhcp_state(), c.netif_is_up(&platform.netif) != 0, link, dhcp_restart);
+    dhcp_restart = false;
+    switch (action) {
+        .stop, .restart => {
+            clear_lease();
+            retry_at = 0;
+            c.dhcp_stop(&platform.netif);
+            if (action == .stop) return;
+        },
+        .wait => return,
+        .start => {},
+    }
+    const now = now_us();
+    if (now < retry_at) return;
+    retry_at = now + 250_000;
+    const result = c.dhcp_start(&platform.netif);
+    if (result == c.ERR_MEM) _ = platform.counters.dhcp_refused.fetchAdd(1, .monotonic);
+}
+
+pub fn dhcp_ready() bool {
+    c.LOCK_TCPIP_CORE();
+    defer c.UNLOCK_TCPIP_CORE();
+    return Dhcp.running(dhcp_state());
+}
+
+var retry_start_ms: ?u64 = null;
 var next: u64 = 0;
 pub noinline fn process() bool {
     const now = now_us();
     if (!(work.swap(false, .acquire) or node.wake() or now >= next)) return false;
     next = now + process_interval_us;
+    if (retry_start_ms) |due| {
+        if (now / 1000 >= due) start() catch |err| halt(@errorName(err));
+    }
     node.process();
     const scope = node.enter();
     defer scope.leave();
@@ -89,12 +184,30 @@ pub fn idle() void {
     if (!work.load(.acquire) and !node.wake() and now_us() < next) asm volatile ("wfi");
 }
 
+pub fn stop() void {
+    retry_start_ms = null;
+    router.stop();
+}
+
 pub fn start() !void {
     const scope = node.enter();
     defer scope.leave();
     if (router.phase != .stopped) return error.Busy;
     if (!ot.otDatasetIsCommissioned(node.instance)) try form_network();
-    try router.start();
+    const result = thread.c.otBorderAgentSetMeshCoPServiceBaseName(platform.node.instance, border_agent_vendor ++ " " ++ border_agent_model);
+    if (result != thread.c.OT_ERROR_NONE) return error.BorderAgentName;
+    const vendor_txt = "vn=" ++ border_agent_vendor;
+    const model_txt = "mn=" ++ border_agent_model;
+    const txt = [1]u8{vendor_txt.len} ++ vendor_txt ++ [1]u8{model_txt.len} ++ model_txt;
+    ot.otBorderAgentSetVendorTxtData(node.instance, txt, txt.len);
+    retry_start_ms = null;
+    router.start() catch |err| switch (err) {
+        error.NoBuffers, error.PortInUse => {
+            std.log.warn("router start deferred ({s})", .{@errorName(err)});
+            retry_start_ms = now_ms(null) + 250;
+        },
+        else => return err,
+    };
 }
 
 fn form_network() !void {

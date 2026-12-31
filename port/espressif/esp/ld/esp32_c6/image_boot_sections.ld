@@ -27,6 +27,7 @@ SECTIONS
     . = ALIGN(ALIGNOF(.flash.rodata));
   } > IROM
 
+  /* Coexistence constants */
   .flash.rodata : ALIGN(0x10)
   {
     *(.rodata*)
@@ -51,6 +52,7 @@ SECTIONS
   .flash.text :
   {
     KEEP(*(microzig_flash_start))
+    /* Wi-Fi flash code */
     *(.text*)
     /* ESP-IDF linker_esp_ble_controller.lf: without BT_LE_CTRL_ADV_FAST_TX_EN the
      * controller's advertising fast-path code runs from flash. */

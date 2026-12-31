@@ -10,6 +10,12 @@ pub const Crypto = @import("crypto_hooks.zig").Crypto;
 
 pub const c = @import("c");
 pub const border_router_enabled = options.border_router;
+pub const border_router_services = options.border_router_services;
+
+pub fn current_border_router_context() ?*anyopaque {
+    return routing.current().border_router;
+}
+
 /// Context for the border router's instance-aware platform callbacks.
 pub fn border_router_context(instance: *c.otInstance) *?*anyopaque {
     if (!border_router_enabled) @compileError("build OpenThread with border_router enabled");

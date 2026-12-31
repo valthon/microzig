@@ -11,8 +11,19 @@ const infra = @import("infra.zig");
 const packet = @import("packet.zig");
 const routes = @import("routes.zig");
 const thread_netif = @import("thread_netif.zig");
+const services = @import("services.zig");
 
 comptime {
+    if (!openthread.border_router_services)
+        @compileError("build OpenThread with border_router_services enabled for Thread border routing");
+    if (!enabled(c.LWIP_UDP) or !enabled(c.LWIP_IPV4) or !enabled(c.LWIP_IGMP) or !enabled(c.LWIP_DNS) or
+        !enabled(c.LWIP_NETIF_LOOPBACK) or !enabled(c.LWIP_MULTICAST_TX_OPTIONS) or
+        (@hasDecl(c, "LWIP_MDNS_RESPONDER") and enabled(c.LWIP_MDNS_RESPONDER)) or enabled(c.ARP_QUEUEING) or
+        !enabled(c.CHECKSUM_CHECK_UDP) or !enabled(c.CHECKSUM_GEN_UDP) or
+        c.MEMP_NUM_UDP_PCB < services.reserved_udp_endpoints + services.application_udp_endpoints + 2 + 4 + c.LWIP_DHCP + c.DNS_MAX_SOURCE_PORTS or
+        c.MEMP_NUM_MLD6_GROUP < 2 * c.LWIP_IPV6_NUM_ADDRESSES + 24 + 2 + 4 or c.MEMP_NUM_IGMP_GROUP < 2 or
+        enabled(c.IP_REASSEMBLY) or enabled(c.LWIP_IPV6_REASS) or c.LWIP_LOOPBACK_MAX_PBUFS == 0 or enabled(c.SO_REUSE_RXTOALL))
+        @compileError("lwIP service options must match the Thread border router README");
     if (!@hasDecl(c, "MICROZIG_THREAD_BORDER_ROUTER_HOOKS"))
         @compileError("include LWIP_HOOK_FILENAME from lwipopts.h and include thread_border_router_hooks.h in that hook header");
     if (!enabled(c.LWIP_IPV6) or !enabled(c.LWIP_IPV6_SCOPES) or !enabled(c.LWIP_IPV6_FORWARD) or
@@ -52,6 +63,9 @@ pub const BorderRouter = struct {
         unlock: *const fn (?*anyopaque) void,
         now_ms: *const fn (?*anyopaque) u64,
         wake: *const fn (?*anyopaque) void,
+        // Called with the lwIP core locked, before allocating a backbone unicast.
+        transmit_room: ?*const fn (?*anyopaque, usize) bool = null,
+        lan_reset: ?*const fn (?*anyopaque, bool) void = null,
     };
 
     instance: *ot.otInstance,
@@ -59,6 +73,10 @@ pub const BorderRouter = struct {
     hooks: Hooks,
     phase: Phase = .stopped,
     thread: c.netif = undefined,
+    services: services.Services = .{},
+    // Keep uninitialized packet storage out of the Services initializer.
+    // The C6 linker places its constant copy in RAM.
+    service_payload: [services.payload_capacity]u8 = undefined,
     index: u8,
     raw: [*c]c.raw_pcb = null,
     owned_output: [*c]c.pbuf = null,
@@ -75,6 +93,7 @@ pub const BorderRouter = struct {
         withdrawal: infra.Advertisement,
     } = .idle,
     detach_started: bool = false,
+    goodbye_deadline_ms: u64 = 0,
     advertise_router: std.atomic.Value(bool) = .init(false),
     detach: enum { pending, existing, complete } = .complete,
     backbone_record: backbone_state.Record = .{},
@@ -82,6 +101,8 @@ pub const BorderRouter = struct {
     stop_epoch: u64 = 0,
     stop_losses: u64 = 0,
     backbone_joined: bool = false,
+    notified: bool = false,
+    notify_at: u64 = 0,
     addresses_due: bool = false,
     groups_due: bool = true,
     groups: [24]?routes.Address = @splat(null),
@@ -104,7 +125,7 @@ pub const BorderRouter = struct {
         }
         if (thread_netif.router_for(null) != null) return error.Busy;
         if (backbone.output_ip6 == null or backbone.hwaddr_len != 6 or
-            backbone.flags & c.NETIF_FLAG_MLD6 == 0) return error.InvalidBackbone;
+            backbone.flags & (c.NETIF_FLAG_MLD6 | c.NETIF_FLAG_IGMP) != (c.NETIF_FLAG_MLD6 | c.NETIF_FLAG_IGMP)) return error.InvalidBackbone;
         self.* = .{ .instance = instance, .backbone = backbone, .hooks = hooks, .index = c.netif_get_index(backbone) };
         if (c.netif_add_noaddr(&self.thread, self, thread_netif.init, c.ip6_input) == null) return error.NoBuffers;
         self.original_output = backbone.output_ip6;
@@ -117,15 +138,17 @@ pub const BorderRouter = struct {
 
     pub fn deinit(self: *BorderRouter) error{Busy}!void {
         if (self.phase != .stopped) return error.Busy;
+        try_disable_mdns(self);
         ot_call(openthread.border_router_context, .{self.instance}).* = null;
         self.lock_core();
         defer self.unlock_core();
+        self.services.finish(self);
         c.netif_remove_ext_callback(&self.status);
         self.backbone.output_ip6 = self.original_output;
         c.netif_remove(&self.thread);
     }
 
-    pub fn start(self: *BorderRouter) error{ Busy, OpenThread, NoBuffers }!void {
+    pub fn start(self: *BorderRouter) error{ Busy, OpenThread, NoBuffers, PortInUse }!void {
         if (self.phase != .stopped or ot_call(ot.otIp6IsEnabled, .{self.instance}) or
             ot_call(ot.otThreadGetDeviceRole, .{self.instance}) != ot.OT_DEVICE_ROLE_DISABLED)
             return error.Busy;
@@ -134,11 +157,18 @@ pub const BorderRouter = struct {
             self.unlock_core();
             return error.NoBuffers;
         }
+        self.services.reserve(self) catch |err| {
+            self.services.finish(self);
+            self.release_backbone_locked();
+            self.unlock_core();
+            return err;
+        };
         self.seen_epoch = self.backbone_record.epoch;
         self.active = true;
         self.unlock_core();
         errdefer {
             self.lock_core();
+            self.services.finish(self);
             self.release_backbone_locked();
             self.unlock_core();
         }
@@ -149,6 +179,12 @@ pub const BorderRouter = struct {
         ot_call(openthread.abi.otIp6SetAddressCallback, .{ self.instance, thread_netif.address_changed, self });
         errdefer self.remove_callbacks();
         try check(ot_call(ot.otSetStateChangedCallback, .{ self.instance, state_changed, self }));
+        ot_call(ot.otSrpServerSetAutoEnableMode, .{ self.instance, true });
+        errdefer ot_call(ot.otSrpServerSetEnabled, .{ self.instance, false });
+        ot_call(ot.otMdnsSetAutoEnableMode, .{ self.instance, true });
+        ot_call(ot.otDnssdUpstreamQuerySetEnabled, .{ self.instance, true });
+        ot_call(ot.otBorderAgentSetEnabled, .{ self.instance, true });
+        errdefer ot_call(ot.otBorderAgentSetEnabled, .{ self.instance, false });
         try check(ot_call(ot.otBorderRoutingSetEnabled, .{ self.instance, true }));
         errdefer rollback(ot_call(ot.otBorderRoutingSetEnabled, .{ self.instance, false }));
         try check(ot_call(ot.otIp6SetEnabled, .{ self.instance, true }));
@@ -159,6 +195,8 @@ pub const BorderRouter = struct {
         }
         try check(ot_call(ot.otThreadSetEnabled, .{ self.instance, true }));
         self.refresh_routes();
+        self.services.restore(self);
+        self.notify_at = 0;
         self.route_deadline_ms = 0;
         self.lock_core();
         self.set_phase(.thread_only);
@@ -186,7 +224,7 @@ pub const BorderRouter = struct {
         self.lock_core();
         const now_ms = self.hooks.now_ms(self.hooks.context);
         if (self.phase != .stopped and !self.backbone_record.open() and self.backbone_record.expired(now_ms))
-            self.clear_lan_locked();
+            self.clear_lan_locked(false);
         const record = self.backbone_record;
         const ready = self.link_local() != null;
         const stop_pending = self.inbox.stop_place != null;
@@ -198,13 +236,16 @@ pub const BorderRouter = struct {
         if (self.phase != .stopped and self.phase != .stopping and !(stop_pending and !stop_valid)) {
             if (record.epoch != self.seen_epoch or (record.open() and !ready)) {
                 try self.close_backbone();
+                self.services.retire_queries(self, .complete);
+                self.lock_core();
                 self.seen_epoch = record.epoch;
+                self.unlock_core();
                 self.set_phase(.thread_only);
                 self.route_due = true;
             }
             if (ready) {
-                try self.open_backbone();
-            } else if (self.backbone_joined) {
+                if (now_ms >= self.notify_at) self.open_backbone(now_ms);
+            } else if (self.notified) {
                 self.set_phase(.grace);
             }
         }
@@ -231,13 +272,19 @@ pub const BorderRouter = struct {
                     self.inbox.release();
                     self.unlock_core();
                 },
-                .stop => try self.begin_stop(),
+                .stop => try self.begin_stop(now_ms),
             }
         }
+        self.services.drain(self);
+        if (self.phase != .stopped and self.phase != .stopping) self.services.reconcile(self, now_ms);
         if (self.phase == .stopping) {
             self.repeat_withdrawal(now_ms);
             if (!self.detach_started) {
                 if (self.scratch == .withdrawal and !self.scratch.withdrawal.started()) return;
+                self.lock_core();
+                const wait_for_goodbye = self.withdrawal_allowed_locked() and now_ms < self.goodbye_deadline_ms;
+                self.unlock_core();
+                if (wait_for_goodbye) return;
                 try self.start_detach();
             }
             const complete = switch (self.detach) {
@@ -266,7 +313,7 @@ pub const BorderRouter = struct {
         self.hooks.unlock(self.hooks.context);
     }
 
-    pub fn link_local(self: *BorderRouter) ?routes.Address {
+    pub fn link_local(self: *const BorderRouter) ?routes.Address {
         if (!self.backbone_record.open()) return null;
         const address = lw.bytes(lw.ip6(&self.backbone.ip6_addr[0]));
         return if (packet.link_local(address) and lw.valid(self.backbone.ip6_addr_state[0])) address else null;
@@ -340,7 +387,8 @@ pub const BorderRouter = struct {
         self.unlock_core();
     }
 
-    fn open_backbone(self: *BorderRouter) !void {
+    fn open_backbone(self: *BorderRouter, now: u64) void {
+        self.notify_at = now +| 250;
         if (!self.backbone_joined) {
             self.lock_core();
             const group = lw.address(infra.all_routers, self.backbone);
@@ -348,16 +396,22 @@ pub const BorderRouter = struct {
             self.unlock_core();
             if (result != c.ERR_OK) return;
             self.backbone_joined = true;
-            try check(ot_call(ot.otPlatInfraIfStateChanged, .{ self.instance, self.index, true }));
         }
+        if (!self.notified) {
+            if (ot_call(ot.otPlatInfraIfStateChanged, .{ self.instance, self.index, true }) != ot.OT_ERROR_NONE) return;
+            self.notified = true;
+        }
+        self.notify_at = 0;
         if (self.phase != .routing) self.route_due = true;
         self.set_phase(.routing);
     }
 
-    fn clear_lan_locked(self: *BorderRouter) void {
+    fn clear_lan_locked(self: *BorderRouter, admin_down: bool) void {
         self.backbone_record.reset();
+        if (self.hooks.lan_reset) |callback| callback(self.hooks.context, admin_down);
         self.table.remove_backbone();
         lw.nd6_cleanup_netif(self.backbone);
+        if (enabled(c.LWIP_ARP)) c.etharp_cleanup_netif(self.backbone);
         for (self.backbone.ip6_addr_valid_life[1..], self.backbone.ip6_addr_state[1..], 1..) |lifetime, state, index| {
             if (lifetime != c.IP6_ADDR_LIFE_STATIC or state == c.IP6_ADDR_INVALID)
                 lw.invalidate_address(self.backbone, index);
@@ -367,8 +421,15 @@ pub const BorderRouter = struct {
     }
 
     fn close_backbone(self: *BorderRouter) !void {
+        self.notify_at = 0;
+        if (self.notified) try check(ot_call(ot.otPlatInfraIfStateChanged, .{ self.instance, self.index, false }));
+        self.notified = false;
+        // A manually enabled listener does not follow infra state in the core.
+        if (ot_call(ot.otMdnsIsEnabled, .{self.instance})) {
+            try_disable_mdns(self);
+            ot_call(ot.otMdnsSetAutoEnableMode, .{ self.instance, true });
+        }
         if (!self.backbone_joined) return;
-        try check(ot_call(ot.otPlatInfraIfStateChanged, .{ self.instance, self.index, false }));
         self.lock_core();
         defer self.unlock_core();
         const group = lw.address(infra.all_routers, self.backbone);
@@ -388,11 +449,15 @@ pub const BorderRouter = struct {
             record.epoch == self.stop_epoch and record.losses == self.stop_losses;
     }
 
-    fn begin_stop(self: *BorderRouter) !void {
+    fn begin_stop(self: *BorderRouter, now_ms: u64) !void {
         if (self.phase == .stopped or self.phase == .stopping) return;
         self.set_phase(.stopping);
+        self.goodbye_deadline_ms = if (self.backbone_joined) now_ms +| 1500 else now_ms;
         self.detach_started = false;
         try check(ot_call(ot.otBorderRoutingSetEnabled, .{ self.instance, false }));
+        ot_call(ot.otSrpServerSetEnabled, .{ self.instance, false });
+        ot_call(ot.otBorderAgentEphemeralKeyStop, .{self.instance});
+        ot_call(ot.otBorderAgentSetEnabled, .{ self.instance, false });
     }
 
     fn repeat_withdrawal(self: *BorderRouter, now_ms: u64) void {
@@ -413,14 +478,15 @@ pub const BorderRouter = struct {
     }
 
     fn start_detach(self: *BorderRouter) !void {
-        self.detach_started = true;
         self.detach = .pending;
+        errdefer self.detach = .complete;
         switch (ot_call(ot.otThreadDetachGracefully, .{ self.instance, detached_callback, self })) {
             ot.OT_ERROR_NONE => {},
             // OpenThread or the application may already have started detaching.
             ot.OT_ERROR_BUSY => self.detach = .existing,
             else => |result| try check(result),
         }
+        self.detach_started = true;
     }
 
     fn detached_callback(context: ?*anyopaque) callconv(.c) void {
@@ -430,9 +496,11 @@ pub const BorderRouter = struct {
 
     fn finish_stop(self: *BorderRouter) !void {
         try self.close_backbone();
+        try_disable_mdns(self);
         self.remove_callbacks();
         try check(ot_call(ot.otThreadSetEnabled, .{ self.instance, false }));
         try check(ot_call(ot.otIp6SetEnabled, .{ self.instance, false }));
+        self.services.retire_queries(self, .stop);
         self.clear_addresses();
         thread_netif.clear_groups(self);
         self.lock_core();
@@ -447,6 +515,7 @@ pub const BorderRouter = struct {
                 self.drops.phase +%= 1;
             }
         }
+        self.services.finish(self);
         self.release_backbone_locked();
         self.set_phase(.stopped);
     }
@@ -494,6 +563,10 @@ pub const BorderRouter = struct {
     }
 };
 
+fn try_disable_mdns(self: *BorderRouter) void {
+    rollback(ot_call(ot.otMdnsSetEnabled, .{ self.instance, false, 0 }));
+}
+
 fn check(result: ot.otError) error{OpenThread}!void {
     if (result != ot.OT_ERROR_NONE) {
         std.log.err("OpenThread returned {d}", .{result});
@@ -507,12 +580,15 @@ fn rollback(result: ot.otError) void {
 
 fn status_changed(netif: [*c]c.netif, reason: c.netif_nsc_reason_t, args: [*c]const c.netif_ext_callback_args_t) callconv(.c) void {
     const self = thread_netif.router_for(netif) orelse return;
-    const changed = c.LWIP_NSC_LINK_CHANGED | c.LWIP_NSC_STATUS_CHANGED | c.LWIP_NSC_IPV6_SET | c.LWIP_NSC_IPV6_ADDR_STATE_CHANGED;
+    const changed = c.LWIP_NSC_LINK_CHANGED | c.LWIP_NSC_STATUS_CHANGED | c.LWIP_NSC_IPV6_SET | c.LWIP_NSC_IPV6_ADDR_STATE_CHANGED | c.LWIP_NSC_IPV4_SETTINGS_CHANGED;
     if (reason & changed == 0) return;
     const admin = if (reason & c.LWIP_NSC_STATUS_CHANGED != 0) args.*.status_changed.state != 0 else null;
     const carrier = if (reason & c.LWIP_NSC_LINK_CHANGED != 0) args.*.link_changed.state != 0 else null;
-    if (self.backbone_record.update(admin, carrier, self.hooks.now_ms(self.hooks.context)) and self.active)
-        self.clear_lan_locked();
+    if (self.backbone_record.update(admin, carrier, self.hooks.now_ms(self.hooks.context))) {
+        if (self.active) {
+            self.clear_lan_locked(admin == false);
+        } else if (self.hooks.lan_reset) |callback| callback(self.hooks.context, admin == false);
+    }
     self.hooks.wake(self.hooks.context);
 }
 

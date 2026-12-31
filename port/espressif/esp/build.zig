@@ -712,23 +712,64 @@ fn uses_boot_layout(target: *const microzig.Target, stock: *const microzig.Targe
 /// Preserve cache-off execution for a C6 or H2 image-boot application opting into
 /// the portable 802.15.4 MAC. Custom scripts must follow the image-boot layout.
 pub fn with_portable_ieee802154(self: Self, target: *const microzig.Target) *const microzig.Target {
-    return self.portable_target(target, false);
+    return self.portable_target(target, null);
 }
 
 /// Use the cache-off layout and archive ABI of portable C6 or H2 coexistence.
 /// The firmware's radio options select the protocols. The H2 supports BLE
 /// together with 802.15.4.
 pub fn with_portable_ieee802154_coex(self: Self, target: *const microzig.Target) *const microzig.Target {
+    return self.with_portable_ieee802154_coex_options(target, .{});
+}
+
+/// Each flag trades Wi-Fi performance or sleep current for free SRAM.
+pub const WifiFlash = struct {
+    power_save: bool = false,
+    receive: bool = false,
+    hot_path: bool = false,
+    extra: bool = false,
+};
+
+pub fn with_portable_ieee802154_coex_options(self: Self, target: *const microzig.Target, flash: WifiFlash) *const microzig.Target {
     if (target != self.chips.esp32_c6 and target != self.boards.seeedstudio.xiao_esp32_c6 and target != self.chips.esp32_h2)
         @panic("IEEE 802.15.4 coexistence requires ESP32-C6 or ESP32-H2 image boot");
-    return self.with_ble_layout(self.portable_target(target, true), .image_boot);
+    if (target == self.chips.esp32_h2 and !std.meta.eql(flash, WifiFlash{}))
+        @panic("the ESP32-H2 has no Wi-Fi code to move");
+    return self.with_ble_layout(self.portable_target(target, flash), .image_boot);
 }
 
 /// The top of the ROM's boot stack: ESP-IDF v6.1.1 soc/esp32h2/include/soc/soc.h
 /// SOC_ROM_STACK_START. The ROM's own data is above it.
 const h2_rom_ram_start = 0x4084_F380;
 
-fn portable_target(_: Self, target: *const microzig.Target, coexistence: bool) *const microzig.Target {
+fn coex_image_script(b: *std.Build, flash: WifiFlash) std.Build.LazyPath {
+    const image = @embedFile("ld/esp32_c6/image_boot_sections.ld");
+    const constants = std.mem.indexOf(u8, image, "/* Coexistence constants */").?;
+    const code = std.mem.indexOf(u8, image, "/* Wi-Fi flash code */").?;
+    const ram = std.mem.indexOf(u8, image, "*( .wifi0iram").?;
+    // ESP-IDF v6.1.1 esp_wifi/linker.lf: either IRAM user keeps a shared section.
+    const script = std.mem.concat(b.allocator, u8, &.{
+        image[0..constants],
+        @embedFile("ld/esp32_c6/ieee802154_coex_strings.ld"),
+        @embedFile("ld/esp32_c6/ieee802154_coex_portable.ld"),
+        image[constants..code],
+        "__wifi_flash_start = .;\n",
+        if (flash.power_save) "*(.wifislpiram .wifislpiram.*)\n" else "",
+        if (flash.receive) "*(.wifirxiram .wifirxiram.*)\n" else "",
+        if (flash.receive and flash.power_save) "*(.wifislprxiram .wifislprxiram.*)\n" else "",
+        if (flash.hot_path) "*(.wifi0iram .wifi0iram.*)\n" else "",
+        if (flash.hot_path and flash.power_save) "*(.wifiorslpiram .wifiorslpiram.*)\n" else "",
+        if (flash.extra) "*(.wifiextrairam .wifiextrairam.*)\n" else "",
+        "__wifi_flash_end = .;\n",
+        image[code..ram],
+        "*(.wifiorslpiram .wifiorslpiram.* .wifiextrairam)\n",
+        image[ram..],
+    }) catch @panic("out of memory");
+    return b.addWriteFiles().add("coex_image.ld", script);
+}
+
+fn portable_target(_: Self, target: *const microzig.Target, flash: ?WifiFlash) *const microzig.Target {
+    const coexistence = flash != null;
     const dep = target.dep;
     var hal = target.hal.?;
     var chip = target.chip;
@@ -819,11 +860,16 @@ fn portable_target(_: Self, target: *const microzig.Target, coexistence: bool) *
                 \\}
                 \\
             ),
-            b.path("ld/esp32_c6/ieee802154_coex_portable.ld"),
-            b.path("ld/esp32_c6/ieee802154_portable_helpers.ld"),
         },
+        // The H2 keeps every vendor string resident. The C6 script places them
+        // between its flash sections, so there the constants belong to it.
+        if (is_h2) &.{b.addWriteFiles().add("ieee802154_coex_constants.ld", "SECTIONS\n{\n" ++
+            @embedFile("ld/esp32_c6/ieee802154_coex_portable.ld") ++
+            // Without Wi-Fi no code moves to flash. An empty range says so to the placement check.
+            "    __wifi_flash_start = .;\n    __wifi_flash_end = .;\n}\n")} else &.{},
+        &.{b.path("ld/esp32_c6/ieee802154_portable_helpers.ld")},
         rom_coexistence,
-        &.{b.path("ld/esp32_c6/image_boot_sections.ld")},
+        &.{if (is_h2) b.path("ld/esp32_c6/image_boot_sections.ld") else coex_image_script(b, flash.?)},
         chip_scripts,
     }) catch @panic("OOM") else if (is_h2) &inputs else inputs[1..]);
     return target.derive(.{
@@ -843,10 +889,15 @@ pub fn paired_ram_fixtures(b: *std.Build, src: std.Build.LazyPath, layout_path: 
     });
     const layout = b.createModule(.{ .root_source_file = layout_path });
     const case_api = b.createModule(.{ .root_source_file = src.path(b, "ble_ram_fixture/case.zig") });
-    for ([_][]const u8{ "wifi_arbitration_flash", "wifi_table_flash", "missing_hci_drop_aliases" }, [_][]const u8{
+    for ([_][]const u8{ "wifi_arbitration_flash", "wifi_table_flash", "missing_hci_drop_aliases", "masked_sleep_call", "masked_vendor_string", "preloaded_vendor_string", "missing_radio_irq", "missing_wifi_bounds" }, [_][]const u8{
         "5 RAM placement failures",
         "vendor table g_wifi_osi_funcs is outside readable RAM data",
         "MissingHciCallback",
+        "reaches moved Wi-Fi code or strings",
+        "reaches moved Wi-Fi code or strings",
+        "reaches moved Wi-Fi code or strings",
+        "MissingEsp154Interrupt",
+        "MissingWifiFlashBounds",
     }) |case, diagnostic| {
         const options = b.addWriteFiles().add("options.zig", b.fmt("pub const case = @import(\"case\").Case.{s};", .{case}));
         const fixture = b.addExecutable(.{

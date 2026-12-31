@@ -108,11 +108,13 @@ fn clock(_: ?*anyopaque) u64 {
     return lwip_sys_now();
 }
 
+const mdns_group: Address = .{ 0xff, 2 } ++ @as([13]u8, @splat(0)) ++ .{0xfb};
+
 const site_group: Address = .{ 0xff, 5 } ++ @as([13]u8, @splat(0)) ++ .{0xed};
 
 const Lan = struct {
     netif: c.netif = undefined,
-    adv: [packet.mtu]u8 = undefined,
+    adv: [1500]u8 = undefined,
     adv_len: usize = 0,
     advertisements: usize = 0,
     advertised_ms: u32 = 0,
@@ -139,15 +141,47 @@ const Lan = struct {
     tx_attempts: usize = 0,
     site_frames: usize = 0,
     refuse_output: bool = false,
+    reject_dns: bool = false,
+    refuse_unicast: bool = false,
+    mdns_ipv4: usize = 0,
+    legacy_answers: usize = 0,
+    mdns_unicast6: usize = 0,
+    contract_sends: usize = 0,
+    contract_source: Address = undefined,
+    admin_resets: usize = 0,
     router_solicitations: usize = 0,
     ns_target: Address = @splat(0),
     dad_solicitations: usize = 0,
     answer_from: ?Address = null,
     answer_prefix: Address = undefined,
     answer_pending: bool = false,
-    rejected_ra: [packet.mtu]u8 = undefined,
+    rejected_ra: [1500]u8 = undefined,
     rejected_ra_len: usize = 0,
     identical_retry: bool = false,
+    mdns_replies: usize = 0,
+    discovery_questions: usize = 0,
+    mdns_meshcop: bool = false,
+    // One bit per family that advertised a positive SRV with the bound port.
+    agent_ports: [2]u16 = .{ 0, 0 },
+    agent_families: [2]u8 = .{ 0, 0 },
+    advertised: [256]bool = @splat(false),
+    mdns_pan: [8]u8 = @splat(0),
+    mdns_service: bool = false,
+    matter_seen: [26][6]bool = @splat(@splat(false)),
+    mdns_fixture_address: bool = false,
+    fixture_key: bool = false,
+    mdns_goodbyes: usize = 0,
+    agent_goodbyes: usize = 0,
+    dns_answers: usize = 0,
+    upstream: [1024]u8 = undefined,
+    upstream_len: usize = 0,
+    upstream_port: u16 = 0,
+    upstream_client: Address = undefined,
+    upstream_server: Address = undefined,
+    udp_hops: u8 = 255,
+    udp_ecn: u2 = 0,
+    udp_wrong_length: bool = false,
+    udp_zero_checksum: bool = false,
 
     fn init(self: *Lan) !void {
         try std.testing.expect(c.netif_add_noaddr(&self.netif, self, init_netif, c.ip6_input) != null);
@@ -198,9 +232,10 @@ const Lan = struct {
         netif.*.hwaddr_len = 6;
         netif.*.hwaddr = .{ 2, 0, 0, 0, 0, 1 };
         netif.*.mtu = 1500;
-        netif.*.flags = c.NETIF_FLAG_MLD6 | c.NETIF_FLAG_ETHERNET;
+        netif.*.flags = (c.NETIF_FLAG_MLD6 | c.NETIF_FLAG_IGMP) | c.NETIF_FLAG_ETHERNET;
         netif.*.ip6_autoconfig_enabled = 1;
         netif.*.output_ip6 = c.ethip6_output;
+        netif.*.output = c.etharp_output;
         netif.*.linkoutput = capture;
         return c.ERR_OK;
     }
@@ -208,13 +243,68 @@ const Lan = struct {
     fn capture(netif: [*c]c.netif, p: [*c]c.pbuf) callconv(.c) c.err_t {
         const self: *Lan = @ptrCast(@alignCast(netif.*.state));
         self.tx_attempts += 1;
+        for (&allocations) |*entry| if (entry.ptr == @as(?*anyopaque, @ptrCast(p))) {
+            entry.handed = true;
+        };
         if (self.refuse_output) return c.ERR_IF;
-        var bytes: [packet.mtu]u8 = undefined;
+        var bytes: [1500]u8 = undefined;
         const len = c.pbuf_copy_partial(p, &bytes, bytes.len, 14);
+        if (len != 0 and bytes[0] >> 4 == 4) {
+            if (len >= 28 and bytes[9] == 17 and std.mem.readInt(u16, bytes[20..22], .big) == 5353) {
+                self.mdns_ipv4 += 1;
+                self.records(bytes[28..len], 1);
+                if (std.mem.readInt(u16, bytes[22..24], .big) == 5454 and std.mem.eql(u8, bytes[16..20], &.{ 192, 0, 2, 9 }) and
+                    bytes[30] & 0x80 != 0 and std.mem.readInt(u16, bytes[32..34], .big) == 1 and std.mem.readInt(u16, bytes[34..36], .big) != 0)
+                    self.legacy_answers += 1;
+            }
+            return c.ERR_OK;
+        }
         const hdr = packet.Header.parse(bytes[0..len]) orelse return c.ERR_VAL;
         if (std.mem.eql(u8, &hdr.destination, &site_group)) self.site_frames += 1;
         if (hdr.next_header == 6 and len >= 60 and bytes[53] & 0x12 == 0x12)
             self.syn_ack = std.mem.readInt(u32, bytes[44..48], .big);
+        if (hdr.next_header == 17 and len >= 48 and std.mem.readInt(u16, bytes[42..44], .big) == udp_contract_send_port) {
+            self.contract_sends += 1;
+            self.contract_source = hdr.source;
+        }
+        if (hdr.next_header == 17 and len >= 60) {
+            const payload = bytes[48..len];
+            const port = std.mem.readInt(u16, bytes[42..44], .big);
+            if (port == 5353 and payload[2] & 0x80 == 0 and std.mem.indexOf(u8, payload, "\x05_test") != null)
+                self.discovery_questions += 1;
+            if (port == 5353 and hdr.destination[0] != 0xff) self.mdns_unicast6 += 1;
+            if (port == 45999 and payload[2] & 0x80 != 0 and std.mem.eql(u8, payload[0..2], query_wire[0..2])) self.dns_answers += 1;
+            if (port == 53 and self.reject_dns) return c.ERR_IF;
+            if (port == 53 and payload.len <= self.upstream.len) {
+                self.upstream_len = payload.len;
+                self.upstream_port = std.mem.readInt(u16, bytes[40..42], .big);
+                self.upstream_client = hdr.source;
+                self.upstream_server = hdr.destination;
+                @memcpy(self.upstream[0..payload.len], payload);
+            }
+            if (std.mem.readInt(u16, bytes[40..42], .big) == 5353 and payload[2] & 0x80 != 0) {
+                self.mdns_replies += 1;
+                var offset: usize = 0;
+                while (std.mem.indexOfPos(u8, payload, offset, "12345678901234")) |pos| {
+                    offset = pos + 14;
+                    if (pos < 3 or payload[pos - 3] != 16) continue;
+                    const host = payload[pos - 2] -% 'a';
+                    const service = payload[pos - 1] -% '0';
+                    if (host < 26 and service < 6) self.matter_seen[host][service] = true;
+                }
+                if (std.mem.indexOf(u8, payload, &lan_source) != null) self.mdns_fixture_address = true;
+                self.records(payload, 2);
+                if (std.mem.indexOf(u8, payload, "\x08_meshcop") != null) if (std.mem.indexOf(u8, payload, "\x0bxp=")) |txt| {
+                    if (txt + 12 <= payload.len) {
+                        self.mdns_meshcop = true;
+                        self.mdns_pan = payload[txt + 4 ..][0..8].*;
+                    }
+                };
+                if (std.mem.indexOf(u8, payload, "MeshFixture") != null) {
+                    self.mdns_service = true;
+                }
+            }
+        }
         if (hdr.next_header != 58 or len < 48) return c.ERR_OK;
         switch (bytes[40]) {
             134 => {
@@ -259,6 +349,63 @@ const Lan = struct {
         return c.ERR_OK;
     }
 
+    fn udp(self: *Lan, source: Address, destination: Address, source_port: u16, destination_port: u16, data: []const u8) !void {
+        var bytes: [1500 - 40]u8 = undefined;
+        const segment = bytes[0 .. 8 + data.len];
+        std.mem.writeInt(u16, segment[0..2], source_port, .big);
+        std.mem.writeInt(u16, segment[2..4], destination_port, .big);
+        std.mem.writeInt(u16, segment[4..6], @intCast(segment.len + @intFromBool(self.udp_wrong_length)), .big);
+        segment[6..8].* = .{ 0, 0 };
+        @memcpy(segment[8..], data);
+        const checksum = infra.transport_checksum(source, destination, segment, 17);
+        if (!self.udp_zero_checksum) std.mem.writeInt(u16, segment[6..8], if (checksum == 0) 0xffff else checksum, .big);
+        try self.inject(source, destination, 17, self.udp_hops, segment);
+    }
+
+    fn records(self: *Lan, payload: []const u8, family: u8) void {
+        if (payload.len < 12 or payload[2] & 0x80 == 0) return;
+        var pos: usize = 12;
+        for (0..4) |section| {
+            const count = std.mem.readInt(u16, payload[4 + 2 * section ..][0..2], .big);
+            for (0..count) |_| {
+                while (pos < payload.len) {
+                    const label = payload[pos];
+                    pos += 1;
+                    if (label == 0) break;
+                    if (label >= 192) {
+                        pos += 1;
+                        break;
+                    }
+                    pos += label;
+                }
+                if (section == 0) {
+                    pos += 4;
+                    continue;
+                }
+                if (pos + 10 > payload.len) return;
+                const kind = std.mem.readInt(u16, payload[pos..][0..2], .big);
+                const ttl = std.mem.readInt(u32, payload[pos + 4 ..][0..4], .big);
+                const len = std.mem.readInt(u16, payload[pos + 8 ..][0..2], .big);
+                pos += 10;
+                if (pos + len > payload.len) return;
+                const data = payload[pos..][0..len];
+                pos += len;
+                if (ttl == 0) {
+                    if (section == 1 and std.mem.indexOf(u8, payload, "MeshFixture") != null) self.mdns_goodbyes += 1;
+                    if (section == 1 and std.mem.indexOf(u8, payload, "\x08_meshcop") != null) self.agent_goodbyes += 1;
+                    continue;
+                }
+                if (kind == 25 and std.mem.indexOf(u8, payload, "MeshFixture") != null) self.fixture_key = true;
+                if (kind == 28 and len == 16 and std.mem.eql(u8, data[0..15], lan_source[0..15])) self.advertised[data[15]] = true;
+                if (kind != 33 or len < 6) continue;
+                const port = std.mem.readInt(u16, data[4..6], .big);
+                for (self.agent_ports, [_][]const u8{ "\x08_meshcop", "\x0a_meshcop-e" }, 0..) |expected, name, i| {
+                    if (port == expected and std.mem.indexOf(u8, payload, name) != null) self.agent_families[i] |= family;
+                }
+            }
+        }
+    }
+
     fn input(self: *Lan, source: Address, dest: Address, protocol: u8, hop_limit: u8, payload: []u8) !void {
         if (protocol == 58) {
             payload[2..4].* = .{ 0, 0 };
@@ -273,6 +420,7 @@ const Lan = struct {
         hdr[1] = self.traffic_class << 4;
         std.mem.writeInt(u16, hdr[4..6], @intCast(payload.len), .big);
         hdr[6] = protocol;
+        if (protocol == 17) hdr[1] = @as(u8, self.udp_ecn) << 4;
         hdr[7] = hop_limit;
         hdr[8..24].* = source;
         hdr[24..40].* = dest;
@@ -285,6 +433,59 @@ const Lan = struct {
             return error.CopyFailed;
         }
         _ = c.ip6_input(p, &self.netif);
+    }
+
+    fn transmit_room(context: ?*anyopaque, _: usize) bool {
+        const self: *Lan = @ptrCast(@alignCast(context.?));
+        return !self.refuse_unicast;
+    }
+
+    fn ipv4(self: *Lan) void {
+        const address: c.ip4_addr_t = .{ .addr = @bitCast([4]u8{ 192, 0, 2, 1 }) };
+        const mask: c.ip4_addr_t = .{ .addr = @bitCast([4]u8{ 255, 255, 255, 0 }) };
+        c.netif_set_addr(&self.netif, &address, &mask, &std.mem.zeroes(c.ip4_addr_t));
+    }
+
+    fn arp_reply(self: *Lan) !void {
+        const wire = [28]u8{
+            0,   1, 8, 0, 6, 4, 0,   2,
+            2,   0, 0, 0, 0, 9, 192, 0,
+            2,   9, 2, 0, 0, 0, 0,   1,
+            192, 0, 2, 1,
+        };
+        const p = c.pbuf_alloc(c.PBUF_RAW, wire.len, c.PBUF_POOL) orelse return error.NoPbuf;
+        if (c.pbuf_take(p, &wire, wire.len) != c.ERR_OK) {
+            _ = c.pbuf_free(p);
+            return error.CopyFailed;
+        }
+        c.etharp_input(p, &self.netif);
+    }
+
+    fn mdns_input_v4(self: *Lan, source_port: u16, question: []const u8) !void {
+        var wire: [128]u8 = @splat(0);
+        const len: u16 = @intCast(28 + question.len);
+        wire[0] = 0x45;
+        std.mem.writeInt(u16, wire[2..4], len, .big);
+        wire[8] = 255;
+        wire[9] = 17;
+        wire[12..16].* = .{ 192, 0, 2, 9 };
+        wire[16..20].* = .{ 224, 0, 0, 251 };
+        wire[10..12].* = @bitCast(c.inet_chksum(&wire, 20));
+        std.mem.writeInt(u16, wire[20..22], source_port, .big);
+        std.mem.writeInt(u16, wire[22..24], 5353, .big);
+        std.mem.writeInt(u16, wire[24..26], len - 20, .big);
+        @memcpy(wire[28..len], question);
+        const p = c.pbuf_alloc(c.PBUF_RAW, len, c.PBUF_POOL) orelse return error.NoPbuf;
+        if (c.pbuf_take(p, &wire, len) != c.ERR_OK) {
+            _ = c.pbuf_free(p);
+            return error.CopyFailed;
+        }
+        _ = c.ip4_input(p, &self.netif);
+    }
+
+    fn lan_reset(context: ?*anyopaque, admin_down: bool) void {
+        const self: *Lan = @ptrCast(@alignCast(context.?));
+        if (admin_down) self.admin_resets += 1;
     }
 
     fn lock(context: ?*anyopaque) void {
@@ -332,7 +533,6 @@ const Lan = struct {
     }
 
     fn try_output(self: *Lan, thread: ?*c.netif, dest_address: Address) !c.err_t {
-        const lw = @import("lw.zig");
         const p = c.pbuf_alloc(c.PBUF_IP, 8, c.PBUF_POOL);
         if (p == null) return error.NoPbuf;
         defer _ = c.pbuf_free(p);
@@ -425,6 +625,14 @@ const Lan = struct {
     }
 };
 
+var lwip_initialized = false;
+
+fn init_lwip() void {
+    if (lwip_initialized) return;
+    c.lwip_init();
+    lwip_initialized = true;
+}
+
 const Network = struct {
     medium: sim.Medium,
     br: Device = .{},
@@ -453,6 +661,7 @@ const Network = struct {
         const clock_offset = now_ms -| self.medium.now_us / 1000;
         while (true) {
             now_ms = @intCast(clock_offset + self.medium.now_us / 1000);
+            c.netif_poll_all();
             c.sys_check_timeouts();
             {
                 const scope = self.br.node.enter();
@@ -491,7 +700,7 @@ test "scripted LAN routes IPv6 to a simulated Thread peer and sees the stop adve
     defer network.br.deinit();
     try network.peer.init(&network.medium, 2);
     defer network.peer.deinit();
-    c.lwip_init();
+    init_lwip();
     try network.lan.init();
     defer c.netif_remove(&network.lan.netif);
     const br_instance = network.br.node.instance;
@@ -806,7 +1015,6 @@ test "scripted LAN routes IPv6 to a simulated Thread peer and sees the stop adve
 
     // Closed input cannot install a new LAN. After the carrier comes up,
     // the callback has already reset the old LAN and both hooks are safe.
-    const lw = @import("lw.zig");
     const old_lan: Address = .{ 0xfd, 0x73 } ++ @as([14]u8, @splat(0));
     const new_lan: Address = .{ 0xfd, 0x74 } ++ @as([14]u8, @splat(0));
     const new_router: Address = .{ 0xfe, 0x80 } ++ @as([13]u8, @splat(0)) ++ .{10};
@@ -919,11 +1127,14 @@ test "scripted LAN routes IPv6 to a simulated Thread peer and sees the stop adve
         }
         if (round == 0) {
             var pool: [c.PBUF_POOL_SIZE][*c]c.pbuf = @splat(null);
-            for (&pool) |*entry| entry.* = c.pbuf_alloc(c.PBUF_RAW, 1, c.PBUF_POOL);
-            try network.process_at(now_ms);
-            try std.testing.expect(network.border.scratch == .withdrawal);
-            for (pool) |entry| {
-                if (entry != null) _ = c.pbuf_free(entry);
+            {
+                for (&pool) |*entry| entry.* = c.pbuf_alloc(c.PBUF_RAW, 1, c.PBUF_POOL);
+                defer for (pool) |entry| {
+                    if (entry != null) _ = c.pbuf_free(entry);
+                };
+                try network.process_at(now_ms);
+                try std.testing.expect(network.border.scratch == .withdrawal);
+                try std.testing.expect(network.lan.reject_advertisements < 2);
             }
             try network.process_at(now_ms);
             try network.process_at(now_ms + 1);
@@ -972,7 +1183,7 @@ test "scripted LAN routes IPv6 to a simulated Thread peer and sees the stop adve
             c.netif_set_link_up(&network.lan.netif);
             try network.run(2 * second);
             try std.testing.expectEqual(ads_before + 1, network.lan.advertisements);
-        } else try network.run(if (round == 0) 4 * second else 2 * second);
+        } else try network.run(if (round == 0) 4 * second else 3 * second);
         try std.testing.expectEqual(pool_before, c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used);
         try std.testing.expect(nd6_find_route(&offlink_ip) == null);
         if (round == 0) {
@@ -1034,7 +1245,6 @@ fn other_netifs_keep_the_mesh_boundary(mesh_local: Address, dest: Address, netwo
     var management: Lan = .{};
     try std.testing.expect(c.netif_add_noaddr(&management.netif, &management, Lan.init_netif, c.ip6_input) != null);
     defer c.netif_remove(&management.netif);
-    const lw = @import("lw.zig");
     management.netif.ip6_addr[0] = lw.ip6_as_ip(lw.address(.{ 0xfd, 0x71 } ++ @as([13]u8, @splat(0)) ++ .{1}, &management.netif));
     c.netif_ip6_addr_set_state(&management.netif, 0, c.IP6_ADDR_PREFERRED);
     c.netif_set_up(&management.netif);
@@ -1119,7 +1329,6 @@ fn later_fragments_report_mtu(network: *Network, dest: Address) !void {
 
 fn lan_reset_reuses_address_slots(network: *Network) !void {
     const lan = &network.lan.netif;
-    const lw = @import("lw.zig");
     try network.process_at(now_ms);
     const slot = std.mem.indexOfScalar(u8, &lan.ip6_addr_state, c.IP6_ADDR_INVALID) orelse return error.NoAddressSlot;
     try std.testing.expectEqual(@as(u32, 0), lan.ip6_addr_valid_life[slot]);
@@ -1259,7 +1468,7 @@ test "startup LAN moves reset old addresses and MTU at every OpenThread checkpoi
     defer network.br.deinit();
     try network.peer.init(&network.medium, 2);
     defer network.peer.deinit();
-    c.lwip_init();
+    init_lwip();
     try network.lan.init();
     defer c.netif_remove(&network.lan.netif);
     {
@@ -1310,10 +1519,3903 @@ test "startup LAN moves reset old addresses and MTU at every OpenThread checkpoi
         }
         try network.run(100_000);
         network.border.stop();
-        try network.run(2 * second);
+        try network.run(7 * second);
         try std.testing.expectEqual(.stopped, network.border.phase);
     }
     const scope = network.br.node.enter();
     defer scope.leave();
     try network.border.deinit();
+}
+
+const service_question = "\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" ++
+    "\x08_fixture\x04_udp\x05local\x00\x00\x0c\x00\x01";
+
+test "services discovery across outages" {
+    var network: Network = .{ .medium = .init(std.testing.allocator, 3) };
+    defer network.medium.deinit();
+    try network.br.init(&network.medium, 1);
+    defer network.br.deinit();
+    try network.peer.init(&network.medium, 2);
+    defer network.peer.deinit();
+    init_lwip();
+    try network.lan.init();
+    defer c.netif_remove(&network.lan.netif);
+    const br = network.br.node.instance;
+    const peer = network.peer.node.instance;
+    var dataset: abi.OperationalDataset = undefined;
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        try ok(abi.otDatasetCreateNewNetwork(br, &dataset));
+        try ok(abi.otDatasetSetActive(br, &dataset));
+        try network.border.init(br, &network.lan.netif, .{
+            .context = &network.lan,
+            .lock = Lan.lock,
+            .unlock = Lan.unlock,
+            .now_ms = clock,
+            .wake = Lan.wake,
+            .lan_reset = Lan.lan_reset,
+            .transmit_room = Lan.transmit_room,
+        });
+        try network.border.start();
+    }
+    const pool_start = pool_used();
+    defer trace(&network, "discovery across outages", pool_start);
+    const blocker = c.udp_new_ip_type(c.IPADDR_TYPE_V4);
+    try std.testing.expect(blocker != null);
+    var any = std.mem.zeroes(c.ip_addr_t);
+    any.type = c.IPADDR_TYPE_V4;
+    try std.testing.expectEqual(@as(c.err_t, c.ERR_OK), c.udp_bind(blocker, &any, 5353));
+    try network.run(second);
+    try std.testing.expect(network.border.services.udp[0].pcb != null);
+    try std.testing.expect(network.border.services.mdns[0].pcb != null);
+    try std.testing.expect(network.border.services.mdns[1].pcb == null);
+    c.udp_remove(blocker);
+    try network.run(second);
+    try std.testing.expect(network.border.services.mdns[1].pcb != null);
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otMdnsSetEnabled(br, false, 0));
+        try std.testing.expect(network.border.services.mdns[0].pcb == null);
+        try ok(ot.otMdnsSetEnabled(br, true, network.border.index));
+        try std.testing.expect(network.border.services.mdns[0].pcb != null);
+        const sent = network.border.services.counts.sent;
+        const message = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+        try ok(ot.otMessageAppend(message, service_question, service_question.len));
+        ot.otPlatMdnsSendMulticast(br, message, network.border.index);
+        try std.testing.expect(network.border.services.counts.sent > sent);
+        ot.otMdnsSetAutoEnableMode(br, true);
+    }
+    try network.run(33 * second);
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        try std.testing.expect(ot.otBorderAgentGetUdpPort(br) != 0);
+    }
+
+    var service: ot.otSrpClientService = std.mem.zeroes(ot.otSrpClientService);
+    service.mName = "_fixture._udp";
+    service.mInstanceName = "MeshFixture";
+    service.mPort = 4321;
+    {
+        const scope = network.peer.node.enter();
+        defer scope.leave();
+        try ok(abi.otDatasetSetActive(peer, &dataset));
+        try ok(ot.otIp6SetEnabled(peer, true));
+        try ok(ot.otThreadSetEnabled(peer, true));
+        try ok(ot.otSrpClientSetHostName(peer, "fixture-host"));
+        try ok(ot.otSrpClientEnableAutoHostAddress(peer));
+        ot.otSrpClientEnableAutoStartMode(peer, null, null);
+        try ok(ot.otSrpClientAddService(peer, &service));
+    }
+    try network.run(45 * second);
+    try std.testing.expectEqual(@as(ot.otSrpClientItemState, ot.OT_SRP_CLIENT_ITEM_STATE_REGISTERED), service.mState);
+    try std.testing.expect(network.lan.mdns_meshcop);
+    try std.testing.expectEqual(dataset.mExtendedPanId.m8, network.lan.mdns_pan);
+    network.lan.mdns_service = false;
+    try network.lan.udp(lan_link, mdns_group, 5353, 5353, service_question);
+    try network.run(second);
+    try std.testing.expect(network.lan.mdns_service);
+
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        var unresolved = lan_link;
+        unresolved[15] += 77;
+        const before = c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used;
+        const sent = network.border.services.counts.sent;
+        const message = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+        try ok(ot.otMessageAppend(message, service_question, service_question.len));
+        ot.otPlatMdnsSendUnicast(br, message, &.{
+            .mAddress = .{ .mFields = .{ .m8 = unresolved } },
+            .mInfraIfIndex = network.border.index,
+            .mPort = 5353,
+        });
+        try std.testing.expectEqual(sent + 1, network.border.services.counts.sent);
+        try std.testing.expectEqual(before, c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used);
+    }
+
+    const counts = network.border.services.counts;
+    const pool = c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used;
+    const routing_count = network.border.inbox.count;
+    network.lan.udp_zero_checksum = true;
+    try network.lan.udp(lan_link, mdns_group, 5353, 5353, service_question);
+    network.lan.udp_zero_checksum = false;
+    try std.testing.expect(network.border.services.count == 0);
+    const off_link: Address = .{ 0x20, 1, 0x0d, 0xb8, 0xaa } ++ @as([11]u8, @splat(0));
+    try network.lan.udp(off_link, mdns_group, 5353, 5353, service_question);
+    try network.lan.udp(lan_link, mdns_group, 5353, 5353, service_question[0..11]);
+    network.lan.udp_wrong_length = true;
+    try network.lan.udp(lan_link, mdns_group, 5353, 5353, service_question);
+    network.lan.udp_wrong_length = false;
+    try network.lan.udp(lan_link, mdns_group, 5353, 5353, &(@as([1250]u8, @splat(0))));
+    for (0..32) |_| try network.lan.udp(lan_link, mdns_group, 5353, 5353, service_question);
+    try std.testing.expectEqual(counts.off_link + 1, network.border.services.counts.off_link);
+    try std.testing.expectEqual(counts.invalid + 3, network.border.services.counts.invalid);
+    try std.testing.expectEqual(counts.oversized + 1, network.border.services.counts.oversized);
+    try std.testing.expectEqual(counts.full + 22, network.border.services.counts.full);
+    try std.testing.expect(network.border.services.count != 0);
+    try std.testing.expectEqual(pool, c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used);
+    try std.testing.expectEqual(routing_count, network.border.inbox.count);
+    try network.run(second);
+
+    const generation = network.border.services.mdns[0].generation;
+    c.netif_set_link_down(&network.lan.netif);
+    try network.run(9_999_000);
+    try std.testing.expectEqual(.grace, network.border.phase);
+    c.netif_set_link_up(&network.lan.netif);
+    try network.run(second);
+    try std.testing.expectEqual(generation, network.border.services.mdns[0].generation);
+    try std.testing.expectEqual(.routing, network.border.phase);
+    try check_discovery_returns(&network);
+
+    c.netif_set_link_down(&network.lan.netif);
+    try network.run(10 * second);
+    try std.testing.expectEqual(.thread_only, network.border.phase);
+    try std.testing.expect(network.border.services.mdns[0].pcb == null);
+    c.netif_set_link_up(&network.lan.netif);
+    try network.run(15 * second);
+    try std.testing.expectEqual(.routing, network.border.phase);
+    try std.testing.expect(network.border.services.mdns[0].generation != generation);
+    try network.run(35 * second);
+    try check_discovery_returns(&network);
+    {
+        var other: Lan = .{};
+        try std.testing.expect(c.netif_add_noaddr(&other.netif, &other, Lan.init_netif, c.ip6_input) != null);
+        defer c.netif_remove(&other.netif);
+        c.netif_set_up(&other.netif);
+        c.netif_set_link_up(&other.netif);
+        const destination = @import("lw.zig").address(lan_source, &other.netif);
+        var slot: i8 = 0;
+        try std.testing.expectEqual(@as(c.err_t, c.ERR_OK), c.netif_add_ip6_address(&other.netif, &destination, &slot));
+        c.netif_ip6_addr_set_state(&other.netif, slot, c.IP6_ADDR_PREFERRED);
+        const foreign = network.border.services.counts.foreign_netif;
+        try other.udp(lan_link, lan_source, 12345, 53, service_question);
+        try std.testing.expectEqual(foreign + 1, network.border.services.counts.foreign_netif);
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        var socket: ot.otUdpSocket = std.mem.zeroes(ot.otUdpSocket);
+        try ok(ot.otUdpOpen(br, &socket, null, null));
+        defer ok(ot.otUdpClose(br, &socket)) catch @panic("close fixture socket");
+        try ok(ot.otUdpBind(br, &socket, &std.mem.zeroes(ot.otSockAddr), ot.OT_NETIF_UNSPECIFIED));
+        const message = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+        const info: abi.MessageInfo = .{
+            .mSockAddr = .{ .mFields = .{ .m8 = lan_source } },
+            .mPeerAddr = .{ .mFields = .{ .m8 = network.peer.mesh_local() } },
+            .mSockPort = 0,
+            .mPeerPort = 12345,
+            .mHopLimit = 0,
+        };
+        const result = abi.otUdpSend(br, &socket, message, &info);
+        if (result != ot.OT_ERROR_NONE) ot.otMessageFree(message);
+        try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_DROP), result);
+        try std.testing.expectEqual(foreign + 2, network.border.services.counts.foreign_netif);
+    }
+
+    var surviving_count: usize = 0;
+    var surviving_socket = std.mem.zeroes(ot.otUdpSocket);
+    defer {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        ok(ot.otUdpClose(br, &surviving_socket)) catch unreachable;
+    }
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        ot.otBorderAgentSetEnabled(br, false);
+        ot.otBorderAgentSetEnabled(br, true);
+        const previous_port = ot.otBorderAgentGetUdpPort(br);
+        try std.testing.expect(previous_port >= 49152 and previous_port < 65535);
+        ot.otBorderAgentSetEnabled(br, false);
+        const occupied_port = previous_port + 1;
+        const occupied = c.udp_new_ip_type(c.IPADDR_TYPE_V6);
+        try std.testing.expect(occupied != null);
+        defer c.udp_remove(occupied);
+        var any_v6 = std.mem.zeroes(c.ip_addr_t);
+        any_v6.type = c.IPADDR_TYPE_V6;
+        try std.testing.expectEqual(@as(c.err_t, c.ERR_OK), c.udp_bind(occupied, &any_v6, occupied_port));
+        ot.otBorderAgentSetEnabled(br, true);
+        try std.testing.expectEqual(occupied_port + 1, ot.otBorderAgentGetUdpPort(br));
+        var address = std.mem.zeroes(ot.otSockAddr);
+        address.mPort = 16510;
+        try ok(ot.otUdpOpen(br, &surviving_socket, count_udp, &surviving_count));
+        try ok(ot.otUdpBind(br, &surviving_socket, &address, ot.OT_NETIF_BACKBONE));
+        const remote: ot.otSockAddr = .{ .mAddress = .{ .mFields = .{ .m8 = lan_link } }, .mPort = 16511 };
+        try ok(ot.otUdpConnect(br, &surviving_socket, &remote));
+    }
+
+    const config: ot.otDnsQueryConfig = .{
+        .mServerSockAddr = .{ .mAddress = .{ .mFields = .{ .m8 = network.br.mesh_local() } }, .mPort = 53 },
+        .mResponseTimeout = 8000,
+        .mMaxTxAttempts = 1,
+        .mRecursionFlag = ot.OT_DNS_FLAG_RECURSION_DESIRED,
+        .mServiceMode = ot.OT_DNS_SERVICE_MODE_SRV,
+        .mNat64Mode = 0,
+        .mTransportProto = 0,
+    };
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otMdnsSetEnabled(br, false, 0));
+        const wrong_index = @as(u32, network.border.index) + 100;
+        try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_INVALID_ARGS), ot.otMdnsSetEnabled(br, true, wrong_index));
+        try std.testing.expect(!ot.otMdnsIsEnabled(br));
+        try std.testing.expect(!network.border.services.mdns_wanted);
+        try ok(ot.otMdnsSetEnabled(br, true, network.border.index));
+    }
+    try network.run(3 * second);
+    try discover_lan(&network, &config);
+    const prior = network.border.backbone_record.epoch;
+    c.netif_set_down(&network.lan.netif);
+    c.netif_set_up(&network.lan.netif);
+    try network.run(35 * second);
+    try std.testing.expect(network.border.backbone_record.epoch != prior);
+    try check_discovery_returns(&network);
+    const questions = network.lan.discovery_questions;
+    try discover_lan(&network, &config);
+    try std.testing.expect(network.lan.discovery_questions > questions);
+    var dns: DnsAnswer = .{};
+    try dns.start(&network.peer, &config);
+    try network.run(second);
+    try std.testing.expectEqual(@as(usize, 0), network.lan.upstream_len);
+    try network.run(8 * second);
+    try std.testing.expect(dns.status != null and dns.status != ot.OT_ERROR_NONE);
+    const server = @import("lw.zig").ip6_as_ip(@import("lw.zig").address(lan_link, &network.lan.netif));
+    network.lan.ipv4();
+    try network.run(second);
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        network.lan.refuse_unicast = true;
+        const refused = network.border.services.counts.no_transmit_room;
+        const sent = network.border.services.counts.sent;
+        const message = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+        try ok(ot.otMessageAppend(message, service_question, service_question.len));
+        ot.otPlatMdnsSendUnicast(br, message, &.{
+            .mAddress = .{ .mFields = .{ .m8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 192, 0, 2, 9 } } },
+            .mInfraIfIndex = network.border.index,
+            .mPort = 5353,
+        });
+        try std.testing.expectEqual(refused + 1, network.border.services.counts.no_transmit_room);
+        try std.testing.expectEqual(sent, network.border.services.counts.sent);
+        const v4 = network.lan.mdns_ipv4;
+        const multicast = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+        try ok(ot.otMessageAppend(multicast, service_question, service_question.len));
+        ot.otPlatMdnsSendMulticast(br, multicast, network.border.index);
+        try std.testing.expectEqual(v4 + 1, network.lan.mdns_ipv4);
+        const nd = network.lan.advertisements;
+        var advertisement: [16]u8 = @splat(0);
+        advertisement[0] = 134;
+        try ok(infra.transmit(&network.border, mdns_group, &advertisement));
+        try std.testing.expectEqual(nd + 1, network.lan.advertisements);
+        try std.testing.expectEqual(refused + 1, network.border.services.counts.no_transmit_room);
+        network.lan.refuse_unicast = false;
+
+        const unicast = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+        try ok(ot.otMessageAppend(unicast, service_question, service_question.len));
+        const unicast_before = network.lan.mdns_ipv4;
+        ot.otPlatMdnsSendUnicast(br, unicast, &.{
+            .mAddress = .{ .mFields = .{ .m8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 192, 0, 2, 9 } } },
+            .mInfraIfIndex = network.border.index,
+            .mPort = 5353,
+        });
+        try std.testing.expectEqual(unicast_before, network.lan.mdns_ipv4);
+        try network.lan.arp_reply();
+        try std.testing.expectEqual(unicast_before + 1, network.lan.mdns_ipv4);
+    }
+    try network.run(second);
+    const inbound = network.border.services.counts.received;
+    try network.lan.mdns_input_v4(5353, service_question);
+    try network.process_at(now_ms);
+    try std.testing.expectEqual(inbound + 1, network.border.services.counts.received);
+
+    // Off-subnet IPv4 with no gateway gives lwIP's real ERR_RTE every time.
+    const first: c.ip_addr_t = .{ .type = c.IPADDR_TYPE_V4, .u_addr = .{ .ip4 = .{ .addr = @bitCast([4]u8{ 198, 51, 100, 2 }) } } };
+    dns_setserver(0, &first);
+    dns_setserver(1, &server);
+    defer dns_setserver(0, &std.mem.zeroes(c.ip_addr_t));
+    defer dns_setserver(1, &std.mem.zeroes(c.ip_addr_t));
+    _ = try network.lan.solicit_neighbor(lan_link);
+    const failures = network.border.services.counts.send_failed;
+    try dns.start(&network.peer, &config);
+    try network.run(second);
+    try std.testing.expectEqual(@as(usize, 0), network.lan.upstream_len);
+    try std.testing.expect(network.border.services.counts.send_failed >= failures + 2);
+    try network.run(second);
+    try std.testing.expectEqual(lan_link, network.lan.upstream_server);
+    try reply_upstream(&network.lan);
+    try network.run(second);
+    try std.testing.expectEqual(@as(?ot.otError, ot.OT_ERROR_NONE), dns.status);
+    try std.testing.expectEqual(lan_source, dns.address);
+
+    {
+        // With only one resolver, a local send error must leave it eligible.
+        dns_setserver(0, &std.mem.zeroes(c.ip_addr_t));
+        network.lan.upstream_len = 0;
+        network.lan.reject_dns = true;
+        const failed = network.border.services.counts.send_failed;
+        try dns.start(&network.peer, &config);
+        try network.run(300_000);
+        try std.testing.expect(network.border.services.counts.send_failed > failed);
+        try std.testing.expectEqual(@as(usize, 0), network.lan.upstream_len);
+        network.lan.reject_dns = false;
+        try network.run(3 * second);
+        try std.testing.expectEqual(lan_link, network.lan.upstream_server);
+        try std.testing.expect(network.lan.upstream_len > 12);
+        try reply_upstream(&network.lan);
+        try network.run(second);
+        try std.testing.expectEqual(@as(?ot.otError, ot.OT_ERROR_NONE), dns.status);
+        dns_setserver(0, &first);
+    }
+
+    {
+        try dns.start(&network.peer, &config);
+        try network.run(second);
+        try std.testing.expectEqual(@as(usize, 1), open_queries(&network));
+
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        const no_buffer = network.border.services.counts.no_buffer;
+        const failures_before = ot.otDnssdGetCounters(br).*.mUpstreamDnsCounters.mFailures;
+        var held: [256]?*ot.otMessage = @splat(null);
+        defer for (held) |entry| {
+            if (entry) |message| ot.otMessageFree(message);
+        };
+        for (&held) |*entry| {
+            entry.* = ot.otUdpNewMessage(br, null);
+            if (entry.* == null) break;
+        }
+        var reply: [1100]u8 = @splat(0);
+        @memcpy(reply[0..network.lan.upstream_len], network.lan.upstream[0..network.lan.upstream_len]);
+        reply[2] = 0x80;
+        try network.lan.udp(lan_link, network.lan.upstream_client, 53, network.lan.upstream_port, &reply);
+        try network.process_at(now_ms);
+        try std.testing.expectEqual(@as(usize, 0), open_queries(&network));
+        try std.testing.expectEqual(no_buffer + 1, network.border.services.counts.no_buffer);
+        try std.testing.expectEqual(failures_before + 1, ot.otDnssdGetCounters(br).*.mUpstreamDnsCounters.mFailures);
+    }
+    try network.run(8 * second);
+    try std.testing.expect(dns.status != null and dns.status != ot.OT_ERROR_NONE);
+
+    network.lan.upstream_len = 0;
+    _ = try network.lan.solicit_neighbor(lan_link);
+    try dns.start(&network.peer, &config);
+    try network.run(second);
+    try std.testing.expect(network.lan.upstream_len > 12);
+    try std.testing.expectEqual(lan_link, network.lan.upstream_server);
+    try std.testing.expectEqual(@as(usize, 1), open_queries(&network));
+    try network.run(8 * second);
+    try std.testing.expectEqual(@as(usize, 0), open_queries(&network));
+    try std.testing.expect(dns.status != null and dns.status != ot.OT_ERROR_NONE);
+    try dns.start(&network.peer, &config);
+    try network.run(second);
+    try std.testing.expectEqual(@as(usize, 1), open_queries(&network));
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        for (&network.border.services.queries) |*query| {
+            if (query.message == null) continue;
+            ot.otPlatDnsCancelUpstreamQuery(br, query.transaction);
+            break;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), open_queries(&network));
+    try reply_upstream(&network.lan);
+    try network.run(8 * second);
+    try std.testing.expect(dns.status != null and dns.status != ot.OT_ERROR_NONE);
+    network.lan.upstream_len = 0;
+    _ = try network.lan.solicit_neighbor(lan_link);
+    try dns.start(&network.peer, &config);
+    try network.run(second);
+    try std.testing.expectEqual(@as(usize, 1), open_queries(&network));
+    try std.testing.expect(network.lan.upstream_len > 12);
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        ot.otSrpServerSetEnabled(br, true);
+        try std.testing.expect(!ot.otSrpServerIsAutoEnableMode(br));
+        // The CLI can select manual listening without changing the listening index.
+        try ok(ot.otMdnsSetEnabled(br, true, network.border.index));
+    }
+    const goodbyes = network.lan.mdns_goodbyes;
+    network.border.stop();
+    try network.run(1400 * 1000);
+    try std.testing.expectEqual(.stopping, network.border.phase);
+    try std.testing.expect(network.border.services.mdns[0].pcb != null);
+    try std.testing.expect(network.lan.mdns_goodbyes > goodbyes);
+    try std.testing.expectEqual(@as(usize, 1), open_queries(&network));
+    const received = network.border.services.counts.received;
+    try reply_upstream(&network.lan);
+    try network.run(50_000);
+    try std.testing.expectEqual(received, network.border.services.counts.received);
+    try std.testing.expectEqual(@as(?ot.otError, null), dns.status);
+    try network.run(6 * second);
+    try std.testing.expectEqual(.stopped, network.border.phase);
+    try std.testing.expect(network.border.services.mdns[0].pcb == null);
+    try std.testing.expectEqual(@as(usize, 0), open_queries(&network));
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        try network.border.start();
+        try std.testing.expect(ot.otSrpServerIsAutoEnableMode(br));
+    }
+    try network.run(75 * second);
+    var other_peer = lan_link;
+    other_peer[15] +%= 1;
+    try network.lan.udp(other_peer, network.border.link_local().?, 16511, 16510, "x");
+    try network.run(100_000);
+    try std.testing.expectEqual(@as(usize, 0), surviving_count);
+    try network.lan.udp(lan_link, network.border.link_local().?, 16511, 16510, "x");
+    try network.run(100_000);
+    try std.testing.expectEqual(@as(usize, 1), surviving_count);
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otUdpClose(br, &surviving_socket));
+    }
+
+    try check_discovery_returns(&network);
+    network.border.stop();
+    try network.run(7 * second);
+    const scope = network.br.node.enter();
+    defer scope.leave();
+    const resets = network.lan.admin_resets;
+    c.netif_set_down(&network.lan.netif);
+    c.netif_set_up(&network.lan.netif);
+    try std.testing.expectEqual(resets + 1, network.lan.admin_resets);
+    try network.border.deinit();
+}
+
+const udp_contract_port = 16520;
+const udp_contract_send_port = 16521;
+
+fn count_udp(context: ?*anyopaque, _: ?*ot.otMessage, _: ?*const ot.otMessageInfo) callconv(.c) void {
+    const count: *usize = @ptrCast(@alignCast(context.?));
+    count.* += 1;
+}
+
+fn send_mesh_udp(peer: *Device, destination: Address, source_port: u16, port: u16) !void {
+    var bytes: [49]u8 = @splat(0);
+    const source = peer.mesh_local();
+    bytes[0] = 0x60;
+    bytes[4..8].* = .{ 0, 9, 17, 64 };
+    bytes[8..24].* = source;
+    bytes[24..40].* = destination;
+    std.mem.writeInt(u16, bytes[40..42], source_port, .big);
+    std.mem.writeInt(u16, bytes[42..44], port, .big);
+    bytes[44..46].* = .{ 0, 9 };
+    bytes[48] = 'x';
+    std.mem.writeInt(u16, bytes[46..48], infra.transport_checksum(source, destination, bytes[40..], 17), .big);
+    const scope = peer.node.enter();
+    defer scope.leave();
+    const instance = peer.node.instance;
+    const message = ot.otIp6NewMessageFromBuffer(instance, &bytes, bytes.len, null) orelse return error.NoMessage;
+    try ok(ot.otIp6Send(instance, message));
+}
+
+fn platform_udp_contract(network: *Network) !void {
+    const br = network.br.node.instance;
+    const peer = network.peer.node.instance;
+    var peer_socket: ot.otUdpSocket = undefined;
+    var peer_count: usize = 0;
+    {
+        const scope = network.peer.node.enter();
+        defer scope.leave();
+        try ok(ot.otUdpOpen(peer, &peer_socket, count_udp, &peer_count));
+        var local = std.mem.zeroes(ot.otSockAddr);
+        local.mPort = udp_contract_send_port;
+        try ok(ot.otUdpBind(peer, &peer_socket, &local, ot.OT_NETIF_THREAD_INTERNAL));
+    }
+    defer {
+        const scope = network.peer.node.enter();
+        defer scope.leave();
+        ok(ot.otUdpClose(peer, &peer_socket)) catch unreachable;
+    }
+    {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otIp6SubscribeMulticastAddress(br, &.{ .mFields = .{ .m8 = site_group } }));
+    }
+    defer {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        ok(ot.otIp6UnsubscribeMulticastAddress(br, &.{ .mFields = .{ .m8 = site_group } })) catch unreachable;
+    }
+    const cases = [_]struct { netif: ot.otNetifIdentifier, mesh: usize, lan: usize }{
+        .{ .netif = ot.OT_NETIF_THREAD_INTERNAL, .mesh = 1, .lan = 0 },
+        .{ .netif = ot.OT_NETIF_THREAD_HOST, .mesh = 1, .lan = 0 },
+        .{ .netif = ot.OT_NETIF_UNSPECIFIED, .mesh = 1, .lan = 1 },
+        .{ .netif = ot.OT_NETIF_BACKBONE, .mesh = 0, .lan = 1 },
+    };
+    for (cases) |case| {
+        var socket: ot.otUdpSocket = undefined;
+        var received: usize = 0;
+        var local = std.mem.zeroes(ot.otSockAddr);
+        local.mPort = udp_contract_port;
+        {
+            const scope = network.br.node.enter();
+            defer scope.leave();
+            try ok(ot.otUdpOpen(br, &socket, count_udp, &received));
+            try std.testing.expect(socket.mHandle == null);
+            try ok(ot.otUdpBind(br, &socket, &local, case.netif));
+        }
+        defer {
+            const scope = network.br.node.enter();
+            defer scope.leave();
+            ok(ot.otUdpClose(br, &socket)) catch unreachable;
+        }
+        if (case.mesh != 0) {
+            for ([_]bool{ false, true }) |multicast| {
+                for ([_]bool{ false, true }) |loop| {
+                    var info = std.mem.zeroes(abi.MessageInfo);
+                    info.mPeerAddr.mFields.m8 = if (multicast) site_group else network.br.mesh_local();
+                    info.mPeerPort = udp_contract_port;
+                    info.flags.multicast_loop = loop;
+                    try udp_send(&network.br, &socket, info);
+                    try expect_callbacks(0, received);
+                    try network.run(second);
+                    try expect_callbacks(@as(usize, @intFromBool(!multicast or loop)), received);
+                    received = 0;
+                }
+            }
+        }
+        try send_mesh_udp(&network.peer, network.br.mesh_local(), 16511, udp_contract_port);
+        try network.run(second);
+        try expect_callbacks(case.mesh, received);
+        received = 0;
+        try send_mesh_udp(&network.peer, site_group, 16511, udp_contract_port);
+        try network.run(second);
+        try expect_callbacks(case.mesh, received);
+        received = 0;
+        try network.lan.udp(lan_link, network.border.link_local().?, 16511, udp_contract_port, "x");
+        try network.run(second);
+        try expect_callbacks(case.lan, received);
+        for ([_]bool{ false, true }) |host| {
+            const goes_to_lan = case.netif == ot.OT_NETIF_BACKBONE or (case.netif == ot.OT_NETIF_UNSPECIFIED and host);
+            const peer_before = peer_count;
+            const lan_before = network.lan.contract_sends;
+            {
+                const scope = network.br.node.enter();
+                defer scope.leave();
+                const message = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+                try ok(ot.otMessageAppend(message, "x", 1));
+                var info = std.mem.zeroes(abi.MessageInfo);
+                info.mPeerAddr.mFields.m8 = if (goes_to_lan) mdns_group else network.peer.mesh_local();
+                info.mPeerPort = udp_contract_send_port;
+                info.flags.is_host_interface = host;
+                const result = abi.otUdpSend(br, &socket, message, &info);
+                if (result != ot.OT_ERROR_NONE) ot.otMessageFree(message);
+                try ok(result);
+            }
+            try network.run(second);
+            try expect_callbacks(peer_before + @intFromBool(!goes_to_lan), peer_count);
+            try std.testing.expectEqual(lan_before + @intFromBool(goes_to_lan), network.lan.contract_sends);
+        }
+        {
+            const scope = network.br.node.enter();
+            defer scope.leave();
+            try ok(ot.otUdpBind(br, &socket, &local, ot.OT_NETIF_THREAD_INTERNAL));
+            try std.testing.expect(socket.mHandle == null);
+            try ok(ot.otUdpBind(br, &socket, &local, case.netif));
+            try ok(ot.otUdpClose(br, &socket));
+            try std.testing.expect(socket.mHandle == null);
+        }
+    }
+}
+
+fn check_discovery_returns(network: *Network) !void {
+    network.lan.mdns_service = false;
+    network.lan.mdns_meshcop = false;
+    try network.lan.udp(lan_link, mdns_group, 5353, 5353, service_question);
+    try network.run(second);
+    try std.testing.expect(network.lan.mdns_service);
+    try network.lan.udp(lan_link, mdns_group, 5353, 5353, service_question[0..12] ++ "\x08_meshcop\x04_udp\x05local\x00\x00\x0c\x00\x01");
+    try network.run(second);
+    try std.testing.expect(network.lan.mdns_meshcop);
+}
+
+extern fn dns_setserver(index: u8, address: *const c.ip_addr_t) void;
+
+const DnsAnswer = struct {
+    status: ?ot.otError = null,
+    address: Address = undefined,
+
+    fn start(self: *DnsAnswer, peer: *Device, config: *const ot.otDnsQueryConfig) !void {
+        self.status = null;
+        const scope = peer.node.enter();
+        defer scope.leave();
+        try ok(ot.otDnsClientResolveAddress(peer.node.instance, "host.example.net.", received, self, config));
+    }
+
+    fn received(status: ot.otError, response: ?*const ot.otDnsAddressResponse, context: ?*anyopaque) callconv(.c) void {
+        const self: *DnsAnswer = @ptrCast(@alignCast(context.?));
+        self.status = status;
+        if (status != ot.OT_ERROR_NONE) return;
+        var address: ot.otIp6Address = undefined;
+        self.status = ot.otDnsAddressResponseGetAddress(response, 0, &address, null);
+        if (self.status == ot.OT_ERROR_NONE) self.address = address.mFields.m8;
+    }
+};
+
+fn dns_reply(wire: *[128]u8, query: []const u8) ![]const u8 {
+    // The fixture sends a single AAAA question with no additional records.
+    try std.testing.expect(query.len >= 12 and query.len + 28 <= wire.len);
+    @memcpy(wire[0..query.len], query);
+    wire[2..4].* = .{ 0x81, 0x80 };
+    wire[6..8].* = .{ 0, 1 };
+    const answer = "\xc0\x0c\x00\x1c\x00\x01\x00\x00\x00\x3c\x00\x10" ++ lan_source;
+    @memcpy(wire[query.len..][0..answer.len], answer);
+    return wire[0 .. query.len + answer.len];
+}
+
+fn reply_upstream(lan: *Lan) !void {
+    var wire: [128]u8 = undefined;
+    try lan.udp(lan.upstream_server, lan.upstream_client, 53, lan.upstream_port, try dns_reply(&wire, lan.upstream[0..lan.upstream_len]));
+}
+
+fn open_queries(network: *Network) usize {
+    var count: usize = 0;
+    for (&network.border.services.queries) |*query| count += @intFromBool(query.message != null);
+    return count;
+}
+
+const DiscoveryAnswer = struct {
+    found: bool = false,
+    port: u16 = 0,
+    status: ?ot.otError = null,
+
+    fn browse(status: ot.otError, response: ?*const ot.otDnsBrowseResponse, context: ?*anyopaque) callconv(.c) void {
+        const self: *DiscoveryAnswer = @ptrCast(@alignCast(context.?));
+        self.status = status;
+        if (status != ot.OT_ERROR_NONE) return;
+        var label: [64]u8 = undefined;
+        if (ot.otDnsBrowseResponseGetServiceInstance(response, 0, &label, label.len) == ot.OT_ERROR_NONE)
+            self.found = std.mem.eql(u8, std.mem.sliceTo(&label, 0), "LanFixture");
+    }
+
+    fn resolve(status: ot.otError, response: ?*const ot.otDnsServiceResponse, context: ?*anyopaque) callconv(.c) void {
+        if (status != ot.OT_ERROR_NONE) return;
+        const self: *DiscoveryAnswer = @ptrCast(@alignCast(context.?));
+        var info: ot.otDnsServiceInfo = std.mem.zeroes(ot.otDnsServiceInfo);
+        if (ot.otDnsServiceResponseGetServiceInfo(response, &info) == ot.OT_ERROR_NONE)
+            self.port = info.mPort;
+    }
+};
+
+fn discover_lan(network: *Network, config: *const ot.otDnsQueryConfig) !void {
+    const local_type = "\x05_test\x04_udp\x05local\x00";
+    const local_instance = "\x0aLanFixture" ++ local_type;
+    const announcement = "\x00\x00\x84\x00\x00\x00\x00\x04\x00\x00\x00\x00" ++
+        local_type ++ "\x00\x0c\x00\x01\x00\x00\x00\x78\x00" ++ [1]u8{local_instance.len} ++ local_instance ++
+        local_instance ++ "\x00\x21\x80\x01\x00\x00\x00\x78\x00\x11\x00\x00\x00\x00\x10\x92\x03lan\x05local\x00" ++
+        local_instance ++ "\x00\x10\x80\x01\x00\x00\x00\x78\x00\x04\x03x=y" ++
+        "\x03lan\x05local\x00\x00\x1c\x80\x01\x00\x00\x00\x78\x00\x10" ++ lan_source;
+    const name = "_test._udp.default.service.arpa.";
+    var answer: DiscoveryAnswer = .{};
+    const peer = network.peer.node.instance;
+    {
+        const scope = network.peer.node.enter();
+        defer scope.leave();
+        try ok(ot.otDnsClientBrowse(peer, name, DiscoveryAnswer.browse, &answer, config));
+    }
+    try network.run(second);
+    try network.lan.udp(lan_link, mdns_group, 5353, 5353, announcement);
+    try network.run(7 * second);
+    if (!answer.found) {
+        const scope = network.br.node.enter();
+        defer scope.leave();
+        std.debug.print("browse status={any} outbound questions={d} DNS-SD={any} socket counters={any} mesh drops={d}\n", .{
+            answer.status,
+            network.lan.discovery_questions,
+            ot.otDnssdGetCounters(network.br.node.instance).*,
+            network.border.services.counts,
+            network.border.drops.mesh,
+        });
+    }
+    try std.testing.expect(answer.found);
+    {
+        const scope = network.peer.node.enter();
+        defer scope.leave();
+        try ok(ot.otDnsClientResolveService(peer, "LanFixture", name, DiscoveryAnswer.resolve, &answer, config));
+    }
+    try network.run(second);
+    try network.lan.udp(lan_link, mdns_group, 5353, 5353, announcement);
+    try network.run(7 * second);
+    try std.testing.expectEqual(@as(u16, 4242), answer.port);
+}
+
+const Allocation = struct { ptr: ?*anyopaque = null, size: usize = 0, handed: bool = false };
+var allocations: [128]Allocation = @splat(.{});
+var allocated: usize = 0;
+var released: usize = 0;
+var refuse_allocation = false;
+
+export fn fixture_allocate(size: usize) ?*anyopaque {
+    if (refuse_allocation) return null;
+    for (&allocations) |*entry| {
+        if (entry.ptr != null) continue;
+        const ptr = std.c.malloc(size) orelse return null;
+        entry.* = .{ .ptr = ptr, .size = size };
+        allocated += 1;
+        return ptr;
+    }
+    return null;
+}
+
+export fn fixture_calloc(count: usize, size: usize) ?*anyopaque {
+    const ptr = fixture_allocate(count * size) orelse return null;
+    @memset(@as([*]u8, @ptrCast(ptr))[0 .. count * size], 0);
+    return ptr;
+}
+
+export fn fixture_free(ptr: ?*anyopaque) void {
+    if (ptr == null) return;
+    for (&allocations) |*entry| {
+        if (entry.ptr != ptr) continue;
+        entry.* = .{};
+        released += 1;
+        std.c.free(ptr);
+        return;
+    }
+    @panic("unknown lwIP allocation");
+}
+
+fn held_packets() !struct { count: usize = 0, bytes: usize = 0, max: usize = 0 } {
+    var count: usize = 0;
+    var bytes: usize = 0;
+    var max: usize = 0;
+    for (allocations) |entry| {
+        if (entry.size < 1200) continue;
+        const p: *c.pbuf = @ptrCast(@alignCast(entry.ptr.?));
+        try std.testing.expectEqual(1, p.ref);
+        try std.testing.expect(!entry.handed);
+        count += 1;
+        bytes += entry.size;
+        max = @max(max, entry.size);
+    }
+    return .{ .count = count, .bytes = bytes, .max = max };
+}
+
+fn pool_used() usize {
+    return c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used;
+}
+
+fn trace(n: *Network, name: []const u8, initial: usize) void {
+    var generations: [8]u32 = undefined;
+    for (&generations, n.border.services.udp) |*value, endpoint| value.* = endpoint.generation;
+    std.debug.print("{s} ms={d} generations={any} pcbs={d} groups={d} pool={d}->{d}\n", .{
+        name,                                                                                      now_ms,  generations, c.lwip_stats.memp[c.MEMP_UDP_PCB].*.used,
+        c.lwip_stats.memp[c.MEMP_MLD6_GROUP].*.used + c.lwip_stats.memp[c.MEMP_IGMP_GROUP].*.used, initial, pool_used(),
+    });
+}
+
+fn expect_callbacks(expected: usize, actual: usize) !void {
+    std.debug.print("ms={d} callbacks expected={d} actual={d}\n", .{ now_ms, expected, actual });
+    try std.testing.expectEqual(expected, actual);
+}
+
+fn setup(n: *Network) !void {
+    n.* = .{ .medium = .init(std.testing.allocator, 3) };
+    try n.br.init(&n.medium, 1);
+    try n.peer.init(&n.medium, 2);
+    init_lwip();
+    try n.lan.init();
+    n.lan.ipv4();
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    var dataset: abi.OperationalDataset = undefined;
+    const br = n.br.node.instance;
+    try ok(abi.otDatasetCreateNewNetwork(br, &dataset));
+    try ok(abi.otDatasetSetActive(br, &dataset));
+    try n.border.init(br, &n.lan.netif, .{ .context = &n.lan, .lock = Lan.lock, .unlock = Lan.unlock, .now_ms = clock, .wake = Lan.wake, .lan_reset = Lan.lan_reset, .transmit_room = Lan.transmit_room });
+}
+
+fn start_network(n: *Network) !void {
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try n.border.start();
+    }
+    try n.run(second);
+}
+
+fn teardown(n: *Network) void {
+    n.border.stop();
+    n.run(7 * second) catch @panic("stop");
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        n.border.deinit() catch @panic("deinit");
+    }
+    c.etharp_cleanup_netif(&n.lan.netif);
+    c.netif_remove(&n.lan.netif);
+    n.peer.deinit();
+    n.br.deinit();
+    n.medium.deinit();
+}
+
+fn send_unicast(n: *Network, address: Address) !void {
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    const message = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+    try ok(ot.otMessageAppend(message, &@as([1232]u8, @splat(0)), 1232));
+    ot.otPlatMdnsSendUnicast(br, message, &.{ .mAddress = .{ .mFields = .{ .m8 = address } }, .mPort = 5353, .mInfraIfIndex = n.border.index });
+}
+
+fn neighbour(v4: bool, id: u8) Address {
+    var address: Address = if (v4) .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 192, 0, 2, 0 } else lan_link;
+    address[15] = id;
+    return address;
+}
+
+extern fn etharp_tmr() void;
+extern fn nd6_tmr() void;
+
+test "services neighbour retention and release" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "neighbour retention and release", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    const pool = &c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used;
+    const before = pool.*;
+    const baseline = allocated - released;
+    for (10..20) |i| try send_unicast(&n, neighbour(true, @intCast(i)));
+    const arp = try held_packets();
+    try std.testing.expectEqual(10, arp.count);
+    try send_unicast(&n, neighbour(true, 10));
+    for (10..14) |i| try send_unicast(&n, neighbour(false, @intCast(i)));
+    const both = try held_packets();
+    try std.testing.expectEqual(14, both.count);
+    try std.testing.expectEqual(4, c.lwip_stats.memp[c.MEMP_ND6_QUEUE].*.used);
+    const failed = n.border.services.counts.send_failed;
+    try send_unicast(&n, neighbour(false, 15));
+    try std.testing.expectEqual(failed + 1, n.border.services.counts.send_failed);
+    try std.testing.expectEqual(before, pool.*);
+    // blob_osi malloc prefix, TLSF size word, rounding and unsplittable tail.
+    const overhead = both.max - 1232 - c.PBUF_TRANSPORT - @sizeOf(c.pbuf) + 8 + 4 + 7 + 15;
+    try std.testing.expect(overhead <= 64);
+    var nd: [infra.max_payload]u8 = @splat(0);
+    nd[0] = 134;
+    try ok(infra.transmit(&n.border, infra.all_routers, &nd));
+    nd[0] = 136;
+    try ok(infra.transmit(&n.border, neighbour(false, 10), &nd));
+    try std.testing.expectEqual(14, (try held_packets()).count);
+    try std.testing.expectEqual(before, pool.*);
+    const target = neighbour(false, 11);
+    var na: [32]u8 = .{ 136, 0, 0, 0, 0x60, 0, 0, 0 } ++ target ++ .{ 2, 1, 2, 0, 0, 0, 0, 11 };
+    try n.lan.input(target, n.border.link_local().?, 58, 255, &na);
+    const remaining = (try held_packets()).count;
+    try std.testing.expectEqual(13, remaining);
+    try send_unicast(&n, target);
+    try std.testing.expectEqual(remaining, (try held_packets()).count);
+    for (0..10) |_| {
+        etharp_tmr();
+        nd6_tmr();
+    }
+    try std.testing.expectEqual(0, (try held_packets()).count);
+    try std.testing.expectEqual(baseline, allocated - released);
+    std.debug.print("arp_capacity=10 arp_peak={d} arp_retained_bytes={d} nd6_capacity=4 nd6_peak={d} nd6_retained_bytes={d} service_payload_max=1232 actual_allocation_max={d} rx_pool_retained_by_services=0 retained_after_resolution={d} retained_after_expiry=0 allocation_overhead_max={d} admission_allowance=64\n", .{ arp.count, arp.bytes, both.count - arp.count, both.bytes - arp.bytes, both.max, remaining, overhead });
+}
+
+const lw = @import("lw.zig");
+const query_wire = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04host\x07example\x03net\x00\x00\x1c\x00\x01";
+
+fn answer_neighbor(n: *Network, target: Address) !void {
+    var na: [32]u8 = .{ 136, 0, 0, 0, 0x60, 0, 0, 0 } ++ target ++ .{ 2, 1, 2, 0, 0, 0, 0, 11 };
+    try n.lan.input(target, lw.bytes(lw.ip6(&n.lan.netif.ip6_addr[0])), 58, 255, &na);
+}
+
+test "services late neighbour resolution" {
+    for ([_]enum { stopped, restart, reset }{ .stopped, .restart, .reset }) |mode| {
+        var n: Network = undefined;
+        try setup(&n);
+        const pool_start = pool_used();
+        defer trace(&n, "late neighbour resolution", pool_start);
+        defer teardown(&n);
+        try start_network(&n);
+        const server = neighbour(false, 19);
+        dns_setserver(0, &lw.ip6_as_ip(lw.address(server, &n.lan.netif)));
+        defer dns_setserver(0, &std.mem.zeroes(c.ip_addr_t));
+        _ = try n.lan.solicit_neighbor(lan_link);
+        try n.lan.udp(lan_link, n.border.link_local().?, 45999, 53, query_wire);
+        try n.run(100_000);
+        try std.testing.expectEqual(1, open_queries(&n));
+        try send_unicast(&n, neighbour(true, 9));
+        try send_unicast(&n, neighbour(false, 10));
+        try std.testing.expectEqual(2, (try held_packets()).count);
+        try std.testing.expectEqual(2, c.lwip_stats.memp[c.MEMP_ND6_QUEUE].*.used);
+        if (mode == .reset) {
+            c.netif_set_down(&n.lan.netif);
+            c.netif_set_up(&n.lan.netif);
+            try n.process_at(now_ms);
+        } else {
+            n.border.stop();
+            for (0..70) |_| {
+                try n.run(100_000);
+                if (n.border.phase == .stopped) break;
+            }
+            try std.testing.expectEqual(.stopped, n.border.phase);
+            try std.testing.expectEqual(0, c.lwip_stats.memp[c.MEMP_UDP_PCB].*.used);
+            if (mode == .restart) {
+                const scope = n.br.node.enter();
+                defer scope.leave();
+                try n.border.start();
+                try n.border.process();
+            }
+        }
+        try std.testing.expectEqual(0, open_queries(&n));
+        const v4 = n.lan.mdns_ipv4;
+        const v6 = n.lan.mdns_unicast6;
+        try n.lan.arp_reply();
+        try answer_neighbor(&n, neighbour(false, 10));
+        try answer_neighbor(&n, server);
+        try std.testing.expectEqual(v4 + @as(usize, @intFromBool(mode != .reset)), n.lan.mdns_ipv4);
+        try std.testing.expectEqual(v6 + @as(usize, @intFromBool(mode != .reset)), n.lan.mdns_unicast6);
+        try std.testing.expectEqual(mode != .reset, n.lan.upstream_len != 0);
+        if (n.lan.upstream_len != 0) {
+            try reply_upstream(&n.lan);
+            try std.testing.expect(n.border.services.count == 0);
+        }
+        try std.testing.expectEqual(0, (try held_packets()).count);
+        if (mode == .restart) {
+            const old_port = n.lan.upstream_port;
+            var stale = n.lan.upstream;
+            stale[2] |= 0x80;
+            try issue_query(&n);
+            try n.lan.udp(server, n.lan.upstream_client, 53, old_port, stale[0..n.lan.upstream_len]);
+            try n.process_at(now_ms);
+            try std.testing.expectEqual(1, open_queries(&n));
+            try expect_callbacks(0, n.lan.dns_answers);
+            try reply_upstream(&n.lan);
+            try n.process_at(now_ms);
+            try expect_callbacks(1, n.lan.dns_answers);
+        }
+        std.debug.print("late {t} queued_at_stop=3 late_v4={d} late_dns={any} live_queries={d}\n", .{ mode, n.lan.mdns_ipv4 - v4, n.lan.upstream_len != 0, open_queries(&n) });
+    }
+}
+
+extern fn ethernet_input(p: *c.pbuf, netif: *c.netif) c.err_t;
+const Station = struct {
+    queue: [6]*c.pbuf = undefined,
+    count: usize = 0,
+    refused: usize = 0,
+    consumed: usize = 0,
+
+    fn submit(self: *Station, frame: []const u8) !void {
+        if (self.count == self.queue.len) {
+            self.refused += 1;
+            return;
+        }
+        const p = c.pbuf_alloc(c.PBUF_RAW, @intCast(frame.len), c.PBUF_POOL) orelse return error.NoPbuf;
+        errdefer _ = c.pbuf_free(p);
+        try std.testing.expectEqual(c.ERR_OK, c.pbuf_take(p, frame.ptr, @intCast(frame.len)));
+        self.queue[self.count] = p;
+        self.count += 1;
+    }
+
+    fn drain(self: *Station, netif: *c.netif) !void {
+        for (self.queue[0..self.count]) |p| {
+            try std.testing.expectEqual(c.ERR_OK, ethernet_input(p, netif));
+            self.consumed += 1;
+        }
+        self.count = 0;
+    }
+};
+
+fn ethernet_udp(v6: bool, dest: Address, port: u16, payload: []const u8, frame: []u8) []u8 {
+    @memset(frame, 0);
+    frame[0..12].* = .{ 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 };
+    const ip = frame[14..];
+    const offset: usize = if (v6) 40 else 20;
+    const segment = ip[offset..][0 .. payload.len + 8];
+    std.mem.writeInt(u16, segment[0..2], 5353, .big);
+    std.mem.writeInt(u16, segment[2..4], port, .big);
+    std.mem.writeInt(u16, segment[4..6], @intCast(segment.len), .big);
+    @memcpy(segment[8..], payload);
+    if (v6) {
+        frame[12..14].* = .{ 0x86, 0xdd };
+        ip[0] = 0x60;
+        ip[4..6].* = segment[4..6].*;
+        ip[6..8].* = .{ 17, 255 };
+        ip[8..24].* = lan_link;
+        ip[24..40].* = dest;
+        std.mem.writeInt(u16, segment[6..8], infra.transport_checksum(lan_link, dest, segment, 17), .big);
+    } else {
+        frame[12] = 8;
+        ip[0] = 0x45;
+        std.mem.writeInt(u16, ip[2..4], @intCast(offset + segment.len), .big);
+        ip[8..10].* = .{ 255, 17 };
+        ip[12..16].* = .{ 192, 0, 2, 9 };
+        ip[16..20].* = dest[12..16].*;
+        ip[10..12].* = @bitCast(c.inet_chksum(ip.ptr, 20));
+    }
+    return frame[0..@max(60, 14 + offset + segment.len)];
+}
+
+fn learned_station(netif: *c.netif) bool {
+    var mac: [*c]c.eth_addr = null;
+    var found: [*c]const c.ip4_addr_t = null;
+    const ip: c.ip4_addr_t = .{ .addr = @bitCast([4]u8{ 192, 0, 2, 9 }) };
+    _ = c.etharp_find_addr(netif, &ip, &mac, &found);
+    return found != null and found.*.addr == ip.addr;
+}
+
+test "services queued station input" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "queued station input", pool_start);
+    defer teardown(&n);
+    n.lan.netif.flags |= c.NETIF_FLAG_ETHARP;
+    try start_network(&n);
+    const pool = &c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used;
+    const before = pool.*;
+    var station: Station = .{};
+    for ([_]bool{ false, true }) |admin| {
+        var frame: [1514]u8 = undefined;
+        const full: [1232]u8 = @splat(0);
+        try station.submit(&.{ 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9, 8, 6, 0, 1, 8, 0, 6, 4, 0, 2, 2, 0, 0, 0, 0, 9, 192, 0, 2, 9, 2, 0, 0, 0, 0, 1, 192, 0, 2, 1 });
+        try station.submit(ethernet_udp(true, n.border.link_local().?, 53, query_wire, &frame));
+        for (0..5) |i| try station.submit(ethernet_udp(i % 2 == 0, if (i % 2 == 0) mdns_group else neighbour(true, 1), 5353, &full, &frame));
+        const peak = pool.*;
+        try std.testing.expect(peak > before + 6);
+        const received = n.border.services.counts.received;
+        try station.drain(&n.lan.netif);
+        try std.testing.expect(n.border.services.count != 0);
+        try std.testing.expectEqual(before, pool.*);
+        try std.testing.expectEqual(0, n.border.inbox.count);
+        try std.testing.expect(learned_station(&n.lan.netif));
+        if (admin) {
+            c.netif_set_down(&n.lan.netif);
+            c.netif_set_up(&n.lan.netif);
+        } else {
+            c.netif_set_link_down(&n.lan.netif);
+            c.netif_set_link_up(&n.lan.netif);
+        }
+        try n.process_at(now_ms);
+        try std.testing.expectEqual(received, n.border.services.counts.received);
+        try std.testing.expectEqual(0, open_queries(&n));
+        try std.testing.expectEqual(!admin, learned_station(&n.lan.netif));
+        std.debug.print("station submitted={d} consumed={d} refused={d} peak_pool_used={d} pool_after_drain={d} routing_service_entries={d}\n", .{ station.consumed + station.refused, station.consumed, station.refused, peak, pool.*, n.border.inbox.count });
+    }
+}
+
+fn attach_peer(n: *Network) !void {
+    try start_network(n);
+    try join_peer(n);
+}
+
+fn join_peer(n: *Network) !void {
+    try n.run(33 * second);
+    var dataset: abi.OperationalDataset = undefined;
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(abi.otDatasetGetActive(n.br.node.instance, &dataset));
+    }
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        const peer = n.peer.node.instance;
+        try ok(abi.otDatasetSetActive(peer, &dataset));
+        try ok(ot.otIp6SetEnabled(peer, true));
+        try ok(ot.otThreadSetEnabled(peer, true));
+    }
+    try n.run(45 * second);
+    try std.testing.expect(n.peer.omr() != null);
+}
+
+fn udp_send(device: *Device, socket: *ot.otUdpSocket, info: abi.MessageInfo) !void {
+    const scope = device.node.enter();
+    defer scope.leave();
+    const instance = device.node.instance;
+    const message = ot.otUdpNewMessage(instance, null) orelse return error.NoMessage;
+    errdefer ot.otMessageFree(message);
+    try ok(ot.otMessageAppend(message, "x", 1));
+    try ok(abi.otUdpSend(instance, socket, message, &info));
+}
+
+test "services native UDP delivery" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "native UDP delivery", pool_start);
+    defer teardown(&n);
+    try attach_peer(&n);
+    try platform_udp_contract(&n);
+}
+
+const Reply = struct {
+    info: abi.MessageInfo = undefined,
+    calls: usize = 0,
+    fn receive(ctx: ?*anyopaque, _: ?*ot.otMessage, info: ?*const ot.otMessageInfo) callconv(.c) void {
+        const self: *Reply = @ptrCast(@alignCast(ctx.?));
+        self.info = @as(*align(1) const abi.MessageInfo, @ptrCast(info.?)).*;
+        self.calls += 1;
+    }
+};
+
+test "services cross interface address" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "cross interface address", pool_start);
+    defer teardown(&n);
+    try attach_peer(&n);
+    var sockets: [2]ot.otUdpSocket = undefined;
+    var replies: [2]Reply = @splat(.{});
+    const devices = [_]*Device{ &n.br, &n.peer };
+    for (devices, &sockets, &replies, 0..) |d, *s, *r, i| {
+        const scope = d.node.enter();
+        defer scope.leave();
+        try ok(ot.otUdpOpen(d.node.instance, s, Reply.receive, r));
+        var local = std.mem.zeroes(ot.otSockAddr);
+        local.mPort = if (i == 0) udp_contract_port else udp_contract_send_port;
+        try ok(ot.otUdpBind(d.node.instance, s, &local, if (i == 0) ot.OT_NETIF_UNSPECIFIED else ot.OT_NETIF_THREAD_INTERNAL));
+    }
+    defer for (devices, &sockets) |d, *s| {
+        const scope = d.node.enter();
+        defer scope.leave();
+        ok(ot.otUdpClose(d.node.instance, s)) catch unreachable;
+    };
+    const lan = lw.bytes(lw.ip6(&n.lan.netif.ip6_addr[1]));
+    var info = std.mem.zeroes(abi.MessageInfo);
+    info.mPeerAddr.mFields.m8 = lan;
+    info.mSockAddr.mFields.m8 = n.peer.omr().?;
+    info.mPeerPort = udp_contract_port;
+    try udp_send(&n.peer, &sockets[1], info);
+    try n.run(second);
+    try expect_callbacks(1, replies[0].calls);
+    try udp_send(&n.br, &sockets[0], replies[0].info);
+    try n.run(second);
+    try expect_callbacks(1, replies[1].calls);
+    try std.testing.expectEqual(lan, replies[1].info.mPeerAddr.mFields.m8);
+    _ = try n.lan.solicit_neighbor(lan_source);
+    for ([_]u8{ 64, 255 }, 2..) |hops, count| {
+        n.lan.udp_hops = hops;
+        n.lan.udp_ecn = 2;
+        try n.lan.udp(lan_source, n.br.omr().?, udp_contract_send_port, udp_contract_port, "x");
+        try n.run(second);
+        try expect_callbacks(count, replies[0].calls);
+        const received = replies[0].info;
+        try std.testing.expectEqual(hops, received.mHopLimit);
+        try std.testing.expectEqual(2, received.flags.ecn);
+        try std.testing.expect(received.flags.is_host_interface and !received.flags.multicast_loop);
+        try std.testing.expectEqual(lan_source, received.mPeerAddr.mFields.m8);
+        try std.testing.expectEqual(n.br.omr().?, received.mSockAddr.mFields.m8);
+    }
+    const sent = n.lan.contract_sends;
+    try udp_send(&n.br, &sockets[0], replies[0].info);
+    try n.run(second);
+    try std.testing.expectEqual(sent + 1, n.lan.contract_sends);
+    try std.testing.expectEqual(n.br.omr().?, n.lan.contract_source);
+    var other: Lan = .{};
+    try other.init();
+    defer c.netif_remove(&other.netif);
+    try other.udp(lan_source, lan, udp_contract_send_port, udp_contract_port, "foreign");
+    try n.process_at(now_ms);
+    try expect_callbacks(3, replies[0].calls);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    var loop = std.mem.zeroes(abi.MessageInfo);
+    loop.mPeerAddr.mFields.m8 = site_group;
+    loop.mPeerPort = udp_contract_port;
+    loop.mHopLimit = 42;
+    loop.flags = .{ .ecn = 3, .is_host_interface = true, .multicast_loop = true };
+    try ok(ot.otPlatUdpJoinMulticastGroup(&sockets[0], ot.OT_NETIF_BACKBONE, &loop.mPeerAddr));
+    try udp_send(&n.br, &sockets[0], loop);
+    try n.run(second);
+    try expect_callbacks(4, replies[0].calls);
+    const echoed = replies[0].info;
+    try std.testing.expectEqual(loop.mHopLimit, echoed.mHopLimit);
+    try std.testing.expectEqual(loop.flags.ecn, echoed.flags.ecn);
+    try std.testing.expect(echoed.flags.is_host_interface and !echoed.flags.multicast_loop);
+    try std.testing.expectEqual(site_group, echoed.mSockAddr.mFields.m8);
+    try std.testing.expectEqual(lan, echoed.mPeerAddr.mFields.m8);
+}
+
+fn block_port(port: u16) !*c.udp_pcb {
+    const pcb = c.udp_new_ip_type(c.IPADDR_TYPE_V6) orelse return error.NoPcb;
+    errdefer c.udp_remove(pcb);
+    var any = std.mem.zeroes(c.ip_addr_t);
+    any.type = c.IPADDR_TYPE_V6;
+    try std.testing.expectEqual(c.ERR_OK, c.udp_bind(pcb, &any, port));
+    return pcb;
+}
+
+fn expect_listener(n: *Network, port: u16) !void {
+    try std.testing.expect(port != 0);
+    for (&n.border.services.udp) |*entry| {
+        if (entry.pcb != null and entry.pcb.*.local_port == port and entry.pcb.*.recv != null) return;
+    }
+    std.debug.print("missing listener port={d}\n", .{port});
+    return error.MissingListener;
+}
+
+test "services built-in reservations" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "built-in reservations", pool_start);
+    defer teardown(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    const used = &c.lwip_stats.memp[c.MEMP_UDP_PCB].*.used;
+    const baseline = used.*;
+    var held: [c.MEMP_NUM_UDP_PCB][*c]c.udp_pcb = @splat(null);
+    for (0..4) |available| {
+        const taken = held[0 .. held.len - baseline - available];
+        for (taken) |*p| p.* = c.udp_new_ip_type(c.IPADDR_TYPE_V6);
+        defer for (taken) |p| c.udp_remove(p);
+        try std.testing.expectError(error.NoBuffers, n.border.start());
+        try std.testing.expectEqual(.stopped, n.border.phase);
+        try std.testing.expectEqual(held.len - available, used.*);
+    }
+    const conflict = try block_port(53);
+    const result = n.border.start();
+    c.udp_remove(conflict);
+    try std.testing.expectError(error.PortInUse, result);
+    try std.testing.expectEqual(baseline, used.*);
+    try n.run(250_000);
+    for (held[0..3], 49153..) |*p, port| p.* = try block_port(@intCast(port));
+    defer for (held) |p| if (p != null) {
+        c.udp_remove(p);
+    };
+    try n.border.start();
+    try expect_listener(&n, 53);
+    var apps: [4]ot.otUdpSocket = undefined;
+    for (&apps, 0..) |*s, i| {
+        try ok(ot.otUdpOpen(br, s, null, null));
+        var local = std.mem.zeroes(ot.otSockAddr);
+        local.mPort = @intCast(18000 + i);
+        try ok(ot.otUdpBind(br, s, &local, ot.OT_NETIF_BACKBONE));
+    }
+    defer for (&apps) |*s| ok(ot.otUdpClose(br, s)) catch unreachable;
+    var extra: ot.otUdpSocket = undefined;
+    try ok(ot.otUdpOpen(br, &extra, null, null));
+    defer ok(ot.otUdpClose(br, &extra)) catch unreachable;
+    var local = std.mem.zeroes(ot.otSockAddr);
+    local.mPort = 19000;
+    try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_NO_BUFS), ot.otUdpBind(br, &extra, &local, ot.OT_NETIF_BACKBONE));
+    try n.border.process();
+    for (held[3..]) |*p| p.* = c.udp_new_ip_type(c.IPADDR_TYPE_V6);
+    try std.testing.expectEqual(held.len, used.*);
+    try std.testing.expect(ot.otBorderAgentEphemeralKeyStart(br, "fixture123", 60000, 18000) != ot.OT_ERROR_NONE);
+    try std.testing.expectEqual(0, ot.otBorderAgentEphemeralKeyGetUdpPort(br));
+    try std.testing.expectEqual(held.len, used.*);
+    for (0..100) |i| {
+        if (i == 1) try n.run(35 * second);
+        try ok(ot.otBorderAgentEphemeralKeyStart(br, "fixture123", 60000, 0));
+        try expect_listener(&n, ot.otBorderAgentEphemeralKeyGetUdpPort(br));
+        if (i > 0) try expect_listener(&n, ot.otBorderAgentGetUdpPort(br));
+        if (i == 99) {
+            try n.run(5 * second);
+            try check_agents(&n);
+        }
+        ot.otBorderAgentEphemeralKeyStop(br);
+        try std.testing.expectEqual(held.len, used.*);
+    }
+    try ok(ot.otThreadSetEnabled(br, false));
+    try n.run(second);
+    try ok(ot.otThreadSetEnabled(br, true));
+    try n.run(35 * second);
+    try expect_listener(&n, ot.otBorderAgentGetUdpPort(br));
+    try join_peer(&n);
+    try client_routes(&n);
+    std.debug.print("reservation cycles=100 public_available={d} agent={d} dns_sd=53\n", .{ held.len - used.*, ot.otBorderAgentGetUdpPort(br) });
+}
+
+test "services failed binding transitions" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "failed binding transitions", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    var s: ot.otUdpSocket = undefined;
+    var calls: usize = 0;
+    const local: ot.otSockAddr = .{ .mAddress = std.mem.zeroes(ot.otIp6Address), .mPort = 16001 };
+    const peer: ot.otSockAddr = .{ .mAddress = .{ .mFields = .{ .m8 = lan_link } }, .mPort = 16002 };
+    const pcbs = &c.lwip_stats.memp[c.MEMP_UDP_PCB].*.used;
+    const baseline = pcbs.*;
+    const groups = &c.lwip_stats.memp[c.MEMP_MLD6_GROUP].*.used;
+    const initial = groups.*;
+    for (0..5) |i| {
+        try ok(ot.otUdpOpen(br, &s, count_udp, &calls));
+        defer ok(ot.otUdpClose(br, &s)) catch unreachable;
+        try ok(ot.otUdpBind(br, &s, &local, if (i == 1) ot.OT_NETIF_UNSPECIFIED else ot.OT_NETIF_BACKBONE));
+        try ok(ot.otUdpConnect(br, &s, &peer));
+        try n.lan.udp(lan_link, n.border.link_local().?, 16002, 16001, "old");
+        try std.testing.expect(n.border.services.count != 0);
+        switch (i) {
+            0 => try std.testing.expect(ot.otUdpBind(br, &s, &peer, ot.OT_NETIF_THREAD_HOST) != ot.OT_ERROR_NONE),
+            1 => {
+                var occupied = local;
+                occupied.mPort = 53;
+                try std.testing.expect(ot.otUdpBind(br, &s, &occupied, ot.OT_NETIF_UNSPECIFIED) != ot.OT_ERROR_NONE);
+            },
+            2 => {
+                var bad = peer;
+                bad.mAddress.mFields.m8 = neighbour(true, 9);
+                try std.testing.expect(ot.otUdpConnect(br, &s, &bad) != ot.OT_ERROR_NONE);
+            },
+            3 => {
+                try ok(ot.otPlatUdpJoinMulticastGroup(&s, ot.OT_NETIF_BACKBONE, &.{ .mFields = .{ .m8 = site_group } }));
+                try ok(ot.otUdpBind(br, &s, &local, ot.OT_NETIF_THREAD_INTERNAL));
+            },
+            else => {
+                try ok(ot.otUdpClose(br, &s));
+                try ok(ot.otUdpOpen(br, &s, count_udp, &calls));
+                try ok(ot.otUdpBind(br, &s, &local, ot.OT_NETIF_BACKBONE));
+                try n.border.process();
+                try expect_callbacks(i, calls);
+                try ok(ot.otUdpClose(br, &s));
+                try ok(ot.otUdpOpen(br, &s, count_udp, &calls));
+            },
+        }
+        try n.border.process();
+        try expect_callbacks(i, calls);
+        try std.testing.expectEqual(baseline, pcbs.*);
+        try std.testing.expectEqual(initial, groups.*);
+        try n.lan.udp(lan_link, n.border.link_local().?, 16002, 16001, "stale");
+        try n.border.process();
+        try expect_callbacks(i, calls);
+        if (i == 1) {
+            n.border.stop();
+            try n.run(7 * second);
+            try start_network(&n);
+            try std.testing.expect(s.mHandle == null);
+        }
+        try ok(ot.otUdpConnect(br, &s, &peer));
+        try ok(ot.otUdpBind(br, &s, &local, ot.OT_NETIF_BACKBONE));
+        try n.lan.udp(lan_link, n.border.link_local().?, 16002, 16001, "valid");
+        try n.border.process();
+        try expect_callbacks(i + 1, calls);
+    }
+}
+
+test "services native send ownership" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "native send ownership", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    var s: ot.otUdpSocket = undefined;
+    try ok(ot.otUdpOpen(br, &s, null, null));
+    defer ok(ot.otUdpClose(br, &s)) catch unreachable;
+    try ok(ot.otUdpBind(br, &s, &std.mem.zeroes(ot.otSockAddr), ot.OT_NETIF_THREAD_HOST));
+    const free = n.br.free_buffers();
+    for (0..4) |i| {
+        const msg = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+        defer ot.otMessageFree(msg);
+        const data: [1233]u8 = @splat(123);
+        const len: u16 = if (i == 0) 1233 else 20;
+        try ok(ot.otMessageAppend(msg, &data, len));
+        var info = std.mem.zeroes(abi.MessageInfo);
+        info.mPeerAddr.mFields.m8 = n.br.mesh_local();
+        info.mPeerPort = if (i == 1) 5353 else 18005;
+        if (i == 2) info.mSockAddr.mFields.m8 = lan_source;
+        var held: [256]?*ot.otMessage = @splat(null);
+        defer for (held) |item| if (item) |m| ot.otMessageFree(m);
+        if (i == 3) for (&held) |*item| {
+            item.* = ot.otUdpNewMessage(br, null);
+            if (item.* == null) break;
+        };
+        try std.testing.expect(abi.otUdpSend(br, &s, msg, &info) != ot.OT_ERROR_NONE);
+        try std.testing.expectEqual(len, ot.otMessageGetLength(msg));
+        var bytes: [1233]u8 = undefined;
+        try std.testing.expectEqual(len, ot.otMessageRead(msg, 0, &bytes, len));
+        try std.testing.expectEqualSlices(u8, data[0..len], bytes[0..len]);
+    }
+    var info = std.mem.zeroes(abi.MessageInfo);
+    info.mPeerAddr.mFields.m8 = n.br.mesh_local();
+    info.mPeerPort = 18005;
+    try udp_send(&n.br, &s, info);
+    try n.run(100_000);
+    try std.testing.expectEqual(free, n.br.free_buffers());
+}
+
+test "services malformed datagrams" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "malformed datagrams", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    n.lan.netif.flags |= c.NETIF_FLAG_ETHARP;
+    var frame: [1514]u8 = undefined;
+    const pool = &c.lwip_stats.memp[c.MEMP_PBUF_POOL].*.used;
+    const initial = pool.*;
+    for ([_]bool{ false, true }) |v6| {
+        var station: Station = .{};
+        const dest = if (v6) n.border.link_local().? else neighbour(true, 1);
+        const data: [1232]u8 = @splat(0);
+        for (0..5) |i| {
+            const wire = ethernet_udp(v6, dest, 5353, data[0..if (i == 0) @as(usize, 12) else data.len], &frame);
+            const udp = wire[if (v6) @as(usize, 54) else 34..];
+            if (i == 1 or i == 2) udp[5] +%= if (i == 1) @as(u8, 1) else 255;
+            if (i == 3) udp[6..8].* = .{ 0, 0 };
+            if (i == 4) udp[6] ^= 0x20;
+            if (v6 and (i == 1 or i == 2)) {
+                udp[6..8].* = .{ 0, 0 };
+                std.mem.writeInt(u16, udp[6..8], infra.transport_checksum(lan_link, dest, udp, 17), .big);
+            }
+            try station.submit(wire);
+            try station.drain(&n.lan.netif);
+            try std.testing.expectEqual(initial, pool.*);
+            try std.testing.expectEqual(i == 0 or (!v6 and i == 3), n.border.services.count != 0);
+            try n.process_at(now_ms);
+        }
+    }
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    var s: ot.otUdpSocket = undefined;
+    var count: usize = 0;
+    try ok(ot.otUdpOpen(br, &s, count_udp, &count));
+    defer ok(ot.otUdpClose(br, &s)) catch unreachable;
+    try ok(ot.otUdpBind(br, &s, &std.mem.zeroes(ot.otSockAddr), ot.OT_NETIF_BACKBONE));
+    try n.lan.udp(lan_link, n.border.link_local().?, 18100, s.mSockName.mPort, "");
+    try n.border.process();
+    try std.testing.expectEqual(1, count);
+}
+
+fn resolver(address: Address) ot.otDnsQueryConfig {
+    return .{ .mServerSockAddr = .{ .mAddress = .{ .mFields = .{ .m8 = address } }, .mPort = 53 }, .mResponseTimeout = 6000, .mMaxTxAttempts = 1, .mRecursionFlag = ot.OT_DNS_FLAG_RECURSION_DESIRED, .mServiceMode = ot.OT_DNS_SERVICE_MODE_SRV, .mNat64Mode = 0, .mTransportProto = 0 };
+}
+
+test "services scoped peers" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "scoped peers", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    var s: ot.otUdpSocket = undefined;
+    var count: usize = 0;
+    try ok(ot.otUdpOpen(br, &s, count_udp, &count));
+    defer ok(ot.otUdpClose(br, &s)) catch unreachable;
+    try ok(ot.otUdpBind(br, &s, &std.mem.zeroes(ot.otSockAddr), ot.OT_NETIF_UNSPECIFIED));
+    try ok(ot.otUdpConnect(br, &s, &resolver(lan_link).mServerSockAddr));
+    const dest = try n.lan.solicit_neighbor(lan_link);
+    try n.lan.udp(lan_link, dest, 53, s.mSockName.mPort, "ok");
+    try n.border.process();
+    try std.testing.expectEqual(1, count);
+    var other: Lan = .{};
+    try other.init();
+    try other.udp(lan_link, dest, 53, s.mSockName.mPort, "wrong zone");
+    c.netif_remove(&other.netif);
+    c.netif_set_default(&n.lan.netif);
+    try n.border.process();
+    try expect_callbacks(1, count);
+    var unzoned = lw.ip6_as_ip(lw.address(lan_link, &n.lan.netif));
+    unzoned.u_addr.ip6.zone = 0;
+    dns_setserver(0, &unzoned);
+    defer dns_setserver(0, &std.mem.zeroes(c.ip_addr_t));
+    try n.lan.udp(lan_link, dest, 45999, 53, query_wire);
+    try n.run(100_000);
+    try reply_upstream(&n.lan);
+    try n.run(100_000);
+    try std.testing.expectEqual(0, open_queries(&n));
+}
+
+test "services DNS client routes" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "DNS client routes", pool_start);
+    defer teardown(&n);
+    try attach_peer(&n);
+    try client_routes(&n);
+}
+
+const MeshResolver = struct {
+    query: [128]u8 = undefined,
+    length: usize = 0,
+    info: abi.MessageInfo = undefined,
+
+    fn receive(ctx: ?*anyopaque, msg: ?*ot.otMessage, info: ?*const ot.otMessageInfo) callconv(.c) void {
+        const self: *MeshResolver = @ptrCast(@alignCast(ctx.?));
+        self.info = @as(*align(1) const abi.MessageInfo, @ptrCast(info.?)).*;
+        self.length = @intCast(ot.otMessageRead(msg, ot.otMessageGetOffset(msg), &self.query, self.query.len));
+    }
+};
+
+fn client_routes(n: *Network) !void {
+    var dns: DnsAnswer = .{};
+    var server: MeshResolver = .{};
+    var socket: ot.otUdpSocket = undefined;
+    const scope = n.peer.node.enter();
+    defer scope.leave();
+    const peer = n.peer.node.instance;
+    try ok(ot.otUdpOpen(peer, &socket, MeshResolver.receive, &server));
+    defer ok(ot.otUdpClose(peer, &socket)) catch unreachable;
+    var config = resolver(n.peer.omr().?);
+    config.mServerSockAddr.mPort = 16553;
+    try ok(ot.otUdpBind(peer, &socket, &config.mServerSockAddr, ot.OT_NETIF_THREAD_INTERNAL));
+    n.lan.upstream_len = 0;
+    try dns.start(&n.br, &config);
+    try n.run(second);
+    try std.testing.expectEqual(0, n.lan.upstream_len);
+    var wire: [128]u8 = undefined;
+    const answer = try dns_reply(&wire, server.query[0..server.length]);
+    const message = ot.otUdpNewMessage(peer, null) orelse return error.NoMessage;
+    try ok(ot.otMessageAppend(message, answer.ptr, @intCast(answer.len)));
+    try ok(abi.otUdpSend(peer, &socket, message, &server.info));
+    try n.run(second);
+    try std.testing.expectEqual(@as(?ot.otError, ot.OT_ERROR_NONE), dns.status);
+    try std.testing.expectEqual(lan_source, dns.address);
+
+    const routed: Address = .{ 0x20, 1, 0xdb, 0x8, 1 } ++ @as([10]u8, @splat(0)) ++ .{1};
+    try n.lan.route(routed, 1800, 255, false);
+    try n.run(second);
+    for ([_]Address{ lan_link, lan_source, routed }) |addr| {
+        if (!std.mem.eql(u8, &addr, &routed)) _ = try n.lan.solicit_neighbor(addr);
+        n.lan.upstream_len = 0;
+        try dns.start(&n.br, &resolver(addr));
+        try n.run(100_000);
+        try std.testing.expect(n.lan.upstream_len > 0);
+        try std.testing.expectEqual(addr, n.lan.upstream_server);
+        try reply_upstream(&n.lan);
+        try n.run(100_000);
+        try std.testing.expectEqual(@as(?ot.otError, ot.OT_ERROR_NONE), dns.status);
+    }
+}
+
+const agent_question = service_question[0..12] ++ "\x08_meshcop\x04_udp\x05local\x00\x00\x0c\x00\x01";
+
+const key_question = service_question[0..12] ++ "\x0a_meshcop-e\x04_udp\x05local\x00\x00\x0c\x00\x01";
+
+fn check_agents(n: *Network) !void {
+    const br = n.br.node.instance;
+    n.lan.agent_ports = .{ ot.otBorderAgentGetUdpPort(br), ot.otBorderAgentEphemeralKeyGetUdpPort(br) };
+    for (n.lan.agent_ports) |port| try expect_listener(n, port);
+    n.lan.agent_families = .{ 0, 0 };
+    for ([_][]const u8{ agent_question, key_question }) |question| {
+        try n.lan.udp(lan_link, mdns_group, 5353, 5353, question);
+        try n.run(second);
+        try n.lan.mdns_input_v4(5353, question);
+        try n.run(second);
+    }
+    try std.testing.expectEqual([2]u8{ 3, 3 }, n.lan.agent_families);
+}
+
+test "a plain DNS client gets each of its mDNS questions answered" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try start_network(&n);
+    n.lan.ipv4();
+    try n.run(5 * second);
+    // Source port 5454: RFC 6762 section 6.7, one unicast answer each, without the multicast rate limit.
+    for (1..11) |count| {
+        try n.lan.mdns_input_v4(5454, agent_question);
+        try n.run(100_000);
+        if (count == 1) try n.lan.arp_reply();
+        try std.testing.expectEqual(count, n.lan.legacy_answers);
+    }
+}
+
+test "services mDNS recovery" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "mDNS recovery", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    try join_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    try ok(ot.otBorderAgentEphemeralKeyStart(br, "fixture123", 120000, 0));
+    for (0..4) |i| {
+        try ok(ot.otMdnsSetEnabled(br, false, 0));
+        try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_INVALID_ARGS), ot.otMdnsSetEnabled(br, true, n.border.index + 1));
+        const v6 = i % 2 == 0;
+        const pool: c_uint = if (v6) c.MEMP_MLD6_GROUP else c.MEMP_IGMP_GROUP;
+        var held: [c.MEMP_NUM_MLD6_GROUP]?*anyopaque = @splat(null);
+        var pcb: [*c]c.udp_pcb = null;
+        if (i < 2) {
+            var any = std.mem.zeroes(c.ip_addr_t);
+            any.type = if (v6) c.IPADDR_TYPE_V6 else c.IPADDR_TYPE_V4;
+            pcb = c.udp_new_ip_type(any.type);
+            try std.testing.expectEqual(c.ERR_OK, c.udp_bind(pcb, &any, 5353));
+        } else for (&held) |*item| {
+            item.* = c.memp_malloc(pool);
+        }
+        try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
+        const missing = n.border.services.mdns[i % 2].pcb == null;
+        if (pcb != null) c.udp_remove(pcb);
+        for (held) |item| if (item) |ptr| c.memp_free(pool, ptr);
+        try std.testing.expect(missing);
+        try n.run(6 * second);
+        try std.testing.expect(n.border.services.mdns[i % 2].pcb != null);
+        try check_agents(&n);
+        try discover_lan(&n, &resolver(n.br.mesh_local()));
+    }
+}
+
+extern fn otHeapCAlloc(count: usize, size: usize) ?*anyopaque;
+var heap_low: c_uint = 0xffffffff; // 0 after a refused allocation
+var heap_largest: c_uint = 0;
+comptime {
+    if (@import("test_options").sample_heap) @export(&microzig_heap_sample, .{ .name = "microzig_heap_sample" });
+}
+
+fn microzig_heap_sample(free: c_uint, size: c_uint) callconv(.c) void {
+    heap_low = @min(heap_low, free);
+    heap_largest = @max(heap_largest, size);
+}
+
+extern fn otHeapFree(ptr: ?*anyopaque) void;
+
+test "services mDNS address pressure" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "mDNS address pressure", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    try n.run(35 * second);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    n.lan.advertised = @splat(false);
+    var held: [4096]?*anyopaque = @splat(null);
+    for (&held) |*entry| {
+        entry.* = otHeapCAlloc(1, 16);
+        if (entry.* == null) break;
+    }
+    try std.testing.expect(held[held.len - 1] == null);
+    const netif = &n.lan.netif;
+    for (1..c.LWIP_IPV6_NUM_ADDRESSES) |i| {
+        var addr = lan_source;
+        addr[15] = @intCast(40 + i);
+        c.netif_ip6_addr_set(netif, @intCast(i), &lw.address(addr, netif));
+        c.netif_ip6_addr_set_state(netif, @intCast(i), c.IP6_ADDR_PREFERRED);
+    }
+    try n.border.process();
+    const retry = n.border.services.retry_addresses;
+    for (held) |entry| if (entry) |ptr| otHeapFree(ptr);
+    try std.testing.expect(retry);
+    try n.run(5 * second);
+    try std.testing.expect(!n.border.services.retry_addresses);
+    try std.testing.expectEqual(c.LWIP_IPV6_NUM_ADDRESSES, n.border.services.address_count);
+    n.lan.mdns_meshcop = false;
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+    try n.run(second);
+    try std.testing.expect(n.lan.mdns_meshcop);
+    for (1..c.LWIP_IPV6_NUM_ADDRESSES) |i| try std.testing.expect(n.lan.advertised[40 + i]);
+}
+
+test "services stop and restart" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "stop and restart", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    try n.run(35 * second);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    var s: ot.otUdpSocket = undefined;
+    var calls: usize = 0;
+    try ok(ot.otUdpOpen(br, &s, count_udp, &calls));
+    defer ok(ot.otUdpClose(br, &s)) catch unreachable;
+    try ok(ot.otUdpBind(br, &s, &std.mem.zeroes(ot.otSockAddr), ot.OT_NETIF_BACKBONE));
+    var peer = resolver(lan_link).mServerSockAddr;
+    peer.mPort = udp_contract_send_port;
+    try ok(ot.otUdpConnect(br, &s, &peer));
+    ot.otSrpServerSetEnabled(br, true);
+    try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
+    try ok(ot.otBorderAgentEphemeralKeyStart(br, "fixture123", 60000, 0));
+    try n.run(5 * second);
+    try expect_listener(&n, ot.otBorderAgentGetUdpPort(br));
+    try expect_listener(&n, ot.otBorderAgentEphemeralKeyGetUdpPort(br));
+    _ = try n.lan.solicit_neighbor(lan_link);
+    const goodbyes = n.lan.agent_goodbyes;
+    n.border.stop();
+    try n.process_at(now_ms);
+    try std.testing.expectEqual(.stopping, n.border.phase);
+    const sent = n.lan.contract_sends;
+    {
+        const msg = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+        try ok(ot.otMessageAppend(msg, "x", 1));
+        var info = std.mem.zeroes(abi.MessageInfo);
+        info.mPeerAddr = peer.mAddress;
+        info.mPeerPort = peer.mPort;
+        try std.testing.expect(abi.otUdpSend(br, &s, msg, &info) != ot.OT_ERROR_NONE);
+        defer ot.otMessageFree(msg);
+        try std.testing.expectEqual(1, ot.otMessageGetLength(msg));
+        try std.testing.expectEqual(sent, n.lan.contract_sends);
+    }
+    const before_query = n.border.services.counts.sent;
+    const query = ot.otUdpNewMessage(br, null) orelse return error.NoMessage;
+    try ok(ot.otMessageAppend(query, service_question, service_question.len));
+    ot.otPlatMdnsSendMulticast(br, query, n.border.index);
+    try std.testing.expectEqual(before_query, n.border.services.counts.sent);
+    try std.testing.expect(infra.transmit(&n.border, infra.all_routers, &.{ 133, 0, 0, 0, 0, 0, 0, 0 }) != ot.OT_ERROR_NONE);
+    try n.run(7 * second);
+    try std.testing.expectEqual(.stopped, n.border.phase);
+    try std.testing.expectEqual(0, c.lwip_stats.memp[c.MEMP_UDP_PCB].*.used);
+    try std.testing.expect(n.lan.agent_goodbyes > goodbyes);
+    const conflict = try block_port(s.mSockName.mPort);
+    try start_network(&n);
+    try std.testing.expect(n.border.services.counts.port_in_use != 0);
+    c.udp_remove(conflict);
+    try n.run(250_000);
+    try n.lan.udp(lan_link, n.border.link_local().?, peer.mPort, s.mSockName.mPort, "ok");
+    try n.run(100_000);
+    try expect_callbacks(1, calls);
+    try std.testing.expectEqual(0, ot.otBorderAgentEphemeralKeyGetUdpPort(br));
+    n.lan.refuse_output = true;
+    const failures = n.border.services.counts.send_failed;
+    n.border.stop();
+    try n.run(7 * second);
+    try std.testing.expectEqual(.stopped, n.border.phase);
+    try std.testing.expect(n.border.services.counts.send_failed > failures);
+}
+
+fn issue_query(n: *Network) !void {
+    _ = try n.lan.solicit_neighbor(lan_link);
+    try n.lan.udp(lan_link, n.border.link_local().?, 45999, 53, query_wire);
+    try n.process_at(now_ms);
+}
+
+test "services DNS absolute turns" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "DNS absolute turns", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    const other = neighbour(false, 10);
+    _ = try n.lan.solicit_neighbor(other);
+    dns_setserver(0, &lw.ip6_as_ip(lw.address(other, &n.lan.netif)));
+    dns_setserver(1, &lw.ip6_as_ip(lw.address(lan_link, &n.lan.netif)));
+    defer dns_setserver(0, &std.mem.zeroes(c.ip_addr_t));
+    defer dns_setserver(1, &std.mem.zeroes(c.ip_addr_t));
+    try issue_query(&n);
+    const start = now_ms;
+    try std.testing.expectEqual(other, n.lan.upstream_server);
+    now_ms = start + 2300;
+    try reply_upstream(&n.lan);
+    refuse_allocation = true;
+    defer refuse_allocation = false;
+    const before = n.border.services.counts.no_buffer;
+    try n.process_at(start + 2400);
+    refuse_allocation = false;
+    try std.testing.expectEqual(before + 1, n.border.services.counts.no_buffer);
+    try std.testing.expectEqual(1, open_queries(&n));
+    n.lan.reject_dns = true;
+    try std.testing.expect(n.border.services.queries[0].turn_until <= start + 3000);
+    try n.process_at(start + 3100);
+    n.lan.reject_dns = false;
+    try n.process_at(start + 3300);
+    try std.testing.expectEqual(lan_link, n.lan.upstream_server);
+    try reply_upstream(&n.lan);
+    try n.process_at(now_ms);
+    try std.testing.expectEqual(0, open_queries(&n));
+    try expect_callbacks(1, n.lan.dns_answers);
+    dns_setserver(0, &std.mem.zeroes(c.ip_addr_t));
+    try issue_query(&n);
+    const full = n.border.services.counts.full;
+    for (0..10) |_| try n.lan.udp(lan_link, mdns_group, 5353, 5353, service_question);
+    try reply_upstream(&n.lan);
+    try std.testing.expectEqual(full + 1, n.border.services.counts.full);
+    n.lan.upstream_len = 0;
+    try n.run(1900_000);
+    try std.testing.expectEqual(0, n.lan.upstream_len);
+    try n.run(200_000);
+    try std.testing.expect(n.lan.upstream_len > 12);
+    try reply_upstream(&n.lan);
+    try n.run(100_000);
+    try reply_upstream(&n.lan);
+    try n.run(100_000);
+    try std.testing.expectEqual(0, open_queries(&n));
+    try expect_callbacks(2, n.lan.dns_answers);
+}
+
+test "services DNS retirement" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "DNS retirement", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    dns_setserver(0, &lw.ip6_as_ip(lw.address(lan_link, &n.lan.netif)));
+    defer dns_setserver(0, &std.mem.zeroes(c.ip_addr_t));
+    _ = try n.lan.solicit_neighbor(lan_link);
+    const name = "\x03box\x05_test\x04_udp\x07example\x03net\x00";
+    const header = "\x12\x34\x01\x00\x00\x02\x00\x00\x00\x00\x00\x00";
+    const pair = header ++ name ++ "\x00\x21\x00\x01" ++ name ++ "\x00\x10\x00\x01";
+    try n.lan.udp(lan_link, n.border.link_local().?, 45999, 53, pair);
+    try n.process_at(now_ms);
+    try std.testing.expectEqual(1, open_queries(&n));
+    var response = n.lan.upstream;
+    response[2] |= 0x80;
+    response[pair.len - 3] = 1; // Replace only the second type (TXT) with A.
+    try n.lan.udp(lan_link, n.lan.upstream_client, 53, n.lan.upstream_port, response[0..pair.len]);
+    try n.process_at(now_ms);
+    try std.testing.expectEqual(1, open_queries(&n));
+    const invalid = n.border.services.counts.invalid;
+    response[pair.len - 3] = pair[pair.len - 3];
+    try n.lan.udp(lan_link, n.lan.upstream_client, 53, n.lan.upstream_port, response[0..pair.len]);
+    try n.process_at(now_ms);
+    try expect_callbacks(1, n.lan.dns_answers);
+    try std.testing.expectEqual(0, open_queries(&n));
+    try std.testing.expectEqual(invalid, n.border.services.counts.invalid);
+    for (0..4) |i| {
+        try issue_query(&n);
+        try std.testing.expectEqual(1, open_queries(&n));
+        var wrong = n.lan.upstream;
+        wrong[2] |= 0x80;
+        for (0..3) |bad| {
+            if (bad == 1) wrong[0] ^= 1;
+            if (bad == 2) {
+                wrong[0] ^= 1;
+                wrong[13] ^= 1;
+            }
+            try n.lan.udp(if (bad == 0) neighbour(false, 20) else lan_link, n.lan.upstream_client, 53, n.lan.upstream_port, wrong[0..n.lan.upstream_len]);
+            try n.border.process();
+            try std.testing.expectEqual(1, open_queries(&n));
+        }
+        if (i % 2 != 0) try reply_upstream(&n.lan);
+        if (i < 2) {
+            ot.otPlatDnsCancelUpstreamQuery(br, n.border.services.queries[0].transaction);
+        } else {
+            n.border.stop();
+            try n.run(7 * second);
+            try start_network(&n);
+        }
+        try reply_upstream(&n.lan);
+        try n.border.process();
+        try std.testing.expectEqual(0, open_queries(&n));
+        for (n.border.services.queries) |query| try std.testing.expect(query.message == null);
+    }
+}
+
+const dhcp = @import("dhcp");
+extern fn dns_getserver(index: u8) *const c.ip_addr_t;
+fn same_server(a: *const c.ip_addr_t, b: *const c.ip_addr_t) bool {
+    return a.type == b.type and a.u_addr.ip4.addr == b.u_addr.ip4.addr;
+}
+var dns_slots: [c.DNS_MAX_SERVERS]dhcp.Server(c.ip_addr_t, same_server) = @splat(.{});
+export fn microzig_router_dhcp_reset(_: *c.netif) void {
+    for (&dns_slots, 0..) |*slot, i| {
+        if (slot.reset(dns_getserver(@intCast(i)).*)) |address| dns_setserver(@intCast(i), &address);
+    }
+}
+export fn microzig_router_dhcp_dns(index: u8, address: *const c.ip_addr_t) void {
+    dns_slots[index].bound(dns_getserver(index).*, address.*);
+    dns_setserver(index, address);
+}
+
+fn lease_packet(lan: *Lan, kind: u8, servers: usize) !void {
+    var msg: [300]u8 = @splat(0);
+    msg[0..3].* = .{ 2, 1, 6 };
+    std.mem.writeInt(u32, msg[4..8], c.netif_dhcp_data(&lan.netif).*.xid, .big);
+    msg[16..20].* = .{ 192, 0, 2, 1 };
+    msg[28..34].* = lan.netif.hwaddr[0..6].*;
+    msg[236..255].* = .{ 99, 130, 83, 99, 53, 1, kind, 54, 4, 192, 0, 2, 9, 51, 4, 0, 0, 2, 88 };
+    var end: usize = 255;
+    if (servers != 0) {
+        msg[255..265].* = .{ 6, @intCast(4 * servers), 192, 0, 2, 10, 192, 0, 2, 11 };
+        end += 2 + 4 * servers;
+    }
+    msg[end] = 255;
+    var frame: [512]u8 = undefined;
+    const wire = ethernet_udp(false, @splat(255), 68, &msg, &frame);
+    wire[34..36].* = .{ 0, 67 };
+    var station: Station = .{};
+    try station.submit(wire);
+    try station.drain(&lan.netif);
+}
+
+test "services live DHCP" {
+    var n: Network = undefined;
+    try setup(&n);
+    const pool_start = pool_used();
+    defer trace(&n, "live DHCP", pool_start);
+    defer teardown(&n);
+    try start_network(&n);
+    const netif = &n.lan.netif;
+    netif.flags |= c.NETIF_FLAG_ETHARP | c.NETIF_FLAG_BROADCAST;
+    const manual: c.ip_addr_t = .{ .type = c.IPADDR_TYPE_V4, .u_addr = .{ .ip4 = .{ .addr = @bitCast([4]u8{ 192, 0, 2, 44 }) } } };
+    dns_setserver(1, &manual);
+    defer for (0..2) |i| dns_setserver(@intCast(i), &std.mem.zeroes(c.ip_addr_t));
+    try std.testing.expectEqual(c.ERR_OK, c.dhcp_start(netif));
+    defer {
+        c.dhcp_stop(netif);
+        c.dhcp_cleanup(netif);
+    }
+    try lease_packet(&n.lan, 2, 0);
+    try lease_packet(&n.lan, 5, 2);
+    try std.testing.expectEqual(@as(u32, @bitCast([4]u8{ 192, 0, 2, 11 })), dns_getserver(1).u_addr.ip4.addr);
+    try n.run(12 * second);
+    try std.testing.expect(c.dhcp_supplied_address(netif) != 0);
+    try std.testing.expectEqual(c.ERR_OK, c.dhcp_renew(netif));
+    try lease_packet(&n.lan, 5, 1);
+    try std.testing.expectEqual(manual.u_addr.ip4.addr, dns_getserver(1).u_addr.ip4.addr);
+    try std.testing.expectEqual(c.ERR_OK, c.dhcp_renew(netif));
+    try lease_packet(&n.lan, 5, 0);
+    try std.testing.expectEqual(0, dns_getserver(0).u_addr.ip4.addr);
+    try std.testing.expectEqual(c.ERR_OK, c.dhcp_renew(netif));
+    try lease_packet(&n.lan, 5, 2);
+    dns_setserver(0, &manual);
+    // The first coarse tick can fall anywhere in the shared lwIP minute.
+    for (0..10) |_| c.dhcp_coarse_tmr();
+    try std.testing.expectEqual(manual.u_addr.ip4.addr, dns_getserver(0).u_addr.ip4.addr);
+    try std.testing.expectEqual(manual.u_addr.ip4.addr, dns_getserver(1).u_addr.ip4.addr);
+    c.netif_set_down(netif);
+    c.netif_set_up(netif);
+    try std.testing.expectEqual(.restart, dhcp.action(c.netif_dhcp_data(netif).*.state, true, true, n.lan.admin_resets != 0));
+    c.dhcp_stop(netif);
+    var held: [c.MEMP_NUM_UDP_PCB][*c]c.udp_pcb = undefined;
+    for (&held) |*p| p.* = c.udp_new_ip_type(c.IPADDR_TYPE_V6);
+    const result = c.dhcp_start(netif);
+    for (held) |p| if (p != null) {
+        c.udp_remove(p);
+    };
+    try std.testing.expectEqual(c.ERR_MEM, result);
+    try n.run(250_000);
+    try std.testing.expectEqual(.start, dhcp.action(c.netif_dhcp_data(netif).*.state, true, true, false));
+    try std.testing.expectEqual(c.ERR_OK, c.dhcp_start(netif));
+}
+
+test "SRP rejects an oversized removal and continues answering" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    try signed_update(&n, .generate(std.testing.io), .large, 1);
+    const br = n.br.node.instance;
+    try n.run(5 * second);
+    const server_scope = n.br.node.enter();
+    defer server_scope.leave();
+    const counts = ot.otSrpServerGetResponseCounters(br)[0];
+    try std.testing.expect(n.border.services.counts.no_buffer > 0);
+    try std.testing.expectEqual(1, counts.mServerFailure);
+    n.lan.mdns_meshcop = false;
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+    try n.run(second);
+    try std.testing.expect(n.lan.mdns_meshcop);
+}
+
+test "mDNS responds while traffic to an attached peer fills the forwarding queue" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const destination = n.peer.omr().?;
+    const bytes: [1232]u8 = @splat(0);
+    for ([_]usize{ 40, 100, 150, 1232 }) |length| {
+        n.lan.mdns_meshcop = false;
+        for (0..200) |tick| {
+            for (0..2) |_| try n.lan.udp(lan_source, destination, 45123, 45124, bytes[0..length]);
+            if (tick % 20 == 0) try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+            try n.run(10_000);
+            try std.testing.expect(n.br.free_buffers() >= 60);
+        }
+        try n.run(second);
+        try std.testing.expect(n.lan.mdns_meshcop);
+    }
+    try std.testing.expect(n.border.drops.mesh != 0);
+}
+
+test "mDNS registrations refuse at capacity and resume after removal and pool recovery" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    var service = std.mem.zeroes(ot.otMdnsService);
+    service.mServiceType = "_fixture._udp";
+    service.mPort = 1234;
+    service.mInfraIfIndex = n.border.index;
+    var names: [256][32]u8 = undefined;
+    var count: usize = 0;
+    for (&names, 0..) |*name, i| {
+        service.mServiceInstance = (try std.fmt.bufPrintSentinel(name, "MeshFixture{d}", .{i}, 0)).ptr;
+        const result = ot.otMdnsRegisterService(br, &service, 0, null);
+        if (result == ot.OT_ERROR_NO_BUFS) break;
+        try ok(result);
+        count += 1;
+    }
+    try std.testing.expect(count > 0 and count < names.len);
+    n.lan.mdns_service = false;
+    {
+        var held: [101]?*ot.otMessage = @splat(null);
+        defer for (held) |item| if (item) |msg| ot.otMessageFree(msg);
+        for (&held) |*item| {
+            item.* = ot.otUdpNewMessage(br, null);
+            if (item.* == null) break;
+        }
+        try n.run(second);
+        try std.testing.expect(!n.lan.mdns_service);
+    }
+    {
+        // Other users of the heap can allocate between the probes and
+        // the first announcement. No service type may still be owed.
+        var held: [4096]?*anyopaque = @splat(null);
+        defer for (held) |item| if (item) |ptr| otHeapFree(ptr);
+        for (&held) |*item| {
+            item.* = otHeapCAlloc(1, 16);
+            if (item.* == null) break;
+        }
+        try std.testing.expect(held[held.len - 1] == null);
+        try n.run(5 * second);
+        try std.testing.expect(n.lan.mdns_service);
+    }
+    for (names[0..count]) |*name| {
+        service.mServiceInstance = name;
+        try ok(ot.otMdnsUnregisterService(br, &service));
+    }
+    try n.run(15 * second);
+    service.mServiceInstance = "MeshFixtureNew";
+    try ok(ot.otMdnsRegisterService(br, &service, 0, null));
+}
+
+fn lookup_services(n: *Network, count: usize, comptime txt: []const u8, wait: u64) !void {
+    const local = "\x05_test\x04_udp\x05local\x00";
+    const zone = "\x05_test\x04_udp\x07default\x07service\x04arpa\x00";
+    for (0..count) |i| {
+        const name = [3]u8{ 2, @intCast('a' + i / 10), @intCast('0' + i % 10) };
+        const question = query_wire[0..12] ++ name ++ zone ++ "\x00\x21\x00\x01";
+        const answer = "\x00\x00\x84\x00\x00\x00\x00\x02\x00\x00\x00\x00" ++
+            name ++ local ++ "\x00\x21\x80\x01\x00\x00\x00\x78\x00\x10\x00\x00\x00\x00\x10\x92" ++ name ++ "\x05local\x00" ++
+            name ++ local ++ "\x00\x10\x80\x01\x00\x00\x00\x78\x00" ++ [1]u8{txt.len} ++ txt;
+        try n.lan.udp(lan_link, n.border.link_local().?, 45999, 53, question);
+        try n.run(200_000);
+        try n.lan.udp(lan_link, mdns_group, 5353, 5353, answer);
+        try n.run(wait);
+    }
+}
+
+test "DNS-SD discovery recycles idle results under pressure and keeps answering" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const pressure = otHeapCAlloc(1, 14 * 1024) orelse return error.NoRoom;
+    defer otHeapFree(pressure);
+    try lookup_services(&n, 80, "\x63" ++ @as([99]u8, @splat('x')), 200_000);
+    try std.testing.expect(n.lan.discovery_questions >= 80);
+    var ballast = Ballast{};
+    ballast.fill(16 * 1024, .whole);
+    defer ballast.release();
+    try std.testing.expect(!microzig_room(false));
+    n.lan.mdns_meshcop = false;
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+    try n.run(second);
+    try std.testing.expect(n.lan.mdns_meshcop);
+}
+
+test "SRP refuses the whole update and the same client retries after memory returns" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const br = n.br.node.instance;
+    const peer = n.peer.node.instance;
+    var first = std.mem.zeroes(ot.otSrpClientService);
+    first.mName = "_fixture._udp";
+    first.mInstanceName = "MeshFixture";
+    first.mPort = 4321;
+    var next = first;
+    next.mInstanceName = "Another";
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        try ok(ot.otSrpClientSetHostName(peer, "fixture-host"));
+        try ok(ot.otSrpClientEnableAutoHostAddress(peer));
+        ot.otSrpClientEnableAutoStartMode(peer, null, null);
+        try ok(ot.otSrpClientAddService(peer, &first));
+    }
+    try n.run(30 * second);
+    try std.testing.expectEqual(@as(ot.otSrpClientItemState, ot.OT_SRP_CLIENT_ITEM_STATE_REGISTERED), first.mState);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    var names: [256][16]u8 = undefined;
+    const count = try fill_registrations(&n, &names);
+    const counters = ot.otSrpServerGetResponseCounters(br);
+    const failures = counters[0].mServerFailure;
+    {
+        const client = n.peer.node.enter();
+        defer client.leave();
+        try ok(ot.otSrpClientRemoveService(peer, &first));
+        try ok(ot.otSrpClientAddService(peer, &next));
+    }
+    try n.run(10 * second);
+    try std.testing.expect(counters[0].mServerFailure > failures);
+    try check_discovery_returns(&n);
+    var service = std.mem.zeroes(ot.otMdnsService);
+    service.mServiceType = "_load._udp";
+    service.mInfraIfIndex = n.border.index;
+    for (names[0..count]) |*name| {
+        service.mServiceInstance = name;
+        try ok(ot.otMdnsUnregisterService(br, &service));
+    }
+    try n.run(90 * second);
+    try std.testing.expectEqual(@as(ot.otSrpClientItemState, ot.OT_SRP_CLIENT_ITEM_STATE_REGISTERED), next.mState);
+}
+
+test "five Matter fabrics and commissionable service with three host addresses" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const peer = n.peer.node.instance;
+    var addresses: [3]ot.otIp6Address = undefined;
+    for (&addresses, 0..) |*addr, i| {
+        addr.mFields.m8 = n.peer.omr().?;
+        addr.mFields.m8[15] = @intCast(i + 1);
+    }
+    var services = std.mem.zeroes([6]ot.otSrpClientService);
+    const fabrics = [_][*:0]const u8{
+        "0000000000000001-1234567890ABCDEF", "0000000000000002-1234567890ABCDEF",
+        "0000000000000003-1234567890ABCDEF", "0000000000000004-1234567890ABCDEF",
+        "0000000000000005-1234567890ABCDEF", "0123456789ABCDEF",
+    };
+    const labels = [_][2]?[*:0]const u8{
+        .{ "_I0000000000000001", null }, .{ "_I0000000000000002", null },
+        .{ "_I0000000000000003", null }, .{ "_I0000000000000004", null },
+        .{ "_I0000000000000005", null },
+    };
+    const discovery = [_]?[*:0]const u8{ "_S15", "_L3840", "_V1234", "_T256", "_CM", null };
+    const txt = [_]ot.otDnsTxtEntry{
+        .{ .mKey = "SII", .mValue = "5000", .mValueLength = 4 },
+        .{ .mKey = "SAI", .mValue = "300", .mValueLength = 3 },
+        .{ .mKey = "T", .mValue = "0", .mValueLength = 1 },
+        .{ .mKey = "VP", .mValue = "1234+1", .mValueLength = 6 },
+        .{ .mKey = "D", .mValue = "3840", .mValueLength = 4 },
+        .{ .mKey = "CM", .mValue = "1", .mValueLength = 1 },
+    };
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        try ok(ot.otSrpClientSetHostName(peer, "1234567890ABCDEF"));
+        try ok(ot.otSrpClientSetHostAddresses(peer, &addresses, addresses.len));
+        ot.otSrpClientEnableAutoStartMode(peer, null, null);
+        for (&services, 0..) |*service, i| {
+            service.mName = if (i == 5) "_matterc._udp" else "_matter._tcp";
+            service.mInstanceName = fabrics[i];
+            service.mPort = 5540;
+            service.mSubTypeLabels = if (i == 5) @ptrCast(&discovery) else @ptrCast(&labels[i]);
+            service.mTxtEntries = &txt;
+            service.mNumTxtEntries = if (i == 5) txt.len else 3;
+            try ok(ot.otSrpClientAddService(peer, service));
+        }
+    }
+    try n.run(90 * second);
+    for (services) |service| try std.testing.expectEqual(@as(ot.otSrpClientItemState, ot.OT_SRP_CLIENT_ITEM_STATE_REGISTERED), service.mState);
+    {
+        const guard = n.br.node.enter();
+        defer guard.leave();
+        var names: [256][16]u8 = undefined;
+        _ = try fill_registrations(&n, &names);
+    }
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        try ok(ot.otSrpClientRemoveHostAndServices(peer, true, true));
+    }
+    try n.run(30 * second);
+    for (services) |service| try std.testing.expectEqual(@as(ot.otSrpClientItemState, ot.OT_SRP_CLIENT_ITEM_STATE_REMOVED), service.mState);
+}
+
+fn fill_registrations(n: *Network, names: *[256][16]u8) !usize {
+    const br = n.br.node.instance;
+    var service = std.mem.zeroes(ot.otMdnsService);
+    service.mServiceType = "_load._udp";
+    service.mInfraIfIndex = n.border.index;
+    service.mPort = 1111;
+    var count: usize = 0;
+    for (names, 0..) |*name, i| {
+        service.mServiceInstance = (try std.fmt.bufPrintSentinel(name, "Load{d}", .{i}, 0)).ptr;
+        const result = ot.otMdnsRegisterService(br, &service, 0, null);
+        if (result == ot.OT_ERROR_NO_BUFS) break;
+        try ok(result);
+        count += 1;
+    }
+    try std.testing.expect(count > 0 and count < names.len);
+    try n.run(5 * second);
+    return count;
+}
+
+test "a pending mDNS reply waits for buffers and counts a refused receive" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    n.lan.mdns_meshcop = false;
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+    try n.process_at(now_ms);
+    {
+        var held: [101]?*ot.otMessage = @splat(null);
+        defer for (held) |item| if (item) |msg| ot.otMessageFree(msg);
+        for (&held, 0..) |*item, i| {
+            if (i == 40) {
+                const before = n.border.services.counts.no_buffer;
+                try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+                try n.process_at(now_ms);
+                try std.testing.expectEqual(before + 1, n.border.services.counts.no_buffer);
+            }
+            item.* = ot.otUdpNewMessage(br, null);
+            if (item.* == null) break;
+        }
+        try n.run(300_000);
+        try std.testing.expect(!n.lan.mdns_meshcop);
+    }
+    try n.run(second);
+    try std.testing.expect(n.lan.mdns_meshcop);
+}
+
+const SigningKey = std.crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair;
+
+fn signed_update(n: *Network, key: SigningKey, kind: enum { large, add, replace, purge, retain, remove, matter, renumber, longer, extra_address, extra_subtype, other_subtype, new_service, full, change, drop }, id: u8) !void {
+    const count: usize = switch (kind) {
+        .large => 26,
+        .add, .replace, .change, .drop => 1,
+        .retain => 3,
+        .remove, .purge => 0,
+        .matter, .renumber, .longer, .extra_address, .extra_subtype, .other_subtype, .new_service => 5,
+        .full => 6,
+    };
+    const zone = "\x07default\x07service\x04arpa\x00";
+    const device = count == 5 or kind == .full;
+    const deleting_service = kind == .change or kind == .drop;
+    const live = device or kind == .replace or kind == .add or deleting_service;
+    const host = [2]u8{ 1, if (device) 'a' + id else 'h' } ++ zone;
+    const label = "\x3f" ++ @as([63]u8, @splat('a'));
+    const prefix = label ++ label ++ label ++ "\x20" ++ @as([32]u8, @splat('b'));
+    const sig_data = "\x00\x00\x0d" ++ @as([15]u8, @splat(0)) ++ host;
+    var wire: [1232]u8 = undefined;
+    var w = std.Io.Writer.fixed(&wire);
+    try w.writeAll("\x12\x34\x28\x00\x00\x01\x00\x00\x00\x36\x00\x01" ++ zone ++ "\x00\x06\x00\x01");
+    wire[1] = id;
+    wire[9] = if (deleting_service) 5 else if (device and kind != .full) 28 else if (kind == .full) 37 else if (kind == .add or kind == .replace) 7 else @intCast(2 + 2 * count);
+    if (kind == .extra_address or kind == .extra_subtype) wire[9] += 1;
+    const service = w.end;
+    const delete_all = "\x00\xff\x00\xff" ++ @as([6]u8, @splat(0));
+    var shared_subtype: u16 = undefined;
+    for (0..count) |i| {
+        if (device) {
+            const ptr: u16 = @intCast(0xc000 + service);
+            if (i == 0) {
+                if (kind == .full) try w.writeAll("\x34" ++ @as([52]u8, @splat('x')) ++ "\x04_tcp\xc0\x0c") else try w.writeAll("\x07_matter\x04_tcp\xc0\x0c");
+            } else try w.writeInt(u16, ptr, .big);
+            try w.writeAll("\x00\x0c\x00\x01\x00\x00\x00\x78\x00\x13");
+            const target: u16 = @intCast(0xc000 + w.end);
+            try w.writeAll(&.{ 16, host[1], if (kind == .new_service and i == 0) '9' else @intCast('0' + i) });
+            try w.writeAll("12345678901234");
+            try w.writeInt(u16, ptr, .big);
+            const subtypes: usize = if (kind == .full and i == 0) 5 else if (kind == .extra_subtype and i == 0) 2 else 1;
+            for (0..subtypes) |j| {
+                if (kind == .full and i != 0) {
+                    try w.writeInt(u16, shared_subtype, .big);
+                } else {
+                    if (kind == .full and j == 0) {
+                        shared_subtype = @intCast(0xc000 + w.end);
+                        try w.writeAll("\x3f" ++ @as([63]u8, @splat('y')));
+                    } else try w.writeAll(&.{ 2, '_', if (kind == .other_subtype and i == 0) 'z' else @intCast('a' + j) });
+                    try w.writeAll("\x04_sub");
+                    try w.writeInt(u16, ptr, .big);
+                }
+                try w.writeAll("\x00\x0c\x00\x01\x00\x00\x00\x78\x00\x02");
+                try w.writeInt(u16, target, .big);
+            }
+            try w.writeInt(u16, target, .big);
+            try w.writeAll(delete_all);
+            try w.writeInt(u16, target, .big);
+            try w.writeAll("\x00\x21\x00\x01\x00\x00\x00\x78\x00\x0a\x00\x00\x00\x00\x10\x92");
+            try w.writeAll(host[0..2]);
+            try w.writeAll("\xc0\x0c");
+            try w.writeInt(u16, target, .big);
+            try w.writeAll("\x00\x10\x00\x01\x00\x00\x00\x78\x00");
+            const size: u8 = if (kind == .full) 24 else if (kind == .longer) 81 else if (kind == .extra_address or kind == .extra_subtype) 72 else 80;
+            try w.writeAll(&.{ size, size - 1 });
+            try w.splatByteAll('x', size - 1);
+            continue;
+        }
+        if (kind == .add or kind == .replace) {
+            try w.writeAll("\x08_fixture\x04_udp\xc0\x0c\x00\x0c\x00\x01\x00\x00\x00\x78\x00\x0e");
+            const target: u16 = @intCast(0xc000 + w.end);
+            try w.writeAll(if (id == 1 or kind == .replace) "\x0bMeshFixture" else "\x0bNextFixture");
+            try w.writeInt(u16, @intCast(0xc000 + service), .big);
+            try w.writeInt(u16, target, .big);
+            try w.writeAll(delete_all);
+            try w.writeInt(u16, target, .big);
+            try w.writeAll("\x00\x21\x00\x01\x00\x00\x00\x78\x00\x0a\x00\x00\x00\x00\x10\x92\x01h\xc0\x0c");
+            if (kind == .replace) wire[w.end - 5] ^= 1;
+            try w.writeInt(u16, target, .big);
+            try w.writeAll("\x00\x10\x00\x01\x00\x00\x00\x78\x00\x01\x00");
+            continue;
+        }
+        if (i == 0) {
+            try w.writeAll(if (kind == .retain or deleting_service) "\x08_fixture\x04_udp\xc0\x0c" else prefix ++ "\xc0\x0c");
+        } else {
+            try w.writeInt(u16, @intCast(0xc000 + service), .big);
+        }
+        try w.writeAll("\x00\x0c\x00\xfe\x00\x00\x00\x00\x00");
+        try w.writeByte(if (deleting_service) 14 else 4);
+        const instance = w.end;
+        if (deleting_service) try w.writeAll("\x0bMeshFixture") else try w.writeAll(&.{ 1, @intCast('a' + i) });
+        try w.writeInt(u16, @intCast(0xc000 + service), .big);
+        try w.writeInt(u16, @intCast(0xc000 + instance), .big);
+        try w.writeAll(delete_all);
+    }
+    const owner = w.end;
+    try w.writeAll(host[0..2]);
+    try w.writeAll("\xc0\x0c" ++ delete_all);
+    try w.writeInt(u16, @intCast(0xc000 + owner), .big);
+    try w.writeAll("\x00\x19\x00\x01\x00\x00\x00\x78\x00\x44\x02\x00\x03\x0d");
+    try w.writeAll(key.public_key.toUncompressedSec1()[1..]);
+    if (live) {
+        try w.writeInt(u16, @intCast(0xc000 + owner), .big);
+        try w.writeAll("\x00\x1c\x00\x01\x00\x00\x00\x78\x00\x10" ++ lan_source);
+        if (kind == .extra_address) {
+            try w.writeInt(u16, @intCast(0xc000 + owner), .big);
+            try w.writeAll("\x00\x1c\x00\x01\x00\x00\x00\x78\x00\x10" ++ lan_source);
+            wire[w.end - 1] ^= 1;
+        }
+        if (kind == .renumber) wire[w.end - 10] ^= 1;
+        if (kind == .change or kind == .replace) wire[w.end - 1] ^= 1;
+    }
+    try w.writeAll("\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x0c\x00\x02\x00\x08" ++ @as([8]u8, @splat(0)));
+    // The final eight bytes of the lease option are host and key leases.
+    if (kind != .large and kind != .purge) std.mem.writeInt(u32, wire[w.end - 4 ..][0..4], 5120, .big);
+    if (live) std.mem.writeInt(u32, wire[w.end - 8 ..][0..4], 2560, .big);
+    var signed: [1300]u8 = undefined;
+    @memcpy(signed[0..sig_data.len], sig_data);
+    @memcpy(signed[sig_data.len..][0..w.end], wire[0..w.end]);
+    const signature = try key.sign(signed[0 .. sig_data.len + w.end], null);
+    wire[11] = 2;
+    try w.writeAll("\x00\x00\x18\x00\xff\x00\x00\x00\x00\x00");
+    try w.writeByte(sig_data.len + 64);
+    try w.writeAll(sig_data);
+    try w.writeAll(&signature.toBytes());
+
+    const br = n.br.node.instance;
+    const port = blk: {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        break :blk ot.otSrpServerGetPort(br);
+    };
+    try std.testing.expect(port != 0);
+    {
+        const scope = n.peer.node.enter();
+        defer scope.leave();
+        const peer = n.peer.node.instance;
+        var socket = std.mem.zeroes(ot.otUdpSocket);
+        try ok(ot.otUdpOpen(peer, &socket, null, null));
+        defer ok(ot.otUdpClose(peer, &socket)) catch @panic("close");
+        try ok(ot.otUdpBind(peer, &socket, &std.mem.zeroes(ot.otSockAddr), ot.OT_NETIF_THREAD_INTERNAL));
+        var info = std.mem.zeroes(abi.MessageInfo);
+        info.mPeerAddr.mFields.m8 = n.br.mesh_local();
+        info.mPeerPort = port;
+        const msg = ot.otUdpNewMessage(peer, null) orelse return error.NoMessage;
+        try ok(ot.otMessageAppend(msg, &wire, @intCast(w.end)));
+        try ok(abi.otUdpSend(peer, &socket, msg, &info));
+    }
+}
+
+test "SRP serializes another update during probing" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const key = SigningKey.generate(std.testing.io);
+    try signed_update(&n, key, .add, 1);
+    try n.run(250_000);
+    try signed_update(&n, key, .add, 2);
+    try n.run(5 * second);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const counts = ot.otSrpServerGetResponseCounters(n.br.node.instance)[0];
+    try std.testing.expectEqual(1, counts.mSuccess);
+    try std.testing.expectEqual(1, counts.mServerFailure);
+    try signed_update(&n, key, .add, 3);
+    try n.run(5 * second);
+    try std.testing.expectEqual(2, ot.otSrpServerGetResponseCounters(n.br.node.instance)[0].mSuccess);
+    try check_discovery_returns(&n);
+}
+
+test "SRP unknown retained keys cannot withdraw an earlier advertisement" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const key = SigningKey.generate(std.testing.io);
+    try signed_update(&n, key, .add, 1);
+    try n.run(5 * second);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const counts = ot.otSrpServerGetResponseCounters(n.br.node.instance);
+    try std.testing.expectEqual(1, counts[0].mSuccess);
+    var names: [256][16]u8 = undefined;
+    _ = try fill_registrations(&n, &names);
+    try signed_update(&n, key, .retain, 2);
+    try n.run(5 * second);
+    try std.testing.expectEqual(1, counts[0].mServerFailure);
+    try check_discovery_returns(&n);
+}
+
+test "KEY registration after conflict acquires the type before probing" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    var service = std.mem.zeroes(ot.otMdnsService);
+    service.mServiceType = "_fixture._udp";
+    service.mServiceInstance = "MeshFixture";
+    service.mPort = 1234;
+    service.mInfraIfIndex = n.border.index;
+    try ok(ot.otMdnsRegisterService(br, &service, 0, null));
+    const conflict = "\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00\x0bMeshFixture\x08_fixture\x04_udp\x05local\x00\x00\x10\x80\x01\x00\x00\x00\x78\x00\x02\x01z";
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, conflict);
+    try n.run(300_000);
+    var key = std.mem.zeroes(ot.otMdnsKey);
+    key.mName = service.mServiceInstance;
+    key.mServiceType = service.mServiceType;
+    key.mKeyData = "abcd";
+    key.mKeyDataLength = 4;
+    key.mInfraIfIndex = n.border.index;
+    try ok(ot.otMdnsRegisterKey(br, &key, 0, null));
+    var held: [4096]?*anyopaque = @splat(null);
+    defer for (held) |item| if (item) |ptr| otHeapFree(ptr);
+    for (&held) |*item| {
+        item.* = otHeapCAlloc(1, 16);
+        if (item.* == null) break;
+    }
+    n.lan.mdns_service = false;
+    try n.run(5 * second);
+    try std.testing.expect(n.lan.mdns_service);
+}
+
+var address_count: usize = 0;
+fn resolved_addresses(_: ?*ot.otInstance, result: [*c]const ot.otMdnsAddressResult) callconv(.c) void {
+    address_count = result[0].mAddressesLength;
+}
+
+fn address_set(n: *Network, v4: bool, start: u8, count: u8, flush: bool) !void {
+    var wire: [1232]u8 = undefined;
+    var w = std.Io.Writer.fixed(&wire);
+    try w.writeAll("\x00\x00\x84\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    wire[7] = count;
+    for (0..count) |i| {
+        try w.writeAll("\x03lan\x05local\x00\x00");
+        try w.writeByte(if (v4) 1 else 28);
+        try w.writeByte(if (flush) 128 else 0);
+        try w.writeAll("\x01\x00\x00\x00\x78\x00");
+        if (v4) try w.writeAll("\x04\xc0\x00\x02") else try w.writeAll("\x10" ++ lan_source[0..15]);
+        try w.writeByte(start + @as(u8, @intCast(i)));
+    }
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, wire[0..w.end]);
+    try n.run(200_000);
+}
+
+test "address cache bounds the union and accepts a flush at capacity" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    inline for (.{ false, true }) |v4| {
+        const start = if (v4) ot.otMdnsStartIp4AddressResolver else ot.otMdnsStartIp6AddressResolver;
+        const stop = if (v4) ot.otMdnsStopIp4AddressResolver else ot.otMdnsStopIp6AddressResolver;
+        address_count = 0;
+        const resolver_info = ot.otMdnsAddressResolver{ .mHostName = "lan", .mInfraIfIndex = n.border.index, .mCallback = resolved_addresses };
+        try ok(start(br, &resolver_info));
+        defer ok(stop(br, &resolver_info)) catch @panic("stop resolver");
+        try address_set(&n, v4, 1, 12, true);
+        try std.testing.expectEqual(12, address_count);
+        try address_set(&n, v4, 16, 12, false);
+        try std.testing.expectEqual(16, address_count);
+        try address_set(&n, v4, 40, 2, true);
+        try std.testing.expectEqual(2, address_count);
+    }
+}
+
+test "disabled mDNS takes precedence over host and KEY capacity" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    var host = std.mem.zeroes(ot.otMdnsHost);
+    host.mHostName = "disabled";
+    var addresses = std.mem.zeroes([9]ot.otIp6Address);
+    host.mAddresses = &addresses;
+    host.mAddressesLength = addresses.len;
+    const disabled: ot.otError = ot.OT_ERROR_INVALID_STATE;
+    try std.testing.expectEqual(disabled, ot.otMdnsRegisterHost(br, &host, 0, null));
+    var key = std.mem.zeroes(ot.otMdnsKey);
+    key.mName = "disabled";
+    const bytes: [129]u8 = @splat(1);
+    key.mKeyData = &bytes;
+    key.mKeyDataLength = 129;
+    try std.testing.expectEqual(disabled, ot.otMdnsRegisterKey(br, &key, 0, null));
+}
+
+test "count mDNS question capacity separately from parse errors" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const before = n.border.services.counts.no_buffer;
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question[0..13]);
+    try n.run(100_000);
+    try std.testing.expectEqual(before, n.border.services.counts.no_buffer);
+    const comptime_questions = comptime build: {
+        var wire: [17 * (agent_question.len - 12)]u8 = undefined;
+        for (0..17) |i| @memcpy(wire[i * (agent_question.len - 12) ..][0 .. agent_question.len - 12], agent_question[12..]);
+        break :build wire;
+    };
+    const many = "\x00\x00\x00\x00\x00\x11" ++ agent_question[6..12] ++ comptime_questions;
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, many);
+    try n.run(100_000);
+    try std.testing.expectEqual(before + 1, n.border.services.counts.no_buffer);
+}
+
+fn hold_space(floor: usize) [256]?*anyopaque {
+    var held: [256]?*anyopaque = @splat(null);
+    for (&held) |*item| {
+        const room = otHeapCAlloc(1, floor) orelse break;
+        otHeapFree(room);
+        item.* = otHeapCAlloc(1, 256);
+        if (item.* == null) break;
+    }
+    return held;
+}
+
+test "known SRP removal retains names with proxy stopped" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const key = SigningKey.generate(std.testing.io);
+    try signed_update(&n, key, .add, 1);
+    try n.run(5 * second);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    const held = hold_space(24576);
+    defer for (held) |item| if (item) |ptr| otHeapFree(ptr);
+    try std.testing.expect(otHeapCAlloc(1, 24576) == null);
+    const reserve = otHeapCAlloc(1, 12288) orelse return error.NoReserve;
+    otHeapFree(reserve);
+    const start = try begin_pass();
+    try signed_update(&n, key, .remove, 2);
+    try n.run(5 * second);
+    try std.testing.expectEqual(2, ot.otSrpServerGetResponseCounters(br)[0].mSuccess);
+    try check_pass(start, 12288);
+    const host = ot.otSrpServerGetNextHost(br, null) orelse return error.MissingHost;
+    try std.testing.expect(ot.otSrpServerHostIsDeleted(host));
+    const service = ot.otSrpServerHostGetNextService(host, null) orelse return error.MissingService;
+    try std.testing.expect(ot.otSrpServerServiceIsDeleted(service));
+}
+
+test "address array exhaustion retries committed SRP advertisements after heap recovery" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    try signed_update(&n, SigningKey.generate(std.testing.io), .add, 1);
+    try n.run(5 * second);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    var held: [4096]?*anyopaque = @splat(null);
+    for (&held) |*item| item.* = otHeapCAlloc(1, 16) orelse break;
+    const result = ot.otMdnsSetEnabled(br, true, n.border.index);
+    for (held) |item| if (item) |ptr| otHeapFree(ptr);
+    try ok(result);
+    try std.testing.expect(n.border.services.registration_retry[1] != null);
+    try n.run(10 * second);
+    try std.testing.expect(n.border.services.registration_retry[1] == null);
+    n.lan.mdns_fixture_address = false;
+    try check_discovery_returns(&n);
+    try std.testing.expect(n.lan.mdns_fixture_address);
+}
+
+test "re-enable retries committed SRP advertisements after heap recovery" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    try signed_update(&n, SigningKey.generate(std.testing.io), .add, 1);
+    try n.run(5 * second);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    const held = hold_space(24576);
+    const result = ot.otMdnsSetEnabled(br, true, n.border.index);
+    for (held) |item| if (item) |ptr| otHeapFree(ptr);
+    try ok(result);
+    try std.testing.expect(n.border.services.registration_retry[1] != null);
+    try n.run(10 * second);
+    try std.testing.expect(n.border.services.registration_retry[1] == null);
+    try check_discovery_returns(&n);
+}
+
+test "border agent remains advertised when a conflict response is refused" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    try ok(ot.otBorderAgentSetMeshCoPServiceBaseName(br, "Recovered"));
+    // Conflict with the probing instance, whose suffix is the last two
+    // bytes of the extended address in upper-case hex.
+    const ext = ot.otLinkGetExtendedAddress(br)[0].m8;
+    var wire: [128]u8 = undefined;
+    const conflict = try std.fmt.bufPrint(&wire, "\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00\x0fRecovered #{X:0>2}{X:0>2}\x08_meshcop\x04_udp\x05local\x00\x00\x10\x80\x01\x00\x00\x00\x78\x00\x02\x01z", .{ ext[6], ext[7] });
+    {
+        const held = hold_space(24576);
+        defer for (held) |item| if (item) |ptr| otHeapFree(ptr);
+        try n.lan.udp(lan_link, mdns_group, 5353, 5353, conflict);
+        try n.run(300_000);
+    }
+    try std.testing.expect(n.border.services.registration_retry[0] == null);
+    try n.run(10 * second);
+    try std.testing.expect(n.border.services.registration_retry[0] == null);
+    n.lan.mdns_meshcop = false;
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+    try n.run(second);
+    try std.testing.expect(n.lan.mdns_meshcop);
+}
+
+fn begin_pass() !c_uint {
+    heap_low = 0xffffffff;
+    heap_largest = 0;
+    const sample = otHeapCAlloc(1, 1) orelse return error.NoRoom;
+    otHeapFree(sample);
+    return heap_low + 8; // A one-byte allocation uses eight bytes on both ABIs.
+}
+
+fn check_pass(start: c_uint, limit: usize) !void {
+    std.debug.print("measured start={d} low={d} used={d} largest={d}\n", .{ start, heap_low, start - heap_low, heap_largest });
+    try std.testing.expect(start - heap_low <= limit);
+}
+
+test "measure SRP pass and five-fabric capacity" {
+    inline for (.{ true, false }) |full| {
+        var n: Network = undefined;
+        try setup(&n);
+        defer teardown(&n);
+        try attach_peer(&n);
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        const counts = ot.otSrpServerGetResponseCounters(n.br.node.instance);
+        for (1..20) |id| {
+            const start = try begin_pass();
+            try signed_update(&n, SigningKey.generate(std.testing.io), if (full) .full else .matter, @intCast(id));
+            try n.run(5 * second);
+            try check_pass(start, 10152);
+            if (counts[0].mServerFailure > 0 or n.border.services.registration_retry[1] != null) {
+                std.debug.print("measured devices={d}\n", .{id - 1});
+                try std.testing.expect(id > 1);
+                break;
+            }
+            try std.testing.expectEqual(id, counts[0].mSuccess);
+            if (full) break;
+        } else return error.NoRefusal;
+    }
+}
+
+var browse_results: usize = 0;
+fn count_result(_: ?*ot.otInstance, _: [*c]const ot.otMdnsBrowseResult) callconv(.c) void {
+    browse_results += 1;
+}
+
+test "measure compressed mDNS response with twelve passive cache pairs" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    var browser = std.mem.zeroes(ot.otMdnsBrowser);
+    const label = @as([60]u8, @splat('x'));
+    browser.mServiceType = label ++ "." ++ label ++ "." ++ label;
+    browser.mInfraIfIndex = n.border.index;
+    browser.mCallback = count_result;
+    try ok(ot.otMdnsStartBrowser(n.br.node.instance, &browser));
+    defer ok(ot.otMdnsStopBrowser(n.br.node.instance, &browser)) catch @panic("stop");
+    var wire: [1232]u8 = undefined;
+    var w = std.Io.Writer.fixed(&wire);
+    try w.writeAll("\x00\x00\x84\x00\x00\x00\x00\x0c\x00\x00\x00\x00");
+    for (0..12) |i| {
+        try w.writeAll(if (i == 0) "\x3c" ++ label ++ "\x3c" ++ label ++ "\x3c" ++ label ++ "\x05local\x00" else "\xc0\x0c");
+        try w.writeAll("\x00\x0c\x00\x01\x00\x00\x00\x78\x00\x30");
+        try w.writeAll(&.{ 45, @intCast('a' + i) });
+        try w.splatByteAll('x', 44);
+        try w.writeAll("\xc0\x0c");
+    }
+    browse_results = 0;
+    const start = try begin_pass();
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, wire[0..w.end]);
+    try n.run(200_000);
+    try check_pass(start, 10152);
+    try std.testing.expectEqual(12, browse_results);
+}
+
+var generic_results: usize = 0;
+fn count_generic(_: ?*ot.otInstance, _: [*c]const ot.otMdnsRecordResult) callconv(.c) void {
+    generic_results += 1;
+}
+
+test "measure compressed SOA records cached by both ANY and SOA queries" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    var queries = std.mem.zeroes([2]ot.otMdnsRecordQuerier);
+    for (&queries, [_]u16{ 6, 255 }) |*q, kind| {
+        q.mFirstLabel = "zone";
+        q.mRecordType = kind;
+        q.mInfraIfIndex = n.border.index;
+        q.mCallback = count_generic;
+        try ok(ot.otMdnsStartRecordQuerier(br, q));
+    }
+    defer for (&queries) |*q| ok(ot.otMdnsStopRecordQuerier(br, q)) catch @panic("stop");
+    var wire: [1232]u8 = undefined;
+    var w = std.Io.Writer.fixed(&wire);
+    try w.writeAll("\x00\x00\x84\x00\x00\x00\x00\x08\x00\x00\x00\x00");
+    const label = "\x3e" ++ @as([62]u8, @splat('x'));
+    const name = label ++ label ++ label ++ label ++ "\x00";
+    var ptr: u16 = undefined;
+    for (0..8) |i| {
+        try w.writeAll(if (i == 0) "\x04zone\x05local\x00" else "\xc0\x0c");
+        try w.writeAll("\x00\x06\x00\x01\x00\x00\x00\x78");
+        try w.writeInt(u16, if (i == 0) name.len + 22 else 24, .big);
+        if (i == 0) {
+            ptr = @intCast(0xc000 + w.end);
+            try w.writeAll(name);
+        } else try w.writeInt(u16, ptr, .big);
+        try w.writeInt(u16, ptr, .big);
+        try w.writeInt(u32, @intCast(i), .big);
+        try w.splatByteAll(0, 16);
+    }
+    generic_results = 0;
+    const start = try begin_pass();
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, wire[0..w.end]);
+    try n.run(200_000);
+    try check_pass(start, 10152);
+    try std.testing.expectEqual(16, generic_results);
+}
+
+test "SRP service deletion may renumber but cannot reactivate below the growth floor" {
+    const Case = enum { unchanged, changed, reactivate };
+    for ([_]Case{ .unchanged, .changed, .reactivate }) |scenario| {
+        var n: Network = undefined;
+        try setup(&n);
+        defer teardown(&n);
+        try attach_peer(&n);
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        const key = SigningKey.generate(std.testing.io);
+        const counts = ot.otSrpServerGetResponseCounters(n.br.node.instance);
+        try signed_update(&n, key, .add, 1);
+        try n.run(5 * second);
+        if (scenario == .reactivate) {
+            try signed_update(&n, key, .remove, 2);
+            try n.run(5 * second);
+        }
+        const before: u32 = if (scenario == .reactivate) 2 else 1;
+        try std.testing.expectEqual(before, counts[0].mSuccess);
+        for ([_]usize{ 12288, 24576 }, 0..) |floor, i| {
+            const held = hold_space(floor);
+            defer for (held) |item| if (item) |ptr| otHeapFree(ptr);
+            try std.testing.expect(otHeapCAlloc(1, floor) == null);
+            if (floor == 24576) {
+                const reserve = otHeapCAlloc(1, 12288) orelse return error.NoReserve;
+                otHeapFree(reserve);
+            }
+            try signed_update(&n, key, if (scenario == .changed) .change else .drop, @intCast(i + 3));
+            try n.run(5 * second);
+            const allowed = scenario != .reactivate and floor == 24576;
+            try std.testing.expectEqual(i + @as(usize, @intFromBool(!allowed)), counts[0].mServerFailure);
+            try std.testing.expectEqual(before + @as(u32, @intFromBool(allowed)), counts[0].mSuccess);
+        }
+        if (scenario != .reactivate) continue;
+        const room = otHeapCAlloc(1, 24576) orelse return error.NoGrowthRoom;
+        otHeapFree(room);
+        try signed_update(&n, key, .drop, 5);
+        try n.run(5 * second);
+        try std.testing.expectEqual(before + 1, counts[0].mSuccess);
+    }
+}
+
+test "LAN address removal keeps the other address between floors and admits local additions" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const netif = &n.lan.netif;
+    for (1..3) |i| {
+        var addr = lan_source;
+        addr[15] = @intCast(40 + i);
+        c.netif_ip6_addr_set(netif, @intCast(i), &lw.address(addr, netif));
+        c.netif_ip6_addr_set_state(netif, @intCast(i), c.IP6_ADDR_PREFERRED);
+    }
+    try n.run(5 * second);
+    const initial = n.border.services.address_count;
+    {
+        const held = hold_space(12288);
+        defer for (held) |item| if (item) |ptr| otHeapFree(ptr);
+        c.netif_ip6_addr_set_state(netif, 1, c.IP6_ADDR_INVALID);
+        try n.run(second);
+        try std.testing.expectEqual(initial, n.border.services.address_count);
+    }
+    {
+        const held = hold_space(24576);
+        defer for (held) |item| if (item) |ptr| otHeapFree(ptr);
+        try n.run(2 * second);
+        try std.testing.expectEqual(initial - 1, n.border.services.address_count);
+        try std.testing.expect(!n.border.services.retry_addresses);
+        n.lan.advertised = @splat(false);
+        try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+        try n.run(second);
+        try std.testing.expect(!n.lan.advertised[41] and n.lan.advertised[42]);
+        c.netif_ip6_addr_set_state(netif, 1, c.IP6_ADDR_PREFERRED);
+        try n.run(second);
+        try std.testing.expect(!n.border.services.retry_addresses);
+        try std.testing.expectEqual(initial, n.border.services.address_count);
+    }
+    try n.run(2 * second);
+    try std.testing.expectEqual(initial, n.border.services.address_count);
+    try std.testing.expect(!n.border.services.retry_addresses);
+
+    // An admitted replacement finishes before pressure returns.
+    var replacement = lan_source;
+    replacement[15] = 43;
+    c.netif_ip6_addr_set(netif, 1, &lw.address(replacement, netif));
+    try n.border.process();
+    {
+        const held = hold_space(24576);
+        defer for (held) |item| if (item) |ptr| otHeapFree(ptr);
+        try n.run(2 * second);
+        n.lan.advertised = @splat(false);
+        try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+        try n.run(second);
+        try std.testing.expect(!n.lan.advertised[41] and n.lan.advertised[42] and n.lan.advertised[43]);
+    }
+    try n.run(2 * second);
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question);
+    try n.run(second);
+    try std.testing.expect(n.lan.advertised[43]);
+}
+
+test "known removal leaves missing proxy registrations deferred until recovery" {
+    for ([_]bool{ false, true }) |remove_host| {
+        var n: Network = undefined;
+        try setup(&n);
+        defer teardown(&n);
+        try attach_peer(&n);
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        const br = n.br.node.instance;
+        const key = SigningKey.generate(std.testing.io);
+        try signed_update(&n, key, .add, 1);
+        try n.run(5 * second);
+        try ok(ot.otMdnsSetEnabled(br, false, 0));
+        {
+            const held = otHeapCAlloc(1, 28 * 1024) orelse return error.NoRoom;
+            defer otHeapFree(held);
+            try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
+            n.lan.fixture_key = false;
+            n.lan.mdns_fixture_address = false;
+            try std.testing.expect(n.border.services.registration_retry[1] != null);
+            const before = try begin_pass();
+            try signed_update(&n, key, if (remove_host) .remove else .drop, 2);
+            try n.run(5 * second);
+            try std.testing.expectEqual(2, ot.otSrpServerGetResponseCounters(br)[0].mSuccess);
+            try check_pass(before, 12288);
+        }
+        const room = otHeapCAlloc(1, 24576) orelse return error.NoGrowthRoom;
+        otHeapFree(room);
+        try n.run(10 * second);
+        try std.testing.expect(n.border.services.registration_retry[1] == null);
+        try std.testing.expect(n.lan.fixture_key);
+        try std.testing.expectEqual(!remove_host, n.lan.mdns_fixture_address);
+    }
+}
+
+fn srv_result(_: ?*ot.otInstance, _: [*c]const ot.otMdnsSrvResult) callconv(.c) void {}
+fn txt_result(_: ?*ot.otInstance, _: [*c]const ot.otMdnsTxtResult) callconv(.c) void {}
+
+test "duplicate discovery starts below the floor preserve ALREADY without a refusal" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    const index = n.border.index;
+    const browser = ot.otMdnsBrowser{ .mServiceType = "_test._udp", .mInfraIfIndex = index, .mCallback = count_result };
+    const srv = ot.otMdnsSrvResolver{ .mServiceType = "_test._udp", .mServiceInstance = "one", .mInfraIfIndex = index, .mCallback = srv_result };
+    const txt = ot.otMdnsTxtResolver{ .mServiceType = "_test._udp", .mServiceInstance = "one", .mInfraIfIndex = index, .mCallback = txt_result };
+    const addr = ot.otMdnsAddressResolver{ .mHostName = "one", .mInfraIfIndex = index, .mCallback = resolved_addresses };
+    const query = ot.otMdnsRecordQuerier{ .mFirstLabel = "one", .mRecordType = 6, .mInfraIfIndex = index, .mCallback = count_generic };
+    const starts = .{ ot.otMdnsStartBrowser, ot.otMdnsStartSrvResolver, ot.otMdnsStartTxtResolver, ot.otMdnsStartIp4AddressResolver, ot.otMdnsStartIp6AddressResolver, ot.otMdnsStartRecordQuerier };
+    const requests = .{ &browser, &srv, &txt, &addr, &addr, &query };
+    inline for (starts, requests) |start, request| try ok(start(br, request));
+    const held = hold_space(24576);
+    defer for (held) |item| if (item) |ptr| otHeapFree(ptr);
+    const before = n.border.services.counts.no_buffer;
+    inline for (starts, requests) |start, request| try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_ALREADY), start(br, request));
+    try std.testing.expectEqual(before, n.border.services.counts.no_buffer);
+    // A different callback on an existing cache and a new cache both need room.
+    var extra = browser;
+    extra.mCallback = struct {
+        fn result(_: ?*ot.otInstance, _: [*c]const ot.otMdnsBrowseResult) callconv(.c) void {}
+    }.result;
+    try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_NO_BUFS), ot.otMdnsStartBrowser(br, &extra));
+    extra.mServiceType = "_other._udp";
+    try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_NO_BUFS), ot.otMdnsStartBrowser(br, &extra));
+    try std.testing.expectEqual(before + 2, n.border.services.counts.no_buffer);
+}
+
+test "proxy restart advertises every service committed before stop" {
+    try check_proxy_restart(1);
+    try check_proxy_restart(4);
+}
+
+fn check_proxy_restart(host_count: usize) !void {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    const counts = ot.otSrpServerGetResponseCounters(br);
+    try signed_update(&n, SigningKey.generate(std.testing.io), .add, 1);
+    try n.run(5 * second);
+    for (1..host_count + 1) |id| {
+        const start = try begin_pass();
+        try signed_update(&n, SigningKey.generate(std.testing.io), if (id == 4) .full else .matter, @intCast(id));
+        try n.run(5 * second);
+        try check_pass(start, 12288);
+        try std.testing.expectEqual(id + 1, counts[0].mSuccess);
+    }
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    try std.testing.expect(n.lan.mdns_service);
+    n.lan.mdns_service = false;
+    n.lan.matter_seen = @splat(@splat(false));
+    n.lan.mdns_fixture_address = false;
+    for (10..20) |id| {
+        try signed_update(&n, SigningKey.generate(std.testing.io), .matter, @intCast(id));
+        try n.run(second);
+    }
+    try std.testing.expectEqual(10, counts[0].mServerFailure);
+    try std.testing.expectEqual(host_count + 1, counts[0].mSuccess);
+    try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
+    const browser = ot.otMdnsBrowser{ .mServiceType = "_test._udp", .mInfraIfIndex = n.border.index, .mCallback = count_result };
+    try std.testing.expect(ot.otMdnsStartBrowser(br, &browser) == ot.OT_ERROR_NO_BUFS);
+    try address_set(&n, false, 1, 1, true);
+    try n.run(30 * second);
+    try std.testing.expect(n.lan.mdns_service);
+    try std.testing.expect(n.lan.mdns_fixture_address);
+    try std.testing.expect(n.border.services.registration_retry[1] == null);
+    for (n.lan.matter_seen[1 .. host_count + 1], 1..) |services, id| for (services[0..if (id == 4) @as(usize, 6) else 5]) |seen| try std.testing.expect(seen);
+}
+
+test "router registrations and largest datagram fit the growth gap" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    n.border.services.test_ipv4 = true;
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    for (1..c.LWIP_IPV6_NUM_ADDRESSES) |i| {
+        var addr = lan_source;
+        addr[15] = @intCast(40 + i);
+        c.netif_ip6_addr_set(&n.lan.netif, @intCast(i), &lw.address(addr, &n.lan.netif));
+        c.netif_ip6_addr_set_state(&n.lan.netif, @intCast(i), c.IP6_ADDR_PREFERRED);
+    }
+    const start = try begin_pass();
+    try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
+    try ok(ot.otBorderAgentEphemeralKeyStart(br, "fixture123", 60000, 0));
+    try n.run(10 * second);
+    try check_pass(start, 24712 - 12288 - 10152);
+}
+
+extern fn microzig_free_heap() c_uint;
+
+const Layout = enum {
+    /// One free block.
+    whole,
+    /// Small gaps beside it, too small to count.
+    holes,
+    /// Three free blocks with a small live one after each.
+    split,
+};
+
+const Ballast = struct {
+    held: [512]*anyopaque = undefined,
+    count: usize = 0,
+
+    fn fill(self: *Ballast, target: usize, layout: Layout) void {
+        var holes: [96]*anyopaque = undefined;
+        var n: usize = 0;
+        if (layout == .split and target >= 3 * 128) {
+            // Take all other space first. The heap would otherwise put a live block into a gap elsewhere.
+            const region = otHeapCAlloc(1, target + 3 * 96) orelse return self.fill(target, .whole);
+            self.fill(0, .whole);
+            otHeapFree(region);
+            for (0..3) |_| {
+                holes[n] = otHeapCAlloc(1, target / 3).?;
+                n += 1;
+                self.held[self.count] = otHeapCAlloc(1, 80).?;
+                self.count += 1;
+            }
+        }
+        if (layout == .holes) {
+            while (n < holes.len and microzig_free_heap() > target + 512 and (n + 1) * 128 <= target) {
+                const gap = otHeapCAlloc(1, 120) orelse break;
+                holes[n] = gap;
+                n += 1;
+                self.held[self.count] = otHeapCAlloc(1, 376) orelse break;
+                self.count += 1;
+            }
+        }
+        for (holes[0..n]) |gap| otHeapFree(gap);
+        if (layout == .split) return;
+        while (microzig_free_heap() > target + 4) {
+            var size: usize = microzig_free_heap() - target - 4;
+            while (size > 0) : (size /= 2) {
+                self.held[self.count] = otHeapCAlloc(1, size) orelse continue;
+                self.count += 1;
+                break;
+            } else break;
+        }
+    }
+    fn release(self: *Ballast) void {
+        for (self.held[0..self.count]) |ptr| otHeapFree(ptr);
+    }
+};
+
+const Operation = enum {
+    add,
+    replace,
+    drop,
+    remove,
+    purge,
+    expire,
+    response,
+    flush,
+    goodbye,
+    query,
+    browse,
+    srv,
+    txt,
+    ip4,
+    ip6,
+    record,
+    stop_browse,
+    stop_srv,
+    stop_txt,
+    stop_ip4,
+    stop_ip6,
+    stop_record,
+    add4,
+    remove4,
+    add6,
+    remove6,
+    first4,
+    first6,
+    stop_proxy,
+    start_proxy,
+    backbone,
+    agent,
+    ephemeral,
+    renew,
+};
+
+fn exercise_discovery(n: *Network, index: usize, stop: bool) !void {
+    const br = n.br.node.instance;
+    const interface = n.border.index;
+    const browser = ot.otMdnsBrowser{ .mServiceType = "_test._udp", .mInfraIfIndex = interface, .mCallback = count_result };
+    const srv = ot.otMdnsSrvResolver{ .mServiceType = "_test._udp", .mServiceInstance = "one", .mInfraIfIndex = interface, .mCallback = srv_result };
+    const txt = ot.otMdnsTxtResolver{ .mServiceType = "_test._udp", .mServiceInstance = "one", .mInfraIfIndex = interface, .mCallback = txt_result };
+    const addr = ot.otMdnsAddressResolver{ .mHostName = "lan", .mInfraIfIndex = interface, .mCallback = resolved_addresses };
+    const query = ot.otMdnsRecordQuerier{ .mFirstLabel = "one", .mRecordType = 6, .mInfraIfIndex = interface, .mCallback = count_generic };
+    const starts = .{ ot.otMdnsStartBrowser, ot.otMdnsStartSrvResolver, ot.otMdnsStartTxtResolver, ot.otMdnsStartIp4AddressResolver, ot.otMdnsStartIp6AddressResolver, ot.otMdnsStartRecordQuerier };
+    const stops = .{ ot.otMdnsStopBrowser, ot.otMdnsStopSrvResolver, ot.otMdnsStopTxtResolver, ot.otMdnsStopIp4AddressResolver, ot.otMdnsStopIp6AddressResolver, ot.otMdnsStopRecordQuerier };
+    inline for (starts, stops, .{ &browser, &srv, &txt, &addr, &addr, &query }, 0..) |start, end, request, i| {
+        if (i == index) {
+            const result = if (stop) end(br, request) else start(br, request);
+            if (result != ot.OT_ERROR_ALREADY and result != ot.OT_ERROR_NO_BUFS and result != ot.OT_ERROR_NOT_FOUND and result != ot.OT_ERROR_INVALID_STATE) try ok(result);
+        }
+    }
+}
+
+fn local_address(n: *Network, v4: bool, add: bool) void {
+    const netif = &n.lan.netif;
+    if (v4) {
+        if (add) n.lan.ipv4() else c.netif_set_addr(netif, null, null, null);
+    } else {
+        var addr = lan_source;
+        addr[15] = 41;
+        c.netif_ip6_addr_set(netif, 1, &lw.address(addr, netif));
+        c.netif_ip6_addr_set_state(netif, 1, if (add) c.IP6_ADDR_PREFERRED else c.IP6_ADDR_INVALID);
+    }
+}
+
+fn verify_owners(n: *Network) !void {
+    const br = n.br.node.instance;
+    const host = ot.otSrpServerGetNextHost(br, null);
+    const live = host != null and !ot.otSrpServerHostIsDeleted(host);
+    const service = if (host != null) ot.otSrpServerHostGetNextService(host, null) else null;
+    const active = live and service != null and !ot.otSrpServerServiceIsDeleted(service);
+    var state: ot.otMdnsEntryState = undefined;
+    var count: usize = 0;
+    {
+        const iterator = ot.otMdnsAllocateIterator(br) orelse return error.NoIterator;
+        defer ot.otMdnsFreeIterator(br, iterator);
+        var agents: usize = 0;
+        var ephemeral: usize = 0;
+        var entry: ot.otMdnsService = undefined;
+        while (ot.otMdnsGetNextService(br, iterator, &entry, &state) == ot.OT_ERROR_NONE) {
+            if (entry.mTtl == 0) continue; // A goodbye is retained while it is retransmitted.
+            try std.testing.expect(state == ot.OT_MDNS_ENTRY_STATE_REGISTERED);
+            const name = std.mem.span(entry.mServiceType);
+            if (std.mem.eql(u8, name, "_meshcop._udp")) {
+                agents += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "_meshcop-e._udp")) {
+                ephemeral += 1;
+                continue;
+            }
+            try std.testing.expectEqualStrings("_fixture._udp", name);
+            if (!active) std.debug.print("extra {s} live {} ttl {d}\n", .{ std.mem.span(entry.mServiceInstance), live, entry.mTtl });
+            try std.testing.expect(active);
+            try std.testing.expectEqualStrings("MeshFixture", std.mem.span(entry.mServiceInstance));
+            try std.testing.expectEqual(ot.otSrpServerServiceGetPort(service), entry.mPort);
+            count += 1;
+        }
+        try std.testing.expectEqual(1, agents);
+        try std.testing.expectEqual(@as(usize, @intFromBool(ot.otBorderAgentEphemeralKeyGetState(br) >= ot.OT_BORDER_AGENT_STATE_STARTED)), ephemeral);
+        try std.testing.expectEqual(@as(usize, @intFromBool(active)), count);
+    }
+    {
+        const iterator = ot.otMdnsAllocateIterator(br) orelse return error.NoIterator;
+        defer ot.otMdnsFreeIterator(br, iterator);
+        var entry: ot.otMdnsHost = undefined;
+        var found = false;
+        var local = false;
+        while (ot.otMdnsGetNextHost(br, iterator, &entry, &state) == ot.OT_ERROR_NONE) {
+            if (entry.mTtl == 0) continue; // A goodbye is retained while it is retransmitted.
+            try std.testing.expect(state == ot.OT_MDNS_ENTRY_STATE_REGISTERED);
+            if (std.mem.eql(u8, std.mem.span(entry.mHostName), std.mem.span(ot.otMdnsGetLocalHostName(br)))) {
+                try std.testing.expect(!local);
+                local = true;
+                var addresses: usize = 0;
+                for (&n.lan.netif.ip6_addr, n.lan.netif.ip6_addr_state) |*ip, status| {
+                    if (!lw.valid(status)) continue;
+                    const address = lw.bytes(lw.ip6(ip));
+                    for (entry.mAddresses[0..entry.mAddressesLength]) |registered| {
+                        if (std.mem.eql(u8, &address, &registered.mFields.m8)) break;
+                    } else return error.MissingLocalAddress;
+                    addresses += 1;
+                }
+                try std.testing.expectEqual(addresses, entry.mAddressesLength);
+                continue;
+            }
+            try std.testing.expectEqualStrings("h", std.mem.span(entry.mHostName));
+            try std.testing.expect(live and !found);
+            var len: u8 = 0;
+            const expected = ot.otSrpServerHostGetAddresses(host, &len);
+            try std.testing.expectEqual(len, entry.mAddressesLength);
+            try std.testing.expectEqual(expected[0].mFields.m8, entry.mAddresses[0].mFields.m8);
+            found = true;
+        }
+        try std.testing.expect(local);
+        try std.testing.expectEqual(live, found);
+    }
+    {
+        const iterator = ot.otMdnsAllocateIterator(br) orelse return error.NoIterator;
+        defer ot.otMdnsFreeIterator(br, iterator);
+        var entry: ot.otMdnsKey = undefined;
+        var keys: usize = 0;
+        while (ot.otMdnsGetNextKey(br, iterator, &entry, &state) == ot.OT_ERROR_NONE) {
+            if (entry.mTtl == 0) continue; // A goodbye is retained while it is retransmitted.
+            try std.testing.expect(state == ot.OT_MDNS_ENTRY_STATE_REGISTERED);
+            try std.testing.expectEqualStrings(if (entry.mServiceType == null) "h" else "MeshFixture", std.mem.span(entry.mName));
+            keys += 1;
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(host != null)) + @intFromBool(service != null), keys);
+    }
+    {
+        const iterator = ot.otMdnsAllocateIterator(br) orelse return error.NoIterator;
+        defer ot.otMdnsFreeIterator(br, iterator);
+        var entry: ot.otMdnsLocalHostAddress = undefined;
+        var remaining: usize = @intFromBool(n.lan.netif.ip_addr.u_addr.ip4.addr != 0);
+        for (n.lan.netif.ip6_addr_state) |status| remaining += @intFromBool(lw.valid(status));
+        try std.testing.expectEqual(remaining, n.border.services.address_count);
+        while (ot.otMdnsGetNextLocalHostAddress(br, iterator, &entry) == ot.OT_ERROR_NONE) {
+            const addr = if (entry.mIsIp6) entry.mAddress.mIp6.mFields.m8 else @as([12]u8, .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255 }) ++ entry.mAddress.mIp4.mFields.m8;
+            for (n.border.services.addresses[0..n.border.services.address_count]) |item| {
+                if (std.mem.eql(u8, &addr, &item)) break;
+            } else return error.StaleAddress;
+            remaining -= 1;
+        }
+        try std.testing.expectEqual(0, remaining);
+        try std.testing.expect(!n.border.services.retry_addresses);
+    }
+}
+
+fn heap_case(single: ?Operation, level: usize, start_layout: Layout, seed: usize) !void {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    defer {
+        const peer_scope = n.peer.node.enter();
+        ok(ot.otThreadSetEnabled(n.peer.node.instance, false)) catch @panic("disable peer");
+        peer_scope.leave();
+        n.run(100_000) catch @panic("drain peer");
+    }
+    n.border.services.test_ipv4 = true;
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    const baseline = microzig_free_heap();
+    try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
+    try n.run(3 * second);
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const rng = prng.random();
+    const key = try SigningKey.generateDeterministic(@splat(42));
+    var step: usize = 0;
+    var target = level;
+    var layout = start_layout;
+    var op: Operation = .add;
+    errdefer std.debug.print("seed={d} step={d} op={s} level={d} free={s}\n", .{ seed, step, @tagName(op), target, @tagName(layout) });
+    if (single == .replace) local_address(&n, true, false);
+    if (single == null) try ok(ot.otSrpServerSetLeaseConfig(br, &.{ .mMinLease = 8, .mMaxLease = 8, .mMinKeyLease = 16, .mMaxKeyLease = 16 }));
+    if (single) |one| {
+        op = one;
+        switch (one) {
+            .expire, .renew, .replace, .drop, .remove, .purge, .stop_proxy, .start_proxy => {
+                if (one == .expire) try ok(ot.otSrpServerSetLeaseConfig(br, &.{ .mMinLease = 8, .mMaxLease = 8, .mMinKeyLease = 16, .mMaxKeyLease = 16 }));
+                try signed_update(&n, key, .add, 1);
+                try n.run(5 * second);
+                if (one == .start_proxy) try ok(ot.otMdnsSetEnabled(br, false, 0));
+            },
+            .response, .flush, .goodbye => {
+                try exercise_discovery(&n, 4, false);
+                if (one != .response) try address_set(&n, false, 1, 1, true);
+            },
+            .stop_browse, .stop_srv, .stop_txt, .stop_ip4, .stop_ip6, .stop_record => try exercise_discovery(&n, @backingInt(one) - @backingInt(Operation.stop_browse), false),
+            .add4 => local_address(&n, true, false),
+            .remove6 => local_address(&n, false, true),
+            .first4, .first6 => {
+                try ok(ot.otMdnsSetEnabled(br, false, 0));
+                local_address(&n, true, false);
+            },
+            else => {},
+        }
+        try n.run(second);
+    }
+    const steps: usize = if (single == null) 30 else 1;
+    while (step < steps) : (step += 1) {
+        op = single orelse rng.enumValue(Operation);
+        var ballast: Ballast = .{};
+        if (single == null) {
+            target = rng.uintLessThan(usize, 97) * 512;
+            layout = rng.enumValue(Layout);
+        }
+        ballast.fill(target, layout);
+        defer ballast.release();
+        const start = microzig_free_heap();
+        const roomy = microzig_room(true);
+        heap_low = start;
+        heap_largest = 0;
+        switch (op) {
+            .add, .renew, .replace, .drop, .remove, .purge => if (ot.otSrpServerGetPort(br) != 0) {
+                try signed_update(&n, key, switch (op) {
+                    .add, .renew => .add,
+                    .replace => .replace,
+                    .drop => .drop,
+                    .remove => .remove,
+                    else => .purge,
+                }, if (op == .add or op == .renew) 1 else @intCast(step + 2));
+                try n.run(2 * second);
+            },
+            .expire => try n.run(10 * second),
+            .response, .flush => try address_set(&n, false, if (op == .flush) 2 else 1, 1, true),
+            .goodbye => try n.lan.udp(lan_link, mdns_group, 5353, 5353, "\x00\x00\x84\x00\x00\x01\x00\x01\x00\x00\x00\x00\x03lan\x05local\x00\x00\x1c\x00\x01\xc0\x0c\x00\x1c\x80\x01\x00\x00\x00\x00\x00\x10" ++ lan_source[0..15] ++ "\x01"),
+            .query => try n.lan.udp(lan_link, mdns_group, 5353, 5353, agent_question),
+            .browse, .srv, .txt, .ip4, .ip6, .record, .stop_browse, .stop_srv, .stop_txt, .stop_ip4, .stop_ip6, .stop_record => {
+                const i = @backingInt(op) - @backingInt(Operation.browse);
+                try exercise_discovery(&n, i % 6, i >= 6);
+            },
+            .first4, .first6, .add4, .add6, .remove4, .remove6 => {
+                local_address(&n, op == .first4 or op == .add4 or op == .remove4, op != .remove4 and op != .remove6);
+                if (op == .first4 or op == .first6) try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
+            },
+            .stop_proxy => try ok(ot.otMdnsSetEnabled(br, false, 0)),
+            .start_proxy => try ok(ot.otMdnsSetEnabled(br, true, n.border.index)),
+            .backbone => {
+                c.netif_set_down(&n.lan.netif);
+                c.netif_set_up(&n.lan.netif);
+                try n.run(35 * second);
+            },
+            .agent => try ok(ot.otBorderAgentSetMeshCoPServiceBaseName(br, "HeapAgent")),
+            .ephemeral => {
+                ot.otBorderAgentEphemeralKeyStop(br);
+                _ = ot.otBorderAgentEphemeralKeyStart(br, "fixture123", 60000, 0);
+            },
+        }
+        try n.run(300_000);
+        // Every allocation of an admitted pass succeeds, whatever the shape of the free space.
+        if (roomy) try std.testing.expect(heap_low != 0 and heap_largest <= 640);
+        if (heap_low != 0) try std.testing.expect(start - heap_low <= 10152);
+    }
+    if (!ot.otMdnsIsEnabled(br)) try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
+    try n.run(8 * second);
+    try verify_owners(&n);
+    if (single == .expire) try std.testing.expect(ot.otSrpServerGetNextHost(br, null) == null);
+    if (single == .drop or single == .remove or single == .purge or single == .expire) {
+        if (ot.otSrpServerGetResponseCounters(br)[0].mSuccess == 2 or single == .expire)
+            try std.testing.expect(n.lan.mdns_goodbyes > 0);
+    }
+    ot.otBorderAgentEphemeralKeyStop(br);
+    ot.otSrpServerSetEnabled(br, false);
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    try n.run(2 * second);
+    try std.testing.expectEqual(baseline, microzig_free_heap());
+}
+
+test "heap admission levels and sequences" {
+    const full = @import("test_options").full_heap;
+    var level: usize = 0;
+    while (level <= 96) : (level += if (full) @as(usize, 1) else 8) {
+        for (std.enums.values(Layout)) |layout| {
+            for (std.enums.values(Operation)) |op| try heap_case(op, level * 512, layout, 0);
+        }
+    }
+    for (0..if (full) @as(usize, 300) else 40) |seed| try heap_case(null, 0, .whole, seed);
+}
+
+test "entrance boundary replacement" {
+    try heap_case(.replace, 24736, .whole, 0);
+}
+
+test "entrance boundary first local host" {
+    try heap_case(.first6, 24608, .whole, 0);
+}
+
+extern fn microzig_room(recovery: bool) bool;
+
+const watched_ptr = "\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00" ++
+    "\x06_watch\x04_udp\x05local\x00\x00\x0c\x00\x01\x00\x00\x00\x78\x00\x06\x03one\xc0\x0c";
+
+fn replay_result(_: ?*ot.otInstance, result: [*c]const ot.otMdnsBrowseResult) callconv(.c) void {
+    if (std.mem.eql(u8, std.mem.span(result[0].mServiceInstance), "one")) browse_results += 1;
+}
+
+test "devices register around small blocks in the middle of the heap" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    var ballast: Ballast = .{};
+    ballast.fill(44 * 1024, .split);
+    defer ballast.release();
+    {
+        const whole = otHeapCAlloc(1, 24712);
+        defer otHeapFree(whole);
+        try std.testing.expectEqual(null, whole);
+    }
+    try std.testing.expect(microzig_free_heap() > 40 * 1024);
+    const counts = ot.otSrpServerGetResponseCounters(n.br.node.instance);
+    for (1..4) |id| {
+        try signed_update(&n, .generate(std.testing.io), .matter, @intCast(id));
+        try n.run(5 * second);
+        try std.testing.expectEqual(id, counts[0].mSuccess);
+    }
+}
+
+test "a received goodbye with a large record needs blocks that hold it" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    const querier = ot.otMdnsRecordQuerier{ .mFirstLabel = "one", .mRecordType = 255, .mInfraIfIndex = n.border.index, .mCallback = count_generic };
+    try ok(ot.otMdnsStartRecordQuerier(br, &querier));
+    defer ok(ot.otMdnsStopRecordQuerier(br, &querier)) catch @panic("stop");
+    try n.run(second);
+    var ballast: Ballast = .{};
+    defer ballast.release();
+    var gaps: [40]?*anyopaque = @splat(null);
+    for (&gaps) |*gap| {
+        gap.* = otHeapCAlloc(1, 1036) orelse break;
+        ballast.held[ballast.count] = otHeapCAlloc(1, 80) orelse break;
+        ballast.count += 1;
+    }
+    ballast.fill(0, .whole);
+    for (gaps) |gap| otHeapFree(gap);
+    try std.testing.expect(microzig_room(true) and !microzig_room(false));
+    const refused = n.border.services.counts.no_buffer;
+    const text = "\xff" ++ @as([255]u8, @splat('x'));
+    const goodbye = "\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00\x03one\x05local\x00\x00\x10\x80\x01\x00\x00\x00\x00\x04\x80" ++ text ++ text ++ text ++ text ++ "\x7f" ++ @as([127]u8, @splat('x'));
+    heap_low = 0xffffffff;
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, goodbye);
+    try n.process_at(now_ms);
+    try std.testing.expect(heap_low != 0);
+    try std.testing.expect(n.border.services.counts.no_buffer > refused);
+}
+
+test "passive discovery after sixty lookups yields to five-fabric registrations and preserves a live browser" {
+    for ([_]bool{ false, true }) |watch| {
+        var n: Network = undefined;
+        try setup(&n);
+        defer teardown(&n);
+        try attach_peer(&n);
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        const br = n.br.node.instance;
+        var browser = ot.otMdnsBrowser{ .mServiceType = "_watch._udp", .mInfraIfIndex = n.border.index, .mCallback = count_result };
+        if (watch) {
+            try ok(ot.otMdnsStartBrowser(br, &browser));
+            try n.lan.udp(lan_link, mdns_group, 5353, 5353, watched_ptr);
+            try n.run(second);
+        }
+        try lookup_services(&n, 60, "\x03a=b", second);
+        try n.run(20 * second);
+        try std.testing.expect(n.lan.discovery_questions > 0);
+        const counts = ot.otSrpServerGetResponseCounters(br);
+        for (1..4) |id| {
+            try signed_update(&n, .generate(std.testing.io), .matter, @intCast(id));
+            try n.run(5 * second);
+            try std.testing.expectEqual(id, counts[0].mSuccess);
+        }
+        if (watch) {
+            browse_results = 0;
+            browser.mCallback = replay_result;
+            try ok(ot.otMdnsStartBrowser(br, &browser));
+            try std.testing.expectEqual(1, browse_results);
+        }
+        try signed_update(&n, .generate(std.testing.io), .matter, 4);
+        try n.run(5 * second);
+        try std.testing.expectEqual(4, counts[0].mSuccess);
+    }
+}
+
+test "renewal preserves passive discovery while growth can evict it" {
+    for ([_]enum { renew, grow, register, restart, receive }{ .renew, .grow, .register, .restart, .receive }) |operation| {
+        var n: Network = undefined;
+        try setup(&n);
+        defer teardown(&n);
+        try attach_peer(&n);
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        const br = n.br.node.instance;
+        const key = SigningKey.generate(std.testing.io);
+        const browser = ot.otMdnsBrowser{ .mServiceType = "_watch._udp", .mInfraIfIndex = n.border.index, .mCallback = count_result };
+        if (operation == .renew or operation == .grow) {
+            try signed_update(&n, key, .add, 1);
+            try n.run(5 * second);
+        }
+        if (operation == .receive) try ok(ot.otMdnsStartBrowser(br, &browser));
+
+        var label = "_000._udp".*;
+        var idle = browser;
+        try fill_idle_browsers(br, &idle, &label);
+        const before = microzig_free_heap();
+        try std.testing.expect(before < 26 * 1024);
+        try std.testing.expect(!microzig_room(false));
+        switch (operation) {
+            .renew, .grow => {
+                try signed_update(&n, key, .add, if (operation == .renew) 1 else 2);
+                try n.run(5 * second);
+                try std.testing.expectEqual(2, ot.otSrpServerGetResponseCounters(br)[0].mSuccess);
+            },
+            .register => {
+                var addresses = std.mem.zeroes([1]ot.otIp6Address);
+                const host = ot.otMdnsHost{ .mHostName = "fresh", .mAddresses = &addresses, .mAddressesLength = 1 };
+                try ok(ot.otMdnsRegisterHost(br, &host, 0, null));
+            },
+            .restart => try ok(ot.otMdnsStartBrowser(br, &idle)),
+            .receive => {
+                browse_results = 0;
+                try n.lan.udp(lan_link, mdns_group, 5353, 5353, watched_ptr);
+                try n.run(second);
+                try std.testing.expectEqual(1, browse_results);
+            },
+        }
+        if (operation == .renew) try std.testing.expect(microzig_free_heap() < 26 * 1024) else try std.testing.expect(microzig_free_heap() > before);
+    }
+}
+
+test "passive discovery cleanup waits for a result callback to return" {
+    const Nested = struct {
+        var held: [256]?*anyopaque = @splat(null);
+        var status: ot.otError = ot.OT_ERROR_NONE;
+
+        fn receive(instance: ?*ot.otInstance, result: [*c]const ot.otMdnsBrowseResult) callconv(.c) void {
+            held = hold_space(24712);
+
+            const browser = ot.otMdnsBrowser{ .mServiceType = "_idle._udp", .mInfraIfIndex = result[0].mInfraIfIndex, .mCallback = count_result };
+            status = ot.otMdnsStartBrowser(instance, &browser);
+        }
+    };
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    const watch = ot.otMdnsBrowser{ .mServiceType = "_watch._udp", .mInfraIfIndex = n.border.index, .mCallback = Nested.receive };
+    const idle = ot.otMdnsBrowser{ .mServiceType = "_idle._udp", .mInfraIfIndex = n.border.index, .mCallback = count_result };
+    try ok(ot.otMdnsStartBrowser(br, &watch));
+    try ok(ot.otMdnsStartBrowser(br, &idle));
+    try ok(ot.otMdnsStopBrowser(br, &idle));
+    try n.run(second);
+    defer for (Nested.held) |item| if (item) |ptr| otHeapFree(ptr);
+    try n.lan.udp(lan_link, mdns_group, 5353, 5353, watched_ptr);
+    try n.run(second);
+    try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_NO_BUFS), Nested.status);
+    const iterator = ot.otMdnsAllocateIterator(br) orelse return error.NoIterator;
+    defer ot.otMdnsFreeIterator(br, iterator);
+    var entry: ot.otMdnsBrowser = undefined;
+    var info: ot.otMdnsCacheInfo = undefined;
+    try ok(ot.otMdnsGetNextBrowser(br, iterator, &entry, &info));
+    try std.testing.expect(info.mIsActive);
+    try std.testing.expectEqualStrings("_watch._udp", std.mem.span(entry.mServiceType));
+    try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_NOT_FOUND), ot.otMdnsGetNextBrowser(br, iterator, &entry, &info));
+}
+
+fn fill_idle_browsers(br: ?*ot.otInstance, idle: *ot.otMdnsBrowser, label: *[9:0]u8) !void {
+    // Stop each subscription and let the callback cleanup task run.
+    for (1..1000) |i| {
+        if (!microzig_room(false)) break;
+        _ = try std.fmt.bufPrint(label[1..4], "{d:0>3}", .{i});
+        idle.mServiceType = label;
+        try ok(ot.otMdnsStartBrowser(br, idle));
+        try ok(ot.otMdnsStopBrowser(br, idle));
+        ot.otTaskletsProcess(br);
+    }
+}
+
+test "public iterator pins passive browser names and remaining entries across registration" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    var idle = ot.otMdnsBrowser{ .mInfraIfIndex = n.border.index, .mCallback = count_result };
+    for ([_][*:0]const u8{ "_first._udp", "_second._udp", "_third._udp" }) |name| {
+        idle.mServiceType = name;
+        try ok(ot.otMdnsStartBrowser(br, &idle));
+        try ok(ot.otMdnsStopBrowser(br, &idle));
+        ot.otTaskletsProcess(br);
+    }
+    var addresses = std.mem.zeroes([1]ot.otIp6Address);
+    const host = ot.otMdnsHost{ .mHostName = "fresh", .mAddresses = &addresses, .mAddressesLength = 1 };
+    {
+        const iterator = ot.otMdnsAllocateIterator(br) orelse return error.NoIterator;
+        defer ot.otMdnsFreeIterator(br, iterator);
+        var entry: ot.otMdnsBrowser = undefined;
+        var info: ot.otMdnsCacheInfo = undefined;
+        try ok(ot.otMdnsGetNextBrowser(br, iterator, &entry, &info));
+        var label = "_000._udp".*;
+        {
+            const other = ot.otMdnsAllocateIterator(br) orelse return error.NoIterator;
+            defer ot.otMdnsFreeIterator(br, other);
+            try fill_idle_browsers(br, &idle, &label);
+            try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_NO_BUFS), ot.otMdnsRegisterHost(br, &host, 0, null));
+        }
+        try n.run(second);
+        try std.testing.expectEqualStrings("_third._udp", std.mem.span(entry.mServiceType));
+        for ([_][]const u8{ "_second._udp", "_first._udp" }) |name| {
+            try ok(ot.otMdnsGetNextBrowser(br, iterator, &entry, &info));
+            try std.testing.expect(!info.mIsActive);
+            try std.testing.expectEqualStrings(name, std.mem.span(entry.mServiceType));
+        }
+        try std.testing.expectEqual(@as(ot.otError, ot.OT_ERROR_NOT_FOUND), ot.otMdnsGetNextBrowser(br, iterator, &entry, &info));
+    }
+    try n.run(second);
+    try std.testing.expect(microzig_room(false));
+    try ok(ot.otMdnsRegisterHost(br, &host, 0, null));
+}
+
+test "service datagram bursts retain FIFO order" {
+    const Batch = struct {
+        ports: [10]u16 = undefined,
+        inject: ?*Lan = null,
+        count: usize = 0,
+        fn receive(ctx: ?*anyopaque, msg: ?*ot.otMessage, info: ?*const ot.otMessageInfo) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var bytes: [1232]u8 = undefined;
+            const len = ot.otMessageRead(msg, 0, &bytes, bytes.len);
+            const peer = @as(*align(1) const abi.MessageInfo, @ptrCast(info.?)).mPeerPort;
+            if (self.inject) |lan| {
+                const dest = lw.bytes(lw.ip6(&lan.netif.ip6_addr[1]));
+                lan.udp(lan_source, dest, 4097, udp_contract_port, &.{1}) catch unreachable;
+            }
+            self.ports[self.count] = if (len > 0 and std.mem.allEqual(u8, bytes[0..@intCast(len)], @truncate(peer))) peer else 0;
+            self.count += 1;
+        }
+    };
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try start_network(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    var socket: ot.otUdpSocket = undefined;
+    var batch: Batch = .{};
+    const br = n.br.node.instance;
+    try ok(ot.otUdpOpen(br, &socket, Batch.receive, &batch));
+    defer ok(ot.otUdpClose(br, &socket)) catch unreachable;
+    var local = std.mem.zeroes(ot.otSockAddr);
+    local.mPort = udp_contract_port;
+    try ok(ot.otUdpBind(br, &socket, &local, ot.OT_NETIF_BACKBONE));
+    const lan = lw.bytes(lw.ip6(&n.lan.netif.ip6_addr[1]));
+    for ([_]usize{ 300, 1232 }, [_]usize{ 10, 3 }) |len, count| {
+        batch.count = 0;
+        const full = n.border.services.counts.full;
+        for (0..count + 1) |i| {
+            const bytes: [1232]u8 = @splat(@intCast(i));
+            try n.lan.udp(lan_source, lan, @intCast(4096 + i), local.mPort, bytes[0..len]);
+        }
+        try n.process_at(now_ms);
+        try std.testing.expectEqual(count, batch.count);
+        for (batch.ports[0..count], 0..) |port, i| try std.testing.expectEqual(4096 + i, port);
+        try std.testing.expectEqual(full + 1, n.border.services.counts.full);
+    }
+
+    // A handler that feeds more input cannot extend its own batch.
+    batch = .{ .inject = &n.lan };
+    try n.lan.udp(lan_source, lan, 4096, local.mPort, &.{0});
+    try n.process_at(now_ms);
+    try std.testing.expectEqual(1, batch.count);
+    try std.testing.expectEqual(1, n.border.services.count);
+    batch.inject = null;
+    try n.process_at(now_ms);
+    try std.testing.expectEqual(2, batch.count);
+    try std.testing.expectEqual(4097, batch.ports[1]);
+}
+
+test "a handler that stops the router ends its service batch" {
+    const Stopper = struct {
+        border: *router.BorderRouter,
+        count: usize = 0,
+        fn receive(ctx: ?*anyopaque, _: ?*ot.otMessage, _: ?*const ot.otMessageInfo) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+            self.border.stop();
+        }
+    };
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try start_network(&n);
+    var stopper: Stopper = .{ .border = &n.border };
+    const br = n.br.node.instance;
+    var socket: ot.otUdpSocket = undefined;
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try ok(ot.otUdpOpen(br, &socket, Stopper.receive, &stopper));
+        var local = std.mem.zeroes(ot.otSockAddr);
+        local.mPort = udp_contract_port;
+        try ok(ot.otUdpBind(br, &socket, &local, ot.OT_NETIF_BACKBONE));
+    }
+    defer {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        ok(ot.otUdpClose(br, &socket)) catch unreachable;
+    }
+    const lan = lw.bytes(lw.ip6(&n.lan.netif.ip6_addr[1]));
+    for (0..3) |_| try n.lan.udp(lan_source, lan, 4096, udp_contract_port, &.{0});
+    const closed = n.border.services.counts.closed;
+    try n.process_at(now_ms);
+    try std.testing.expectEqual(1, stopper.count);
+    try std.testing.expectEqual(closed + 2, n.border.services.counts.closed);
+    try std.testing.expectEqual(0, n.border.services.count);
+}
+
+test "service inbox preserves a claim across stop and restart" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try start_network(&n);
+    const q = &n.border.services;
+    for (0..3) |_| try n.lan.udp(lan_link, mdns_group, 5353, 5353, &@as([1232]u8, @splat(1)));
+    try std.testing.expectEqual(3, q.count);
+    // Model the unlocked interval in a handler on the second entry.
+    n.border.lock_core();
+    q.head = (q.head + 1) % q.entries.len;
+    q.count -= 1;
+    q.claimed = true;
+    q.remaining = 1;
+    const entry = &q.entries[q.head];
+    const bytes = n.border.service_payload[entry.offset..][0..entry.len];
+    n.border.unlock_core();
+    n.border.stop();
+    try n.run(7 * second);
+    try std.testing.expectEqual(1, q.count);
+    try std.testing.expectEqual(0, q.remaining);
+    {
+        const scope = n.br.node.enter();
+        defer scope.leave();
+        try n.border.start();
+        try n.border.process();
+    }
+    for (0..2) |_| try n.lan.udp(lan_link, mdns_group, 5353, 5353, &@as([1232]u8, @splat(2)));
+    try std.testing.expectEqual(3, q.count);
+    try std.testing.expectEqual(0, q.entries[(q.head + 2) % q.entries.len].offset);
+    try std.testing.expect(std.mem.allEqual(u8, bytes, 1));
+    n.border.lock_core();
+    q.claimed = false;
+    n.border.unlock_core();
+    try n.process_at(now_ms);
+    try std.testing.expectEqual(0, q.count);
+}
+
+test "full router renews all devices without growing" {
+    var n: Network = undefined;
+    try setup(&n);
+    defer teardown(&n);
+    try attach_peer(&n);
+    const scope = n.br.node.enter();
+    defer scope.leave();
+    const br = n.br.node.instance;
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    const baseline = microzig_free_heap();
+    try ok(ot.otMdnsSetEnabled(br, true, n.border.index));
+    try n.run(3 * second);
+    const counts = ot.otSrpServerGetResponseCounters(br);
+    var keys: [19]SigningKey = undefined;
+    for (&keys, 1..) |*key, id| {
+        key.* = try SigningKey.generateDeterministic(@splat(@intCast(id)));
+        try signed_update(&n, key.*, .matter, @intCast(id));
+        try n.run(5 * second);
+        if (counts[0].mServerFailure != 0) break;
+    } else return error.NoRefusal;
+    const devices = counts[0].mSuccess;
+    try std.testing.expect(devices >= 2);
+
+    for ([_]bool{ false, true, true, false }, 0..) |renumbered, round| {
+        try n.run(10 * second);
+        var ballast: Ballast = .{};
+        if (round >= 2) ballast.fill(23040, .holes);
+        defer ballast.release();
+        const start = try begin_pass();
+        for (keys[0..devices], 1..) |key, id| try signed_update(&n, key, if (renumbered) .renumber else .matter, @intCast(id));
+        try n.run(5 * second);
+        try check_pass(start, 12288);
+        try std.testing.expectEqual(devices * (round + 2), counts[0].mSuccess);
+        var host = ot.otSrpServerGetNextHost(br, null);
+        var seen: usize = 0;
+        while (host != null) : (host = ot.otSrpServerGetNextHost(br, host)) {
+            var lease: ot.otSrpServerLeaseInfo = undefined;
+            ot.otSrpServerHostGetLeaseInfo(host, &lease);
+            try std.testing.expect(lease.mRemainingLease + 6000 >= lease.mLease);
+            seen += 1;
+        }
+        try std.testing.expectEqual(devices, seen);
+        var expected = lan_source;
+        if (renumbered) expected[6] ^= 1;
+        const it = ot.otMdnsAllocateIterator(br) orelse return error.NoIterator;
+        defer ot.otMdnsFreeIterator(br, it);
+        var state: ot.otMdnsEntryState = undefined;
+        var entry: ot.otMdnsHost = undefined;
+        seen = 0;
+        while (ot.otMdnsGetNextHost(br, it, &entry, &state) == ot.OT_ERROR_NONE) {
+            if (std.mem.span(entry.mHostName).len != 1) continue;
+            try std.testing.expect(state == ot.OT_MDNS_ENTRY_STATE_REGISTERED);
+            try std.testing.expectEqual(1, entry.mAddressesLength);
+            try std.testing.expectEqual(expected, entry.mAddresses[0].mFields.m8);
+            seen += 1;
+        }
+        try std.testing.expectEqual(devices, seen);
+        const srv_it = ot.otMdnsAllocateIterator(br) orelse return error.NoIterator;
+        defer ot.otMdnsFreeIterator(br, srv_it);
+        var service: ot.otMdnsService = undefined;
+        seen = 0;
+        while (ot.otMdnsGetNextService(br, srv_it, &service, &state) == ot.OT_ERROR_NONE) {
+            if (!std.mem.eql(u8, std.mem.span(service.mServiceType), "_matter._tcp")) continue;
+            try std.testing.expect(state == ot.OT_MDNS_ENTRY_STATE_REGISTERED);
+            try std.testing.expectEqual(4242, service.mPort);
+            try std.testing.expectEqual(80, service.mTxtDataLength);
+            try std.testing.expectEqual(79, service.mTxtData[0]);
+            try std.testing.expect(std.mem.allEqual(u8, service.mTxtData[1..80], 'x'));
+            try std.testing.expectEqual(1, service.mSubTypeLabelsLength);
+            seen += 1;
+        }
+        try std.testing.expectEqual(devices * 5, seen);
+    }
+    inline for (.{ .longer, .extra_address, .extra_subtype, .other_subtype, .new_service }, 2..) |kind, failures| {
+        try signed_update(&n, keys[0], kind, 1);
+        try n.run(5 * second);
+        try std.testing.expectEqual(failures, counts[0].mServerFailure);
+    }
+    ot.otSrpServerSetEnabled(br, false);
+    try ok(ot.otMdnsSetEnabled(br, false, 0));
+    try n.run(2 * second);
+    try std.testing.expectEqual(baseline, microzig_free_heap());
 }

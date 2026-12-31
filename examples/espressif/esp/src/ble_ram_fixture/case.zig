@@ -14,6 +14,12 @@ pub const Case = enum {
     flash_call,
     wifi_arbitration_flash,
     wifi_table_flash,
+    masked_sleep_call,
+    masked_vendor_string,
+    preloaded_vendor_string,
+    missing_radio_irq,
+    /// The linker script does not say which Wi-Fi code it moved to flash.
+    missing_wifi_bounds,
     /// The allocator vtable leads to a heap function that calls flash.
     heap_flash_call,
     /// A `lui` past the end of flash whose load offset reaches back into it.
@@ -104,6 +110,9 @@ pub const Case = enum {
             .numeric_address, .numeric_with_annotation, .numeric_flash_gap => "forms an address within 2 KiB of flash",
             .scheduler_flash => "is outside RAM text",
             .scheduler_missing => "MissingSchedulerRoots",
+            .masked_sleep_call, .masked_vendor_string, .preloaded_vendor_string => "reaches moved Wi-Fi code or strings",
+            .missing_radio_irq => "MissingEsp154Interrupt",
+            .missing_wifi_bounds => "MissingWifiFlashBounds",
             .wifi_table_flash => "vendor table g_wifi_osi_funcs is outside readable RAM data",
             .missing_npl_callback => "MissingNplCallback",
             .missing_ext_callback => "MissingExtCallback",

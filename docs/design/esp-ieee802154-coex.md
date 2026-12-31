@@ -2753,8 +2753,36 @@ and designated management archive members to flash, along with the software
 AES tables used by the flash-resident WPA code. It also maps the constants of
 designated `libnet80211`, `libpp` and `libregulatory` members that place no code in RAM
 and whose constants no RAM-resident section refers to, and those of OpenThread's archive,
-which runs from flash as a whole. Keep the remaining portable
-constants and vendor IRQ sections resident. Debug coexistence builds retain
+which runs from flash as a whole.
+
+On C6 image boot, place function-local string pools from libpp, libnet80211,
+libphy, libcoexist and libwpa_supplicant and Wi-Fi log formats in mapped
+flash. Keep pools with resident table or diagnostic references in RAM,
+including the format at the failed pp_post call and wifi_log's own strings.
+The remaining resident references to flash formats pass addresses in a3 to
+wifi_log. The null OSI slot at offset 336 makes it return before use. Recheck
+the archive relocations and argument flow when updating the blobs. Zig
+constants stay resident. The paired placement walk follows the IRQ, TX,
+resident task executor and wake callbacks without task exits. The pinned
+invalid-priority call described above is unreachable. No flash data edge is
+exempt.
+
+For foreground 802.15.4 operations, check every relocation in each function
+that masks interrupts, including references before the MIE clear. Follow
+all callees and their data through RAM and flash, including jump tables.
+Do not follow a call to `hal.radio.init`: it can block on a mutex, so it may
+only be called with interrupts enabled.
+Even when foreground code can execute from flash, no such path may reach
+the relocated Wi-Fi code range or the mapped vendor strings.
+
+`with_portable_ieee802154_coex_options` selects Wi-Fi code for flash per image.
+All flags default off. Following ESP-IDF v6.1.1 esp_wifi/linker.lf, `power_save`
+moves .wifislpiram, `receive` moves .wifirxiram, `hot_path` moves .wifi0iram
+and `extra` moves .wifiextrairam. The shared .wifislprxiram needs both
+`power_save` and `receive`, and .wifiorslpiram needs both `power_save` and
+`hot_path`. Both border routers choose power_save and receive, trading sleep
+current and RX throughput for SRAM. Keep the remaining vendor IRQ sections
+resident. Debug coexistence builds retain
 symbols and use size optimization for the common code. The BLE-only pair HAL
 uses checked optimization. In Wi-Fi coexistence images the HAL also uses size
 optimization to fit both vendor IRQ closures and the shared heap in SRAM.

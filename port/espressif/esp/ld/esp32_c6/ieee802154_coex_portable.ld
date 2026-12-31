@@ -1,9 +1,6 @@
-/* Only portable 802.15.4 image-boot targets include this script. LLVM emits
- * jump tables and anonymous constants outside their functions' IRAM sections.
- * Keep this image's constants resident, including compiler-generated tables.
- * The app descriptor remains in its ordinary flash-mapped segment. */
-SECTIONS
-{
+/* Only portable 802.15.4 coexistence targets include this. It goes inside a
+ * SECTIONS block, for the ESP32-C6 after ieee802154_coex_strings.ld. */
+  /* Keep Zig jump tables and anonymous constants resident. */
   .ram.ieee802154.const : ALIGN(16)
   {
     /* Keep task-side Wi-Fi management constants and the software AES tables
@@ -30,4 +27,3 @@ SECTIONS
                     *libwpa_supplicant.a:aes-internal.c.obj) .rodata*)
     *(.srodata*)
   } > IRAM
-}

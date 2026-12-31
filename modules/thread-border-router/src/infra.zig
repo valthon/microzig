@@ -158,13 +158,13 @@ pub fn transmit(router: *Router, destination: routes.Address, data: []const u8) 
 
 pub fn transmit_locked(router: *Router, destination: routes.Address, data: []const u8) ot.otError {
     if (router.seen_epoch != router.backbone_record.epoch or
-        (router.phase == .stopping and !router.withdrawal_allowed_locked())) return ot.OT_ERROR_FAILED;
+        (router.phase == .stopping and (data[0] != 134 or !router.withdrawal_allowed_locked()))) return ot.OT_ERROR_FAILED;
     const source = router.link_local() orelse return ot.OT_ERROR_FAILED;
     if (data[0] == 134) learn_prefixes(router, source, data);
     const dest = lw.ip6_as_ip(lw.address(destination, router.backbone));
     const src = lw.ip6_as_ip(lw.address(source, router.backbone));
     const len: u16 = @intCast(data.len);
-    const p = c.pbuf_alloc(c.PBUF_IP, len, c.PBUF_POOL);
+    const p = c.pbuf_alloc(c.PBUF_IP, len, c.PBUF_RAM);
     if (p == null) return ot.OT_ERROR_NO_BUFS;
     defer _ = c.pbuf_free(p);
     if (c.pbuf_take(p, data.ptr, len) != c.ERR_OK) return ot.OT_ERROR_FAILED;
@@ -251,7 +251,7 @@ pub fn output(netif: [*c]c.netif, p: [*c]c.pbuf, dest: [*c]const c.ip6_addr_t) c
         return c.ERR_RTE;
     }
     if (self.advertise_router.load(.acquire) and header.next_header == 58 and length == bytes.len and bytes[40] == 136) {
-        const copy = c.pbuf_clone(c.PBUF_LINK, c.PBUF_POOL, p);
+        const copy = c.pbuf_clone(c.PBUF_LINK, c.PBUF_RAM, p);
         if (copy == null) {
             self.drops.no_buffer +%= 1;
             return c.ERR_MEM;

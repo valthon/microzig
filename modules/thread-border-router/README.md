@@ -1,10 +1,14 @@
 # Thread border router
 
 Connects an OpenThread full Thread device to an Ethernet-like lwIP netif for
-IPv6 routing. The module learns routes from Thread Network Data and backbone
+IPv6 routing and service discovery. OpenThread publishes Thread SRP registrations
+on the backbone through mDNS, proxies LAN discovery to Thread, and advertises
+its Border Agent as `_meshcop._udp`. The module learns routes from Thread Network Data and backbone
 Router Advertisements. Thread stays up during backbone outages.
 
-Build the `openthread` dependency with `.border_router = true`. Import that
+Build the `openthread` dependency with `.border_router = true` and
+`.border_router_services = true`. To omit LAN discovery from the Thread
+DNS-SD server, set `.discovery_proxy = false`. Import that
 instance of the package as `openthread` and the application's configured
 `lwip` module as `lwip` on the `thread_border_router` module.
 
@@ -23,12 +27,20 @@ Use these settings in `lwipopts.h`.
 | `LWIP_TCPIP_CORE_LOCKING` | 1 when `NO_SYS=0` |
 | `MEMP_NUM_ND6_QUEUE` | So many packets of 1280 bytes, with their link header, may take half of `PBUF_POOL_SIZE` at most. lwIP's default of 20 needs a large pool |
 | `MEMP_MEM_MALLOC` | 0 to keep packet buffers in a fixed pool |
+| `LWIP_IPV4`, `LWIP_UDP`, `LWIP_IGMP`, `LWIP_DNS` | 1 |
+| `LWIP_NETIF_LOOPBACK`, `LWIP_MULTICAST_TX_OPTIONS` | 1 |
+| `LWIP_LOOPBACK_MAX_PBUFS` | A finite queue bound |
+| `IP_REASSEMBLY`, `LWIP_IPV6_REASS`, `SO_REUSE_RXTOALL`, `LWIP_MDNS_RESPONDER` | 0 |
+| `CHECKSUM_CHECK_UDP`, `CHECKSUM_GEN_UDP` | 1 |
+| `ARP_QUEUEING` | 0 |
+| `MEMP_NUM_UDP_PCB` | At least 14 + `LWIP_DHCP` + `DNS_MAX_SOURCE_PORTS`, plus the application's raw lwIP sockets |
+| `MEMP_NUM_IGMP_GROUP` | At least 2, plus other IPv4 memberships |
 
 Include `LWIP_HOOK_FILENAME` from `lwipopts.h` after defining the options.
 An application hook header can include `thread_border_router_hooks.h` alongside
 its other hooks.
 
-The backbone netif needs `NETIF_FLAG_MLD6`, a six-byte Ethernet address, and
+The backbone netif needs `NETIF_FLAG_MLD6` and `NETIF_FLAG_IGMP`, a six-byte Ethernet address, and
 an IPv6 output callback. Create its IPv6 link-local address under the core
 lock. The router waits for that address to become valid before starting
 backbone discovery. Keep the netif's administrative state separate from
@@ -45,11 +57,41 @@ prefix advertisements, and routing still works. The netif from
 
 Size `MEMP_NUM_MLD6_GROUP` at build time for one
 solicited-node group per IPv6 address slot on every MLD netif, up to 24
-mirrored Thread groups, backbone ff02::2, and all other application and
+mirrored Thread groups, backbone ff02::2 and ff02::fb, four platform UDP memberships, and all other application and
 lwIP memberships. Count a group separately on each netif. With 12 IPv6
-slots on each of the two netifs, reserve at least 49 entries before adding
+slots on each of the two netifs, reserve at least 54 entries before adding
 other memberships. lwIP does not retry a solicited-node join that fails
 during address detection.
+
+Configure a backbone IPv4 address to use IPv4 mDNS and IPv4 upstream DNS.
+Use DHCP or populate lwIP's DNS server list with `dns_setserver`.
+A link-local resolver for the router's OpenThread DNS client means the
+backbone. Use a mesh-local or routable address for a Thread resolver.
+The application owns the lwIP list. Replace the complete lease contribution
+on each ACK, including one that omits DNS. Preserve DHCP across a brief carrier loss,
+and remove lease-provided resolvers when the LAN resets. Preserve manually
+configured resolvers. The optional `lan_reset` hook runs under the core lock
+before the module can start a query on the new LAN. IPv6
+announcements carry the backbone's IPv6 addresses. The application can set
+the Border Agent service base name with `otBorderAgentSetMeshCoPServiceBaseName`
+on the OpenThread task.
+
+Start reserves four UDP control blocks for DNS-SD, the DNS client and
+the two Border Agent listeners. Leave port 53 free. Retry `NoBuffers` and
+`PortInUse` after 250 ms, even without another link change. The remaining
+ten blocks cover four application LAN bindings, both mDNS families and four
+upstream queries. Thread-only sockets take no platform endpoint.
+
+Check bind and connect results. A failed change retires the old LAN binding.
+Bind again explicitly. On restart the router restores successful bindings
+of sockets left open, including their peer filters. Rejoin platform multicast
+groups and start a new ephemeral key if needed.
+
+The service inbox copies complete UDP payloads up to 1232 bytes and releases
+the receive buffer immediately. The counters distinguish delivery from
+oversize, malformed, off-link, stale, and resource-limited datagrams. A brief
+carrier loss preserves the service state. A LAN reset discards the old
+backbone state and enables discovery on the new link.
 
 The router calls the supplied core lock functions from task context. It may call
 the wake function with the core lock held, so that one must not block.
@@ -80,9 +122,11 @@ node.process();
 Supply a monotonic millisecond clock as `hooks.now_ms`. Schedule the owning
 task when OpenThread signals work or the router invokes its wake hook. Keep a
 periodic deadline even when neither has pending work. Use the same clock as
-lwIP. Call `router.stop()` from a task when shutting down. It takes about six
-seconds, in which the LAN is told three times that the routes end. Keep processing until
-`router.phase` reaches `.stopped`, then call `router.deinit()` on the
+lwIP. Call `router.stop()` from a task when shutting down. Unregister any
+application-owned mDNS services before calling it. It takes about six seconds,
+in which the LAN is told three times that the routes end. Keep
+processing OpenThread and the router while they send the goodbyes. When
+`router.phase` reaches `.stopped`, call `router.deinit()` on the
 OpenThread task inside the node's scope before releasing either netif.
 
 Run the host tests with `zig build test`.

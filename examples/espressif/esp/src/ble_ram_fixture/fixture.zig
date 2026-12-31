@@ -107,6 +107,48 @@ fn arbitration(comptime slot: u8) Callback {
     }.run;
 }
 
+const vendor_string: [2]u8 linksection(".vendor_string") = .{ 'x', 0 };
+const paired_constant: u8 linksection(".paired_constant") = 1;
+
+noinline fn pm_on_beacon_rx() linksection(".wifislpiram.1") void {
+    @as(*volatile u8, &sink).* = 1;
+}
+
+noinline fn flash_helper() void {
+    sink = read_through(&vendor_string[0]);
+}
+
+// No IRQ edge to this operation. Only the MIE clear identifies it.
+fn independent_operation() linksection(".ram_text") callconv(.c) void {
+    if (options.case == .preloaded_vendor_string) {
+        // The register input forces address construction before the mask.
+        asm volatile (
+            \\csrci mstatus, 8
+            \\lbu zero, 0(%[ptr])
+            \\csrsi mstatus, 8
+            :
+            : [ptr] "r" (&vendor_string),
+            : .{ .memory = true });
+        return;
+    }
+    asm volatile ("csrci mstatus, 8" ::: .{ .memory = true });
+    if (options.case == .masked_sleep_call) pm_on_beacon_rx() else flash_helper();
+    asm volatile ("csrsi mstatus, 8" ::: .{ .memory = true });
+}
+
+comptime {
+    if (options.case == .preloaded_vendor_string or options.case == .masked_sleep_call or options.case == .masked_vendor_string or options.case == .missing_radio_irq or options.case == .missing_wifi_bounds) {
+        @export(&fault_reporter, .{ .name = "hal.radio.fatal.panic" });
+        @export(&paired_constant, .{ .name = "paired_constant" });
+        if (options.case != .missing_radio_irq) {
+            @export(&event_ram, .{ .name = "hal.radio.ieee802154.portable.irq_entry" });
+            @export(&event_ram, .{ .name = "hal.radio.ieee802154.portable_core.State.call_inner" });
+            @export(&independent_operation, .{ .name = "hal.radio.ieee802154.portable.Radio.independent_operation" });
+        }
+        if (options.case == .missing_wifi_bounds) @export(&paired_constant, .{ .name = "missing_wifi_bounds" });
+    }
+}
+
 fn fault_reporter() linksection(".ram.ieee802154.coex") callconv(.c) void {}
 
 fn discard_event() linksection(".ram_text") callconv(.c) void {

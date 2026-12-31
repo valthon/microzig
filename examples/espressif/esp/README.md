@@ -188,7 +188,17 @@ two. The router forms a Thread network if it has no complete stored dataset and 
 as soon as the Wi-Fi link has a usable link-local address.
 It advertises an on-link prefix when the LAN has no IPv6 router. The USB log shows the phase,
 network name, mesh-local prefix, favored off-mesh routable (OMR) prefix and favored LAN prefix as
-they change. The example routes unicast IPv6.
+they change. Both router images route unicast IPv6 and provide SRP,
+DNS-SD discovery, mDNS, upstream DNS and the Border Agent. The Wi-Fi
+station starts DHCP for its IPv4 address and upstream DNS servers. Set the
+vendor and product names in [the example](src/thread_border_router.zig).
+Both images use the raw lwIP API. If you add sockets, budget their control
+blocks separately and leave UDP port 53 free. A startup shortage or collision
+leaves the router stopped until the next 250 ms retry. The DHCP integration
+restores manual resolvers when a lease drops a server. When changing LANs,
+drain old station input before bringing the netif back up.
+Use the [module integration guide](../../../modules/thread-border-router/README.md)
+when bringing your own backbone netif or starting the router from your application.
 
 ### USB bench
 
@@ -209,7 +219,7 @@ track the observed carrier transition to within a few tens of milliseconds in st
 | `load <ms> <bytes>`, `load 0 0` | Start or stop IPv4 echo requests to the Wi-Fi gateway |
 | `wifi sleep none`, `wifi sleep min`, `wifi sleep max` | Change how an idle station sleeps. The image starts with `min` |
 | `counters wifi reset`, `counters wifi` | Reset or read the Wi-Fi echo, disconnect, RX drop and coexistence loss counters |
-| `memory`, `stats` | Stack high-water mark, free radio heap, radio faults and longest processing gap |
+| `memory`, `stats` | Stack high-water mark, current and lowest free radio heap, radio faults and longest processing gap |
 | `restart`, `loader` | Reboot the firmware or enter the C6 ROM USB loader |
 
 The original `bench_openthread_wifi` image starts with Wi-Fi off and still uses `wifi on` and
@@ -319,3 +329,38 @@ python scripts/esp32c6_watchdog_boot.py COM12
 
 The script enters download mode first; pass `--before no-reset` if the chip is already in it,
 for example after `esptool --chip esp32c6 --after no-reset write-flash ...`.
+
+### Board checks for Thread services
+
+Use the bench image with a Thread peer and a host on the same Wi-Fi LAN.
+
+- On the bench, use `srp server state`, `srp server service`, `ba state`,
+  `ba port`, `mdns state`, `dns server upstream` and `router status`.
+  Use `memory` through association, service registration and commissioning to
+  observe the main stack and radio heap watermarks.
+- On the Thread peer, configure an SRP host and service, then use
+  `srp client service` to confirm registration. On the LAN run
+  `avahi-browse -rt _meshcop._udp` and browse the registered service type.
+  Verify the `xp` TXT value against the bench's `extpanid`.
+- Publish a LAN service with `avahi-publish-service lan-test _test._udp 4242`.
+  On the Thread peer run `dns browse _test._udp.default.service.arpa.`,
+  `dns service lan-test _test._udp.default.service.arpa.`, and
+  `dns resolve example.com.` using the border router as its DNS server.
+- Use `tcpdump -ni <lan-interface> udp port 5353` during `router stop` to
+  observe zero-TTL goodbyes. Use `router start` to verify rediscovery.
+  Rejoin any UDP multicast groups. Check the old ephemeral key is inactive
+  before enabling a new one and browsing `_meshcop-e._udp`.
+  Take Wi-Fi away for less and then more than ten seconds and run
+  `router status` while a Thread peer continues pinging another Thread node.
+- Use a Matter commissioner to run
+  `chip-tool pairing code-thread <node-id> hex:<dataset> <setup-code>`
+  against a Matter-over-Thread accessory and verify a functional command
+  such as `chip-tool onoff read on-off <node-id> <endpoint>`.
+
+
+To check a live DHCP restart, send `netif down` and `netif up` in succession while
+carrier stays up. On the access point run `tcpdump -ni <lan-interface> 'udp port 67 or 68'`
+and check for a fresh DHCP discovery and lease. Repeat with a brief carrier-only
+outage using `wifi disconnect 1000` and check that lwIP revalidates the lease. On an
+IPv4 LAN run `tcpdump -ni <lan-interface> 'ip and udp port 5353'` during an mDNS browse
+and use the bench `memory` command to observe the lowest free radio heap through reassociation.

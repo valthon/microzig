@@ -75,6 +75,8 @@ const reference_kinds = [_]u32{
 };
 
 const Image = struct {
+    wifi_flash_start: u32 = 0,
+    wifi_flash_end: u32 = 0,
     bytes: []const u8,
     header: elf.Header,
     sections: []const Section,
@@ -165,7 +167,7 @@ const Image = struct {
     }
 };
 
-const WalkPolicy = enum { general, budgeted, esp154, c3_sleep };
+const WalkPolicy = enum { general, budgeted, esp154, foreground, paired_radio, c3_sleep };
 const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, crypto, usj, usj_c3, usj_zero, usj_zero_c3, c3_sleep, radio_fatal_only };
 
 pub fn main(init: std.process.Init) !void {
@@ -265,6 +267,7 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
     const image = try load(arena, bytes);
     var failures: usize = 0;
     var roots: std.ArrayList(Symbol) = .empty;
+    if (paired_image(image)) try check_paired_masks(arena, image);
     switch (mode) {
         .c3_sleep => {
             try check_c3_retention(image);
@@ -430,6 +433,8 @@ fn load(arena: std.mem.Allocator, bytes: []const u8) !Image {
     var sections: std.ArrayList(Section) = .empty;
     var symbols: std.ArrayList(Symbol) = .empty;
     var interrupt_stack_setup: ?u32 = null;
+    var wifi_flash_start: u32 = 0;
+    var wifi_flash_end: u32 = 0;
     var startup_copy: StartupCopy = .{};
     var rom_coex_adapter_pointer: ?u32 = null;
     var names: []const u8 = &.{};
@@ -454,6 +459,8 @@ fn load(arena: std.mem.Allocator, bytes: []const u8) !Image {
         for (table) |symbol| {
             if (symbol.shndx == elf.SHN_UNDEF) continue;
             const name = std.mem.sliceTo(names[symbol.name..], 0);
+            if (std.mem.eql(u8, name, "__wifi_flash_start")) wifi_flash_start = symbol.value;
+            if (std.mem.eql(u8, name, "__wifi_flash_end")) wifi_flash_end = symbol.value;
             if (std.mem.eql(u8, name, "esp_rtos_interrupt_stack_setup")) interrupt_stack_setup = symbol.value;
             if (std.mem.eql(u8, name, "microzig_data_load_start")) startup_copy.load_start = symbol.value;
             if (std.mem.eql(u8, name, "microzig_data_start")) startup_copy.ram_start = symbol.value;
@@ -518,6 +525,8 @@ fn load(arena: std.mem.Allocator, bytes: []const u8) !Image {
         .symbols = symbols.items,
         .interrupt_stack_setup = interrupt_stack_setup,
         .startup_copy = startup_copy,
+        .wifi_flash_start = wifi_flash_start,
+        .wifi_flash_end = wifi_flash_end,
         .rom_coex_adapter_pointer = rom_coex_adapter_pointer,
         .relocations = relocations.items,
     };
@@ -1005,6 +1014,59 @@ fn check_budgeted_masks(arena: std.mem.Allocator, image: Image, roots: *std.Arra
     return failures;
 }
 
+/// Check every relocation in each masking function and its transitive
+/// callees, including addresses formed before the MIE clear.
+/// Pointers passed in by callers outside this walk are not tracked.
+fn check_paired_masks(arena: std.mem.Allocator, image: Image) !void {
+    var strict: std.ArrayList(Symbol) = .empty;
+    var foreground: std.ArrayList(Symbol) = .empty;
+    var enhanced = false;
+    var task = false;
+    var launch = false;
+    var adapter = false;
+    var callback = false;
+    var portable = false;
+    for (image.sections) |section| {
+        if (std.mem.eql(u8, section.name, ".ram.ieee802154.const")) portable = true;
+    }
+    for (image.symbols) |symbol| {
+        if (symbol.function and std.mem.startsWith(u8, symbol.name, "hal.radio.ieee802154.portable_enhanced.")) enhanced = true;
+    }
+    for (image.symbols) |symbol| {
+        if (!symbol.function) continue;
+        const name = function_name(symbol.name);
+        adapter = adapter or std.mem.startsWith(u8, name, "radio.Adapter.");
+        callback = callback or client_callback(symbol.name);
+        const radio = std.mem.startsWith(u8, name, "hal.radio.ieee802154");
+        if (radio) {
+            const code = image.read(symbol.addr, symbol.size) orelse return error.UnreadableFunction;
+            if (clears_mie(code)) try foreground.append(arena, symbol);
+        }
+        const executor = std.mem.eql(u8, name, "hal.radio.ieee802154.portable_core.State.call_inner");
+        if (executor) {
+            task = true;
+            try foreground.append(arena, symbol);
+        }
+        const tx = std.mem.eql(u8, name, "hal.radio.ieee802154.portable_core.State.start_tx");
+        launch = launch or tx;
+        if (client_callback(symbol.name) or (executor and enhanced) or tx)
+            try strict.append(arena, symbol);
+    }
+    if (portable) {
+        const entry = image.named("hal.radio.ieee802154.portable.irq_entry") orelse return error.MissingEsp154Interrupt;
+        try strict.append(arena, entry);
+        if (adapter and !callback) return error.MissingClientCallback;
+        if (enhanced and !launch) return error.MissingEsp154Launch;
+        if (!task) return error.MissingRadioExecutor;
+        if (image.wifi_flash_start == 0 or image.wifi_flash_end < image.wifi_flash_start) return error.MissingWifiFlashBounds;
+    }
+    for (strict.items) |root| {
+        if (!root.function or !is_ram_code(image, root)) return error.FlashRadioEntry;
+    }
+    if (try walk(arena, image, strict.items, .paired_radio) != 0) return error.RadioPlacementFailed;
+    if (try walk(arena, image, foreground.items, .foreground) != 0) return error.RadioPlacementFailed;
+}
+
 /// Every section that the portable 802.15.4 driver masks beside a live
 /// receiver is a root: a flash cache miss in one delays the service of an RX
 /// END and the interrupts after an ACK (docs/design/esp-openthread.md
@@ -1256,8 +1318,8 @@ fn ram_section(section: Section) bool {
         (addr >= 0x3fc8_0000 and end <= 0x3fcc_e400) or
         (addr >= 0x4080_0000 and end <= 0x4086_e610);
     return in_sram and !section.flash and one_of(section.name, &.{
-        ".ram.text.c3_sleep",   ".ram.text",                  ".ram_text",             ".ram.text.wifi",          ".data",              ".data.wifi",           ".bss",
-        ".ram.ieee802154.coex", ".ram.ieee802154.rtos_fault", ".ram.ieee802154.const", ".ram.ieee802154.helpers", ".ram.ble_heap.text", ".ram.ble_heap.rodata",
+        ".ram.text.c3_sleep",   ".ram.text",                  ".ram_text",               ".ram.text.wifi",        ".data",                   ".data.wifi",         ".bss",
+        ".ram.ieee802154.coex", ".ram.ieee802154.rtos_fault", ".ram.ieee802154.strings", ".ram.ieee802154.const", ".ram.ieee802154.helpers", ".ram.ble_heap.text", ".ram.ble_heap.rodata",
     });
 }
 
@@ -1368,7 +1430,36 @@ fn is_task_branch(caller: []const u8, targets: []const Symbol) bool {
 
 /// Follow both relocated and assembler-resolved edges under the same rules.
 fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, site: u32, target: u32, kind: EdgeKind, policy: WalkPolicy) !usize {
-    if (image.in_flash(target)) {
+    if (policy == .foreground) {
+        // The common start can block on a mutex, so it is only for callers
+        // with interrupts enabled. The critical sections before it have ended.
+        if (kind == .call) if (image.named("hal.radio.init")) |start| if (target == start.addr) return 0;
+        // The linker script's proof of its layout is a value, not an address.
+        if (kind == .address and target == 1 and std.mem.eql(u8, function_name(item.name), "hal.radio.ieee802154.portable.Radio.init")) return 0;
+        const moved_string = if (image.section_at(target)) |section|
+            std.mem.eql(u8, section.name, ".flash.vendor_strings")
+        else
+            false;
+        if ((target >= image.wifi_flash_start and target < image.wifi_flash_end) or moved_string) {
+            std.log.err("{s} at 0x{x} reaches moved Wi-Fi code or strings at 0x{x}", .{ item.name, site, target });
+            return 1;
+        }
+    }
+    // Both PTI setters supply valid priorities (esp-ieee802154-coex.md).
+    // Only the pinned invalid-priority call is dead, never a data reference.
+    if (policy == .paired_radio and kind == .call and site == item.addr + 0x24 and
+        std.mem.eql(u8, item.name, "coex_ieee802154_pti_get") and
+        // addi a4,a0,-1; li a5,3; bgeu a5,a4,+42 (skip the diagnostic).
+        image.word(item.addr + 4) == 0xfff50713 and image.word(item.addr + 8) == 0xf563478d and
+        image.word(item.addr + 10) == 0x02e7f563)
+    {
+        if (image.named("coexist_printf")) |log| if (target == log.addr) return 0;
+    }
+    if (policy != .foreground and image.in_flash(target)) {
+        if (policy == .paired_radio) {
+            if (!@import("builtin").is_test) std.debug.print("{s} at 0x{x} references flash 0x{x}\n", .{ item.name, site, target });
+            return error.MaskedFlashReference;
+        }
         // Core heap corruption still fails closed through a CPU exception
         // and reset with cache off. Exempt only the verified panic edge.
         if (policy == .general and core_heap_panic(image, item, site, target, kind)) return 0;
@@ -1392,12 +1483,12 @@ fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol),
         return 1;
     };
     if (policy == .c3_sleep and kind == .address and std.mem.eql(u8, section.name, ".rtc.noinit")) return 0;
-    if (!ram_section(section)) {
+    if (!ram_section(section) and !(policy == .foreground and section.flash)) {
         std.log.err("{s} at 0x{x} references unknown section {s}", .{ item.name, site, section.name });
         return 1;
     }
     const containing = try image.symbols_at(arena, target);
-    if (kind != .address or (item.function and section.code)) {
+    if (kind != .address or ((item.function or policy == .foreground) and section.code)) {
         const n = queue.items.len;
         for (containing) |symbol| {
             if (symbol.function and section.code) try queue.append(arena, symbol);
@@ -1628,7 +1719,10 @@ fn literal_pointers(arena: std.mem.Allocator, image: Image, queue: *std.ArrayLis
         const site = item.addr + offset;
         const target = std.mem.readInt(u32, bytes[offset..][0..4], .little);
         if (has_address_relocation(image, site)) continue;
-        if (image.in_flash(target)) {
+        if (policy == .foreground) {
+            if (image.section_at(target) == null) continue;
+            failures += try follow(arena, image, queue, item, site, target, .address, policy);
+        } else if (image.in_flash(target)) {
             std.log.err("{s} at 0x{x} contains literal flash pointer 0x{x}", .{ item.name, site, target });
             failures += 1;
         } else if ((try image.symbols_at(arena, target)).len != 0) {
@@ -1683,4 +1777,27 @@ test "a client callback is found in a named and in an anonymous struct" {
         "radio.Adapter.notify",
         "notify",
     }) |name| try std.testing.expect(!client_callback(name));
+}
+
+test "paired masked closure rejects both a flash format and a Wi-Fi sleep call" {
+    const root: Symbol = .{ .name = "masked", .addr = 0x40800000, .size = 4, .function = true, .executable = true };
+    const flash = 0x42000120;
+    for ([_]u32{ 26, 18 }) |kind| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const image: Image = .{
+            .bytes = &.{ 0x13, 0, 0, 0 },
+            .header = undefined,
+            .sections = &.{
+                .{ .name = ".ram.text", .addr = root.addr, .size = 4, .offset = 0, .flash = false, .bits = true, .code = true },
+                .{ .name = if (kind == 26) ".flash.vendor_strings" else ".flash.text", .addr = flash, .size = 4, .offset = 0, .flash = true, .bits = true, .code = kind == 18 },
+            },
+            .symbols = &.{root},
+            .interrupt_stack_setup = null,
+            .startup_copy = .{},
+            .rom_coex_adapter_pointer = null,
+            .relocations = &.{.{ .site = root.addr, .target = flash, .kind = kind, .stack_end = false }},
+        };
+        try std.testing.expectError(error.MaskedFlashReference, walk(arena.allocator(), image, &.{root}, .paired_radio));
+    }
 }
