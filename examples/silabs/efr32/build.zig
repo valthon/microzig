@@ -52,6 +52,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/kv_power_cycle.zig"),
         .target = b.graph.host,
     }) });
+    const cut_plan_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/kv_cut_plan.zig"),
+        .target = b.graph.host,
+    }) });
     const test_step = b.step("test", "Run host tests and link firmware probes");
     const ble_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/ble_selftest_link.zig"),
@@ -60,6 +64,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(ble_tests).step);
     test_step.dependOn(&b.addRunArtifact(reporter_tests).step);
     test_step.dependOn(&b.addRunArtifact(power_cycle_tests).step);
+    test_step.dependOn(&b.addRunArtifact(cut_plan_tests).step);
     test_step.dependOn(&b.addRunArtifact(reset_tests).step);
     test_step.dependOn(&b.addRunArtifact(ack_plan_tests).step);
     test_step.dependOn(&b.addRunArtifact(events_plan_tests).step);

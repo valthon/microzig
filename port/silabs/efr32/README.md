@@ -62,8 +62,10 @@ Each peripheral driver has a self-test image that needs no wiring:
 `adc_selftest`, `watchdog_selftest`, `flash_selftest`, `kv_selftest` and
 `crypto_selftest`. They report like `boot_selftest`. `i2c_selftest` and
 `spi_selftest` expect nothing attached to the pins they use. The storage
-tests erase the last four pages of main flash. `kv_selftest` also asks for a power cycle with the debugger
-disconnected and reports that result on its own `kv_power_cycle` line. If a
+tests erase the last four pages of main flash. `kv_selftest` resets the chip
+with the watchdog between flash operations and inside page erases and word
+programs of those pages, and fails if no reset fell inside an erase. It also
+asks for a power cycle with the debugger disconnected and reports that result on its own `kv_power_cycle` line. If a
 debugger resets the chip in the middle of its run, it can report
 `ExpectedWatchdogReset`; reset the board once more to start the run again. See
 [the peripheral design](../../../docs/design/efr32mg24-peripherals.md) for the

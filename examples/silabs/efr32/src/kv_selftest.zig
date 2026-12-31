@@ -1,3 +1,4 @@
+const inside_cut = @import("kv_inside_cut.zig");
 const power_cycle = @import("kv_power_cycle.zig");
 const mz = @import("microzig");
 const workload = @import("kv_store_reset_workload");
@@ -34,9 +35,18 @@ fn write_cut_marker(cookie: u32, check: u32) void {
     asm volatile ("dsb" ::: .{ .memory = true });
 }
 
+fn mark_cut() void {
+    write_cut_marker(cut_cookie, ~cut_cookie);
+}
+
+/// The cuts between operations come from the slow watchdog clock. These regions repeat the workload in
+/// the same flash with cuts inside its erases and programs.
+const inside_regions = [_][]const u8{ "inside_1", "inside_2", "inside_3", "inside_4", "inside_5", "inside_6" };
+const Backends = struct { between: Flash, inside: inside_cut.CutFlash(mark_cut) };
+
 const Board = struct {
     pub const WatchdogError = watchdog.Error;
-    pub const region_count = 1;
+    pub const region_count = 1 + inside_regions.len;
     pub const arm_before_io = false;
 
     pub fn log(comptime fmt: []const u8, args: anytype) void {
@@ -52,14 +62,17 @@ const Board = struct {
         return hal.clocks.cycles();
     }
 
-    pub fn exercise(session: anytype, backend: Flash) !void {
-        try session.exercise(Board, backend, 0, "xiao_mg24");
+    pub fn exercise(session: anytype, backends: Backends) !void {
+        try session.exercise(Board, backends.between, 0, "xiao_mg24");
+        for (inside_regions, 1..) |name, region| try session.exercise(InsideBoard, backends.inside, region, name);
+        try inside_cut.summary(log);
+        try session.measure(Board, backends.between, 0, "xiao_mg24");
     }
 
     pub fn arm(delay_us: u32) WatchdogError!void {
         const timing = try watchdog.start(delay_us, hal.clocks.cpu_deadline(10_000));
         reset_wait_us = timing.max_us + watchdog.sync_margin_us;
-        write_cut_marker(cut_cookie, ~cut_cookie);
+        mark_cut();
     }
 
     pub fn wait_for_reset() error{WatchdogDidNotReset}!void {
@@ -67,6 +80,31 @@ const Board = struct {
         watchdog.stop(hal.clocks.cpu_deadline(10_000)) catch {};
         write_cut_marker(0, 0);
         return error.WatchdogDidNotReset;
+    }
+};
+
+const InsideBoard = struct {
+    pub const WatchdogError = error{};
+    pub const arm_before_io = true;
+    pub const cuts_inside_programs = true;
+    pub const log = Board.log;
+    pub const now_us = Board.now_us;
+
+    /// `kv_cut_plan.zig` chooses the time instead: it has to fit the operation.
+    pub fn arm(_: u32) WatchdogError!void {
+        inside_cut.arm();
+    }
+
+    pub fn wait_for_reset() error{WatchdogDidNotReset}!void {
+        inside_cut.wait_for_reset();
+        record_io_failure();
+        return error.WatchdogDidNotReset;
+    }
+
+    /// The verdict needs the journal, so no watchdog may cut it.
+    pub fn record_io_failure() void {
+        inside_cut.stop();
+        write_cut_marker(0, 0);
     }
 };
 
@@ -82,7 +120,8 @@ fn run(results: *frame.Results, power: *power_cycle.Result) !void {
     const cold = cause & hal.field_mask(&p.EMU.RSTCAUSE, &.{"POR"}) != 0;
     // The board's debug probe resets the chip with SYSREQ, not with the pin.
     const operator = cause & hal.field_mask(&p.EMU.RSTCAUSE, &.{ "PIN", "SYSREQ" }) != 0;
-    const boot: workload.Boot = if (watchdog.caused_reset() and reached)
+    const cut = watchdog.caused_reset() and reached;
+    const boot: workload.Boot = if (cut)
         .cut_watchdog
     else if (cold or operator)
         .pin_or_power_on
@@ -94,6 +133,7 @@ fn run(results: *frame.Results, power: *power_cycle.Result) !void {
     const detached = mz.cpu.peripherals.dcb.DHCSR.read().C_DEBUGEN == 0;
     const action = try power_cycle.consume(scratch, journal, image_crc, cold, detached, power);
     frame.reopen_console();
+    inside_cut.examine(cut and action == .continue_workload, Board.log);
 
     var backend = try Flash.init(storage.store, workload.store_sectors * page, storage.budgets);
     if (action == .verify) {
@@ -109,7 +149,7 @@ fn run(results: *frame.Results, power: *power_cycle.Result) !void {
         .boot = if (action == .restart) .pin_or_power_on else boot,
         .raw_reset = cause,
         .image_crc = image_crc,
-    }, backend);
+    }, Backends{ .between = backend, .inside = .{ .flash = backend } });
     report.report(Board.log);
     results.check("reset boundaries", report.verdict.failed == 0 and !report.verdict.replayed, "{s}", .{report.verdict.detail()});
     if (report.verdict.failed != 0 or report.verdict.replayed) return;

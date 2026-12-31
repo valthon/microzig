@@ -645,8 +645,10 @@ placement is checked in the linked image before running the flash tests.
 
 - **KV reset.** Use an image-bound journal and prove each planned watchdog cut
   reached the selected boundary. Replace and remove distinct keys through
-  compaction. Reboot after each cut at a program boundary or before erase and
-  require the workload's exact affected-key outcome at commit boundaries,
+  compaction. Reboot after each cut at a program boundary or before erase, and
+  repeat the workload with cuts inside erases and programs. Require that at
+  least one cut fell inside an erase, and report what each left. After every
+  cut require the workload's exact affected-key outcome at commit boundaries,
   old-or-new where allowed, and every unaffected key unchanged. Require a
   detached power cycle with a known committed key for the separate power-cycle
   result. A replayed verdict alone gives no new evidence of a cut. (See [KV
@@ -663,8 +665,9 @@ placement is checked in the linked image before running the flash tests.
 - What are the PWM pad timing limits under live update and the IADC errors
   with known low- and high-impedance sources?
 - What are watchdog synchronization and flash busy times at operating corners?
-  Measure abort and reset during erase on scratch pages and cut measured
+  Measure abort during erase on scratch pages, and cut measured
   supply during program and erase to check for unstable cells across cold boots.
+  A watchdog reset during either is [measured](kv-store.md#evidence).
 - What does RAIL deliver, drop or acknowledge when a callback is delayed by a
   full page erase? Compare over-the-air frames and ACK timing with RAIL events
   during a synchronous settings write that compacts the store.

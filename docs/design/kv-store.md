@@ -687,9 +687,34 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
   | ESP32-C3/C6/H2 | before the command | after it has returned |
   | nRF52840, internal flash | can fall inside | between words |
   | nRF52840, external flash | can fall inside the wait for the command, which the flash finishes | the same |
-  | EFR32MG24 | before the command | after it has returned |
+  | EFR32MG24, first region | before the command | after it has returned |
+  | EFR32MG24, other regions | inside, swept over the measured erase | swept over the measured program |
 
   The RP2040 has no such image.
+- EFR32MG24 cuts inside operations. Software can abort a page erase or a write at any time, and the erase
+  acts on the page in MSC_ADDRB only (EFR32xG24 RM Rev 1.1 §6.3.12). A watchdog reset is a soft reset that
+  resets the MSC too (§12.3.11 and Table 12.9), and reads wait after a reset until the flash is available
+  (§6.3.6). The manual does not say what a reset leaves of a running erase or program, and the errata have
+  no entry for it. The image finds out with pages of its scratch region:
+
+  - WDOG0 runs on HCLK / 1024 (§§8.3.1.17, 26.3.1), so its period and the CPU's cycle counter have the
+    same clock. ULFRCO is too slow and too inexact for this. The enable takes a few watchdog cycles
+    (§4.2.4.4.5), by which a cut can be late.
+  - The image starts the watchdog, waits, and calls the flash driver when the wanted time is left. The
+    erase cuts are spread over the shortest erase that this run measured without a cut, and stay further
+    from both ends than a cut can be late. The program cuts start a little before the program, because a
+    program is about as long as that uncertainty.
+  - Retained words say whether the call was made and whether it returned. The next boot reads the page or
+    word several times, before the store opens, and logs whether it is old, new (erased) or partial, and
+    how many bits changed between the reads.
+  - The run fails if no cut fell inside an erase of a page that held data. Program cuts are counted only.
+  - A cut inside the program of the commit unit may leave the old or the new value. Every other cut has
+    one right result, as between operations.
+
+  On a XIAO MG24 the watchdog reset came while an erase ran, at moments spread over it, and
+  the page was completely erased each time. No page or word was left partial or unsteady. So this
+  reset did not leave a half-done erase on this chip, and the open after it met only complete
+  operations. That says nothing about a loss of power, which also takes the supply of the erase away.
 - ESP cut watchdog. The cut is the RTC watchdog (RWDT) stage 0 with a hold of
   0.5 to 16 ms, so the stage-0 action decides whether the next boot is safe:
 
