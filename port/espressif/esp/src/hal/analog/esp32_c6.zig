@@ -1,7 +1,8 @@
 //! C6/H2 SAR analog register access. C6 TRM v1.2 §§39.2–39.3 covers the
 //! sensors; the internal I2C protocol is specified by ESP-IDF v5.4
 //! esp_rom/patches/esp_rom_hp_regi2c_esp32c6.c (Apache-2.0), not the TRM.
-//! Do not use concurrently with radio/PHY analog configuration or LP firmware.
+//! Accesses share the PHY's interrupt mask, so they are safe beside a running radio;
+//! do not change a register that the PHY owns. Do not use concurrently with LP firmware.
 const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const peripherals = microzig.chip.peripherals;
@@ -104,6 +105,24 @@ pub fn write_mask(reg: u8, comptime msb: u3, comptime lsb: u3, value: u8) Error!
     } else {
         try update("I2C1_CTRL", reg, msb, lsb, value);
     }
+}
+
+/// One SAR analog register.
+pub fn read(reg: u8) error{ Timeout, LpResourceOwned }!u8 {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    if (comptime companion.enabled)
+        if (!@import("../lp_companion_hp.zig").hp_owns_lp_access()) return error.LpResourceOwned;
+    if (is_h2) try wait_h2_idle();
+    // Same routing as `write_mask`.
+    const saved = master.ANA_CONF1.read();
+    defer master.ANA_CONF1.write(saved);
+    shared.modify(&master.ANA_CONF1, .{ .READ_MASK = 0xfffdff });
+    errdefer if (is_h2) drain_h2();
+    return if (master.ANA_CONF2.read().SAR_MST_SEL != 0)
+        read_register("I2C0_CTRL", reg)
+    else
+        read_register("I2C1_CTRL", reg);
 }
 
 fn read_register(comptime name: []const u8, reg: u8) error{Timeout}!u8 {

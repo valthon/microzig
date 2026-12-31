@@ -1,13 +1,13 @@
-//! ESP32-C6 die temperature, C6 TRM v1.2 §39.3.3. Fixed -10..80 °C
-//! range (offset zero); measures die temperature, without eFuse correction.
+//! ESP32-C6 die temperature, C6 TRM v1.2 §39.3.3. init selects the
+//! -10..80 °C range; measures die temperature, without eFuse correction.
 //! Call init after HAL initialization, from task context. init can time out
 //! on the analog-I2C bus; read_celsius requires successful initialization.
 const shared = @import("shared-registers");
-const std = @import("std");
 const microzig = @import("microzig");
 const analog = @import("../analog/esp32_c6.zig");
 const PCR = microzig.chip.peripherals.PCR;
 const time = @import("../time.zig");
+const ranges = @import("range.zig");
 const ADC = microzig.chip.peripherals.APB_SARADC;
 
 pub fn init() analog.Error!void {
@@ -43,7 +43,7 @@ pub inline fn configure_locked(comptime first_power_up: bool) analog.Error!void 
 inline fn set_range() analog.Error!void {
     // ESP-IDF v5.4 temperature_sensor_ll_set_range and
     // temperature_sensor_periph.c temperature_sensor_attributes.
-    try analog.write_mask(6, 3, 0, 15);
+    try analog.write_mask(6, 3, 0, @backingInt(ranges.Range.default));
 }
 
 /// C6 TRM v1.2 §39.3.3 asks for settling after XPD_WAIT. Allow 10 ms before
@@ -54,18 +54,30 @@ pub inline fn settle() void {
     time.sleep_us(settle_us);
 }
 
-/// Continuous sensor output; call init first. C6 TRM v1.2 §39.3.3 conversion with
-/// offset 0. No eFuse temperature correction is applied.
+/// Continuous sensor output; call init first. Follows a range that the radio
+/// library selected, and waits 300 µs if it changed since the last reading.
+/// No eFuse temperature correction is applied.
 pub fn read_celsius() f32 {
-    return raw_to_celsius(ADC.APB_TSENS_CTRL.read().TSENS_OUT);
+    return ranges.read(Sensor, &settled_range);
 }
 
-fn raw_to_celsius(raw: u8) f32 {
-    return 0.4386 * @as(f32, @floatFromInt(raw)) - 20.52;
-}
+var settled_range: ranges.Range = .default;
 
-test "temperature conversion uses TRM slope and zero range offset" {
-    try std.testing.expectApproxEqAbs(@as(f32, -20.52), raw_to_celsius(0), 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 23.34), raw_to_celsius(100), 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 91.323), raw_to_celsius(255), 0.001);
+const Sensor = struct {
+    /// ESP-IDF v6.1.1 esp_hal_ana_conv/temperature_sensor_hal.c waits this long after a range change.
+    pub const settle_us = 300;
+
+    pub fn sample() ranges.Sample {
+        // libphy changes the range under this mask, so both reads belong together.
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return .{ .dac = if (analog.read(6)) |value| @truncate(value) else |_| null, .raw = ADC.APB_TSENS_CTRL.read().TSENS_OUT };
+    }
+
+    pub const sleep_us = time.sleep_us;
+};
+
+/// For a caller that holds the range at its default itself.
+pub fn read_default_range() f32 {
+    return ranges.Range.default.celsius(ADC.APB_TSENS_CTRL.read().TSENS_OUT);
 }

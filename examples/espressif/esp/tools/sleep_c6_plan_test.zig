@@ -968,6 +968,13 @@ fn no_clock_write() bool {
     return clock_writes_len == 0 and rom_mhz == 81;
 }
 
+test "C6 analog read is refused, not fatal, after the LP companion stopped" {
+    if (comptime !profile.companion) return error.SkipZigTest;
+    setup_public_sleep();
+    c6.companion.test_sleep_context(.stop_requested);
+    try std.testing.expectError(error.LpResourceOwned, @as(anyerror!u8, c6.read_analog(6)));
+}
+
 test "C6 clock change during an RSA operation panics before any write" {
     const runner = @import("root");
     if (comptime !@hasDecl(runner, "expect_panic")) return error.SkipZigTest;
