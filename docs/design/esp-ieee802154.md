@@ -838,10 +838,17 @@ An init row applies to the singleton as well as the handle: a second claim in D 
 Busy and cannot touch the incumbent. An installed D handle may stage settings, register
 the hook and drain. Unowned setters return
 InvalidState when typed, and leave state unchanged when void. An unowned query returns Disabled,
-no backlog, or a static/default value as appropriate. Initialize channel 11, TX and ACK power 20 dBm,
-energy CCA threshold −75 dBm and idle receive policy true. The power is the chip's maximum, which
-ESP-IDF v6.1.1 also starts every channel with
-([`esp_ieee802154_pib.c`](https://github.com/espressif/esp-idf/blob/v6.1.1/components/ieee802154/driver/esp_ieee802154_pib.c#L68-L70)). Enable starts quiescent;
+no backlog, or a static/default value as appropriate. Initialize channel 11, the default TX and ACK power,
+energy CCA threshold −75 dBm and idle receive policy true. The default power is the chip's maximum,
+20 dBm, which ESP-IDF v6.1.1 also starts every channel with
+([`esp_ieee802154_pib.c`](https://github.com/espressif/esp-idf/blob/v6.1.1/components/ieee802154/driver/esp_ieee802154_pib.c#L68-L70)),
+except on the C6's channel 26, where it is 15 dBm. At higher power a C6 can lose most frames that
+it sends there, with ESP-IDF's driver too. TI also names less than the maximum power as a way to
+keep the band edge at 2483.5 MHz on the upper channels
+([CC2651P3 data sheet](https://www.ti.com/lit/ds/symlink/cc2651p3.pdf), 802.15.4 transmit).
+`set_tx_power` replaces the default on every channel, so an application can still send at 20 dBm
+on channel 26. Until then `get_tx_power` reports the default of the channel in use: that of
+the TX, scan, CCA or armed RX, otherwise the one last selected for ordinary reception. Enable starts quiescent;
 Receive, an explicit idle-policy start or the end of a TX arms RX. Report the effective quantized TX power
 and the committed CCA threshold. Keep the v5.5.1 C6 power conversion in the backend.
 Same-channel ordinary renewal keeps DMA and the active owner. A matching request after window
