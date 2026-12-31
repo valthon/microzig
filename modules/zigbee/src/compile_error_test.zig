@@ -84,6 +84,19 @@ test {
         var a: App(light(.end_device, 1)) = .{};
         try a.init(&backend, &handler, .{ .stack = .{ .end_device_timeout = .seconds_10, .end_device_keep_alive_ms = 10_000 } });
     }
+    if (comptime is("keep_alive_sleepy")) {
+        const d = comptime blk: {
+            var d = light(.end_device, 1);
+            d.sleepy = true;
+            break :blk d;
+        };
+        var a: App(d) = .{};
+        try a.init(&backend, &handler, .{});
+    }
+    if (comptime is("keep_alive_unset")) {
+        var a: App(light(.end_device, 1)) = .{};
+        try a.init(&backend, &handler, .{ .stack = .{ .end_device_timeout = .seconds_10 } });
+    }
     if (comptime is("undeclared_attribute")) {
         var a: App(light(.router, 1)) = .{};
         _ = try a.get(1, clusters.temperature_measurement.attributes.measured_value);

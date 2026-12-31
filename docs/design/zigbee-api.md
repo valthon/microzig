@@ -334,8 +334,7 @@ end device's timeout and keep-alive interval. The device type follows `Device.ro
 follows `Device.sleepy`. `Application.init` applies them between `ezb_core_init` (done by
 `Node.init`) and `ezb_dev_start`, as `core.h` and `bdb.h` require, in the SDK examples' order
 (memory, device type, rx-on-when-idle, end device timeout, keep-alive, channels, security), then
-registers the device and the handlers and calls `ezb_dev_start(false)`. The end device timeout
-precedes the keep-alive because the core's default keep-alive is a quarter of it (`nwk.h`).
+registers the device and the handlers and calls `ezb_dev_start(false)`.
 The minimum join quality is not a `Stack` field. Its default accepts only parents heard at
 -49 dBm or better (zigbee-esp.md), so the examples call `zigbee.c.ezb_nwk_set_min_join_lqi(20)`
 between `Node.init` and `Application.init`. `ezb_core_init` restores the default (in the 2.1.1
@@ -349,8 +348,15 @@ event. `Application` therefore does not coalesce them, since it could not tell a
 from the first: each `process` call that drains the flag delivers one `network.parent_lost`
 (table 3), and an application that counts outages takes a run of them, up to the next frame it
 receives or the next send the parent confirms, as one. The keep-alive interval is a sleepy end device's
-long poll interval (`compat/nwk/esp_zigbee_nwk.h` maps one to the other), so an application that must notice parent loss, or receive frames, within
-seconds sets both; the core's default timeout is not stated in its headers. `Device.role` is checked at comptime against the module's `role`
+long poll interval (`compat/nwk/esp_zigbee_nwk.h` maps one to the other). The core's default is a
+quarter of its default timeout (`nwk.h`), and in the 2.1.1 archives that timeout is 256 minutes, so
+the default interval is 64 minutes. The core sets it in `ezb_core_init` and again when the device type
+changes, so the keep-alive follows the device type; `ezb_nwk_set_ed_timeout` does not change it. A parent holds a frame for a sleepy child only for its MAC transaction
+persistence time (`mac.h`, `ezb_mac_get_transaction_persistence_time`), 7.68 s by default in the same
+archives, so at the default interval the child loses nearly every frame sent to it. Setup therefore
+refuses, at comptime, a sleepy end device without `end_device_keep_alive_ms`, and an end device that
+sets `end_device_timeout` without it. An application that must notice parent loss within seconds sets
+both. `Device.role` is checked at comptime against the module's `role`
 build option (`zczr` holds coordinator and router, `zed` the end device).
 
 ## Design tables
@@ -523,7 +529,7 @@ cluster's peer-write check and a declared initial value all apply this rule.
 | `get`, `set`, `report` name an attribute the endpoint declares with a value; `send` a command of a cluster the endpoint declares on the sending side | this design | comptime; compile-error test |
 | `report` names a reportable attribute | ZCL 8, attribute access | comptime; compile-error test |
 | A command's longest encoding fits `Device.max_payload_len`; send/respond require the frame header plus the command's own longest payload to fit 255 bytes | table 3's bound | comptime; compile-error test |
-| `Stack.binding_table_size` is non-zero and below `Device.event_capacity`; `router_permit_join` only for a router; `end_device_keep_alive_ms` only for an end device, and shorter than `end_device_timeout` when both are set | table 3; table 8; decision 7 | comptime; compile-error test |
+| `Stack.binding_table_size` is non-zero and below `Device.event_capacity`; `router_permit_join` only for a router; `end_device_keep_alive_ms` only for an end device, shorter than `end_device_timeout` when both are set, and required for a sleepy end device and for an end device that sets `end_device_timeout` | table 3; table 8; decision 7 | comptime; compile-error test |
 
 ### 7. Backend contract
 
