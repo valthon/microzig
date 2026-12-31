@@ -34,6 +34,7 @@
 | `sleep_self_test` checks that the CPU wakes from Idle 0 on time and that no interrupt is slept over | yes | no |
 | `standby_self_test` checks the same for Standby, and that `hal.time` is right after it | yes | no |
 | `standby_driver_self_test` uses the drivers before and after a standby, and asks for one while they work | yes | no |
+| `brown_out_self_test` sets the level of the brown-out detector, and checks that no reset follows | yes | no |
 | `usb_self_test` and `usb_self_test_interrupt` check the USB driver, polled and in the interrupt, with a script on the host | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
@@ -112,6 +113,7 @@ The first four bytes name the test:
 - `LP21`: sleep (low power)
 - `SB21`: standby
 - `SD21`: drivers and the standby
+- `BO21`: brown-out detector
 - `US21`: USB
 
 ### Self-test console
@@ -138,7 +140,8 @@ the board opens the drive. `spi_flash_self_test` first puts back what it has cha
   after the start, and stops it before its first reset. So the script reports that the test no longer answers, or finds
   no port at all, and the result is in the record. `rtc_self_test` does the same from about five seconds after the start.
   `sleep_self_test` starts it for its last check, after about half a minute, and keeps it to the end.
-  `standby_self_test` starts it after about a minute, only until it has calibrated the RTC.
+  `standby_self_test` starts it after about a minute, only until it has calibrated the RTC. `brown_out_self_test` has it
+  from the start until its first reset.
 - `off`: there is no console. `standby_driver_self_test` has none, because USB prevents a standby.
   `startup_self_test` checks the clock without a host, and `usb_self_test` has [its own
   script](#usb-self-test). With `-Dself-test-clock=osc8m` no test has a console, because USB needs the other clock.
@@ -570,6 +573,30 @@ amplifier of the speaker off. Nothing may touch the board or be connected to the
 
 Read the result as for the [watchdog self-test](#watchdog-self-test): slow blinks and a [record](#standby-driver-record)
 whose fail mask is zero, a fail mask that names the checks, or a [hang record](#hang-record).
+
+## Brown-out self-test
+
+`brown_out_self_test` sets the level of the brown-out detector `BOD33` with `hal.brown_out`. It never sets a level that
+the board's regulated supply could reach, and before it lets the detector reset the chip, it looks:
+
+- The detector runs without an action, first at the level to come and then at the highest one that is still below the
+  least supply of the board. Meanwhile the NeoPixels go on and off as a load. If the supply is below the level at a single
+  moment, the test puts the setting back that it found and ends as failed.
+- `hal.brown_out.set` sets the level, with a reset as the action, and the test reads it back. The load goes on, and no
+  reset may come.
+- `hal.brown_out.check` has to refuse a level that is too low, a detector without an action and one that is off.
+- After a system reset request the level has to be the delivered one again. The test sets it once more, sleeps in standby a
+  number of times, in which the detector is off, and lets the watchdog reset the chip. After that the level has to be the
+  delivered one, too.
+
+The pixels blink white while the test looks at the supply, and again with the detector armed. Do not press the reset
+button and do not disconnect the board before the drive opens and the red LED blinks. The test writes nothing to the
+user row, which holds the delivered level, and nothing to the flash but its record.
+
+If the detector resets the chip after all, the bootloader starts with the delivered level, and the test ends as failed with
+that reset in the [record](#brown-out-record).
+
+The test has not run on a board. It shows that the detector leaves a good supply alone, not that it acts on a falling one.
 
 ## USB self-test
 
@@ -1560,6 +1587,45 @@ an idle for another reason, all reasons that they gave as the bits of `power.Hol
 | 9 | A hold of the application does, until the last one is released |
 | 10 | A time less than 2 ms away does |
 | 11 | After every call the masks, the sleep mode, SysTick, the wake lines and the RTC driver are as before |
+
+### Brown-out record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `42 4F 32 31` (`BO21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14–0x18 | PM.RCAUSE at the start of the test, and that of a reset which the test did not cause, or zero |
+| 0x1C | DSU.DID. Bits 8 to 11 are the silicon revision, 0 for A |
+| 0x20 | SYSCTRL.BOD33 as the test found it |
+| 0x24–0x28 | The two words of the user row |
+| 0x2C–0x38 | The detector without an action, at the level to come: the level, reads of its status, how many of them saw a supply below the level, and 1 if the interrupt flag has kept such a moment |
+| 0x3C–0x48 | The same at the highest level below the least supply |
+| 0x4C | SYSCTRL.BOD33 after `set` |
+| 0x50–0x54 | Error of `set`, and its time in CPU cycles |
+| 0x58 | 1 if the supply was below the level while the detector was armed |
+| 0x5C–0x6C | Errors of `check`: as found, after `set`, with a low level, without an action, with the detector off |
+| 0x70–0x74 | PM.RCAUSE after the system reset request and after the reset by the watchdog |
+| 0x78–0x7C | SYSCTRL.BOD33 after these |
+| 0x80 | First error of a driver |
+| 0x84 | Sleeps in standby with the armed detector |
+| 0x88–0x8C | SYSCTRL.BOD33 after them, and 1 if the supply was below the level |
+| 0x90–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+The errors are 0 none, 1 `SupplyTooLow`, 2 `Timeout`, 3 `BrownOutDetectorOff`, 4 `BrownOutWithoutReset`,
+5 `BrownOutLevelTooLow`, 6 one of another driver, and 7 `NotRestored`.
+
+| Bit | Check |
+| --- | --- |
+| 0 | At both levels the detector was ready and saw no low supply |
+| 1 | `set` returned no error, the register has the setting, and `check` accepts it |
+| 2 | No low supply and no reset while the detector was armed and the load came and went |
+| 3 | `check` refused the three settings that do not guard the flash |
+| 4 | After the system reset request the cause was right and the level was the delivered one |
+| 5 | All sleeps were standbys, with no low supply after them, and the setting was still there |
+| 6 | As bit 4, for the watchdog |
 
 ### USB record
 

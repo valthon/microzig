@@ -6,6 +6,7 @@ const watchdog_tests = @import("watchdog_tests.zig");
 test {
     _ = @import("clock_channels.zig");
     _ = @import("clock_config.zig");
+    _ = @import("brown_out_tests.zig");
     _ = @import("ticks.zig");
     _ = @import("flash.zig");
     _ = @import("gpio_pad.zig");

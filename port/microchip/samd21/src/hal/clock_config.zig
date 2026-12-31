@@ -32,6 +32,14 @@ fn table_wait_states(hz: u32, supply_mv: u16) ?u2 {
     return if (hz <= 14_000_000) 0 else if (hz <= 28_000_000) 1 else if (hz <= 42_000_000) 2 else 3;
 }
 
+/// The least supply for a CPU clock with this many wait states, or null if there is none.
+pub fn least_supply_mv(hz: u32, states: u32) ?u16 {
+    for ([_]u16{ 1620, 2700 }) |supply_mv| {
+        if ((table_wait_states(hz, supply_mv) orelse return null) <= states) return supply_mv;
+    }
+    return null;
+}
+
 /// Slowest generator that an image may configure.
 pub const min_generator_hz = 1_000;
 
@@ -51,6 +59,18 @@ test "flash timing table edges" {
     try expect(@as(?u2, null), table_wait_states(48_000_001, 2700));
     try expect(@as(?u2, null), table_wait_states(8_000_000, 1619));
     try expect(@as(?u2, null), table_wait_states(8_000_000, 3631));
+}
+
+test "the least supply of a clock rate falls with more wait states" {
+    const expect = @import("std").testing.expectEqual;
+    try expect(1620, least_supply_mv(8_000_000, 0));
+    try expect(2700, least_supply_mv(14_000_001, 0));
+    try expect(null, least_supply_mv(24_000_001, 0));
+    try expect(2700, least_supply_mv(48_000_000, 1));
+    try expect(2700, least_supply_mv(48_000_000, 2));
+    try expect(1620, least_supply_mv(48_000_000, 3));
+    try expect(1620, least_supply_mv(48_000_000, 15));
+    try expect(null, least_supply_mv(48_000_001, 15));
 }
 
 test "the range of each oscillator contains its nominal rate" {

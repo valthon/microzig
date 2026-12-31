@@ -153,7 +153,7 @@ succeeded, or its clock does not answer). `.idle` without `until` needs no RTC; 
 | Infrared receiver and transmitter | run | their timers and events stop, and the synchronization bits of the transmitter's TCCs can stick (ER 1.16.7) | hold |
 | EIC edges | seen | not seen: they need `GCLK_EIC`, and generator 0 stops | see [Pins](#pins) |
 | GPIO, pulls | hold | hold | the caller switches off loads such as LEDs and the amplifier |
-| BOD33 | works | off, unless its fuses or the caller set `RUNSTDBY` | stated only |
+| BOD33 | works | off, unless the caller set `RUNSTDBY`, which the user row does not have (DS Table 10-7) | [`brown_out.set`](samd21.md#the-brown-out-detector) leaves the bit as it is. No driver writes flash in standby |
 | TC4, TCC2, other blocks the application drives | run | stop | the application holds, or stops them |
 | Voltage regulator | normal | low power. It must not be overloaded by clocks that run on (DS 16.6.2.8) | no driver sets a `RUNSTDBY` bit, so only OSCULP32K, RTC and watchdog run |
 | Debugger | | with a probe attached the clocks go on (DS 16.5.7), and a halted CPU stops RTC and watchdog | sleep works and time stays right; its depth means nothing |
@@ -712,6 +712,7 @@ Each row names the file in `hal/` that has its tests.
 | 1.16.2 some TCC interrupts do not wake | A | not a wake source |
 | 1.20.1 XOSC blocks standby | E to J | the port does not start it |
 | 1.20.2 BOD33 interrupt fires once | C to J | not used |
+| 1.21.1 no BOD33 hysteresis after an external or a watchdog reset | all | [harmless](samd21.md#the-brown-out-detector) |
 | 1.2.3 DFLL status wrong in USB recovery mode | all | not read |
 | 1.6.1 DAC empty flag set after standby | all | audio output holds |
 | 1.9.1 spurious EIC flag with the filter | A to F | no filter |
