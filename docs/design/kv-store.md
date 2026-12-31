@@ -647,10 +647,10 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
   when the start record is torn. Pin and power-on resets
   restart a finished same-image journal. Other boots report its verdict as
   `REPLAY PASS` or `REPLAY FAIL`. The USB CDC `rerun` command erases the
-  journal before rebooting. On the XIAO, power-on and brownout clear RESETREAS,
-  and a soft reset retains the fallback watchdog. The firmware waits for that
-  watchdog to expire before it arms a cut. The wait uses the running CRV
-  timeout plus one second (nRF52840 PS v1.11 §§5.3.6.8 and 6.36).
+  journal before rebooting. The XIAO image starts and restarts only at its `run`
+  command, which erases the journal, and only a planned watchdog reset resumes it.
+  A soft reset keeps a running watchdog (nRF52840 PS v1.11 §5.3.6.8). The image
+  lets that of another program expire first.
 - Pico 2 W and ESP32-C3/C6 cut after the selected page or word program returns,
   or before issuing the selected sector erase. Their executable NOR is
   readable on reset. See RP2350 Datasheet §§2.2.2 and 12.14.5, ESP32-C3 TRM
@@ -672,8 +672,18 @@ more than that, so with 4-byte units it always [fits](#upgrade-from-version-1).
   `hal.wdt.C6_SleepGuard`. `selftest_rwdt` keeps a core reset because its 2 s
   hold outlasts the boot to `disable_at_boot`. Any RWDT system reset, such as
   one from a host tool, therefore resumes a journal with a pending cut.
-- The XIAO starts the watchdog before the selected operation. Its minimum
-  watchdog timeout exceeds the internal flash word-program limit, so these
+- The nRF52840 watchdog cannot be stopped or given another timeout once it runs (PS v1.11 §6.36). So the
+  XIAO image uses one watchdog with one timeout for both the cuts and the way back from a hang, and starts
+  it before the HAL in every boot. For a cut it reloads the watchdog, waits until only the delay of the
+  cut is left, and then plans the reset in retained RAM. Any other reset ends in the UF2 bootloader, which
+  the image asks for in advance, so no code has to run after a hang with interrupts masked. The state
+  table is in [`kv_store_reset_guard.zig`](../../examples/nordic/nrf5x/src/kv_store_reset_guard.zig),
+  which has host tests. A command of the image proves it on the board: it hangs with interrupts masked.
+  The image writes no flash before a command, and can send the regions of the test to the host and
+  write them back. It enters the bootloader by a reset of the watchdog, also after a panic, because a soft
+  reset would leave the watchdog running under the next application.
+- The XIAO plans the reset before the selected operation. The shortest delay
+  exceeds the internal flash word-program limit, so these
   program cuts occur between words. A reset can overlap an internal page
   erase. See the nRF52840 Product Specification v1.11 for [WDT CRV and reset
   behavior (§6.36)](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/wdt.html)

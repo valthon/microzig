@@ -59,6 +59,13 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
     }) });
     test_step.dependOn(&b.addRunArtifact(coex_checks).step);
+    for ([_][]const u8{ "backup", "guard" }) |name| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/kv_store_reset_{s}.zig", .{name})),
+            .target = b.graph.host,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
     for ([_][]const u8{ "blank_sector", "pdm_slots" }) |name| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/selftest/{s}.zig", .{name})),
@@ -122,6 +129,17 @@ pub fn build(b: *std.Build) void {
     const microbit_v2 = mb.ports.nrf5x.boards.bbc.microbit_v2;
     const nice_nano = mb.ports.nrf5x.boards.nicekeyboards.nice_nano;
     const xiao_nrf52840_sense = mb.ports.nrf5x.boards.seeed.xiao_nrf52840_sense;
+
+    // The bootloader's start word at 0x20007F7C has to survive the start of the image, so its RAM
+    // starts where that of the bootloader does (Adafruit_nRF52_Bootloader linker/nrf52840.ld).
+    // Its flash ends where the pages begin that the test overwrites.
+    const kv_store_reset = xiao_nrf52840_sense.derive(.{
+        .linker_script = .{ .file = b.path("src/kv_store_reset.ld") },
+    });
+    kv_store_reset.chip.memory_regions = &.{
+        .{ .tag = .flash, .offset = 0x27000, .length = 0xE9000 - 0x27000, .access = .rx },
+        .{ .tag = .ram, .offset = 0x20008000, .length = 0x38000, .access = .rwx },
+    };
 
     for ([_][]const u8{ "ble_without_target", "private_ble_bindings" }, [_][]const u8{
         "no module named 'nrf_sdc' available within module 'hal'",
@@ -200,7 +218,7 @@ pub fn build(b: *std.Build) void {
         // A UF2 image for a flash region that starts behind a SoftDevice, at 0x26000.
         .{ .target = nice_nano, .name = "nice_nano_uart", .file = "src/uart.zig" },
 
-        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_kv_store_reset", .file = "src/kv_store_reset.zig" },
+        .{ .target = kv_store_reset, .name = "xiao_nrf52840_sense_kv_store_reset", .file = "src/kv_store_reset.zig" },
 
         // UF2 images for the flash behind the board's SoftDevice S140 v7, at 0x27000.
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_blinky", .file = "src/blinky.zig" },
