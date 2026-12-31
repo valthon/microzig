@@ -13,5 +13,5 @@ comptime {
 }
 
 pub fn main() void {
-    example.run(true);
+    example.run(.end_device);
 }

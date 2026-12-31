@@ -13,5 +13,5 @@ comptime {
 }
 
 pub fn main() void {
-    example.run(false);
+    example.run(.coordinator);
 }

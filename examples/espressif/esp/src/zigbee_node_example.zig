@@ -32,47 +32,57 @@ pub const microzig_options: microzig.Options = .{
     },
 };
 
-fn dataset_sector_count(comptime sleepy: bool) u32 {
-    return if (sleepy) 3 else 5;
+/// What an image is on the network. The end device is sleepy.
+pub const Kind = enum { coordinator, router, end_device };
+
+fn dataset_sector_count(comptime kind: Kind) u32 {
+    return if (kind == .end_device) 3 else 5;
 }
 
 /// The core's datasets for this role, plus the ZCL ones a device with
 /// clusters writes: reporting configuration (10) and attribute values (14).
-fn dataset_limits(comptime sleepy: bool) zigbee.datasets.Limits {
-    var limits = if (sleepy) zigbee.datasets.end_device_limits else zigbee.datasets.coordinator_limits;
+fn dataset_limits(comptime kind: Kind) zigbee.datasets.Limits {
+    var limits = if (kind == .end_device) zigbee.datasets.end_device_limits else zigbee.datasets.coordinator_limits;
     limits[10] = .{ .count = 8, .bytes = 27 };
     limits[14] = .{ .count = 8, .bytes = 64 };
     return limits;
 }
 
-fn node_type(comptime sleepy: bool) type {
-    const Store = zigbee.datasets.Store(Flash, dataset_sector_count(sleepy), dataset_limits(sleepy));
+fn node_type(comptime kind: Kind) type {
+    const Store = zigbee.datasets.Store(Flash, dataset_sector_count(kind), dataset_limits(kind));
     return zigbee.Node(.{ .Datasets = Store });
 }
 
 const clusters = zigbee.zcl.clusters;
 
-fn basic(comptime sleepy: bool) zigbee.ClusterInstance {
+fn basic(comptime kind: Kind) zigbee.ClusterInstance {
     return clusters.basic.instance(.{
         .manufacturer_name = .init("MicroZig"),
-        .model_identifier = .init(if (sleepy) "zigbee_end_device" else "zigbee_coordinator"),
-        .power_source = if (sleepy) .battery else .mains_single_phase,
+        .model_identifier = .init("zigbee_" ++ @tagName(kind)),
+        .power_source = if (kind == .end_device) .battery else .mains_single_phase,
     });
 }
 
-/// The coordinator is an On/Off switch, the sleepy end device an On/Off light.
-fn device(comptime sleepy: bool) zigbee.Device {
-    const endpoint: zigbee.Endpoint = if (sleepy) .{
-        .id = 1,
-        .device_id = 0x0100,
-        .servers = &.{ basic(true), clusters.identify.instance(.{}), clusters.on_off.instance(.{}) },
-    } else .{
-        .id = 1,
-        .device_id = 0x0000,
-        .servers = &.{ basic(false), clusters.identify.instance(.{}) },
-        .clients = &.{clusters.on_off.client()},
+/// The coordinator is an On/Off switch, the router and the end device On/Off lights.
+fn device(comptime kind: Kind) zigbee.Device {
+    const endpoint: zigbee.Endpoint = switch (kind) {
+        .coordinator => .{
+            .id = 1,
+            .device_id = 0x0000,
+            .servers = &.{ basic(kind), clusters.identify.instance(.{}) },
+            .clients = &.{clusters.on_off.client()},
+        },
+        .router, .end_device => .{
+            .id = 1,
+            .device_id = 0x0100,
+            .servers = &.{ basic(kind), clusters.identify.instance(.{}), clusters.on_off.instance(.{}) },
+        },
     };
-    return .{ .role = if (sleepy) .end_device else .coordinator, .sleepy = sleepy, .endpoints = &.{endpoint} };
+    return .{
+        .role = @field(zigbee.Role, @tagName(kind)),
+        .sleepy = kind == .end_device,
+        .endpoints = &.{endpoint},
+    };
 }
 
 const Handler = struct {
@@ -102,21 +112,21 @@ const Handler = struct {
     }
 };
 
-pub fn run(comptime sleepy: bool) void {
-    const Node = node_type(sleepy);
+pub fn run(comptime kind: Kind) void {
+    const Node = node_type(kind);
     comptime {
         if (@FieldType(Node.Options, "radio") != microzig.drivers.base.IEEE802154_Radio or
             @FieldType(Node.Options, "clock") != microzig.drivers.base.ClockDevice)
             @compileError("Zigbee and MicroZig must share the drivers module");
     }
-    const App = zigbee.Application(zigbee.esp.Backend, Handler, device(sleepy));
+    const App = zigbee.Application(zigbee.esp.Backend, Handler, device(kind));
     const static = struct {
         var node: Node = undefined;
         var application: App = .{};
         var handler: Handler = .{};
     };
 
-    const options = zigbee_board_setup(sleepy) catch |err|
+    const options = zigbee_board_setup(kind) catch |err|
         std.debug.panic("Zigbee board setup: {s} {f}", .{ @errorName(err), zigbee.FaultKinds{} });
     const node = &static.node;
     node.init(options) catch |err| {
@@ -129,14 +139,14 @@ pub fn run(comptime sleepy: bool) void {
     // Application.Options has no field for it: Node.init's ezb_core_init sets
     // the default, and nothing after it resets the value.
     zigbee.c.ezb_nwk_set_min_join_lqi(20);
-    // `.auto` forms (coordinator) or joins (end device), restores a saved
-    // network, opens the join window, and retries each refused or failed step.
+    // `.auto` forms (coordinator) or joins (router, end device), restores a saved
+    // network, opens the coordinator's join window, and retries each refused or failed step.
     static.application.init(&node.backend, &static.handler, .{
         .stack = .{ .binding_table_size = 16 },
         .commissioning = .{ .auto = .{} },
         .backend = .{ .tables = .{
-            .neighbor = if (sleepy) 1 else 64,
-            .key_pairs = if (sleepy) 4 else 64,
+            .neighbor = if (kind == .end_device) 1 else 64,
+            .key_pairs = if (kind == .end_device) 4 else 64,
             .groups = 16,
         } },
     }) catch |err| node.panic("Zigbee application init: {s}", .{@errorName(err)});
@@ -155,11 +165,11 @@ pub fn run(comptime sleepy: bool) void {
 
 const dataset_partition_subtype: hal.partition_table.DataSubtype = @fromBackingInt(0x40);
 
-fn zigbee_board_setup(comptime sleepy: bool) !node_type(sleepy).Options {
+fn zigbee_board_setup(comptime kind: Kind) !node_type(kind).Options {
     const flash = try hal.flash.Flash.init(.{});
     const partition = try hal.partition_table.find_data(flash, dataset_partition_subtype, "zigbee") orelse
         return error.MissingDatasetPartition;
-    const size = dataset_sector_count(sleepy) * Flash.erase_size;
+    const size = dataset_sector_count(kind) * Flash.erase_size;
     if (partition.flags != 0 or partition.size < size) return error.InvalidDatasetPartition;
     const region = try flash.data_region(partition.offset, size);
 
