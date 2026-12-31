@@ -211,8 +211,8 @@ echo requests and counts what the arbiter took. If a limit is missed, these are 
 of cost:
 
 1. Raise the reception's priority once a frame has started, so that the arbiter does not cut it.
-2. Wi-Fi modem sleep, so that an idle station gives its slot back. The C6 port lacks the retention
-   hooks that it needs.
+2. [Wi-Fi modem sleep](esp-radio.md), so that an idle station gives its slot back. The default
+   with both radios is `.min`. The comparison bench selects `.none`.
 3. A second chip as the Thread radio.
 
 ## Design tables

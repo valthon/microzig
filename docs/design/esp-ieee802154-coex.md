@@ -1574,8 +1574,15 @@ host test launches a TX: the register bench reads MIDDLE after a TX launch
 
 Every C6 image selecting both Wi-Fi and the portable MAC compiles the
 association pause, which gives the first Wi-Fi connection attempt priority
-once the port's request is eligible for admission. No option selects it
+once the port's request is eligible for admission. No option removes it
 ([connect pause in every Wi-Fi image](#connect-pause-in-every-wi-fi-image)).
+`microzig_options.hal.radio.wifi_connect_pause` chooses how much of the
+connection it covers. `.shared`, the default, lets 802.15.4 listen while Wi-Fi
+scans and while the station waits for the access point's key handshake
+([shared connect](#shared-connect)). `.whole` holds from the connect request
+until the station is connected. The text and tables from here to
+[Shared connect](#shared-connect) describe `.whole`, and that section says what
+`.shared` changes.
 Images without both protocols compile no pause-side status inspection,
 publications or signals, allocate no pause task, wake, alarm, route,
 deadline slot or priority, and run no pause work.
@@ -1756,7 +1763,7 @@ clock requirements of proposal 6.
 
 `Radio.coex_pause_status` exposes read-only, masked coexistence status with
 admission phase, pause episode, transition timestamps and last release
-outcome (`cleared`, `connect_failed`, `expired`, `stopped`, `client_retired` or `fault`,
+outcome (`cleared`, `connect_failed`, `expired`, `stopped`, `client_retired`, `shared` or `fault`,
 with its observation time and sequence). Publish status and wake through
 the existing `set_notify` hook on admission closure and verified quiet.
 Each release publication raises one client wake, including faults and
@@ -1966,7 +1973,7 @@ later.
 | Release outcome | Latch the first observation of each matching trigger per installation and sequence. Compare those times with ties in expiry, stop, connect failure, clear order. Reject stale observations after transfer or owner turnover | `association_pause/release_observation_order` |
 | MAC fault during a claim | Masked settlement records fault and transfers the pin. Admission releases RF after unmask and drops the pin after cleanup or base quarantine. A stop holding the RF lock drops it before waiting | `association_pause/fault_cleanup_after_unmask` |
 | Portable lifecycle during a pause | Sleep and idle-RX-off suppress restore. Successful Disable and Deinit retire the claim and never restore. Client lifecycle preflight and faults use base results | `association_pause/client_lifecycle_during_hold` |
-| Compile-time selection | Every Wi-Fi and portable MAC image compiles the pause. Setting the removed `wifi_connect_154_policy` option fails to compile | `association_pause/selected_in_every_wifi_image` |
+| Compile-time selection | Every Wi-Fi and portable MAC image compiles the pause, and `wifi_connect_pause` selects `.shared` or `.whole`. Setting the removed `wifi_connect_154_policy` option fails to compile | `association_pause/selected_in_every_wifi_image` |
 | C6 TRM §13 and radio timer deadline | Arm the microsecond one-shot without scheduler tick rounding. If masking or cache-off defers dispatch, release on the first eligible run | `association_pause/expiry_wake_at_low_tick_rate` |
 | Association quiet qualification | Record the first claim and quiet proof before StaConnected and retain the count of intervening reopens across fresh claims. Keep the claim quiet if the blob clears CONNECTING before posting StaConnected | `association quiet trace retains a reopen across a fresh claim and freezes at StaConnected`, `association stays quiet when the blob clears CONNECTING before StaConnected` |
 | Qualification offer and receipt contract | Exclude 802.15.4 for the whole association stage. Keep ordinary scoring and the blocking stage drain elsewhere. A link without an eligible reservation is unscored for that stage | `association_pause/stage_exclusion_and_recovery` |
@@ -2049,17 +2056,12 @@ for a parked MAC. The liveness deadline releases a stuck pause 75 s after
 its latest connect request or CONNECTING set. A reconnect starts a new
 pause.
 
-**Opt-in.** Not kept. The code cost would be small, because the
-forward-only path existed. But listening during connect is the only
-behavior that path selects. With the RX break hold and listening during
-connect, association on the bench mostly ran to its retry limit in the
-triple image and failed on every rejoin in the Wi-Fi pair. The
-former immediate restart associated in those runs, at the cost of its
-break storm. ESP-IDF rates a connecting station beside a
-Thread or Zigbee router as C1 ("supported but the performance is
-unstable") and recommends a dual-SoC design for a Wi-Fi border router or
-gateway. A client that must listen while Wi-Fi connects should follow that
-recommendation.
+**No image without the pause.** Listening through the whole of association is
+not offered. With the RX break hold and listening during connect, association
+mostly ran to its retry limit in the triple image and failed on every rejoin in
+the Wi-Fi pair. `.shared` therefore keeps 802.15.4 quiet for the exchanges that
+such a loss ends, and opens only the time in which Wi-Fi has nothing to send or
+to receive.
 
 **Liveness deadline.** The stuck-CONNECTING deadline is 75 s. One failed
 cycle with the scan coexistence term below is 10.92 s scan + 1 s
@@ -2107,6 +2109,170 @@ every Wi-Fi and portable MAC image.
   `bank_exhausted` rule in
   [Qualification inputs and scoring](#qualification-inputs-and-scoring)
   (`coex_qualification.zig:WifiStartup.bank_us`).
+
+### Shared connect
+
+After association the station waits for message 1 of the four-way handshake.
+Some access points send it at once and some take seconds, and an access point
+that gets no answer repeats it after about a second (hostapd's
+`AUTHENTICATOR`: `eapol_key_timeout_first` 100 ms, then
+`eapol_key_timeout_subseq` 1 s). A pause over that wait silences 802.15.4 for
+seconds, so a Thread neighbour drops frames for as long as the access point
+takes. ESP-IDF does not pause at all and lets the arbiter divide the connection.
+
+`.shared` pauses in these intervals only:
+
+1. from the first CONNECTING set until the station is associated;
+2. for `key_quiet_us` = 150 ms after association and after each EAPOL-Key frame
+   from the access point;
+3. between the shares after that: the MAC listens for `share_open_us` = 50 ms of
+   every `share_period_us` = 105 ms, until the next EAPOL-Key frame, the end of
+   the connection attempt or `StaConnected`.
+
+The blob's internal scan runs before the first CONNECTING set, with ordinary
+802.15.4 admission, as a standalone `Wifi.scan` does. A connect request alone
+pauses nothing. A connect that finds no access point therefore never silences
+802.15.4.
+
+**Why these values.** An access point that answers association at once finishes
+the handshake inside `key_quiet_us`, so it never meets a share. The period must
+not divide the access point's repeat time. With a period of 200 ms, every repeat
+of a frame that fell in a share would fall in a share again. With 105 ms, a
+repeat after 1 s moves by 1000 mod 105 = 55 ms, so it falls between the shares.
+A first repeat after 100 ms moves by only 5 ms and can be
+lost too. The repeat 1 s after that one moves by 50 ms in all and falls between
+the shares. The period is also close to the 102.4 ms beacon interval and does not
+lock to it.
+
+**Cost.** Message 1 can be lost when it arrives in a share, and so can message 3
+when the access point takes longer than `key_quiet_us` to send it. The connection
+then takes the access point's repeat time longer, about 1 s. A frame lost at the
+very end of a share, or while the MAC settles after it, can meet the start of a
+later share with its repeat, and then costs one repeat more. An application that
+prefers the shortest connection to a listening 802.15.4 radio selects `.whole`.
+
+**Signals.** Two vendor events bound the wait.
+
+- *Associated.* `cnx_sta_associated` in the pinned `libnet80211.a` registers its
+  handshake timer with the callback `cnx_handshake_timeout` through the
+  `timer_setfn` slot and arms it. The adapter compares the callback in
+  `timer_setfn` with that symbol, remembers the timer, and reports the arm. The
+  symbol is a link-time reference, so a blob without it fails to link. A disarm
+  or `timer_done` of the same timer ends the wait: `cnx_auth_done` and the
+  vendor's failure paths do so. Authentication, SAE and OWE frames precede
+  association, so a share can never cut them.
+- *EAPOL-Key frame.* The blob passes each frame to the supplicant through
+  `wpa_funcs.wpa_sta_rx_eapol`, entry 5 of the table that
+  `esp_supplicant_init` allocates (`wpa_cb`). After that call the port checks
+  that the entry is `wpa_sm_rx_eapol` and replaces it with a wrapper that
+  reports the frame and calls the original. `Wifi.init` fails with
+  `error.SupplicantTableMismatch` and its ordinary rollback when the entry
+  differs, because a wrong table would call a wrong function. The check is an
+  init step of its own after the supplicant's, so that the rollback deinitializes
+  the supplicant and the driver releases its table. The wrapper
+  runs on the Wi-Fi task. The admission task has a higher priority, so the MAC is
+  quiet before the supplicant builds its answer, unless a client turn or a peer
+  park delays the claim.
+
+Only an image with the pause and `.shared` compiles the timer comparison and the
+wrapper.
+
+The port offers neither WPA-Enterprise nor WPS, so every handshake is one of
+EAPOL-Key frames. A station without encryption has no wait: `cnx_auth_done`
+follows association at once.
+
+A wrong passphrase makes the access point repeat message 1 until it gives up.
+Each repeat starts `key_quiet_us` again, and between them the shares go on.
+
+**Qualification.** The association stage of the coexistence self-test proves an
+uninterrupted pause ([qualification inputs and
+scoring](#qualification-inputs-and-scoring)), so its images select `.whole`. The
+trace counts a share as a reopen, and an image with `.shared` does not qualify
+that stage.
+
+**State.** The association state (`association_episode.zig`) gains `wait`: the
+time of the last association or key frame, and the time at which the vendor's
+handshake timer ends. `gate(now)` derives from it, without further state, whether
+the claim may hold, and the time of the next change:
+
+| Condition, first match | Gate | Next change |
+| --- | --- | --- |
+| Policy `.whole` | Closed | None |
+| Connect request without a CONNECTING set yet | Open | None |
+| No `wait`, or its handshake timer's time has passed | Closed | None |
+| Less than `key_quiet_us` since the last event | Closed | End of `key_quiet_us` |
+| `(now - event - key_quiet_us) mod share_period_us < share_open_us` | Open | End of the share |
+| Otherwise | Closed | Next share |
+
+`event` is the time of the association or of the last key frame. The first share
+starts when `key_quiet_us` ends: after an association at 0, the MAC listens from
+150 to 200 ms, 255 to 305 ms and 360 to 410 ms. Closed means that 802.15.4 is
+kept quiet while the sequence is live. The position is computed from the last event and not from the previous change, so a
+late task run does not shift later shares.
+
+#### Shared connect ownership
+
+| State | Writer | Reader | Guard |
+| --- | --- | --- | --- |
+| Handshake timer identity | Wi-Fi task in `timer_setfn` | The timer slots | Admission mask |
+| `wait` | Start: the handshake timer's arm. Restart: the key frame wrapper. End: disarm or done of that timer, `StaConnected`, connect failure or disconnect, station stop, handle removal, a new connect request | Admission task, timer ISR | Admission mask |
+| Share release and claim | Admission task | Client status | As for every claim |
+
+#### Shared connect events × phases
+
+The rows add to or replace those of [Pause events × phases](#pause-events--phases).
+
+| Event | Available | Entering | Paused | Resuming | Fault cleanup | Expired |
+| --- | --- | --- | --- | --- | --- | --- |
+| Connect request | Publish the sequence and arm its expiry. No claim | Transfer, then release as shared | Transfer, then release as shared | Serialized after release commit | As `.whole` | As `.whole` |
+| First CONNECTING set | Claim | Transfer | Transfer | Serialized after release commit, then claim | As `.whole` | As `.whole` |
+| Handshake timer armed | Start `wait`, wake. The claim follows, as the gate is closed | Start `wait` | Start `wait`, rearm for the next change | Serialized after release commit | Start `wait`. A faulted sequence claims nothing | Start `wait`, no claim |
+| CONNECTING clear and set during `wait` | `wait` survives both: the blob writes the status again right after it arms the timer. The new sequence follows the same gate | Transfer, keep `wait` | Transfer, keep `wait` | Serialized after release commit | Keep `wait` | Keep `wait`. The set publishes a fresh sequence |
+| Key frame during `wait` | Restart `wait` and wake: the claim follows before the supplicant runs | Restart `wait` | Restart `wait` and rearm | Serialized after release commit, then claim | Restart `wait` | Restart `wait`, no claim |
+| Key frame outside `wait` | Ignored in every phase: a group key update of a connected station | | | | | |
+| Gate opens | None | Finish Sleep, then release as shared | Release with outcome `shared`. The sequence stays live | None | Ignore | Ignore |
+| Gate closes | Claim | None | None | Recheck after release commit | Ignore | Ignore |
+| Handshake timer disarmed or done | End `wait`. A live sequence claims until its clear | End `wait` | End `wait`. Hold until the ordinary release | Serialized after release commit | End `wait` | End `wait` |
+
+A share release restores idle RX as every release does, and the next claim
+samples the idle intent again, so a client that slept during a share stays
+asleep. A transmission that is under way when the share ends finishes as under
+every claim's Sleep. `shared` ranks after every other outcome: a connect failure,
+stop, expiry or settled clear that is due with it wins and ends the sequence.
+
+A client turn or peer park that spans a change delays the claim or the release
+until it ends, and its end wakes the task. The task then applies the gate for the
+current time and skips the changes that passed.
+
+The alarm target is the earliest of expiry, clear settlement and the gate's next
+change. A target for a gate change wakes the task and records nothing, so a stale
+one is harmless. The 75 s expiry counts from the latest sequence as before.
+
+#### Shared connect timing budget
+
+| Quantity | Value | Source |
+| --- | --- | --- |
+| Key frame to quiet MAC | The base Sleep settlement | The wrapper wakes the admission task before the supplicant builds message 2 |
+| Longest silence during the wait | 150 ms after an event, then 55 ms per period | `key_quiet_us`, `share_period_us` - `share_open_us` |
+| Longest silence before it | The vendor's authentication and association time-outs, 1 s each | The blob's retries |
+| Task wakes | Two per 105 ms while the station waits, none otherwise | One alarm |
+
+#### Shared connect rules
+
+| Rule | Host check |
+| --- | --- |
+| `.whole` never opens before its ordinary release | Every existing pause test, run with `.whole` |
+| A scan before the first CONNECTING set pauses nothing | Connect request, status writes of a scan, no claim. First set claims |
+| No share before association | CONNECTING sets for longer than two periods, no release |
+| The status writes after association keep the shares | Arm, clear, set, then a share at `key_quiet_us` |
+| Shares follow the last event | Sweep the time over several periods, with a late task run and with a client turn across a change |
+| A key frame closes a share at once and restarts the quiet time | Key frame inside a share, in the last microsecond before one, and repeated |
+| The end of the wait from every trigger | Disarm, done, `StaConnected`, disconnect, stop, removal and a handshake timer that expired |
+| A finished connection leaves no wait | Reconnect after each of those ends, and a group key frame while connected |
+| A changed supplicant table | Fail the check's init step: one supplicant deinit, and the table is not freed under the driver |
+| A share keeps the sequence, its expiry and the client's idle intent | Release as `shared`, then expiry in a share, and client Sleep in a share |
+| Precedence | Each other outcome due together with a gate change |
+| Adapter | Only the timer registered with `cnx_handshake_timeout` reports. Other timers with the same storage after `timer_done` do not |
 
 ### Status during Sleep
 

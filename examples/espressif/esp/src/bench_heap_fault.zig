@@ -129,7 +129,7 @@ fn run() !void {
 }
 
 fn start_wifi(gpa: std.mem.Allocator) !void {
-    try wifi.init(gpa, .{});
+    try wifi.init(gpa, .{ .power_save_mode = .none });
     try wifi.apply(.{ .sta = .{ .ssid = "microzig-heap-fault", .password = "", .auth_method = .none } });
     try wifi.start();
     try wifi.connect();

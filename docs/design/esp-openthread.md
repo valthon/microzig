@@ -943,7 +943,9 @@ only user of timed operations
 [shared reset transaction](esp-ieee802154-coex.md#shared-reset-transaction) parks the MAC and
 carries its logical state across the reset, and its
 [association pause](esp-ieee802154-coex.md#wi-fi-association-pause) runs ordinary Sleep and
-delivers exactly the results of a client Sleep. Timed operations follow those two rules, as
+delivers exactly the results of a client Sleep. With [shared connect](esp-ieee802154-coex.md#shared-connect)
+these rules apply to each pause separately. The scan and open shares admit ordinary operations.
+With `.whole` the pause spans the connection attempt. Timed operations follow those two rules, as
 proposal 10's entropy arm does. This table supersedes the coexistence doc's former "`receive_at`
 unsupported" and "timed transmit unsupported" cells, which that doc now points here for.
 
@@ -963,7 +965,7 @@ K follows a C or T break. A timed C or T that breaks enters K as an untimed one 
 `missed`; Q never coexists with K (table 4 admits timed `transmit` only after masked recovery),
 and a window that falls due during K opens on the continuation after K if still due.
 
-With a Wi-Fi station connected, ordinary RX follows the coexistence doc's
+While a connected Wi-Fi station is awake, ordinary RX follows the coexistence doc's
 [fair time-sharing](esp-ieee802154-coex.md#fair-time-sharing-with-a-connected-station) Rule 2: a
 frame that overlaps the Wi-Fi slot (51.2 ms of each 102.4 ms period with BLE stopped, a measured
 window of similar length with BLE running) may be lost, and the MAC reports no event for it. What

@@ -40,6 +40,10 @@ const pause = @import("radio/ieee802154_pause.zig");
 pub const wifi_connect_154_interrupt_handler = timer.PauseDeadline.handler;
 
 pub const Options = struct {
+    /// How much of a Wi-Fi connect pauses IEEE 802.15.4 on the ESP32-C6. `.shared` lets it
+    /// listen during the scan and while the access point's key handshake is awaited. `.whole`
+    /// pauses it until the station is connected, for the fastest connect.
+    wifi_connect_pause: enum { shared, whole } = .shared,
     wifi_connect_154_interrupt: ?microzig.cpu.Interrupt = null,
     radios: Radios = selection.default,
     interrupt: microzig.cpu.Interrupt = .interrupt30,

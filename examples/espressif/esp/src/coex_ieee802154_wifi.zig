@@ -51,7 +51,7 @@ pub fn start(allocator: std.mem.Allocator) !void {
 
 pub fn start_monitored(allocator: std.mem.Allocator, observer: ?Observer, after_init: ?*const fn () anyerror!void) !void {
     errdefer qualification.mark_failure(@src().fn_name);
-    wifi.init(allocator, .{}) catch |err| {
+    wifi.init(allocator, .{ .power_save_mode = .none }) catch |err| {
         if (connected_pair and err == error.WifiRollbackPending) pair_initialized = true;
         return err;
     };

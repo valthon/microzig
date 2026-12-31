@@ -275,7 +275,7 @@ fn exercise(gpa: std.mem.Allocator) !void {
         try host.initialize();
         try host.advertise_nonconnectable(&advertising_data);
     }
-    try wifi.init(gpa, .{});
+    try wifi.init(gpa, .{ .power_save_mode = .none });
     try wifi.apply(.{ .sta = .{ .ssid = "", .channel = 1 } });
     try wifi.start();
     const limit = deadline(3000);

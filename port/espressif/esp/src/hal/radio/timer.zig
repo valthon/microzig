@@ -149,6 +149,7 @@ pub fn setfn_at(
         const cs = enter_critical_section();
         defer cs.leave();
         const timer = find(ets_timer) orelse break :blk false;
+        Handshake.register(timer, callback);
         timer.callback = callback;
         timer.arg = arg;
         // A disarmed node needs no worker pass: its ordered entry is
@@ -185,8 +186,10 @@ pub fn setfn_reserved(node: *Timer, ets_timer: *c.ets_timer, callback: CallbackF
 /// context check. The new timer is disarmed.
 pub fn insert_for_test(node: *Timer, ets_timer: *c.ets_timer) void {
     comptime assert(host_test);
-    insert(node, ets_timer, undefined, null);
+    insert(node, ets_timer, test_unused_callback, null);
 }
+
+fn test_unused_callback(_: ?*anyopaque) callconv(.c) void {}
 
 fn insert(timer: *Timer, key: *c.ets_timer, callback: CallbackFn, arg: ?*anyopaque) void {
     comptime {
@@ -197,6 +200,7 @@ fn insert(timer: *Timer, key: *c.ets_timer, callback: CallbackFn, arg: ?*anyopaq
     registrations.prepend(&timer.node);
     const cs = enter_critical_section();
     defer cs.leave();
+    Handshake.register(timer, callback);
     key.priv = timer;
     key.period = generation;
     key.expire = initialized_cookie;
@@ -244,6 +248,8 @@ pub fn arm(
         get_time_since_boot();
     const deadline = hal_time.deadline_from(now, dispatch_interval(interval)).timeout;
     tim.deadline = deadline;
+    if (Handshake.enabled and Handshake.node == tim)
+        Handshake.pause.handshake_started_locked(now.to_us(), deadline.to_us());
     tim.periodic = if (repeat) interval else null;
     if (!tim.queued) {
         tim.queued = true;
@@ -267,6 +273,7 @@ pub fn disarm(ets_timer: *c.ets_timer) linksection(if (pair_selected) ".iram1.es
     const found = if (pair_selected) @call(.always_inline, find, .{ets_timer}) else find(ets_timer);
     if (found) |tim| {
         visit_masked();
+        if (Handshake.enabled and Handshake.node == tim) Handshake.pause.handshake_ended_locked();
         tim.deadline = null;
     }
 }
@@ -291,6 +298,7 @@ fn unpublish(key: *c.ets_timer) ?*Timer {
     const cs = enter_critical_section();
     defer cs.leave();
     const timer = find(key) orelse return null;
+    Handshake.forget(timer);
     key.expire = 0;
     key.priv = null;
     return timer;
@@ -1872,6 +1880,7 @@ inline fn detach_timers() std.SinglyLinkedList {
         const cs = enter_critical_section();
         defer cs.leave();
         generation += 1;
+        if (Handshake.enabled) Handshake.node = null;
         // An arm after exit may have pushed a node that is freed next.
         pending = null;
         worker_waiting = false;
@@ -1923,6 +1932,29 @@ test "paired final close lets only the selected worker callback finish" {
     try std.testing.expectEqual(1, Fixture.calls);
     try std.testing.expect(find(&second).?.deadline != null);
 }
+
+/// The blob's handshake timer, which `cnx_sta_associated` registers and arms.
+/// Every access holds the admission mask.
+pub const Handshake = struct {
+    const pause = @import("ieee802154_pause.zig");
+    const enabled = host_test or pause.shared;
+    extern fn cnx_handshake_timeout(arg: ?*anyopaque) callconv(.c) void;
+    pub fn test_timeout(_: ?*anyopaque) callconv(.c) void {}
+    var node: ?*Timer = null;
+
+    inline fn register(timer: *Timer, callback: CallbackFn) void {
+        if (!enabled) return;
+        forget(timer);
+        const timeout: CallbackFn = if (host_test) test_timeout else cnx_handshake_timeout;
+        if (callback == timeout) node = timer;
+    }
+
+    inline fn forget(timer: *Timer) void {
+        if (!enabled or node != timer) return;
+        node = null;
+        pause.handshake_ended_locked();
+    }
+};
 
 /// Independent one-shot lane for association release. C6 TRM §13 provides
 /// the 52-bit UNIT0 counter and target comparator. The queue above never

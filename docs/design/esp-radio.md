@@ -187,7 +187,6 @@ fail-stop on exhaustion in every image, and so does H2 NPL callout init. C6 NPL 
 BLE-only and coexistence, returns `ENOMEM` for either object allocation. The blob allocation
 slots return null and set the exhaustion record; the [allocation exhaustion
 table](#allocation-exhaustion) gives the outcome of every route. Wi-Fi event-group and NVS slots panic.
-The C6 Wi-Fi modem-sleep retention hooks are unimplemented.
 
 ### Protocols
 
@@ -444,6 +443,23 @@ the slot needs no code of its own for it.
 This is the port's form of IDF's `HEAP_ABORT_WHEN_ALLOCATION_FAILS`. It covers the blob-facing
 slots only, where IDF covers every `heap_caps` allocation, including the ones whose callers
 report `ESP_ERR_NO_MEM`. The option exists in the C3/C6 `radio.Options` and the H2 `Options`.
+
+**Wi-Fi modem sleep.** `Wifi.InitConfig.power_save_mode` and `Wifi.set_power_save_mode` select
+`.none`, `.min` (wake for each DTIM beacon) or `.max` (wake for each listen interval) on every
+chip with Wi-Fi. The default is `.none`, and `.min` in an image that also selects IEEE 802.15.4:
+an idle station that stays awake keeps its coexistence slot, and the 802.15.4 radio is then deaf
+for about half of each beacon interval. MAC-layer retries hide that for acknowledged frames. A
+broadcast has none, so Thread loses address queries to it. An application that needs the shortest
+Wi-Fi latency selects `.none`. ESP-IDF's default is `WIFI_PS_MIN_MODEM`. The
+Wi-Fi command of its OpenThread CLI extension, with which its Thread border router example
+can connect, selects `WIFI_PS_MAX_MODEM`.
+
+On the ESP32-C6, init also applies the parameters that ESP-IDF's `esp_wifi_init` sets, with the
+defaults of its Kconfig: the modem-sleep defaults, 50 ms minimum active time, 10 s keep-alive and
+15 ms wait for broadcast data. The Wi-Fi blob turns its MAC and RF off and on through the adapter's
+PHY hooks and keeps the modem powered. The adapter's sleep retention hooks report that they are
+unavailable, as ESP-IDF's do without `ESP_PHY_MAC_BB_PD`. Retention would only be needed to power
+the modem down, which the port does not do while a radio is initialized. No mode is refused.
 
 ### Radio fail-stop
 

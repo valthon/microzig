@@ -917,6 +917,16 @@ for the supported workloads and resource requirements, and the
 [ESP32-H2 one](../../../docs/design/esp32-h2-ieee802154-coex.md) for what differs there.
 `hal.radio.wifi` configures Wi-Fi and `hal.radio.interrupt` selects the
 common radio interrupt line.
+
+On C6 with Wi-Fi and portable IEEE 802.15.4, leave
+`microzig_options.hal.radio.wifi_connect_pause` at `.shared` to keep hearing
+Thread neighbours during the Wi-Fi scan and a slow handshake. The MAC pauses
+from CONNECTING through association, then for 150 ms after association and
+each key frame. While waiting it listens for 50 ms every 105 ms. A missed key
+frame can cost a retry of about a second. Choose `.whole` for the shortest
+Wi-Fi connection or to qualify uninterrupted association. It pauses the MAC
+from the connect request through the scan and handshake.
+
 The C6 and H2 coexistence adapter provides shared clock and baseband ownership,
 and higher-priority radio timer and BLE callout tasks for coexistence.
 
@@ -1103,8 +1113,7 @@ A coexistence `Wifi.init` allocates from the attached `radio.SharedHeap`.
 As in IDF v5.5.1 (`esp_wifi/src/wifi_init.c:343-345`), init on the running
 owner succeeds without reading its `InitConfig`. It returns
 `error.WifiSessionBusy` while another lifecycle call is in progress or a
-teardown or init rollback is pending. In these cases the owning handle
-returns `error.WifiSessionBusy` before validating the power-save mode. In a
+teardown or init rollback is pending. In a
 single-radio image, init on the owner returns `error.AlreadyInitialized`.
 
 In either selection, `error.WifiRollbackPending` means the handle still owns
@@ -1654,7 +1663,14 @@ point with `wpa3_personal` or `wpa2_wpa3_personal` authentication, or a station 
 since such an access point also offers WPA2. WPA3 needs a supplicant built with SAE and an
 elliptic-curve crypto backend.
 
-Only `.none` power save is supported on C6; modem/light sleep retention is not implemented.
+Set `power_save_mode` at `Wifi.init` or call `Wifi.set_power_save_mode` later.
+Choose `.none` for the shortest Wi-Fi latency. This keeps the station awake
+and is the default unless the image also selects IEEE 802.15.4. With both
+radios, the default is `.min`. The station wakes for each DTIM beacon and
+gives idle airtime back to 802.15.4, which helps Thread hear broadcasts.
+Choose `.max` to wake at the listen interval if longer delays and missed
+broadcasts are acceptable.
+
 Wi-Fi initialization returns `CpuClockNotPll` unless the hardware CPU source is PLL
 (C6 TRM v1.2 §8.2.4.4), including when a custom HAL initialization selects clocks. Radio initialization restores MODEM_APB
 access after `system.init` and configures the modem clock maps in the existing analog module.
@@ -1931,8 +1947,8 @@ Wake sources (TRM Table 12.4-1, with the EXT1 omission below):
 
 An initialized Wi-Fi stack (including a stopped stack) or any outstanding Wi-Fi/BB/PHY clock
 reference returns `error.RadioActive` before USB or sleep configuration changes. Deinitialize the
-stack and release PHY references first. There is no automatic modem sleep or connected Wi-Fi
-retention. The guard uses the ownership recorded by `hal/analog/esp32_c6.zig` and the OSI PHY
+stack and release PHY references first. Wi-Fi modem sleep leaves the CPU running. System sleep
+does not retain a Wi-Fi connection. The guard uses the ownership recorded by `hal/analog/esp32_c6.zig` and the OSI PHY
 lifecycle; direct radio-register users must quiesce their hardware themselves.
 
 C6 uses the same `usb_policy` and `usb_reattach` options as C3 and H2. The C6
@@ -3181,7 +3197,7 @@ allocator. In a BLE-only image, the controller tasks use the effective radio
 allocator and the `ble_phy` PHY tracking task uses the supplied allocator. In
 coexistence, the controller tasks and the shared PHY timer node use the shared heap.
 The shared timer handles PHY tracking. NPL
-callouts use millisecond resolution; modem sleep remains disabled. The Zig
+callouts use millisecond resolution. BLE modem sleep remains disabled. The Zig
 host implements LE Secure Connections and bonding as described below. The
 controller's LP timer runs at 100 kHz; as in IDF's `bt.c` (612-628) its
 divider is 399 on chip revision v0.0 and 4 on later revisions, which clock it
@@ -3438,7 +3454,7 @@ considered as pseudo-random only." `SecurityProvider` requires an active entropy
 for `random` and key-pair generation. It reads the hardware RNG without checking PHY
 readiness, so a call can succeed with output unsuitable for key material. In a BLE-only
 image, successful `Controller.start` establishes that prerequisite through BLE PHY
-bring-up with modem sleep disabled. The SMP self-test runs local pairing exchanges after
+bring-up with BLE modem sleep disabled. The SMP self-test runs local pairing exchanges after
 startup and before connecting. This relies on IDF's documented "Bluetooth enabled"
 condition and has not been measured on our boards. The 802.15.4 raw MAC above still
 makes no entropy claim for its own hand-ported PHY configuration.
@@ -3467,7 +3483,7 @@ Controller source/settings follow ESP-IDF **v6.1**:
   and [`esp_bt.h`, `esp_bt_controller_config_t`, `BT_CONTROLLER_INIT_CONFIG_DEFAULT`](https://github.com/espressif/esp-idf/blob/v6.1/components/bt/include/esp32c6/include/esp_bt.h):
   this ABI has no runtime pairing/SC enable field. No invented config bit or blob
   rebuild is needed. Existing `vhci_enabled = 1`, one connection, ACL buffers,
-  3000 authentication-payload timeout and no modem sleep are retained.
+  3000 authentication-payload timeout and no BLE modem sleep are retained.
 - Host HCI event masks now include Encryption Change, Encryption Key Refresh
   Complete and LE LTK Request. These are HCI settings, not `esp_bt_cfg.h` fields;
   see [Core v5.4 Vol 4 Part E](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host-controller-interface/host-controller-interface-functional-specification.html)
@@ -3872,7 +3888,7 @@ at most 250 bytes for v1 interoperability.
 
 `set_wake_window(u16)` forwards the header's millisecond wake window setting.
 It does not enable modem sleep or establish a wake interval. Other power controls
-remain in Wi-Fi; C6 modem sleep is unsupported by this port, as documented above.
+remain in Wi-Fi, including the station modem sleep modes described above.
 No additional ESP-NOW power knob is exposed by this wrapper.
 
 #### Two-board self-test

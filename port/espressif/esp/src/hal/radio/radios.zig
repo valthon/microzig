@@ -20,7 +20,7 @@ pub const ieee802154_coex_selected = if (builtin.is_test) host_pair_fixture else
 };
 
 /// Every C6 image that selects both Wi-Fi and the portable MAC compiles the
-/// association pause. No option selects it.
+/// association pause. wifi_connect_pause chooses its duration.
 pub const association_pause_selected = !builtin.is_test and ieee802154_coex_selected and
     pauses_association(@import("microzig").options.hal.radio.radios);
 

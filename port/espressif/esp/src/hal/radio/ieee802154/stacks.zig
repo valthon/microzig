@@ -10,7 +10,7 @@ const Mode = std.lang.OptimizeMode;
 /// driver's Sleep and resume. It has no size for Debug: no image with Wi-Fi
 /// and this driver fits the ESP32-C6 there, and the task is a compile error.
 pub fn admission_task(enhanced: bool, mode: Mode) usize {
-    if (!enhanced) return 4608;
+    if (!enhanced) return 4624;
     return switch (mode) {
         .small => 7168,
         .safe, .fast => 7680,

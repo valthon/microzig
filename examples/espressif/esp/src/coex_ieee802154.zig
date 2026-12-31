@@ -73,6 +73,7 @@ pub const microzig_options: microzig.Options = .{
         .usb_serial_jtag_log_hold_size = 0,
         .rtos = .{ .enable = true, .priority_bits = 5, .preempt_same_priority_tasks_on_tick = true },
         .radio = .{
+            .wifi_connect_pause = .whole,
             .radios = .{ .wifi = options.wifi, .ble = options.ble, .ieee802154 = true },
             .wifi = if (options.use_wifi) .{ .on_packet_received = Wifi.receive, .on_event = Wifi.on_event } else .{},
         },
