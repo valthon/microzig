@@ -470,7 +470,8 @@ fn receive(comptime _: hal.radio.wifi.Interface, bytes: []const u8) void {
 /// The driver hands back the 802.11 frame, so look for the request in it.
 fn transmitted(_: hal.radio.wifi.Interface, bytes: []const u8, success: bool) void {
     const search_len = 128;
-    const at = std.mem.find(u8, bytes[0..@min(bytes.len, search_len)], &marker) orelse return;
+    // `std.mem.find` would put a 1 KiB table on the stack of the Wi-Fi task.
+    const at = std.mem.findPosLinear(u8, bytes[0..@min(bytes.len, search_len)], 0, &marker) orelse return;
     const time_at = at + marker.len;
     if (time_at + 4 > bytes.len) return;
     if (!success) _ = driver.tx_failed.fetchAdd(1, .monotonic);

@@ -204,7 +204,8 @@ fn on_packet_transmitted(iface: radio.wifi.Interface, data: []const u8, status: 
     // Ethernet offsets of `frame` do not apply. Find the marker instead; that also
     // skips unrelated traffic such as the EAPOL handshake.
     if (iface != .sta) return;
-    const at = std.mem.find(u8, data, marker) orelse return;
+    // `std.mem.find` would put a 1 KiB table on the stack of the Wi-Fi task.
+    const at = std.mem.findPosLinear(u8, data, 0, marker) orelse return;
     if (at + marker.len >= data.len) return;
     const seq = data[at + marker.len];
     if (seq >= frame_count) return;

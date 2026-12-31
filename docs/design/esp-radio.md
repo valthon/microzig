@@ -112,13 +112,17 @@ keeps the blob ABI used by the existing radio adapters.
 
 **Keep the counts separate.** The common count tracks successful acquires. The coexistence PHY
 uses per-modem flags under its mutex. The first enable opens the PHY, runs calibration on first
-use or restores it on wake, and arms tracking. Only the last enabled modem's disable disarms
-tracking and closes the PHY. Wi-Fi and BT/802.15.4 have separate tracking timestamps. Update C6
-coexistence clock counts for Wi-Fi, BLE, 802.15.4 and calibration in the same critical section
-that applies the gates (`port/espressif/esp/src/hal/analog/esp32_c6.zig:shared_clocks_set_enabled`).
-The coexistence BT baseband has its own mutex and runs blob init on the first acquire.
-Portable coexistence also restores BTBB under that mutex after an invalidating
-reset, including with a live baseband reference.
+use or restores it on wake, and arms tracking. Calibration takes its data buffer from the radio
+heap for as long as it runs, because the Wi-Fi blob calibrates in its own task and sets that task's
+stack size; without the memory it stops through the [radio fail-stop](#radio-fail-stop) with
+`radio PHY calibration: out of memory`, where ESP-IDF aborts. Only the last enabled modem's disable
+disarms tracking and closes the PHY. Wi-Fi and BT/802.15.4 have separate tracking timestamps.
+Update C6 coexistence clock counts for Wi-Fi, BLE, 802.15.4 and calibration in the same critical
+section that applies the gates
+(`port/espressif/esp/src/hal/analog/esp32_c6.zig:shared_clocks_set_enabled`). The coexistence BT
+baseband has its own mutex and runs blob init on the first acquire. Portable coexistence also
+restores BTBB under that mutex after an invalidating reset, including with a live baseband
+reference.
 
 **Keep timer keys and callback arguments live.** Register a stable key from a task before arming
 and keep it stable while registered. The blob's void registration hook cannot report a failed
@@ -330,8 +334,9 @@ and a failure there does not write the record. The route has two allocators:
   the first owner's allocator in a single-radio image, which
   `port/espressif/esp/src/hal/radio/blob_osi.zig:callback_allocator` returns wrapped in the
   recording allocator. The OSI slots, blob timer nodes, blob task create, the eloop and stop-ioctl
-  reservations, the coex scheme timer reserve and the BLE `ExtFuncs` hooks allocate from it; the
-  portable coexistence hooks reach the shared heap through `ble/startup_memory.zig`.
+  reservations, the coex scheme timer reserve, the calibration data and the BLE `ExtFuncs` hooks
+  allocate from it; the portable coexistence hooks reach the shared heap through
+  `ble/startup_memory.zig`.
 - The BLE NPL allocator: the controller's session allocator, in every image class. The controller
   wraps it in a recording allocator before it reaches the NPL. `npl.State`'s `allocator` field
   becomes two fields: `backing`, the allocator passed to `Controller.start` exactly as received,
@@ -369,6 +374,7 @@ and to a debugger through an exported symbol.
 | Route (call site) | Caller and context | Outcome |
 | --- | --- | --- |
 | Blob timer registration: `osi.zig:timer_setfn`, reached directly and through `osi.zig:wifi_timer_setfn` after the eloop reservation is spent, allocating through `timer.zig:setfn` | Wi-Fi and coex blobs, task context only (`timer.zig:require_lifecycle_context`), void ABI | Record, then fail-stop `radio timer_setfn: out of memory`. No timer-node reserve |
+| Calibration data: `osi.zig:phy.create_calibration_data`, on the first PHY enable of the boot, from the callback allocator. H2 and the C6 BLE-only image allocate none | Wi-Fi blob or a Zig radio start, task context, void ABI | Record, then fail-stop `radio PHY calibration: out of memory` |
 | BLE NPL event-queue init: `ble/npl.zig:eventq_init` through `alloc` from the NPL allocator | BLE blob, task context, void ABI | Record (NPL recording allocator), then fail-stop `BLE NPL allocation failed` through `ble/npl.zig:fail` in every image |
 | BLE NPL event init: `ble/npl.zig:event_init` on an empty event pool | BLE blob, task or link-layer IRQ, void ABI | Fail-stop `BLE NPL event pool exhausted` through `ble/npl.zig:fail` in every image. The pool is allocated from the NPL allocator at controller start, so a pool emptied later is not a heap failure and the record is not updated; a failed pool allocation at start is a Zig error (last row but one) |
 | BLE NPL callout init: `ble/npl.zig:callout_init` | BLE blob, task context | H2: record (NPL recording allocator), then fail-stop `BLE NPL allocation failed` for the callout, or the pool message for its event. C6: record, release the callout and return `BLE_NPL_ENOMEM` |
@@ -379,7 +385,7 @@ and to a debugger through an exported symbol.
 | Paired Wi-Fi slots: `osi.zig:PairWifiSlots` | Wi-Fi blob in portable coexistence, task or ISR, RAM-resident | Record, return null, no log |
 | OSI semaphore, mutex, recursive mutex and queue create, and `wifi_create_queue` | Blobs, task context | Record, return null with the existing warning |
 | Task create: `osi.zig:task_create` and `task_create_pinned_to_core` through `task_create_common` and `blob_osi.zig:spawn_task`, the single-radio and Wi-Fi + BLE `ble/controller.zig:hook_task_create`, and the portable coexistence `bluetooth_coex.zig:hook_task_create` through `spawn_task_from` | Blobs, task context | Record with the slot's return address, return the existing error code with the existing warning |
-| Radio HAL init allocations (the NPL event pool and NPL task at controller start included), and every blob call whose `ESP_ERR_NO_MEM` or init failure the HAL returns as a Zig error (the reported blob calls below), the driver deinit ioctl that `osi.zig:WifiShutdown.deinit` leaves pending and retries included | Zig callers, task context | `error.OutOfMemory` or the named error, in every image class, whether or not `fail_stop_on_allocation_failure` is set. A failure that passes a record writer (the shared heap, the recording callback allocator or the NPL allocator) updates the record; a failure inside a blob call still returns null to the blob, which reports it. A single-radio radio HAL init that allocates from the session allocator directly is outside the record |
+| Radio HAL init allocations other than the calibration data (the NPL event pool and NPL task at controller start included), and every blob call whose `ESP_ERR_NO_MEM` or init failure the HAL returns as a Zig error (the reported blob calls below), the driver deinit ioctl that `osi.zig:WifiShutdown.deinit` leaves pending and retries included | Zig callers, task context | `error.OutOfMemory` or the named error, in every image class, whether or not `fail_stop_on_allocation_failure` is set. A failure that passes a record writer (the shared heap, the recording callback allocator or the NPL allocator) updates the record; a failure inside a blob call still returns null to the blob, which reports it. A single-radio radio HAL init that allocates from the session allocator directly is outside the record |
 | Coex adapter storage (`coex.zig`) | libcoexist | Static; cannot exhaust |
 
 With `microzig_options.hal.radio.fail_stop_on_allocation_failure` set (default `false`), a
@@ -458,11 +464,11 @@ to run. A root that declares `esp_coex_expected_fatal` keeps the bench verdict: 
 Named steps go through `fatal.stop(comptime step)`, which places the text in a RAM-resident
 `.dram1.radio_fatal` constant so a fault with the flash cache off can read it. The existing
 constants (`vote_timeout`, `join_timeout`, `clock_readback`) and the allocation steps above
-(`timer_setfn`, `npl_alloc`, `npl_event_pool`, `heap_exhausted`) are declared there. The
-runtime-text entry used by `radio.zig:bench_report_panic` stays for panic messages whose storage
-the caller guarantees. After the step line the fail-stop writes one exhaustion line when the record
-holds a failure: the count, the last requested size and the last return address, formatted in RAM
-without `std.fmt`.
+(`timer_setfn`, `phy_calibration`, `npl_alloc`, `npl_event_pool`, `heap_exhausted`)
+are declared there. The runtime-text entry used by `radio.zig:bench_report_panic` stays for panic
+messages whose storage the caller guarantees. After the step line the fail-stop writes one
+exhaustion line when the record holds a failure: the count, the last requested size and the last
+return address, formatted in RAM without `std.fmt`.
 
 `ble/npl.zig:fail` moves to `.ram_text` in every image, where today it is in
 `.text.hal.radio.ble.npl.fail` (flash) in single-radio images and `.iram1.esp154` only in
